@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDownToLine,
+  Stethoscope,
   Ban,
   ChevronDown,
   ChevronUp,
@@ -100,9 +101,8 @@ export function Navigator({
                     <span>{n.label.replace(/ \(KLayout\)$/, "")}</span>
                     <code>{n.started_at ? duration(elapsed(n, now)) : "—"}</code>
                   </button>
-                  {checkpoints.filter((cp) => cp.node_id === n.id || n.id === "classic_flow").map((cp) => (
+                  {checkpoints.filter((cp) => cp.node_id === n.id).map((cp) => (
                     <div className="stage-files" key={cp.label}>
-                      {n.id === "classic_flow" && <small>{cp.label}</small>}
                       {[cp.def_path, cp.odb_path, cp.gds_path].map((path) => path && (
                         <button key={path} title={path} onClick={() => open(path)}>
                           {path.split(".").pop()?.toUpperCase()}
@@ -142,10 +142,10 @@ export function Navigator({
   );
 }
 
-const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts"] as const;
-const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox];
-type DockProps = Selection & { logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts", "Diagnostics"] as const;
+const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox, Stethoscope];
+type DockProps = Selection & { diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
+export function Dock({ diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -195,19 +195,20 @@ export function Dock({ logs, clear, nodes, selected, select, collapsed, toggle }
             >
               <Icon />
               {name}
+              {i === 4 && <small>{count}</small>}
               {(i === 1 || i === 2) && <small>{filtered[i].length}</small>}
             </button>
           );
         })}
         <div className="spacer" />
-        {selected && (
+        {selected && tab !== 4 && (
           <button className="filter" title="Clear stage filter" onClick={() => select()}>
             <ListFilter />
             {selected.id}
             <X />
           </button>
         )}
-        {tab !== 3 && (
+        {tab < 3 && (
           <>
             <label className="search">
               <Search />
@@ -231,7 +232,8 @@ export function Dock({ logs, clear, nodes, selected, select, collapsed, toggle }
           {collapsed ? <ChevronUp /> : <ChevronDown />}
         </button>
       </div>
-      {!collapsed && (
+      {!collapsed && tab === 4 && diagnostics}
+      {!collapsed && tab !== 4 && (
         <div className="logs" ref={parent}>
           {tab === 3 ? (
             artifacts.length ? (
@@ -250,13 +252,15 @@ export function Dock({ logs, clear, nodes, selected, select, collapsed, toggle }
                 return (
                   <div
                     className={"log " + line.severity}
+                    data-index={item.index}
+                    ref={virtual.measureElement}
                     key={item.key}
                     style={{ transform: `translateY(${item.start}px)` }}
                   >
                     <time>{line.timestamp.slice(11, 19)}</time>
                     <b>{line.severity === "warning" ? "WARN" : line.severity.toUpperCase()}</b>
                     <span>{line.node_id ?? "system"}</span>
-                    {line.text}
+                    <div>{line.text}</div>
                   </div>
                 );
               })}
