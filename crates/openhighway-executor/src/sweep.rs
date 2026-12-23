@@ -453,6 +453,8 @@ async fn follow(
     let mut log = log.ok().map(BufWriter::new);
     // The last error of a node says why it failed.
     let mut errors: BTreeMap<Option<String>, String> = BTreeMap::new();
+    // OpenROAD and others print errors like this. Backends often only know the exit code.
+    let mut tool_errors: BTreeMap<Option<String>, String> = BTreeMap::new();
     let mut reason = None;
     loop {
         match events.next().await {
@@ -465,6 +467,8 @@ async fn follow(
                     }
                     if line.severity == LogSeverity::Error {
                         errors.insert(line.node_id, line.text);
+                    } else if line.text.starts_with("[ERROR") {
+                        tool_errors.insert(line.node_id, line.text);
                     }
                 }
             }
@@ -473,9 +477,13 @@ async fn follow(
                 status: NodeStatus::Failed,
                 ..
             }) if reason.is_none() => {
-                reason = Some(match errors.get(&Some(node_id.clone())) {
-                    Some(error) => format!("{node_id}: {error}"),
-                    None => format!("{node_id} failed"),
+                let node = Some(node_id.clone());
+                let details = [errors.get(&node), tool_errors.get(&node)];
+                let details = details.into_iter().flatten().map(|text| text.trim());
+                let parts: Vec<&str> = std::iter::once(&*node_id).chain(details).collect();
+                reason = Some(match parts.len() {
+                    1 => format!("{node_id} failed"),
+                    _ => parts.join(": "),
                 });
             }
             Some(AppEvent::RunMetricsUpdated { metrics, .. }) => {

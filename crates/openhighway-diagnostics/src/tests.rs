@@ -131,14 +131,15 @@ fn congestion_asks_for_more_space() {
 
 #[test]
 fn cells_that_do_not_fit_are_not_spread() {
-    let request = request(
-        "orfs",
-        &["[ERROR GPL-0301] Utilization 104.180 % exceeds 100%."],
-    );
-    let found = only(&request);
-    assert_eq!(found.title, "The cells do not fit");
-    let settings = settings(&found);
-    assert_eq!(settings, [("core_utilization", &json!(32), "floorplan")]);
+    for text in [
+        "[ERROR GPL-0301] Utilization 104.180 % exceeds 100%.",
+        "[ERROR PDN-0185] Insufficient width (24.38 um) to add straps on layer met4 in grid \"grid\"",
+    ] {
+        let found = only(&request("orfs", &[text]));
+        assert_eq!(found.title, "Core area is too small");
+        let settings = settings(&found);
+        assert_eq!(settings, [("core_utilization", &json!(32), "floorplan")]);
+    }
 }
 
 #[test]

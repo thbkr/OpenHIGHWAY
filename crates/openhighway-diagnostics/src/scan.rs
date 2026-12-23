@@ -22,7 +22,7 @@ pub(crate) enum Signal {
     MaybeConvergence,
     NoModel,
     Congestion,
-    /// The cells do not fit into the core area.
+    /// The core area is too small for the cells or the power grid.
     Overfull,
     SetupViolation,
     Slack,
@@ -87,6 +87,7 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("exceeds 100%", Signal::Overfull),
     ("utilization is probably too high", Signal::Overfull),
     ("utilization greater than 100%", Signal::Overfull),
+    ("pdn-0185", Signal::Overfull),
     ("gpl-0301", Signal::Overfull),
     ("gpl-0302", Signal::Overfull),
     ("dpl-0036", Signal::Overfull),

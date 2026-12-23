@@ -44,6 +44,32 @@ struct DesktopState {
     event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
 
+impl DesktopState {
+    fn new(
+        hardware: HardwareProfile,
+        renderer: Box<dyn RenderBackend>,
+        workspace: PathBuf,
+        recent_projects: PathBuf,
+    ) -> Self {
+        Self {
+            hardware,
+            renderer,
+            layouts: LayoutStore::new(workspace.clone()),
+            waveforms: WaveformStore::new(workspace.clone()),
+            runs: RunManager::new(
+                workspace.clone(),
+                [
+                    Arc::new(OrfsBackend::new()) as _,
+                    Arc::new(LibreLaneBackend::new()) as _,
+                    Arc::new(SpiceBackend::new()) as _,
+                ],
+            ),
+            projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
+            event_forwarder: Mutex::new(None),
+        }
+    }
+}
+
 #[tauri::command]
 fn probe_hw(state: State<'_, DesktopState>) -> HardwareProfile {
     state.hardware.clone()
@@ -193,22 +219,12 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         app.state::<LaunchProject>().set(file);
     }
 
-    app.manage(DesktopState {
+    app.manage(DesktopState::new(
         hardware,
         renderer,
-        layouts: LayoutStore::new(workspace.clone()),
-        waveforms: WaveformStore::new(workspace.clone()),
-        runs: RunManager::new(
-            workspace.clone(),
-            [
-                Arc::new(OrfsBackend::new()) as _,
-                Arc::new(LibreLaneBackend::new()) as _,
-                Arc::new(SpiceBackend::new()) as _,
-            ],
-        ),
-        projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
-        event_forwarder: Mutex::new(None),
-    });
+        workspace,
+        recent_projects,
+    ));
     Ok(())
 }
 

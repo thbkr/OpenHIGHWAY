@@ -45,7 +45,10 @@ pub(crate) fn describe(waveforms: &WaveformStore, id: &str, json: bool) -> Resul
 
 fn summary(info: &WaveformInfo) -> String {
     let [start, end] = info.x_bounds;
-    let mut text = format!("{} from {start} to {end} {}\n", info.x_axis_label, info.x_unit);
+    let mut text = format!(
+        "{} from {start} to {end} {}\n",
+        info.x_axis_label, info.x_unit
+    );
     for signal in &info.signals {
         text += &format!("  {}", signal.id);
         if signal.bit_width > 1 {

@@ -151,6 +151,11 @@ impl ExecutableBackend for FakeBackend {
         }
         let action = ctx.project.config.get(&node.id).and_then(|v| v.as_str());
         match action {
+            Some("tool error") => {
+                ctx.log(LogSeverity::Stderr, "[ERROR ABC-0001] Too small.")
+                    .await;
+                return Err(CoreError::Runtime("exit code 2".into()));
+            }
             Some("fail") => return Err(CoreError::Runtime("tool exited with 1".into())),
             Some("panic") => panic!("backend bug"),
             Some("block") => {
@@ -674,16 +679,20 @@ async fn sweeps_go_on_after_failures() {
     use serde_json::json;
     let m = manager(&Arc::default());
     let mut stream = m.subscribe();
-    let mut request = sweep(vec![axis("ss", json!(["fail", "panic", "ok"]))]);
+    let mut request = sweep(vec![axis(
+        "ss",
+        json!(["fail", "panic", "ok", "tool error"]),
+    )]);
     request.target_node_id = Some("ss".into());
     m.run_sweep(request.clone()).unwrap();
     let last = collect_sweep(&mut stream).await.pop().unwrap();
     use SweepPointStatus::*;
-    assert_eq!(point_statuses(&last), [Failed, Failed, Succeeded]);
+    assert_eq!(point_statuses(&last), [Failed, Failed, Succeeded, Failed]);
     let error = |i: usize| last.points[i].error.clone().unwrap();
     assert_eq!(error(0), "ss: runtime execution error: tool exited with 1");
     assert!(error(1).starts_with("ss: "), "{}", error(1));
     assert_eq!(last.points[2].error, None);
+    assert!(error(3).ends_with("exit code 2: [ERROR ABC-0001] Too small."));
     let metrics = last.points[2].metrics.as_ref().unwrap();
     assert_eq!(metrics.analog_corners.len(), 1);
 

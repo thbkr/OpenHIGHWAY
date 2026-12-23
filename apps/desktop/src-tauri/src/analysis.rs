@@ -55,3 +55,112 @@ pub async fn list_sweeps(state: Desktop<'_>, project_id: String) -> Answer<Vec<S
 pub fn analyze_diagnostics(req: AnalyzeDiagnosticsRequest) -> AnalyzeDiagnosticsResponse {
     openhighway_diagnostics::analyze(&req)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::DesktopState;
+    use openhighway_hw_probe::{DevicePreference, probe_hardware};
+    use openhighway_renderer::select_render_backend;
+    use tauri::ipc::{CallbackFn, InvokeBody};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
+    use tauri::webview::InvokeRequest;
+    use tauri::{WebviewWindow, WebviewWindowBuilder};
+
+    /// Calls a command like `invoke` in the UI does.
+    fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+        let url = if cfg!(any(windows, target_os = "android")) {
+            "http://tauri.localhost"
+        } else {
+            "tauri://localhost"
+        };
+        let request = InvokeRequest {
+            cmd: cmd.into(),
+            callback: CallbackFn(0),
+            error: CallbackFn(1),
+            url: url.parse().unwrap(),
+            body: InvokeBody::Json(args),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(window, request).map(|body| body.deserialize().unwrap())
+    }
+
+    /// Names and arguments as agreed with the UI.
+    #[test]
+    fn commands_accept_the_agreed_arguments() {
+        let name = format!("openhighway-desktop-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let hardware = probe_hardware(DevicePreference::ForceCpu);
+        let renderer = select_render_backend(&hardware);
+        let recent = root.join("recent.json");
+        let app = mock_builder()
+            .manage(DesktopState::new(hardware, renderer, root.clone(), recent))
+            .invoke_handler(tauri::generate_handler![
+                list_waveforms,
+                describe_waveform,
+                query_waveform,
+                run_rtl_sim,
+                run_sweep,
+                cancel_sweep,
+                list_sweeps,
+                analyze_diagnostics,
+            ])
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let project = json!({
+            "id": "p1", "name": "Demo", "domain": "digital", "pdk": "sky130hd",
+            "backend_id": "orfs", "top_module": "counter", "source_files": ["counter.v"],
+            "target": { "kind": "local" }, "config": {}, "macros": [],
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        });
+        let ok = |cmd: &str, args: Value| invoke(&window, cmd, args).unwrap();
+        let failed = |cmd: &str, args: Value| {
+            let error = invoke(&window, cmd, args).unwrap_err();
+            error.as_str().unwrap().to_string()
+        };
+
+        assert_eq!(
+            ok("list_waveforms", json!({ "projectId": "p1" })),
+            json!([])
+        );
+        let info = ok(
+            "describe_waveform",
+            json!({ "documentId": "demo_waveform" }),
+        );
+        let signal = &info["signals"][0]["id"];
+        let query = json!({ "req": {
+            "document_id": "demo_waveform", "signal_ids": [signal],
+            "x_range": info["x_bounds"], "max_buckets": 100,
+        } });
+        assert_eq!(
+            &ok("query_waveform", query)["series"][0]["signal_id"],
+            signal
+        );
+
+        let sim = json!({ "req": {
+            "project": project, "testbench_file": "tb.v", "top_module": null,
+            "simulator": "auto", "extra_sources": [],
+        } });
+        assert!(failed("run_rtl_sim", sim).contains("tb.v"));
+        let sweep = json!({ "req": {
+            "project": project, "name": "", "axes": [],
+            "max_parallel": null, "target_node_id": null,
+        } });
+        assert!(failed("run_sweep", sweep).contains("at least one axis"));
+        assert!(failed("cancel_sweep", json!({ "sweepId": "none" })).contains("none"));
+        assert_eq!(ok("list_sweeps", json!({ "projectId": "p1" })), json!([]));
+        let analyze = json!({ "req": {
+            "project": project, "logs": [], "metrics": null, "failed_node_id": null,
+        } });
+        assert_eq!(
+            ok("analyze_diagnostics", analyze),
+            json!({ "diagnostics": [] })
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}

@@ -236,8 +236,12 @@ impl Simulation {
     ) -> Result<()> {
         let target = &self.request.project.target;
         let mut runtime = build_runtime(target, self.workspace_root.clone(), IMAGES);
-        let mut inspected = self.inspect(&*runtime, cancel).await?;
-        if self.choose(&inspected).is_none()
+        let mut inspected = self.inspect(&*runtime, cancel).await;
+        let usable = |found: &Result<Inspected>| {
+            let found = found.as_ref().ok();
+            found.is_some_and(|found| self.choose(found).is_some())
+        };
+        if !usable(&inspected)
             && let ExecutionTargetConfig::Docker { mounts, .. } = target
         {
             // The image of the flow may lack a simulator. Another one that is installed may do.
@@ -246,10 +250,12 @@ impl Simulation {
                 mounts: mounts.clone(),
             };
             let other = build_runtime(&other, self.workspace_root.clone(), IMAGES);
-            if let Ok(found) = self.inspect(&*other, cancel).await {
+            let found = self.inspect(&*other, cancel).await;
+            if usable(&found) {
                 (runtime, inspected) = (other, found);
             }
         }
+        let inspected = inspected?;
         if let Some(file) = inspected.missing.first() {
             return Err(CoreError::NotFound(format!("source file '{file}'")));
         }

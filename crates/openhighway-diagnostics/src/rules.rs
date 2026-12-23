@@ -325,8 +325,8 @@ pub(crate) fn congestion(cx: &Context) -> Vec<FlowDiagnostic> {
     };
     let (title, summary) = match overfull {
         Some(_) => (
-            "The cells do not fit",
-            "The core area is too small for the cells and the space that they need.",
+            "Core area is too small",
+            "The cells or the power grid do not fit into the core area.",
         ),
         None => (
             "Routing congestion",

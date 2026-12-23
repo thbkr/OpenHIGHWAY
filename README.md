@@ -14,15 +14,17 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - `crates/openhighway-core` — Invariant DAG graph, typed artifacts, config schemas, PPA/analog metrics, and IPC contracts (zero UI dependencies).
 - `crates/openhighway-hw-probe` — Automatic dGPU / iGPU / CPU detection & memory-aware cache profiling.
 - `crates/openhighway-runtime` — `ExecutionRuntime` trait (`LocalRuntime`, `DockerRuntime`, `SshRemoteRuntime`).
-- `crates/openhighway-executor` — Async DAG executor: parallel waves, partial runs, cancellation, and `AppEvent` streaming (`RunManager`, `EventStream`).
+- `crates/openhighway-executor` — Async DAG executor: parallel waves, partial runs, cancellation, and `AppEvent` streaming (`RunManager`, `EventStream`). Also runs RTL simulations and parameter sweeps.
 - `crates/openhighway-workspace` — Project files (`.ohw`), run history, sandboxed workspace files, starter templates, stage checkpoints and external viewers.
 - `crates/openhighway-viz-core` — Streaming GDSII reader, DEF reader, R-tree per cell of the hierarchy, culling and LOD, and marker projection.
+- `crates/openhighway-waveform` — Waveform engine: VCD, FST, ngspice `.raw` and CSV readers, and queries reduced to the width of the screen.
+- `crates/openhighway-diagnostics` — Rules that explain failed runs and offer quick fixes.
 - `crates/openhighway-renderer` — `RenderBackend` trait (`wgpu` GPU + `rayon` CPU fallback) emitting raw RGBA8 binary frames.
 - `crates/openhighway-backend-common` — What the flow backends share: settings validation, DRC markers, and publishing layouts.
 - `crates/openhighway-backend-orfs` — Official OpenROAD-flow-scripts adapter (`config.mk` + `constraint.sdc` generator, 6-stage DAG, metrics parser).
-- `crates/openhighway-backend-librelane` — LibreLane adapter (`config.json` generator, Classic flow, metrics, DRC and LVS report parsers).
+- `crates/openhighway-backend-librelane` — LibreLane adapter (`config.json` generator, Classic flow in 6 resumable stages, metrics, DRC and LVS report parsers).
 - `crates/openhighway-backend-spice` — Analog `ngspice` adapter (deck per PVT corner, parallel sweep, testbench generator, Xschem export, measurement parser).
-- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`, `config`, `plan`, `run`).
+- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`, `config`, `plan`, `run`, `sweep`, `sim`, `waves`).
 - `apps/server` — Axum HTTP/WebSocket + binary `/api/viz/frame` server (browser & remote server mode).
 - `apps/remote-agent` — Rootless single-binary SSH agent for lab Linux servers.
 - `apps/desktop/src-tauri` — Thin Tauri v2 desktop wrapper.
@@ -83,12 +85,13 @@ cargo run -p openhighway-cli -- run project.ohw               # Ctrl-C cancels; 
 cargo run -p openhighway-cli -- run project.ohw --to synth    # only this node and what it depends on
 cargo run -p openhighway-cli -- run project.ohw --json        # one AppEvent per line
 ```
-`config` and `plan` print the generated tool configuration and the flow graph without running anything.
+If something went wrong, `run` also explains it with the rules of `openhighway-diagnostics`. `config` and `plan` print the generated tool configuration and the flow graph without running anything.
 
 ### LibreLane
 Runs the Classic flow of LibreLane 2 or 3, found on `PATH`, as a Python module, or at *LibreLane Location*. PDKs: `sky130A`, `gf180mcuD`, `ihp-sg13g2`. An installed PDK is used as it is; without one, LibreLane downloads it.
 
-- The flow is a single node, so metrics arrive once, at its end. The log is live.
+- The flow has six stages: `synth`, `floorplan`, `place`, `cts`, `route` and `signoff`. Together they execute exactly the steps of an undivided run. Each updates the metrics and leaves a `.def` for `list_checkpoints`, except for `synth`.
+- A stage is not repeated if nothing it depends on has changed: the sources and files they include, the settings that matter up to there, the PDK and the target. `FP_CORE_UTIL` matters from `floorplan` on, `PL_TARGET_DENSITY_PCT` from `place` on, all others from `synth` on. Delete `.openhighway-work/<project id>/runs` to repeat everything, e.g. after an update of LibreLane.
 - A finished layout with timing, DRC or LVS violations is a run with warnings. Without a finished layout, the run fails.
 - `drc_violations` is the highest count of the routing, Magic and KLayout checks, because these overlap. `metrics.extra.signoff` has each of them, and the LVS result.
 - Violations found by KLayout inside of standard cells or macros are counted, but have no marker.
@@ -134,6 +137,27 @@ The Docker runtime also has a test against a real daemon:
 docker pull busybox && cargo test -p openhighway-runtime -- --ignored
 ```
 So does the SPICE backend, against an installed ngspice: `cargo test -p openhighway-backend-spice -- --ignored`.
+
+## Parameter Sweeps
+`POST /api/sweep/run` / `run_sweep` runs a flow for every combination of config values, up to 64, and marks the best results (Pareto frontier).
+```bash
+cargo run -p openhighway-cli -- sweep project.ohw --axis clock_period_ns=4,5,6 --axis core_utilization=30,40 --parallel 2 --to route
+```
+- Every point has a run directory of its own, `.openhighway-work/<project id>-<sweep id>-<index>`, with its log in `run.log`. These directories are not deleted automatically.
+- Points are not part of the run history. The last 50 sweeps are kept in `sweeps.json` of the project.
+
+## Simulating RTL and Viewing Waveforms
+`POST /api/sim/rtl` / `run_rtl_sim` compiles a testbench together with the sources of the project, runs it on the target of the project, and returns the waveform it wrote.
+```bash
+cargo run -p openhighway-cli -- sim project.ohw tb/tb_top.v
+cargo run -p openhighway-cli -- waves .openhighway-work/<project id>/sim/waves.vcd
+```
+- Uses Icarus Verilog, or Verilator 5 if that is not installed or was chosen. `openroad/orfs` has neither, so `hpretl/iic-osic-tools` is used in its place if it is installed.
+- The simulation runs in the workspace root, like the flows. A testbench without `$dumpvars` gets all of its signals recorded.
+- It is stopped after 10 minutes (`OPENHIGHWAY_SIM_TIMEOUT` in seconds), or when it has written 2 GiB.
+- `document_id` of a waveform is the path of a `.vcd`, `.fst`, `.raw` or `.csv` file relative to the workspace, or `demo_waveform`. A changed file is reloaded automatically.
+
+The endpoints are described in [docs/V03_CONTRACT.md](./docs/V03_CONTRACT.md).
 
 ## Viewing Layouts
 | | HTTP server | Tauri command |
