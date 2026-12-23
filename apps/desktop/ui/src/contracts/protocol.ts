@@ -211,6 +211,8 @@ export interface LayerInfo {
   gds_layer: number;
   gds_datatype: number;
   color_hex: string;
+  name?: string | null;
+  category?: string | null;
 }
 
 export interface ViewportRequest {
@@ -560,4 +562,111 @@ export interface AnalyzeDiagnosticsRequest {
 
 export interface AnalyzeDiagnosticsResponse {
   diagnostics: FlowDiagnostic[];
+}
+
+// --- v0.3.2 Contracts (crates/openhighway-core/src/v032.rs) ---
+
+export interface PowerBreakdown {
+  internal_mw?: number | null;
+  switching_mw?: number | null;
+  leakage_mw?: number | null;
+  total_mw?: number | null;
+}
+
+export interface TimingPath {
+  rank: number;
+  path_type: string;
+  startpoint: string;
+  endpoint: string;
+  clock_group?: string | null;
+  slack_ns: number;
+  arrival_ns?: number | null;
+  required_ns?: number | null;
+  logic_levels?: number | null;
+}
+
+export interface ModuleAreaEntry {
+  module_name: string;
+  instance_count: number;
+  sequential_count?: number | null;
+  area_um2?: number | null;
+  area_pct?: number | null;
+}
+
+export interface DesignReport {
+  project_id: string;
+  backend_id: string;
+  stage?: string | null;
+  power?: PowerBreakdown | null;
+  critical_paths: TimingPath[];
+  hierarchy_area: ModuleAreaEntry[];
+}
+
+export interface RtlParameterInfo {
+  name: string;
+  default_value: string;
+}
+
+export interface RtlScanRequest {
+  paths?: string[];
+}
+
+export interface RtlScanReport {
+  rtl_files: string[];
+  package_files: string[];
+  testbench_files: string[];
+  sim_helper_files: string[];
+  suggested_top_module?: string | null;
+  suggested_clock_port?: string | null;
+  top_parameters: RtlParameterInfo[];
+  estimated_io_pins?: number | null;
+  detected_modules: string[];
+}
+
+export interface ImportFilelistRequest {
+  path: string;
+}
+
+export interface ImportFilelistResponse {
+  source_files: string[];
+  include_dirs: string[];
+  defines: string[];
+  warnings: string[];
+}
+
+export interface ImportFilesRequest {
+  source_paths: string[];
+  target_dir: string;
+}
+
+export interface ImportFilesResponse {
+  imported_paths: string[];
+  skipped: string[];
+}
+
+export interface PreflightRequest {
+  project: ProjectManifest;
+}
+
+export interface PreflightIssue {
+  severity: DiagnosticSeverity;
+  code: string;
+  title: string;
+  detail: string;
+  quick_fix?: QuickFix | null;
+}
+
+export interface PreflightResponse {
+  issues: PreflightIssue[];
+  ready: boolean;
+}
+
+export interface CleanWorkResponse {
+  cleaned: boolean;
+  removed_bytes: number;
+}
+
+export interface RevealPathResponse {
+  revealed: boolean;
+  path: string;
 }

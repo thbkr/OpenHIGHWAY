@@ -51,6 +51,12 @@ pub struct LayerInfo {
     pub gds_datatype: u16,
     /// Color used in rendered frames, as `#rrggbb`.
     pub color_hex: String,
+    /// Human-readable PDK layer name (e.g. "met1", "li1", "poly", "prBoundary", "Cells").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// Layer category for quick UI presets: "routing", "via", "device", "cells", "boundary", "other".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<String>,
 }
 
 /// Scenes are extracted for steps of zoom and position instead of the exact viewport. That makes
@@ -148,6 +154,8 @@ impl LayoutDocument {
                 gds_layer: layer,
                 gds_datatype: datatype,
                 color_hex: format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b),
+                name: None,
+                category: None,
             }
         });
         LayoutInfo {
