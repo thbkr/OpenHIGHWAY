@@ -2,6 +2,7 @@ import type {
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse, AppEvent, FlowDiagnostic, RtlSimRequest,
   RunMetrics, SweepPoint, SweepRecord, SweepRequest, WaveformQueryRequest,
 } from "../contracts/protocol";
+import { simulationErrors } from "../hdl";
 import { runs } from "../demo";
 import { analogAxes, digitalAxes, frontier } from "../pareto";
 import { MockWorkspace } from "./mockWorkspace";
@@ -52,11 +53,34 @@ export abstract class MockAnalysis extends MockWorkspace {
     return query(req);
   }
   async runRtlSim(req: RtlSimRequest) {
-    await this.readWorkspaceFile(req.testbench_file);
-    const waveform_path = ".openhighway-work/" + req.project.id + "/simulation.vcd";
+    const { simulator, testbench_file, extra_sources, plusargs = [], project } = req;
+    const top = req.top_module?.trim() ?? "";
+    const { topError, argsError } = simulationErrors(req);
+    if (topError || argsError) throw new Error(topError || argsError);
+    const files = await Promise.all([...extra_sources, testbench_file].map(path => this.readWorkspaceFile(path)));
+    const sources = [...project.source_files, ...extra_sources, testbench_file];
+    let simulator_used = simulator;
+    if (simulator === "auto") {
+      const usesSV = (text: string) => /\b(package|import|assert\s+property)\b/.test(text);
+      let sv = sources.some(path => /\.svh?$/i.test(path)) || files.some(file => usesSV(file.content));
+      for (const path of project.source_files) {
+        if (sv) break;
+        if (/\.vh?$/i.test(path)) {
+          const file = await this.readWorkspaceFile(path).catch(() => null);
+          sv = !!file && usesSV(file.content);
+        }
+      }
+      simulator_used = sv ? "verilator" : "iverilog";
+    }
+    const waveform_path = ".openhighway-work/" + project.id + "/simulation.vcd";
     await this.writeWorkspaceFile(waveform_path, "$timescale 1ns $end\n", true);
-    return { succeeded: true, simulator_used: req.simulator === "auto" ? "iverilog" : req.simulator,
-      duration_ms: 20, waveform_path, stdout: "Simulated testbench " + req.testbench_file, stderr: "" };
+    const stdout = [
+      "Simulated testbench " + testbench_file,
+      "Top module: " + (top || "auto"),
+      "Extra sources: " + extra_sources.join(" "),
+      "Plusargs: " + plusargs.join(" "),
+    ].join("\n");
+    return { succeeded: true, simulator_used, duration_ms: 20, waveform_path, stdout, stderr: "" };
   }
 
   protected replaySweeps(listener: Listener) {

@@ -3,6 +3,7 @@ import { ChevronDown, Maximize, Play, RefreshCw } from "lucide-react";
 import type { ProjectManifest, RtlSimulator, WaveformArtifact, WaveformInfo, WaveformSignalInfo } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { formats, measure, mountCanvas, type Camera, type Format } from "./waveformCanvas";
+import { extraCandidates, simulationErrors, simulationRequest } from "./hdl";
 import { Modal } from "./Modal";
 
 type Props = { client: OpenHighwayClient; project: ProjectManifest; locked: boolean };
@@ -11,9 +12,23 @@ const demo = "demo_waveform";
 function Simulation({ client, project, locked, close, open }: Props & { close: () => void; open: (path: string) => void }) {
   const [files, setFiles] = useState<string[]>([]);
   const [path, setPath] = useState("");
+  const [top, setTop] = useState("");
+  const [args, setArgs] = useState("");
+  const [extras, setExtras] = useState<string[]>([]);
   const [simulator, select] = useState<RtlSimulator>("auto");
   const [busy, setBusy] = useState(false);
   const [message, report] = useState("");
+  const candidates = useMemo(() => extraCandidates(files, project.source_files, path), [files, project.source_files, path]);
+  const request = simulationRequest(project, simulator, path, top, args, extras);
+  const { topError, argsError } = simulationErrors(request);
+  const invalid = topError || argsError;
+
+  function chooseTestbench(file: string) {
+    setPath(file);
+    setExtras(prev => extraCandidates(prev, project.source_files, file));
+    report("");
+  }
+
   useEffect(() => {
     client.listWorkspaceTree().then(entries => {
       const available = [...new Set([...project.source_files, ...entries.filter(e => !e.is_dir).map(e => e.path)])]
@@ -24,10 +39,11 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
   }, [client, project]);
 
   async function simulate() {
+    if (invalid || !request.testbench_file || busy || locked) return;
     setBusy(true);
     report("");
     try {
-      const result = await client.runRtlSim({ project, simulator, testbench_file: path.trim(), extra_sources: [] });
+      const result = await client.runRtlSim(request);
       if (result.succeeded && result.waveform_path) open(result.waveform_path);
       else report([result.error || (result.succeeded ? "No waveform generated. Check $dumpfile and $dumpvars." : "Simulation failed."),
         result.stderr, result.stdout].filter(Boolean).join("\n"));
@@ -40,18 +56,42 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
   return <Modal title="Run RTL Sim" close={close} busy={busy}>
     <form onSubmit={e => { e.preventDefault(); void simulate(); }}>
       <label>Testbench file
-        <select disabled={busy} value={files.includes(path) ? path : ""} onChange={e => setPath(e.target.value)}>
+        <select disabled={busy} value={files.includes(path) ? path : ""} onChange={e => chooseTestbench(e.target.value)}>
           <option value="">Choose a workspace file…</option>
           {files.map(f => <option key={f}>{f}</option>)}
         </select>
       </label>
-      <label>Workspace path<input disabled={busy} value={path} placeholder="rtl/tb.sv" onChange={e => setPath(e.target.value)} /></label>
-      {path && <code>{path}</code>}
-      <label>Simulator<select disabled={busy} value={simulator} onChange={e => select(e.target.value as RtlSimulator)}>
-        {["auto", "iverilog", "verilator"].map(s => <option key={s}>{s}</option>)}
-      </select></label>
-      {message && <div className="error" role="alert">{message}</div>}
-      <div className="actions"><button className="primary" disabled={locked || busy || !path.trim()}>
+      <label>Workspace path<input disabled={busy} value={path} placeholder="rtl/tb.sv" onChange={e => chooseTestbench(e.target.value)} /></label>
+      {path.length > 48 && <code>{path}</code>}
+      <div className="sim-options">
+        <label>Simulator
+          <select disabled={busy} value={simulator} onChange={e => select(e.target.value as RtlSimulator)}>
+            {["auto", "iverilog", "verilator"].map(s => <option key={s}>{s}</option>)}
+          </select>
+        </label>
+        <label>Top module (optional)
+          <input disabled={busy} spellCheck={false} placeholder="Auto-detect testbench" value={top} aria-invalid={!!topError}
+            onChange={e => setTop(e.target.value)} />
+        </label>
+      </div>
+      <label>Plusargs
+        <input disabled={busy} spellCheck={false} placeholder="+DUMP_VCD +N_CYCLES=1000" value={args} aria-invalid={!!argsError}
+          onChange={e => setArgs(e.target.value)} />
+      </label>
+      <fieldset className="sim-extras" disabled={busy}>
+        <legend>Extra simulation files</legend>
+        <small>Compiled after project sources, before the testbench.</small>
+        <div>
+          {candidates.map(file => <label key={file}>
+            <input type="checkbox" checked={extras.includes(file)} onChange={e =>
+              setExtras(e.target.checked ? [...extras, file] : extras.filter(f => f !== file))} />
+            <span>{file}</span>
+          </label>)}
+          {!candidates.length && <small>No additional .sv or .v files available.</small>}
+        </div>
+      </fieldset>
+      {(invalid || message) && <div className="error" role="alert">{invalid || message}</div>}
+      <div className="actions"><button className="primary" disabled={locked || busy || !!invalid || !request.testbench_file}>
         <Play />{busy ? "Running…" : "Run simulation"}
       </button></div>
     </form>

@@ -144,6 +144,8 @@ export function Config({
   schema,
   project,
   bundle,
+  topError,
+  updateTop,
   update,
   disabled,
   pending,
@@ -151,6 +153,8 @@ export function Config({
   schema: ConfigSchema;
   project: ProjectManifest;
   bundle: GeneratedConfigBundle | null;
+  topError: string;
+  updateTop: (name: string) => void;
   update: (config: ProjectManifest["config"]) => void;
   disabled: boolean;
   pending: boolean;
@@ -177,6 +181,16 @@ export function Config({
           </button>
         </div>
         <fieldset disabled={disabled} key={revision}>
+          <section className="top-module">
+            <div className="field">
+              <label htmlFor="design-top">Top Module <b aria-hidden="true">*</b></label>
+              <input id="design-top" required spellCheck={false} autoComplete="off"
+                value={project.top_module} aria-invalid={!!topError}
+                aria-describedby={topError ? "design-top-error" : undefined}
+                onChange={e => updateTop(e.target.value)} />
+            </div>
+            {topError && <small id="design-top-error" className="red" role="alert">{topError}</small>}
+          </section>
           {schema.sections.map((section) => (
             <section key={section.id}>
               <h3>{section.title}</h3>

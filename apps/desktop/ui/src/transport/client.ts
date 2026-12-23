@@ -2,6 +2,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
+import { topModuleError } from "../hdl";
+import { mockDigitalConfig } from "./mockDigitalConfig";
 import { MockAnalysis } from "./mockAnalysis";
 import { simulate } from "./simulate";
 import type {
@@ -471,10 +473,19 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
         ],
       };
     const orfs = backendId === "orfs";
+    const frontends = orfs ? ["auto", "default", "slang"] : ["auto", "true", "false"];
     const schema: ConfigSchema = {
       backend_id: backendId,
       version: "1.0",
       sections: [
+        {
+          id: "hdl",
+          title: "SystemVerilog",
+          description: "Auto selects slang for .sv and .svh sources.",
+          fields: [field(orfs ? "hdl_frontend" : "USE_SLANG", orfs ? "HDL Frontend" : "Use slang", "auto", {
+            type: "enum", options: frontends.map(value => ({ value, label: value })),
+          })],
+        },
         {
           id: "timing",
           title: "Clock & Timing",
@@ -520,11 +531,22 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
           },
         ],
       });
+    schema.sections.push({
+      id: "areas",
+      title: "Explicit floorplan",
+      description: "Optional x0 y0 x1 y1 in µm. Die area overrides core utilization.",
+      fields: [
+        { ...field(orfs ? "die_area" : "DIE_AREA", "Die Area", "", { type: "string" }, "µm"), required: false },
+        { ...field(orfs ? "core_area" : "CORE_AREA", "Core Area", "", { type: "string" }, "µm"), required: false },
+      ],
+    });
     return schema;
   }
 
   async previewConfig(project: ProjectManifest): Promise<GeneratedConfigBundle> {
-    const { top_module, source_files, backend_id } = project;
+    const { top_module, backend_id } = project;
+    const error = topModuleError(top_module);
+    if (error) throw new Error(error);
     const schema = await this.getConfigSchema(backend_id);
     const defaults = Object.fromEntries(
       schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
@@ -536,27 +558,7 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
           "tb_top.spice": `* Mock SPICE deck\n.title ${top_module}\n.param VDD=${config.vdd_v}\n.end`,
         },
       };
-    if (backend_id === "librelane")
-      return {
-        files: {
-          "config.json": JSON.stringify(
-            { DESIGN_NAME: top_module, VERILOG_FILES: source_files, ...config },
-            null,
-            2,
-          ),
-        },
-      };
-    return {
-      files: {
-        "config.mk": `# Mock ORFS config
-export DESIGN_NAME = ${top_module}
-export PLATFORM = ${project.pdk}
-export VERILOG_FILES = ${source_files.join(" ")}
-export CORE_UTILIZATION = ${config.core_utilization}
-export PLACE_DENSITY = ${config.place_density}`,
-        "constraint.sdc": `create_clock -name core_clock -period ${config.clock_period_ns ?? 10} [get_ports ${config.clock_port ?? "clk"}]\n`,
-      },
-    };
+    return mockDigitalConfig(project, config);
   }
 
   async planFlow(project: ProjectManifest): Promise<FlowGraph> {

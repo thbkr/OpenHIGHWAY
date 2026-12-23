@@ -75,7 +75,7 @@ header { grid-area: top; padding: 0 20px; background: #191c24; gap: clamp(12px, 
 header fieldset { gap: 0; flex: 1; max-width: 820px }
 .picker { flex: 1; min-width: 0; position: relative; border-left: 1px solid #333743; display: grid; grid-template-columns: auto 1fr auto; gap: 3px 9px; align-items: center; padding: 0 clamp(10px, 1.35vw, 24px) }
 .picker:first-child { flex: 1.45 }
-.picker span { font-size: 11px; color: var(--muted); grid-area: 1 / 2 }
+.picker span { font-size: 11px; color: var(--muted); grid-area: 1 / 2 / 2 / 4; min-width: 0; overflow: hidden; text-overflow: ellipsis }
 .picker svg:first-child { grid-area: 1 / 1 / 3; color: #99a4bc; width: 17px; height: 17px }
 .picker select, .selector select { appearance: none; background: transparent; padding: 0; border: 0; font-weight: 550 }
 .picker select { text-overflow: ellipsis; grid-area: 2 / 2 / 3 / 4; padding-right: 14px; width: 100% }
@@ -262,7 +262,6 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
 .layers form { display: flex; gap: 5px }
 .layers form input { width: 70px }
 .layers > button { width: 100%; margin-top: 7px; justify-content: flex-start }
-.sources { grid-template-columns: 213px minmax(0,1fr) }
 .sources aside { border-left: none; border-right: 1px solid var(--line) }
 .sources aside button, .sources aside summary { height: 32px; width: 100%; justify-content: flex-start; border-radius: 4px }
 .sources aside button { font-weight: 400; padding-left: 25px; color: #b8c3d8 }
@@ -378,7 +377,7 @@ header .actions { order: 2; margin-left: 0 }
 .document-picker select { max-width: 29%; padding: 5px; font-size: 12px }
 .viewer-actions { flex-wrap: wrap }
 .source-host { height: 100% }
-.sources { grid-template-columns: clamp(216px, 20vw, 320px) minmax(0, 1fr) }
+.sources { grid-template-columns: clamp(265px, 23vw, 370px) minmax(0, 1fr) }
 .sources aside { display: flex; flex-direction: column; padding: 0 10px 10px; min-height: 0 }
 .sources h3 { padding: 8px 4px }
 .sources aside button { width: auto; padding: 5px; font-size: 12px }
@@ -473,3 +472,29 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 }
 .scatter circle:focus:not(:focus-visible) { outline: none }
 .workbench:has(.fix-list) { --dock-height: clamp(200px, 31vh, 325px) }
+
+/* Project identity and compile order */
+.config fieldset .top-module { padding-block: 15px }
+.top-module .field { margin-top: 0 }
+.top-module input { font: 12px var(--mono) }
+.top-module input[aria-invalid=true], .modal input[aria-invalid=true] { border-color: var(--red) }
+.top-module small { display: block; margin-top: 8px; line-height: 1.5 }
+.compile-order { display: flex; flex-direction: column; flex: none; max-height: max(165px, 43%); border-top: 1px solid var(--line); margin-top: 10px }
+.compile-order h3 { padding-bottom: 4px }
+.order-tools { display: flex; align-items: center; padding: 0 4px 6px }
+.sources .order-tools button { height: 26px; padding: 4px 8px; background: #29253d; color: #c7baff; font-weight: 500 }
+.compile-order ol { margin: 0; padding: 0; overflow: auto }
+.compile-order li { display: grid; grid-template-columns: 2em minmax(0, 1fr) repeat(3, 25px); align-items: center; border-top: 1px solid var(--line) }
+.compile-order li > small { text-align: center; font-family: var(--mono) }
+.sources .compile-order li button { justify-content: center }
+.sources .compile-order .source-path { display: grid; grid-template-columns: minmax(0, 1fr); height: auto; gap: 2px; text-align: left; padding: 6px }
+.source-path span, .source-path small { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.source-path small { font-size: 10px }
+.compile-order li button:last-child:hover:enabled { color: var(--red) }
+
+.sim-options { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 2fr); gap: 12px }
+.sim-extras legend { padding: 0; color: #c6ccda; font-weight: 500 }
+.sim-extras > div { margin-top: 8px; padding: 4px; background: var(--bg); border: 1px solid var(--line); border-radius: 5px; overflow: auto; max-height: 18vh }
+.modal .sim-extras label { grid-template-columns: auto minmax(0, 1fr); align-items: center; padding: 6px; cursor: pointer; gap: 9px; font: 12px var(--mono) }
+.sim-extras label:hover { background: #ffffff09 }
+.sim-extras label:has(:checked) { color: #c7baff; background: #29253d }

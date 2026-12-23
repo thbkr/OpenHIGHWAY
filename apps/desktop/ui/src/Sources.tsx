@@ -19,9 +19,10 @@ import { searchKeymap } from "@codemirror/search";
 import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
-import { FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2 } from "lucide-react";
+import { ArrowDown, ArrowUp, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
 import type { WorkspaceEntry } from "./contracts/protocol";
 import { inside, parentDir, workspacePath, type WorkspaceClient } from "./transport/workspace";
+import { packagesFirst } from "./hdl";
 import { WorkspaceTree } from "./WorkspaceTree";
 import { Modal, saveShortcut } from "./Modal";
 
@@ -194,6 +195,13 @@ export default function Sources({ location, client, active, sources, projectPath
     }
   }
 
+  function moveSource(index: number, offset: -1 | 1) {
+    const next = [...sources];
+    const dest = index + offset;
+    [next[index], next[dest]] = [next[dest], next[index]];
+    update(next);
+  }
+
   function show(next?: Action) {
     setAction(next);
     setError("");
@@ -295,6 +303,39 @@ export default function Sources({ location, client, active, sources, projectPath
             )}
           </div>
         )}
+        <section className="compile-order" aria-label="Project Sources (Compile Order)">
+          <h3>Project Sources <small>({sources.length})</small></h3>
+          <div className="order-tools">
+            <small>Compile Order</small>
+            <button className="push" title="Move packages and headers to the front"
+              disabled={disabled || sources.length < 2} onClick={() => update(packagesFirst(sources))}>
+              Packages First
+            </button>
+          </div>
+          {!sources.length && <small>Add files from the workspace above.</small>}
+          <ol>
+            {sources.map((path, i) => {
+              const name = path.split(/[\\/]/).pop()!;
+              return (
+                <li key={path}>
+                  <small>{i + 1}</small>
+                  <button className="source-path" title={path} aria-label={"Open " + path}
+                    disabled={disabled} aria-pressed={buffer?.path === path}
+                    onClick={() => choose({ path, name, is_dir: false })}>
+                    <span>{name}</span>
+                    {name !== path && <small>{path.slice(0, -name.length)}</small>}
+                  </button>
+                  <button title="Move up" aria-label={"Move up " + path} disabled={disabled || i === 0}
+                    onClick={() => moveSource(i, -1)}><ArrowUp /></button>
+                  <button title="Move down" aria-label={"Move down " + path} disabled={disabled || i === sources.length - 1}
+                    onClick={() => moveSource(i, 1)}><ArrowDown /></button>
+                  <button title="Remove from project" aria-label={"Remove " + path + " from project"} disabled={disabled}
+                    onClick={() => update(sources.filter((_, index) => index !== i))}><X /></button>
+                </li>
+              );
+            })}
+          </ol>
+        </section>
       </aside>
       <div className="editor">
         <div className="strip">

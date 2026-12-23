@@ -47,6 +47,10 @@ export abstract class MockWorkspace implements WorkspaceClient {
     }
     this.put("project.json", JSON.stringify(projects[0], null, 2));
     this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");
+    this.put("sim/assertions_a.sv", "module assertions_a; endmodule\n");
+    this.put("sim/a_scoreboard_a.sv", "module a_scoreboard_a; endmodule\n");
+    this.put("rtl/counter_pkg.sv", "package counter_pkg; typedef logic [7:0] count_t; endpackage\n");
+    this.put("rtl/defines.svh", "`define COUNTER_WIDTH 8\n");
     this.put("tb.sv", "module tb; initial $dumpfile(\"wave.vcd\"); endmodule\n");
     this.put("tran.csv", "time,v(in),v(out)\n");
     this.put("ac.raw", "Mock AC analysis\n");
