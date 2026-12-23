@@ -1,225 +1,347 @@
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
+import {
+  Activity,
+  ChartNoAxesCombined,
+  ChevronDown,
+  CircuitBoard,
+  Cpu,
+  FolderClosed,
+  Layers3,
+  Monitor,
+  Play,
+  SlidersHorizontal,
+  Square,
+  Workflow,
+  type LucideIcon,
+} from "lucide-react";
 import type {
-  BackendInfo,
   ConfigSchema,
+  ExecutionTargetConfig,
   FlowGraph,
   GeneratedConfigBundle,
-  HardwareProfile,
   ProjectManifest,
 } from "./contracts/protocol";
-import { createClient, type OpenHighwayClient } from "./transport/client";
+import { createClient } from "./transport/client";
+import { Config } from "./Config";
+import { Dashboard } from "./Dashboard";
+import { Dock, Navigator } from "./FlowPanels";
+import { Layout } from "./Layout";
+import { projects } from "./demo";
+import { useFlow } from "./useFlow";
+import "./style.css";
 
-type ActiveTab = "config" | "ppa" | "layout";
-
-const DEFAULT_PROJECT: ProjectManifest = {
-  id: "demo-picorv32",
-  name: "PicoRV32 Demo",
-  domain: "digital",
-  pdk: "sky130hd",
-  backend_id: "orfs",
-  top_module: "picorv32",
-  source_files: ["rtl/picorv32.v"],
-  target: { kind: "local", tool_root: null },
-  config: {
-    clock_port: "clk",
-    clock_period_ns: 10.0,
-    core_utilization: 40,
-    place_density: 0.6,
+const Sources = lazy(() => import("./Sources"));
+const tabs = [
+  ["Sources", FolderClosed],
+  ["Flow Config", SlidersHorizontal],
+  ["PPA & Timing", ChartNoAxesCombined],
+  ["Layout", Layers3],
+] as const;
+const hardware = { discrete_gpu: "dGPU", integrated_gpu: "iGPU", cpu_fallback: "CPU Fallback" };
+const targets: Record<string, ExecutionTargetConfig> = {
+  local: { kind: "local" },
+  docker: { kind: "docker", image: "openroad/orfs", mounts: [] },
+  ssh_remote: {
+    kind: "ssh_remote",
+    host: "lab.example.org",
+    user: "demo",
+    remote_workdir: "~/openhighway",
+    port: 22,
   },
-  macros: [],
-  created_at: new Date().toISOString(),
-  updated_at: new Date().toISOString(),
 };
+const backendNames: Record<string, string> = { orfs: "ORFS", librelane: "LibreLane", spice: "SPICE" };
 
-/**
- * Minimal architectural starter shell for OpenHIGHWAY.
- * GPT owns this UI layer (`apps/desktop/ui/`): expand into the full Vivado-grade workbench
- * using the strict types in `src/contracts/protocol.ts` and `src/transport/client.ts`.
- */
-export function App() {
-  const [client, setClient] = useState<OpenHighwayClient | null>(null);
-  const [hw, setHw] = useState<HardwareProfile | null>(null);
-  const [backends, setBackends] = useState<BackendInfo[]>([]);
-  const [project, setProject] = useState<ProjectManifest>(DEFAULT_PROJECT);
-  const [schema, setSchema] = useState<ConfigSchema | null>(null);
-  const [graph, setGraph] = useState<FlowGraph | null>(null);
-  const [preview, setPreview] = useState<GeneratedConfigBundle | null>(null);
-  const [tab, setTab] = useState<ActiveTab>("config");
-  const canvasRef = useRef<HTMLCanvasElement | null>(null);
-
-  useEffect(() => {
-    void (async () => {
-      const c = await createClient();
-      setClient(c);
-      const [hwProfile, backendList] = await Promise.all([
-        c.probeHardware(),
-        c.listBackends(),
-      ]);
-      setHw(hwProfile);
-      setBackends(backendList);
-    })();
-  }, []);
-
-  useEffect(() => {
-    if (!client) return;
-    void (async () => {
-      const [s, g, p] = await Promise.all([
-        client.getConfigSchema(project.backend_id),
-        client.planFlow(project),
-        client.previewConfig(project),
-      ]);
-      setSchema(s);
-      setGraph(g);
-      setPreview(p);
-    })();
-  }, [client, project]);
-
-  useEffect(() => {
-    if (tab !== "layout" || !client || !canvasRef.current) return;
-    const canvas = canvasRef.current;
-    const width = 640;
-    const height = 420;
-    canvas.width = width;
-    canvas.height = height;
-    void (async () => {
-      const rgba = await client.renderLayoutFrame({
-        document_id: "demo_soc",
-        width_px: width,
-        height_px: height,
-        world_bounds_um: [0, 0, 200, 200],
-        visible_layers: [],
-        show_overlays: true,
-      });
-      const ctx = canvas.getContext("2d");
-      if (ctx) {
-        const img = new ImageData(new Uint8ClampedArray(rgba), width, height);
-        ctx.putImageData(img, 0, 0);
-      }
-    })();
-  }, [tab, client]);
-
+function Picker({
+  label,
+  icon: Icon,
+  value,
+  choices,
+  change,
+}: {
+  label: string;
+  icon: LucideIcon;
+  value: string;
+  choices: string[][];
+  change: (id: string) => void;
+}) {
   return (
-    <div style={{ display: "flex", flexDirection: "column", height: "100vh", background: "#0b1020", color: "#e2e8f0", fontFamily: "system-ui, sans-serif" }}>
-      <header style={{ display: "flex", alignItems: "center", justifyContent: "space-between", padding: "10px 16px", borderBottom: "1px solid #1e293b", background: "#0f172a" }}>
-        <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-          <strong>OpenHIGHWAY</strong>
-          <span style={{ opacity: 0.7, fontSize: 13 }}>{project.name}</span>
-          <select
-            value={project.backend_id}
-            onChange={(e) => setProject((p) => ({ ...p, backend_id: e.target.value }))}
-            style={{ background: "#1e293b", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 4, padding: "4px 8px" }}
-          >
-            {backends.map((b) => (
-              <option key={b.id} value={b.id}>
-                {b.display_name}
-              </option>
-            ))}
-          </select>
+    <label className="picker">
+      <Icon />
+      <span>{label}</span>
+      <select aria-label={label} value={value} onChange={(e) => change(e.target.value)}>
+        {choices.map(([id, name]) => (
+          <option key={id} value={id}>
+            {name}
+          </option>
+        ))}
+      </select>
+      <ChevronDown />
+    </label>
+  );
+}
+
+async function loadServices() {
+  const client = await createClient();
+  const [hw, backends] = await Promise.all([client.probeHardware(), client.listBackends()]);
+  return { client, hw, backends };
+}
+
+export function App() {
+  const [services, connect] = useState<Awaited<ReturnType<typeof loadServices>>>();
+  const [error, fail] = useState("");
+  useEffect(() => {
+    let active = true;
+    loadServices()
+      .then((value) => {
+        if (active) connect(value);
+      })
+      .catch((e) => {
+        if (active) fail(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+  if (!services) return <div className="loading">{error || "Connecting to OpenHIGHWAY…"}</div>;
+  return <Workbench {...services} />;
+}
+
+function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServices>>) {
+  const [project, setProject] = useState(projects[0]);
+  const [schema, setSchema] = useState<ConfigSchema>();
+  const [plan, setPlan] = useState<{
+    graph: FlowGraph;
+    bundle: GeneratedConfigBundle;
+    project: ProjectManifest;
+  }>();
+  const [tab, setTab] = useState("PPA & Timing");
+  const [stage, setStage] = useState<string>();
+  const [collapsed, collapse] = useState(false);
+  const [error, fail] = useState("");
+  const [retry, refresh] = useState(0);
+  const backend = backends.find((b) => b.id === project.backend_id)!;
+  const current = plan?.project === project;
+  const flow = useFlow(plan?.graph ?? null, plan?.project === projects[0]);
+  const disabled = !current || flow.running || !plan?.graph.nodes.length || !!error;
+  const selected = flow.nodes.find((n) => n.id === stage);
+
+  useEffect(() => {
+    let active = true;
+    client
+      .getConfigSchema(project.backend_id)
+      .then((result) => {
+        if (active) setSchema(result);
+      })
+      .catch((e) => {
+        if (active) fail(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, [client, project.backend_id, retry]);
+
+  useEffect(() => {
+    if (!schema || schema.backend_id !== project.backend_id) return;
+    let active = true;
+    const timer = setTimeout(async () => {
+      try {
+        const defaults = Object.fromEntries(
+          schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
+        );
+        const manifest = { ...project, config: { ...defaults, ...project.config } };
+        const [graph, bundle] = await Promise.all([
+          client.planFlow(manifest),
+          client.previewConfig(manifest),
+        ]);
+        if (new Set(graph.nodes.map((n) => n.id)).size !== graph.nodes.length)
+          throw new Error("Duplicate flow stages. Check corner names.");
+        if (active) {
+          setPlan({ graph, bundle, project });
+          fail("");
+        }
+      } catch (e) {
+        if (active) fail(String(e));
+      }
+    }, 120);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+    };
+  }, [client, project, schema, retry]);
+
+  function change(next: ProjectManifest) {
+    fail("");
+    setStage(undefined);
+    setProject(next);
+  }
+
+  function switchBackend(id: string) {
+    const next = backends.find((b) => b.id === id)!;
+    const analog = id === "spice";
+    const base = analog === (project.domain === "analog") ? project : projects[analog ? 2 : 0];
+    change({
+      ...base,
+      target: project.target,
+      backend_id: id,
+      config: {},
+      pdk: next.supported_pdks.includes(project.pdk) ? project.pdk : next.supported_pdks[0],
+    });
+  }
+
+  function select(id?: string) {
+    setStage(id);
+    if (id) collapse(false);
+  }
+  function run(id?: string) {
+    select(id);
+    collapse(false);
+    flow.start(id);
+  }
+  const selection = { nodes: flow.nodes, selected, select };
+  return (
+    <div className={"workbench" + (collapsed ? " collapsed" : "")}>
+      <header>
+        <div className="brand">
+          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+            <path fill="currentColor" d="M9 3h6L5 29H0zM26 3h6L22 29h-6zM13 13h9l-2 6h-9z" />
+          </svg>
+          Open<span>HIGHWAY</span>
         </div>
-        <div style={{ fontSize: 12, opacity: 0.85 }}>
-          Transport: <code>{client?.mode ?? "..."}</code> | HW:{" "}
-          <code>{hw ? `${hw.device_class} (${hw.graphics_backend})` : "probing..."}</code>
+        <fieldset disabled={flow.running}>
+          <Picker
+            label="Project"
+            icon={FolderClosed}
+            value={project.id}
+            choices={projects.map((p) => [p.id, p.name])}
+            change={(id) => change(projects.find((p) => p.id === id)!)}
+          />
+          <Picker
+            label="PDK"
+            icon={CircuitBoard}
+            value={project.pdk}
+            choices={backend.supported_pdks.map((p) => [p, p])}
+            change={(pdk) => change({ ...project, pdk })}
+          />
+          <Picker
+            label="Backend"
+            icon={Workflow}
+            value={project.backend_id}
+            choices={backends.map((b) => [b.id, backendNames[b.id] ?? b.display_name])}
+            change={switchBackend}
+          />
+          <Picker
+            label="Target"
+            icon={Monitor}
+            value={project.target.kind}
+            choices={[
+              ["local", "Local"],
+              ["docker", "Docker"],
+              ["ssh_remote", "Lab SSH Server"],
+            ]}
+            change={(id) => change({ ...project, target: targets[id] })}
+          />
+        </fieldset>
+        <div className="actions">
+          <button
+            className="primary"
+            title="Simulate the planned stages locally"
+            disabled={disabled}
+            onClick={() => run()}
+          >
+            <Play fill="currentColor" />
+            {project.backend_id === "spice" ? "Run PVT" : "Run to GDSII"}
+          </button>
+          <button className="cancel" disabled={!flow.running} onClick={flow.cancel}>
+            <Square />
+            Cancel
+          </button>
+        </div>
+        <div className="hardware" title={hw.adapter_name + " · " + hw.graphics_backend}>
+          <Cpu />
+          {hardware[hw.device_class]}
         </div>
       </header>
-
-      <div style={{ display: "flex", flex: 1, minHeight: 0 }}>
-        <aside style={{ width: 260, borderRight: "1px solid #1e293b", padding: 12, overflowY: "auto" }}>
-          <div style={{ fontSize: 11, textTransform: "uppercase", letterSpacing: 1, opacity: 0.6, marginBottom: 8 }}>
-            Flow Navigator (DAG)
-          </div>
-          {graph?.nodes.map((node) => (
-            <div
-              key={node.id}
-              style={{ padding: "8px 10px", marginBottom: 6, borderRadius: 6, background: "#111c33", border: "1px solid #1e293b", fontSize: 13 }}
-            >
-              <div>{node.label}</div>
-              <div style={{ fontSize: 11, opacity: 0.6 }}>{node.group} · {node.status}</div>
-            </div>
+      <Navigator {...selection} start={run} disabled={disabled} />
+      <main>
+        <nav>
+          {tabs.map(([name, Icon]) => (
+            <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>
+              <Icon />
+              {name}
+            </button>
           ))}
-        </aside>
-
-        <main style={{ flex: 1, display: "flex", flexDirection: "column", minWidth: 0 }}>
-          <div style={{ display: "flex", gap: 8, padding: "8px 16px", borderBottom: "1px solid #1e293b" }}>
-            {(["config", "ppa", "layout"] as const).map((t) => (
-              <button
-                key={t}
-                onClick={() => setTab(t)}
-                style={{
-                  padding: "6px 12px",
-                  borderRadius: 6,
-                  border: "1px solid #334155",
-                  background: tab === t ? "#2563eb" : "#1e293b",
-                  color: "#fff",
-                  cursor: "pointer",
-                }}
-              >
-                {t === "config" ? "Flow Config" : t === "ppa" ? "PPA & Timing" : "Layout (Binary Frame)"}
-              </button>
-            ))}
+        </nav>
+        {error && (
+          <div className="error" role="alert">
+            {error}
+            <button
+              onClick={() => {
+                fail("");
+                refresh(retry + 1);
+              }}
+            >
+              Retry
+            </button>
           </div>
-
-          <div style={{ flex: 1, padding: 16, overflowY: "auto" }}>
-            {tab === "config" && (
-              <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 16 }}>
-                <div>
-                  <h3 style={{ marginTop: 0 }}>Declarative Schema Form</h3>
-                  {schema?.sections.map((sec) => (
-                    <section key={sec.id} style={{ marginBottom: 16, padding: 12, background: "#111c33", borderRadius: 8 }}>
-                      <h4 style={{ margin: "0 0 8px 0" }}>{sec.title}</h4>
-                      {sec.fields.map((f) => (
-                        <div key={f.key} style={{ marginBottom: 10 }}>
-                          <label style={{ display: "block", fontSize: 12, marginBottom: 4 }}>
-                            {f.label} {f.unit ? `(${f.unit})` : ""}
-                          </label>
-                          <input
-                            value={String(project.config[f.key] ?? f.default_value ?? "")}
-                            onChange={(e) =>
-                              setProject((prev) => ({
-                                ...prev,
-                                config: { ...prev.config, [f.key]: e.target.value },
-                              }))
-                            }
-                            style={{ width: "100%", boxSizing: "border-box", padding: "6px 8px", background: "#0b1020", color: "#e2e8f0", border: "1px solid #334155", borderRadius: 4 }}
-                          />
-                        </div>
-                      ))}
-                    </section>
-                  ))}
-                </div>
-                <div>
-                  <h3 style={{ marginTop: 0 }}>Generated Native Files (Git-Friendly)</h3>
-                  {preview &&
-                    Object.entries(preview.files).map(([name, text]) => (
-                      <div key={name} style={{ marginBottom: 12 }}>
-                        <div style={{ fontSize: 12, opacity: 0.7, marginBottom: 4 }}>{name}</div>
-                        <pre style={{ margin: 0, padding: 12, background: "#020617", borderRadius: 6, overflowX: "auto", fontSize: 12 }}>
-                          {text}
-                        </pre>
-                      </div>
-                    ))}
-                </div>
-              </div>
-            )}
-
-            {tab === "ppa" && (
-              <div style={{ opacity: 0.8 }}>
-                <h3 style={{ marginTop: 0 }}>PPA & Analog Corner Dashboard</h3>
-                <p>Ready for GPT UI expansion: connect <code>RunRecord</code> & <code>RunMetrics</code> for run-to-run comparison charts and DRC/Timing jump-to-layout actions.</p>
-              </div>
-            )}
-
-            {tab === "layout" && (
-              <div>
-                <h3 style={{ marginTop: 0 }}>Layout Viewport (Rust Binary RGBA Stream)</h3>
-                <canvas
-                  ref={canvasRef}
-                  style={{ border: "1px solid #334155", borderRadius: 6, maxWidth: "100%" }}
-                />
-              </div>
-            )}
-          </div>
-        </main>
-      </div>
+        )}
+        <div className="workspace">
+          {tab === "PPA & Timing" && (
+            <Dashboard
+              key={project.backend_id}
+              client={client}
+              open={() => setTab("Layout")}
+              analog={project.backend_id === "spice"}
+            />
+          )}
+          {tab === "Layout" && <Layout client={client} />}
+          {tab === "Sources" && (
+            <Suspense fallback="Loading editor…">
+              <Sources key={project.id} project={project} />
+            </Suspense>
+          )}
+          {tab === "Flow Config" && schema?.backend_id === project.backend_id && (
+            <Config
+              key={project.id + backend.id}
+              schema={schema}
+              project={project}
+              pending={!current && !error}
+              bundle={
+                !error && plan?.project.backend_id === project.backend_id && plan.project.id === project.id
+                  ? plan.bundle
+                  : null
+              }
+              update={(config) => change({ ...project, config })}
+              disabled={flow.running}
+            />
+          )}
+        </div>
+      </main>
+      <Dock
+        {...selection}
+        logs={flow.logs}
+        clear={flow.clear}
+        collapsed={collapsed}
+        toggle={() => collapse(!collapsed)}
+      />
+      <footer>
+        <span>
+          <i className={client.mode === "mock" || error ? "amber" : "green"} />
+          {client.mode === "mock" ? "Mock transport" : client.mode === "http" ? "Server · HTTP" : "Tauri IPC"}
+        </span>
+        <span>
+          <Activity />
+          {flow.running ? "Simulating" : error ? "Plan error" : current ? "Ready" : "Planning…"}
+        </span>
+        {project.target.kind !== "local" && (
+          <span>{project.target.kind === "docker" ? "Docker" : "SSH"} · Not connected</span>
+        )}
+        <span className="push">
+          {project.top_module} · {project.pdk}
+        </span>
+        <span title="Run and Cancel simulate the flow locally. No tools or remote systems are started.">
+          Execution · Simulation
+        </span>
+      </footer>
     </div>
   );
 }

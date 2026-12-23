@@ -1,0 +1,212 @@
+import { useState } from "react";
+import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
+import type { ConfigField, ConfigSchema, GeneratedConfigBundle, ProjectManifest } from "./contracts/protocol";
+
+function Field({
+  field: f,
+  value,
+  update,
+}: {
+  field: ConfigField;
+  value: unknown;
+  update: (v: unknown) => void;
+}) {
+  const t = f.field_type;
+  const [draft, setDraft] = useState<string>();
+  const attrs = { "aria-label": f.label, required: f.required, title: f.description };
+  if (t.type === "enum")
+    return (
+      <select {...attrs} value={String(value)} onChange={(e) => update(e.target.value)}>
+        {t.options.map((o) => (
+          <option key={o.value} value={o.value}>
+            {o.label}
+          </option>
+        ))}
+      </select>
+    );
+  if (t.type === "boolean")
+    return (
+      <input
+        {...attrs}
+        required={false}
+        type="checkbox"
+        checked={Boolean(value)}
+        onChange={(e) => update(e.target.checked)}
+      />
+    );
+  if (t.type === "integer" || t.type === "float") {
+    const step = t.type === "integer" ? 1 : (t.step ?? "any");
+    const limits = { min: t.min ?? undefined, max: t.max ?? undefined };
+    return (
+      <div className="numeric">
+        {t.min != null && t.max != null && (
+          <input
+            type="range"
+            {...limits}
+            step={step}
+            value={Number(value)}
+            aria-label={f.label + " slider"}
+            onChange={(e) => {
+              setDraft(undefined);
+              update(e.target.valueAsNumber);
+            }}
+          />
+        )}
+        <input
+          {...attrs}
+          type="number"
+          {...limits}
+          step={t.type === "integer" ? 1 : "any"}
+          value={draft ?? String(value ?? "")}
+          onChange={(e) => {
+            setDraft(e.target.value);
+            if (e.target.validity.valid && Number.isFinite(e.target.valueAsNumber))
+              update(e.target.valueAsNumber);
+          }}
+          onBlur={() => setDraft(undefined)}
+        />
+        {f.unit && <small>{f.unit}</small>}
+      </div>
+    );
+  }
+  if (t.type === "key_value_map")
+    return (
+      <textarea
+        {...attrs}
+        value={draft ?? JSON.stringify(value ?? {}, null, 2)}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          try {
+            const object = JSON.parse(e.target.value);
+            if (object && typeof object === "object" && !Array.isArray(object)) update(object);
+          } catch {
+            /* Keep incomplete JSON local to the field. */
+          }
+        }}
+        onBlur={() => setDraft(undefined)}
+      />
+    );
+  if (t.type === "file_list")
+    return (
+      <textarea
+        {...attrs}
+        placeholder="One path per line"
+        value={draft ?? (Array.isArray(value) ? value.join("\n") : "")}
+        onChange={(e) => {
+          setDraft(e.target.value);
+          update(e.target.value.split("\n").filter(Boolean));
+        }}
+        onBlur={() => setDraft(undefined)}
+      />
+    );
+  return <input {...attrs} value={String(value ?? "")} onChange={(e) => update(e.target.value)} />;
+}
+
+function Preview({ name, text }: { name: string; text: string }) {
+  const [result, setResult] = useState("");
+  return (
+    <section>
+      <div className="strip">
+        <FileCode2 className="purple" />
+        {name}
+        <small className="push">{result}</small>
+        <button
+          title="Copy file"
+          onClick={async () => {
+            try {
+              await navigator.clipboard.writeText(text);
+              setResult("Copied");
+            } catch {
+              setResult("Clipboard unavailable");
+            }
+            setTimeout(() => setResult(""), 2000);
+          }}
+        >
+          <Copy />
+        </button>
+      </div>
+      <pre>
+        {text
+          .trimEnd()
+          .split("\n")
+          .map((line, i) => (
+            <div key={i} className={line.startsWith("#") ? "muted" : ""}>
+              <span>{i + 1}</span>
+              {line}
+            </div>
+          ))}
+      </pre>
+    </section>
+  );
+}
+
+export function Config({
+  schema,
+  project,
+  bundle,
+  update,
+  disabled,
+  pending,
+}: {
+  schema: ConfigSchema;
+  project: ProjectManifest;
+  bundle: GeneratedConfigBundle | null;
+  update: (config: ProjectManifest["config"]) => void;
+  disabled: boolean;
+  pending: boolean;
+}) {
+  const [advanced, setAdvanced] = useState(false);
+  const [revision, reset] = useState(0);
+  return (
+    <div className="config">
+      <div>
+        <div className="strip">
+          <SlidersHorizontal /> Flow parameters
+          <label className="push">
+            <input type="checkbox" checked={advanced} onChange={() => setAdvanced(!advanced)} /> Advanced
+          </label>
+          <button
+            title="Reset defaults"
+            disabled={disabled}
+            onClick={() => {
+              update({});
+              reset(revision + 1);
+            }}
+          >
+            <RotateCcw />
+          </button>
+        </div>
+        <fieldset disabled={disabled} key={revision}>
+          {schema.sections.map((section) => (
+            <section key={section.id}>
+              <h3>{section.title}</h3>
+              <p>{section.description}</p>
+              {section.fields
+                .filter((f) => advanced || !f.advanced)
+                .map((f) => (
+                  <div className="field" key={f.key}>
+                    <span title={f.description}>
+                      {f.label}
+                      {f.required && <b> *</b>}
+                    </span>
+                    <Field
+                      field={f}
+                      value={project.config[f.key] ?? f.default_value}
+                      update={(v) => update({ ...project.config, [f.key]: v })}
+                    />
+                  </div>
+                ))}
+            </section>
+          ))}
+        </fieldset>
+      </div>
+      <div className="preview">
+        <div className="strip">
+          Generated files <small className="push">{pending ? "Updating…" : "Read only"}</small>
+        </div>
+        {bundle &&
+          Object.entries(bundle.files).map(([name, text]) => <Preview key={name} name={name} text={text} />)}
+      </div>
+    </div>
+  );
+}

@@ -1,0 +1,257 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
+import {
+  ArrowDownToLine,
+  Ban,
+  ChevronDown,
+  ChevronUp,
+  Circle,
+  CircleCheck,
+  CircleDashed,
+  CircleX,
+  Clock3,
+  FileBox,
+  ListFilter,
+  LoaderCircle,
+  Play,
+  Search,
+  SkipForward,
+  SquareTerminal,
+  Trash2,
+  TriangleAlert,
+  Workflow,
+  X,
+} from "lucide-react";
+import type { FlowNode, LogLine, NodeStatus } from "./contracts/protocol";
+
+const icons = {
+  pending: Circle,
+  queued: CircleDashed,
+  running: LoaderCircle,
+  succeeded: CircleCheck,
+  succeeded_with_warnings: TriangleAlert,
+  failed: CircleX,
+  skipped: SkipForward,
+  cancelled: Ban,
+};
+function NodeIcon({ status }: { status: NodeStatus }) {
+  const Icon = icons[status];
+  return <Icon aria-label={status.replaceAll("_", " ")} className={status} />;
+}
+function elapsed(node: FlowNode, now: number) {
+  return node.started_at
+    ? Math.max(0, (node.finished_at ? Date.parse(node.finished_at) : now) - Date.parse(node.started_at))
+    : 0;
+}
+function duration(ms: number) {
+  return [Math.floor(ms / 60000), Math.floor(ms / 1000) % 60]
+    .map((n) => String(n).padStart(2, "0"))
+    .join(":");
+}
+
+type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
+export function Navigator({
+  nodes,
+  selected,
+  select,
+  start,
+  disabled,
+}: Selection & {
+  start: (id: string) => void;
+  disabled: boolean;
+}) {
+  const [now, tick] = useState(Date.now);
+  const current = nodes.find((node) => node.status === "running");
+  useEffect(() => {
+    if (!current) return;
+    const timer = setInterval(() => tick(Date.now()), 250);
+    return () => clearInterval(timer);
+  }, [current]);
+  const count = nodes.filter((n) => n.status.startsWith("succeeded")).length;
+  const complete = count > 0 && count === nodes.length;
+  const groups = [...new Set(nodes.map((n) => n.group))];
+  return (
+    <aside className="navigator">
+      <h3>
+        <Workflow /> Flow Navigator <small className="push">Demo</small>
+      </h3>
+      <div className="stages">
+        {groups.map((group) => (
+          <details open key={group}>
+            <summary>
+              <ChevronDown />
+              {group}
+            </summary>
+            {nodes
+              .filter((n) => n.group === group)
+              .map((n) => (
+                <div key={n.id}>
+                  <button
+                    className="stage"
+                    aria-pressed={selected?.id === n.id}
+                    title={n.label + " · " + n.status}
+                    onClick={() => select(selected?.id === n.id ? undefined : n.id)}
+                  >
+                    <NodeIcon status={n.status} />
+                    <span>{n.label.replace(/ \(KLayout\)$/, "")}</span>
+                    <code>{n.started_at ? duration(elapsed(n, now)) : "—"}</code>
+                  </button>
+                  {selected?.id === n.id && (
+                    <button className="run-here" disabled={disabled} onClick={() => start(n.id)}>
+                      <Play />
+                      Run up to here
+                    </button>
+                  )}
+                </div>
+              ))}
+          </details>
+        ))}
+      </div>
+      <div className="progress">
+        <div>
+          <span>{current ? "Running" : complete ? "Flow complete" : "Flow progress"}</span>
+          <code className="push">
+            {count} / {nodes.length}
+          </code>
+        </div>
+        <div className="segments">
+          {nodes.map((n) => (
+            <i key={n.id} className={n.status} />
+          ))}
+        </div>
+        <div>
+          <Clock3 /> Total runtime{" "}
+          <code className="push">{duration(nodes.reduce((ms, n) => ms + elapsed(n, now), 0))}</code>
+        </div>
+      </div>
+    </aside>
+  );
+}
+
+const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts"] as const;
+const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox];
+type DockProps = Selection & { logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
+export function Dock({ logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+  const [tab, setTab] = useState(0);
+  const [query, search] = useState("");
+  const [follow, setFollow] = useState(true);
+  const parent = useRef<HTMLDivElement>(null);
+  const filtered = useMemo(() => {
+    const needle = query.trim().toLowerCase();
+    const lines =
+      !selected && !needle
+        ? logs
+        : logs.filter(
+            (line) =>
+              (!selected || line.node_id === selected.id) &&
+              (!needle || line.text.toLowerCase().includes(needle)),
+          );
+    const warnings: LogLine[] = [],
+      errors: LogLine[] = [];
+    for (const line of lines) {
+      if (line.severity === "warning") warnings.push(line);
+      if (line.severity === "error" || line.severity === "stderr") errors.push(line);
+    }
+    return [lines, warnings, errors];
+  }, [logs, query, selected]);
+  const artifacts = (selected ? [selected] : nodes).flatMap((n) => n.produced_artifacts);
+  const rows = filtered[tab] ?? [];
+  const virtual = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => parent.current,
+    estimateSize: () => 23,
+    overscan: 10,
+  });
+  useEffect(() => {
+    if (!collapsed && follow && rows.length) virtual.scrollToIndex(rows.length - 1, { align: "end" });
+  }, [rows.length, follow, virtual, collapsed, tab, selected?.id, query, virtual.scrollRect?.height]);
+  return (
+    <section className="dock">
+      <div className="dock-head">
+        {tabs.map((name, i) => {
+          const Icon = tabIcons[i];
+          return (
+            <button
+              key={name}
+              aria-pressed={tab === i}
+              onClick={() => {
+                setTab(i);
+                if (collapsed) toggle();
+              }}
+            >
+              <Icon />
+              {name}
+              {(i === 1 || i === 2) && <small>{filtered[i].length}</small>}
+            </button>
+          );
+        })}
+        <div className="spacer" />
+        {selected && (
+          <button className="filter" title="Clear stage filter" onClick={() => select()}>
+            <ListFilter />
+            {selected.id}
+            <X />
+          </button>
+        )}
+        {tab !== 3 && (
+          <>
+            <label className="search">
+              <Search />
+              <input
+                type="search"
+                value={query}
+                placeholder="Filter logs…"
+                aria-label="Filter logs"
+                onChange={(e) => search(e.target.value)}
+              />
+            </label>
+            <button title="Follow latest" aria-pressed={follow} onClick={() => setFollow(!follow)}>
+              <ArrowDownToLine />
+            </button>
+            <button title="Clear logs" onClick={clear}>
+              <Trash2 />
+            </button>
+          </>
+        )}
+        <button title={collapsed ? "Expand console" : "Collapse console"} onClick={toggle}>
+          {collapsed ? <ChevronUp /> : <ChevronDown />}
+        </button>
+      </div>
+      {!collapsed && (
+        <div className="logs" ref={parent}>
+          {tab === 3 ? (
+            artifacts.length ? (
+              artifacts.map((a) => (
+                <p key={a.id}>
+                  {a.kind} · {a.relative_path} {a.size_bytes != null && a.size_bytes + " B"}
+                </p>
+              ))
+            ) : (
+              <p>No artifacts reported for this plan.</p>
+            )
+          ) : rows.length ? (
+            <div style={{ height: virtual.getTotalSize() }}>
+              {virtual.getVirtualItems().map((item) => {
+                const line = rows[item.index];
+                return (
+                  <div
+                    className={"log " + line.severity}
+                    key={item.key}
+                    style={{ transform: `translateY(${item.start}px)` }}
+                  >
+                    <time>{line.timestamp.slice(11, 19)}</time>
+                    <b>{line.severity === "warning" ? "WARN" : line.severity.toUpperCase()}</b>
+                    <span>{line.node_id ?? "system"}</span>
+                    {line.text}
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <p>{selected || query ? "No matching entries." : "No " + tabs[tab].toLowerCase() + "."}</p>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
