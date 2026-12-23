@@ -12,11 +12,14 @@ use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+pub mod agent_protocol;
 mod docker;
 mod process;
+mod ssh;
 
 pub use docker::{CONTAINER_WORKSPACE, DockerImageFamily, DockerRuntime};
 use process::StreamedProcess;
+pub use ssh::{SshRemoteRuntime, SshTarget};
 
 #[derive(Debug, Clone)]
 pub struct ExecRequest {
@@ -52,6 +55,14 @@ pub trait ExecutionRuntime: Send + Sync {
     /// Reads a UTF-8 file relative to the runtime workspace root.
     async fn read_text_file(&self, relative_path: &str) -> Result<String>;
 
+    /// Makes local project files available to commands run by [`Self::exec`]. Paths are relative
+    /// to the workspace root. Returns how many files had to be transferred.
+    ///
+    /// Runtimes that work on the local workspace directly have nothing to do.
+    async fn sync_inputs(&self, _relative_paths: &[String]) -> Result<usize> {
+        Ok(0)
+    }
+
     /// Pulls a binary artifact (e.g. `.gds`, `.raw`) to a local cache path for local GPU/CPU rendering.
     async fn fetch_artifact_to_local(&self, remote_rel_path: &str, local_dest: &Path)
     -> Result<()>;
@@ -76,14 +87,17 @@ pub fn build_runtime(
             remote_workdir,
             apptainer_image,
             slurm_partition,
-        } => Box::new(SshRemoteRuntime {
-            host: host.clone(),
-            port: *port,
-            user: user.clone(),
-            remote_workdir: remote_workdir.clone(),
-            apptainer_image: apptainer_image.clone(),
-            slurm_partition: slurm_partition.clone(),
-        }),
+        } => Box::new(SshRemoteRuntime::new(
+            SshTarget {
+                host: host.clone(),
+                port: *port,
+                user: user.clone(),
+                remote_workdir: remote_workdir.clone(),
+                apptainer_image: apptainer_image.clone(),
+                slurm_partition: slurm_partition.clone(),
+            },
+            local_workspace,
+        )),
     }
 }
 
@@ -160,71 +174,18 @@ impl ExecutionRuntime for LocalRuntime {
         local_dest: &Path,
     ) -> Result<()> {
         let src = self.resolve(remote_rel_path);
-        if src != local_dest {
+        // Compare real locations: copying a file onto itself would truncate it.
+        let same = match tokio::fs::canonicalize(local_dest).await {
+            Ok(dest) => tokio::fs::canonicalize(&src).await? == dest,
+            Err(_) => false,
+        };
+        if !same {
             if let Some(parent) = local_dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
             tokio::fs::copy(src, local_dest).await?;
         }
         Ok(())
-    }
-}
-
-/// Runs EDA tools on a remote lab Linux server over SSH using the rootless `openhighway-agent` binary.
-/// Supports native lab installs, Apptainer/Singularity, and Slurm job submission.
-/// TODO(Claude): Implement SSH multiplexing + JSON-RPC stdio bridge to `apps/remote-agent`.
-pub struct SshRemoteRuntime {
-    pub host: String,
-    pub port: u16,
-    pub user: String,
-    pub remote_workdir: String,
-    pub apptainer_image: Option<String>,
-    pub slurm_partition: Option<String>,
-}
-
-#[async_trait]
-impl ExecutionRuntime for SshRemoteRuntime {
-    fn kind_name(&self) -> &'static str {
-        "ssh_remote"
-    }
-
-    async fn health_check(&self) -> Result<String> {
-        Ok(format!(
-            "SSH remote target {}@{}:{} (workdir: {}) — TODO: connect to openhighway-agent",
-            self.user, self.host, self.port, self.remote_workdir
-        ))
-    }
-
-    async fn exec(&self, req: ExecRequest, _log_tx: mpsc::Sender<LogLine>) -> Result<ExecOutput> {
-        Err(CoreError::Runtime(format!(
-            "SshRemoteRuntime::exec not yet implemented (host='{}', program='{}')",
-            self.host, req.program
-        )))
-    }
-
-    async fn write_text_file(&self, relative_path: &str, _content: &str) -> Result<()> {
-        Err(CoreError::Runtime(format!(
-            "SshRemoteRuntime::write_text_file not yet implemented ('{}')",
-            relative_path
-        )))
-    }
-
-    async fn read_text_file(&self, relative_path: &str) -> Result<String> {
-        Err(CoreError::Runtime(format!(
-            "SshRemoteRuntime::read_text_file not yet implemented ('{}')",
-            relative_path
-        )))
-    }
-
-    async fn fetch_artifact_to_local(
-        &self,
-        remote_rel_path: &str,
-        _local_dest: &Path,
-    ) -> Result<()> {
-        Err(CoreError::Runtime(format!(
-            "SshRemoteRuntime::fetch_artifact_to_local not yet implemented ('{}')",
-            remote_rel_path
-        )))
     }
 }
 

@@ -8,6 +8,11 @@ license.workspace = true
 name = "openhighway"
 path = "src/main.rs"
 
+[features]
+default = []
+# Detect GPUs in `openhighway hw`.
+gpu = ["openhighway-hw-probe/gpu"]
+
 [dependencies]
 clap.workspace = true
 openhighway-backend-librelane.workspace = true

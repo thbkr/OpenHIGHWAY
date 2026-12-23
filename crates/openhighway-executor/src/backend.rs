@@ -1,10 +1,11 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::{
-    FlowBackend, FlowNode, LogLine, LogSeverity, ProjectManifest, Result, RunMetrics,
+    CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, ProjectManifest, Result, RunMetrics,
 };
 use openhighway_runtime::{ExecOutput, ExecRequest, ExecutionRuntime};
 use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -37,6 +38,7 @@ pub struct ExecContext {
     pub project: Arc<ProjectManifest>,
     pub runtime: Arc<dyn ExecutionRuntime>,
     pub cancel: CancellationToken,
+    pub(crate) workspace_root: PathBuf,
     pub(crate) node_id: Option<String>,
     pub(crate) log_tx: mpsc::Sender<LogLine>,
 }
@@ -84,6 +86,16 @@ impl ExecContext {
         let req = self.request(program, args, BTreeMap::new());
         let (output, lines) = tokio::join!(self.runtime.exec(req, tx), collect);
         Ok((output?, lines))
+    }
+
+    /// Makes a result available in the local workspace, under the same relative path. Does
+    /// nothing if the flow runs there anyway.
+    pub async fn fetch_artifact(&self, relative_path: &str) -> Result<()> {
+        let dest = self.workspace_root.join(relative_path);
+        tokio::select! {
+            result = self.runtime.fetch_artifact_to_local(relative_path, &dest) => result,
+            _ = self.cancel.cancelled() => Err(CoreError::Cancelled),
+        }
     }
 
     fn request(

@@ -10,7 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
 use crate::config::{CONFIG_MK, flow_home, work_dir};
-use crate::reports::{self, FINAL_DEF, FINISH_RPT, METADATA, ROUTE_DRC_RPT};
+use crate::reports::{
+    self, FINAL_DEF, FINAL_GDS, FINISH_RPT, LAYOUT_DOCUMENT_KEY, METADATA, OVERLAY_MARKERS_KEY,
+    ROUTE_DRC_RPT,
+};
 
 /// Locates ORFS wherever the runtime executes, then becomes `make`. `$1` is the configured ORFS
 /// location (may be empty), the remaining arguments go to make.
@@ -88,12 +91,19 @@ async fn make(ctx: &ExecContext, goal: &str) -> Result<()> {
 impl ExecutableBackend for OrfsBackend {
     /// Writes `config.mk` and `constraint.sdc` into the run directory of the project.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
+        let sources = &ctx.project.source_files;
+        let uploaded = ctx.runtime.sync_inputs(sources).await?;
+        if uploaded > 0 {
+            let text = format!("Uploaded {uploaded} of {} source files", sources.len());
+            ctx.log(LogSeverity::Info, text).await;
+        }
+
         let dir = work_dir(&ctx.project);
         let mut outdated = Vec::new();
         let mut had_config = false;
         for (name, content) in self.generate_config(&ctx.project)?.files {
             let path = format!("{dir}/{name}");
-            let existing = ctx.runtime.read_text_file(&path).await.ok();
+            let existing = read_if_exists(ctx, &path).await?;
             had_config |= name == CONFIG_MK && existing.is_some();
             // Unchanged files are left alone: make compares the timestamp of the SDC file.
             if existing.as_deref() != Some(content.as_str()) {
@@ -129,9 +139,10 @@ impl ExecutableBackend for OrfsBackend {
                 CoreError::InvalidGraph(format!("node '{}' has no make_target", node.id))
             })?;
         make(ctx, goal).await?;
+        let mut warnings = false;
 
         // The stage itself succeeded. Unreadable reports cost metrics, not the run.
-        let metrics = match collect_metrics(ctx, &node.id).await {
+        let mut metrics = match collect_metrics(ctx, &node.id).await {
             Ok(metrics) => metrics,
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
             Err(e) => {
@@ -146,8 +157,19 @@ impl ExecutableBackend for OrfsBackend {
                 });
             }
         };
+        if node.id == "finish" {
+            match publish_layout(ctx, &mut metrics).await {
+                Ok(()) => {}
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(e) => {
+                    warnings = true;
+                    let text = format!("The layout cannot be displayed: {e}");
+                    ctx.log(LogSeverity::Warning, text).await;
+                }
+            }
+        }
         Ok(NodeOutcome {
-            warnings: has_violations(&node.id, &metrics),
+            warnings: warnings || has_violations(&node.id, &metrics),
             metrics: Some(metrics),
         })
     }
@@ -165,6 +187,39 @@ fn has_violations(node_id: &str, metrics: &RunMetrics) -> bool {
         "finish" => physical || negative(m.wns_ns) || negative(m.hold_wns_ns),
         _ => false,
     }
+}
+
+/// Only a missing file counts as absent. Taking a failed connection for one would make `prepare`
+/// keep the results of an outdated configuration.
+async fn read_if_exists(ctx: &ExecContext, path: &str) -> Result<Option<String>> {
+    match ctx.runtime.read_text_file(path).await {
+        Ok(text) => Ok(Some(text)),
+        Err(CoreError::NotFound(_)) => Ok(None),
+        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Brings the final layout and its markers to the local workspace, where the viewer opens them.
+async fn publish_layout(ctx: &ExecContext, metrics: &mut RunMetrics) -> Result<()> {
+    let project = &ctx.project;
+    let gds = format!(
+        "{}/results/{}/{}/base/{FINAL_GDS}",
+        work_dir(project),
+        project.pdk,
+        project.top_module
+    );
+    let markers = metrics.extra.get(OVERLAY_MARKERS_KEY);
+    let markers = markers.map_or("[]".into(), |m| m.to_string());
+    // Next to the layout: cleaning the results removes both.
+    let markers_path = format!("{gds}.markers.json");
+    ctx.runtime.write_text_file(&markers_path, &markers).await?;
+    ctx.fetch_artifact(&markers_path).await?;
+    ctx.fetch_artifact(&gds).await?;
+    ctx.log(LogSeverity::Info, format!("Layout ready: {gds}"))
+        .await;
+    metrics.extra.insert(LAYOUT_DOCUMENT_KEY.into(), gds.into());
+    Ok(())
 }
 
 async fn collect_metrics(ctx: &ExecContext, node_id: &str) -> Result<RunMetrics> {

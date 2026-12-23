@@ -18,6 +18,9 @@ pub(crate) const FINAL_DEF: &str = "6_final.def";
 
 /// `RunMetrics::extra` key holding the `OverlayMarker` list.
 pub const OVERLAY_MARKERS_KEY: &str = "overlay_markers";
+/// `RunMetrics::extra` key holding the `document_id` of the final layout.
+pub const LAYOUT_DOCUMENT_KEY: &str = "layout_document";
+pub(crate) const FINAL_GDS: &str = "6_final.gds";
 /// Broken routing can produce a million violations. `drc_violations` still has the full count.
 const MAX_DRC_MARKERS: usize = 2000;
 

@@ -7,7 +7,7 @@
 use axum::{
     Json, Router,
     extract::{
-        Path, Request, State, WebSocketUpgrade,
+        Path, Query, Request, State, WebSocketUpgrade,
         ws::{Message, WebSocket},
     },
     http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
@@ -23,7 +23,7 @@ use openhighway_core::{CoreError, FlowBackend, HardwareProfile, ProjectManifest,
 use openhighway_executor::{EventStream, RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_renderer::{RenderBackend, select_render_backend};
-use openhighway_viz_core::LayoutDocument;
+use openhighway_viz_core::LayoutStore;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -34,7 +34,7 @@ struct AppState {
     hardware: HardwareProfile,
     backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
-    demo_layout: LayoutDocument,
+    layouts: LayoutStore,
     runs: RunManager,
 }
 
@@ -61,7 +61,7 @@ async fn main() {
         hardware,
         backends,
         renderer,
-        demo_layout: LayoutDocument::synthetic_demo(),
+        layouts: LayoutStore::new(workspace.clone()),
         runs: RunManager::new(workspace, [Arc::new(OrfsBackend::new()) as _]),
     });
 
@@ -114,6 +114,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/flow/run", post(run_flow))
         .route("/api/flow/cancel", post(cancel_run))
         .route("/api/events", get(events))
+        .route("/api/viz/document", get(describe_document))
         .route("/api/viz/frame", post(render_frame))
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
@@ -308,9 +309,12 @@ async fn plan_flow(
 async fn render_frame(
     State(state): State<Arc<AppState>>,
     Json(req): Json<ViewportRequest>,
-) -> impl IntoResponse {
-    let scene = state.demo_layout.extract_scene(&req);
-    match state.renderer.render(&scene) {
+) -> Response {
+    let rendered = blocking(move || {
+        let document = state.layouts.open(&req.document_id)?;
+        state.renderer.render(&document.extract_scene(&req)?)
+    });
+    match rendered.await {
         Ok(frame) => {
             let mut headers = HeaderMap::new();
             headers.insert(
@@ -335,12 +339,33 @@ async fn render_frame(
             );
             (StatusCode::OK, headers, Bytes::from(frame.rgba)).into_response()
         }
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": e.to_string() })),
-        )
-            .into_response(),
+        Err(e) => core_error_response(e),
     }
+}
+
+#[derive(Deserialize)]
+struct DocumentQuery {
+    id: String,
+}
+
+/// Bounds and layers of a layout, for the initial view and the layer list.
+async fn describe_document(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<DocumentQuery>,
+) -> Response {
+    match blocking(move || Ok(state.layouts.open(&query.id)?.info())).await {
+        Ok(info) => Json(info).into_response(),
+        Err(e) => core_error_response(e),
+    }
+}
+
+/// Loading and rendering layouts takes long enough to hold up other requests.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, CoreError> + Send + 'static,
+) -> Result<T, CoreError> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
 }
 
 #[cfg(test)]

@@ -49,7 +49,7 @@ fn app() -> Router {
         renderer: select_render_backend(&hardware),
         hardware,
         backends: HashMap::new(),
-        demo_layout: LayoutDocument::synthetic_demo(),
+        layouts: LayoutStore::new(std::env::temp_dir()),
         runs: RunManager::new(
             std::env::temp_dir(),
             [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
@@ -203,4 +203,45 @@ async fn foreign_websites_are_rejected() {
         Err(tungstenite::Error::Http(r)) => assert_eq!(r.status(), StatusCode::FORBIDDEN),
         other => panic!("expected a rejected handshake, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn layouts_are_described_and_rendered() {
+    let app = app();
+    let get = async |id: &str| {
+        let uri = format!("/api/viz/document?id={id}");
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let body: Value = serde_json::from_slice(&body.unwrap()).unwrap();
+        (status, body)
+    };
+    let (status, info) = get("demo_soc").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(info["bounds_um"], json!([0.0, 0.0, 200.0, 200.0]));
+    assert_eq!(info["layers"][1]["gds_layer"], 68);
+    assert_eq!(get("missing.gds").await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get("../secret.gds").await.0, StatusCode::BAD_REQUEST);
+
+    let mut frame = json!({
+        "document_id": "demo_soc",
+        "width_px": 40,
+        "height_px": 30,
+        "world_bounds_um": info["bounds_um"],
+        "visible_layers": [],
+        "show_overlays": true,
+    });
+    let request = Request::post("/api/viz/frame")
+        .header("content-type", "application/json")
+        .body(Body::from(frame.to_string()))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    assert_eq!(response.headers()["x-frame-width"], "40");
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    assert_eq!(body.unwrap().len(), 40 * 30 * 4);
+
+    frame["width_px"] = json!(1_000_000);
+    let (status, _) = post_json(&app, "/api/viz/frame", frame).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

@@ -1,0 +1,4 @@
+#!/bin/sh
+echo "srun $*" >> "$HOME/launches"
+while [ "${1#--}" != "$1" ]; do shift; done
+exec "$@"
