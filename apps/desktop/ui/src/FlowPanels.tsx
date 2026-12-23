@@ -22,7 +22,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { FlowNode, LogLine, NodeStatus } from "./contracts/protocol";
+import type { FlowNode, LogLine, NodeStatus, StageCheckpoint } from "./contracts/protocol";
 
 const icons = {
   pending: Circle,
@@ -56,8 +56,12 @@ export function Navigator({
   select,
   start,
   disabled,
+  checkpoints,
+  open,
 }: Selection & {
   start: (id: string) => void;
+  checkpoints: StageCheckpoint[];
+  open: (path: string) => void;
   disabled: boolean;
 }) {
   const [now, tick] = useState(Date.now);
@@ -96,6 +100,16 @@ export function Navigator({
                     <span>{n.label.replace(/ \(KLayout\)$/, "")}</span>
                     <code>{n.started_at ? duration(elapsed(n, now)) : "—"}</code>
                   </button>
+                  {checkpoints.filter((cp) => cp.node_id === n.id || n.id === "classic_flow").map((cp) => (
+                    <div className="stage-files" key={cp.label}>
+                      {n.id === "classic_flow" && <small>{cp.label}</small>}
+                      {[cp.def_path, cp.odb_path, cp.gds_path].map((path) => path && (
+                        <button key={path} title={path} onClick={() => open(path)}>
+                          {path.split(".").pop()?.toUpperCase()}
+                        </button>
+                      ))}
+                    </div>
+                  ))}
                   {selected?.id === n.id && (
                     <button className="run-here" disabled={disabled} onClick={() => start(n.id)}>
                       <Play />

@@ -1,7 +1,12 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { MockWorkspace } from "./mockWorkspace";
+import type { WorkspaceClient } from "./workspace";
 import { simulate } from "./simulate";
 import type {
+  DoctorReport, ExecutionTargetConfig, ExternalViewerKind, OpenedProject, ProjectTemplateInfo,
+  RecentProjectEntry, RunRecord, SaveProjectResponse, StageCheckpoint, WorkspaceEntry,
+  WorkspaceFileContent, WriteFileResponse,
   AppEvent,
   BackendInfo,
   ConfigSchema,
@@ -17,8 +22,10 @@ import type {
 type EventHandler = (event: AppEvent) => void;
 type ConnectionHandler = (connected: boolean) => void;
 
-export interface OpenHighwayClient {
+export interface OpenHighwayClient extends WorkspaceClient {
   mode: "tauri" | "http" | "mock";
+  takeLaunchProject?(): Promise<string | null>;
+  onLaunchProject?(notify: () => void): Promise<() => void>;
   probeHardware(): Promise<HardwareProfile>;
   listBackends(): Promise<BackendInfo[]>;
   getConfigSchema(backendId: string): Promise<ConfigSchema>;
@@ -34,6 +41,62 @@ export interface OpenHighwayClient {
 
 class TauriTransport implements OpenHighwayClient {
   mode = "tauri" as const;
+
+  takeLaunchProject() {
+    return invoke<string | null>("take_launch_project");
+  }
+  onLaunchProject(notify: () => void) {
+    return listen("launch-project", notify);
+  }
+
+  openProject(path: string) {
+    return invoke<OpenedProject>("open_project", { path });
+  }
+  saveProject(path: string, project: ProjectManifest) {
+    return invoke<SaveProjectResponse>("save_project", { path, project });
+  }
+  saveProjectAs(path: string, project: ProjectManifest) {
+    return invoke<SaveProjectResponse>("save_project_as", { path, project });
+  }
+  listRecentProjects() {
+    return invoke<RecentProjectEntry[]>("list_recent_projects");
+  }
+  listRuns(projectId: string) {
+    return invoke<RunRecord[]>("list_runs", { projectId });
+  }
+  listWorkspaceTree(dir = "") {
+    return invoke<WorkspaceEntry[]>("list_workspace_tree", { dir });
+  }
+  readWorkspaceFile(path: string) {
+    return invoke<WorkspaceFileContent>("read_workspace_file", { path });
+  }
+  writeWorkspaceFile(path: string, content: string, createDirs = false) {
+    return invoke<WriteFileResponse>("write_workspace_file", { path, content, createDirs });
+  }
+  createWorkspaceDir(path: string) {
+    return invoke<WorkspaceEntry>("create_workspace_dir", { path });
+  }
+  renameWorkspaceEntry(from: string, to: string) {
+    return invoke<WorkspaceEntry>("rename_workspace_entry", { from, to });
+  }
+  deleteWorkspaceEntry(path: string, recursive = false) {
+    return invoke<{ deleted: boolean }>("delete_workspace_entry", { path, recursive });
+  }
+  runDoctor(target: ExecutionTargetConfig, backendId?: string) {
+    return invoke<DoctorReport>("run_doctor", { target, backendId });
+  }
+  listTemplates() {
+    return invoke<ProjectTemplateInfo[]>("list_templates");
+  }
+  createFromTemplate(templateId: string, destinationDir: string, projectName: string) {
+    return invoke<OpenedProject>("create_from_template", { templateId, destinationDir, projectName });
+  }
+  listCheckpoints(projectId: string) {
+    return invoke<StageCheckpoint[]>("list_checkpoints", { projectId });
+  }
+  openExternalViewer(viewer: ExternalViewerKind, artifactPath: string) {
+    return invoke<{ launched: boolean; command: string }>("open_external_viewer", { viewer, artifactPath });
+  }
 
   probeHardware() {
     return invoke<HardwareProfile>("probe_hw");
@@ -90,52 +153,99 @@ class HttpTransport implements OpenHighwayClient {
 
   constructor(private readonly baseUrl = "") {}
 
-  private async getJson<T>(path: string): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`);
-    if (!res.ok) {
-      const body = await res.json().catch(() => null);
-      throw new Error(body?.error ?? `HTTP ${res.status} on ${path}`);
-    }
-    return res.json() as Promise<T>;
-  }
-
-  private async postJson<T>(path: string, body: unknown): Promise<T> {
-    const res = await fetch(`${this.baseUrl}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
+  private async json<T>(path: string, method = "GET", body?: unknown): Promise<T> {
+    const res = await fetch(this.baseUrl + path, {
+      method,
+      headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
     if (!res.ok) {
-      const body = await res.json().catch(() => null);
-      throw new Error(body?.error ?? `HTTP ${res.status} on ${path}`);
+      const detail = await res.json().catch(() => null);
+      if (res.status === 404 && !detail)
+        throw new Error(`HTTP 404 on ${path.split("?")[0]}. Check server version and workspace path.`);
+      throw new Error(detail?.error ?? detail?.message ?? `HTTP ${res.status} on ${path}`);
     }
-    return res.json() as Promise<T>;
+    return res.json();
+  }
+
+  openProject(path: string) {
+    return this.json<OpenedProject>("/api/project/open", "POST", { path });
+  }
+  saveProject(path: string, project: ProjectManifest) {
+    return this.json<SaveProjectResponse>("/api/project/save", "POST", { path, project });
+  }
+  saveProjectAs(path: string, project: ProjectManifest) {
+    return this.json<SaveProjectResponse>("/api/project/save-as", "POST", { path, project });
+  }
+  listRecentProjects() {
+    return this.json<RecentProjectEntry[]>("/api/project/recent");
+  }
+  listRuns(projectId: string) {
+    return this.json<RunRecord[]>("/api/runs/" + encodeURIComponent(projectId));
+  }
+  listWorkspaceTree(dir = "") {
+    return this.json<WorkspaceEntry[]>("/api/files/tree?dir=" + encodeURIComponent(dir));
+  }
+  readWorkspaceFile(path: string) {
+    return this.json<WorkspaceFileContent>("/api/files/read?path=" + encodeURIComponent(path));
+  }
+  writeWorkspaceFile(path: string, content: string, createDirs = false) {
+    return this.json<WriteFileResponse>("/api/files/write", "PUT", { path, content, create_dirs: createDirs });
+  }
+  createWorkspaceDir(path: string) {
+    return this.json<WorkspaceEntry>("/api/files/mkdir", "POST", { path });
+  }
+  renameWorkspaceEntry(from: string, to: string) {
+    return this.json<WorkspaceEntry>("/api/files/rename", "POST", { from, to });
+  }
+  deleteWorkspaceEntry(path: string, recursive = false) {
+    const query = new URLSearchParams({ path, recursive: String(recursive) });
+    return this.json<{ deleted: boolean }>("/api/files?" + query, "DELETE");
+  }
+  runDoctor(target: ExecutionTargetConfig, backendId?: string) {
+    return this.json<DoctorReport>("/api/doctor", "POST", { target, backend_id: backendId });
+  }
+  listTemplates() {
+    return this.json<ProjectTemplateInfo[]>("/api/templates");
+  }
+  createFromTemplate(templateId: string, destinationDir: string, projectName: string) {
+    return this.json<OpenedProject>("/api/templates/create", "POST", {
+      template_id: templateId, destination_dir: destinationDir, project_name: projectName,
+    });
+  }
+  listCheckpoints(projectId: string) {
+    return this.json<StageCheckpoint[]>("/api/project/" + encodeURIComponent(projectId) + "/checkpoints");
+  }
+  openExternalViewer(viewer: ExternalViewerKind, artifactPath: string) {
+    return this.json<{ launched: boolean; command: string }>("/api/viewer/open", "POST", {
+      viewer, artifact_path: artifactPath,
+    });
   }
 
   probeHardware() {
-    return this.getJson<HardwareProfile>("/api/hw");
+    return this.json<HardwareProfile>("/api/hw");
   }
   listBackends() {
-    return this.getJson<BackendInfo[]>("/api/backends");
+    return this.json<BackendInfo[]>("/api/backends");
   }
   getConfigSchema(backendId: string) {
-    return this.getJson<ConfigSchema>(`/api/schema/${encodeURIComponent(backendId)}`);
+    return this.json<ConfigSchema>(`/api/schema/${encodeURIComponent(backendId)}`);
   }
   previewConfig(project: ProjectManifest) {
-    return this.postJson<GeneratedConfigBundle>("/api/config/preview", project);
+    return this.json<GeneratedConfigBundle>("/api/config/preview", "POST", project);
   }
   planFlow(project: ProjectManifest) {
-    return this.postJson<FlowGraph>("/api/flow/plan", project);
+    return this.json<FlowGraph>("/api/flow/plan", "POST", project);
   }
   async runFlow(project: ProjectManifest, targetNodeId?: string) {
-    const { run_id } = await this.postJson<{ run_id: string }>("/api/flow/run", {
+    const { run_id } = await this.json<{ run_id: string }>("/api/flow/run", "POST", {
       project,
       target_node_id: targetNodeId,
     });
     return run_id;
   }
   async cancelRun(runId: string) {
-    await this.postJson("/api/flow/cancel", { run_id: runId });
+    await this.json("/api/flow/cancel", "POST", { run_id: runId });
   }
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
     const url = new URL(this.baseUrl + "/api/events", window.location.href);
@@ -173,7 +283,7 @@ class HttpTransport implements OpenHighwayClient {
     };
   }
   describeLayout(documentId: string) {
-    return this.getJson<LayoutInfo>(`/api/viz/document?id=${encodeURIComponent(documentId)}`);
+    return this.json<LayoutInfo>(`/api/viz/document?id=${encodeURIComponent(documentId)}`);
   }
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const res = await fetch(`${this.baseUrl}/api/viz/frame`, {
@@ -190,7 +300,7 @@ class HttpTransport implements OpenHighwayClient {
  * Standalone MockTransport so GPT can develop & iterate on the entire UI
  * without needing Docker, ORFS, or a running Rust backend.
  */
-class MockTransport implements OpenHighwayClient {
+class MockTransport extends MockWorkspace implements OpenHighwayClient {
   mode = "mock" as const;
 
   async probeHardware(): Promise<HardwareProfile> {
@@ -410,7 +520,10 @@ export PLACE_DENSITY = ${config.place_density}`,
     const graph = await this.planFlow(project);
     if (this.simulation) throw new Error("Simulation already running");
     this.simulation = simulate(project, graph, targetNodeId, (event) => {
-      if (event.event === "run_finished") this.simulation = undefined;
+      if (event.event === "run_finished") {
+        this.simulation = undefined;
+        this.recordRun(event.record);
+      }
       this.listeners.forEach((listener) => listener(event));
     });
     return this.simulation.runId;
@@ -420,10 +533,10 @@ export PLACE_DENSITY = ${config.place_density}`,
   }
 
   async describeLayout(documentId: string): Promise<LayoutInfo> {
-    if (documentId !== "demo_soc") throw new Error("Mock mode only supports demo_soc");
+    if (documentId !== "demo_soc") await this.readWorkspaceFile(documentId);
     return {
       document_id: documentId,
-      top_cell: "picorv32_demo",
+      top_cell: documentId === "demo_soc" ? "picorv32_demo" : documentId.split("/").pop()!,
       bounds_um: [0, 0, 200, 200],
       layers: [
         { gds_layer: 235, gds_datatype: 4, color_hex: "#A0AAB9" },

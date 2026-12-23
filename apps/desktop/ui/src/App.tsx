@@ -1,11 +1,10 @@
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
   ChevronDown,
   CircuitBoard,
   Cpu,
-  Download,
   FolderClosed,
   Layers3,
   Monitor,
@@ -13,7 +12,6 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
-  Upload,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -22,6 +20,8 @@ import type {
   FlowGraph,
   GeneratedConfigBundle,
   ProjectManifest,
+  OpenedProject,
+  StageCheckpoint,
 } from "./contracts/protocol";
 import { createClient } from "./transport/client";
 import { Config } from "./Config";
@@ -29,7 +29,8 @@ import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
-import { exportProject, parseProject } from "./projectFile";
+import { ProjectTools } from "./ProjectTools";
+import { parseProject } from "./projectFile";
 import { projects } from "./demo";
 import { useFlow } from "./useFlow";
 import "./style.css";
@@ -115,10 +116,20 @@ export function App() {
 }
 
 function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServices>>) {
-  const fileInput = useRef<HTMLInputElement>(null);
-  const [catalog, setCatalog] = useState(projects);
-  const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState("");
+  const [projectPath, bind] = useState("");
+  const [snapshot, setSnapshot] = useState(projects[0]);
+  const [sourceDirty, setSourceDirty] = useState(false);
+  const [opened, setOpened] = useState(0);
+  const [showSources, setShowSources] = useState(false);
+  const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
+  const [checkpointError, setCheckpointError] = useState("");
+  const [artifact, setArtifact] = useState<string>();
+  const [layoutRevision, setLayoutRevision] = useState(0);
+  const [checkpointRevision, reloadCheckpoints] = useState(0);
+  const [catalog, setCatalog] = useState(() => projects.map((project) => ({ project, path: "" })));
+  const [sourceBusy, setSourceBusy] = useState(false);
+  const [projectBusy, setProjectBusy] = useState(false);
+  const [projectError, setProjectError] = useState("");
   const [project, setProject] = useState(projects[0]);
   const [targets, setTargets] = useState<Record<string, ProjectManifest["target"] | undefined>>({});
   const [editing, edit] = useState<ConfigurableTarget>();
@@ -133,15 +144,67 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [collapsed, collapse] = useState(false);
   const [error, fail] = useState("");
   const [retry, refresh] = useState(0);
+  const dirty = JSON.stringify(snapshot) !== JSON.stringify(project);
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const current = plan?.project === project;
   const flow = useFlow(client, project, current ? plan.graph : undefined);
-  const locked = flow.running || importing;
+  const locked = flow.running || projectBusy || sourceBusy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const documentId = layoutDocument(flow.metrics);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
   const selected = flow.nodes.find((n) => n.id === stage);
+
+  useEffect(() => {
+    if (tab === "Sources") setShowSources(true);
+  }, [tab]);
+
+  useEffect(() => {
+    if (!dirty && !sourceDirty) return;
+    const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true; };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty, sourceDirty]);
+
+  useEffect(() => {
+    let active = true;
+    setCheckpoints([]);
+    setCheckpointError("");
+    client.listCheckpoints(project.id).then(
+      (data) => { if (active) setCheckpoints(data); },
+      (e) => { if (active) setCheckpointError(String(e)); },
+    );
+    return () => { active = false; };
+  }, [client, project.id, project.backend_id, opened, flow.running, checkpointRevision]);
+
+  function viewArtifact(path?: string) {
+    setArtifact(path);
+    setLayoutRevision((n) => n + 1);
+    setTab("Layout");
+  }
+
+  function confirmSwitch() {
+    return (!dirty && !sourceDirty) || window.confirm("Discard unsaved project and source changes?");
+  }
+
+  function remember(project: ProjectManifest, path: string) {
+    bind(path);
+    setCatalog((prev) => [...prev.filter((item) => item.project.id !== project.id), { project, path }]);
+  }
+
+  function loadProject({ project: next, path, runs }: OpenedProject) {
+    if (!backends.some((b) => b.id === next.backend_id)) throw new Error("Unsupported project backend.");
+    setTargets({});
+    remember(next, path);
+    setSnapshot(next);
+    setShowSources(tab === "Sources");
+    setSourceDirty(false);
+    setProjectError("");
+    setOpened((n) => n + 1);
+    setArtifact(undefined);
+    flow.restoreRuns(next.id, runs);
+    change(next);
+  }
 
   useEffect(() => {
     let active = true;
@@ -191,19 +254,17 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   }
 
   async function importProject(file: File) {
-    setImporting(true);
-    setImportError("");
+    setProjectBusy(true);
+    setProjectError("");
     try {
       const next = parseProject(await file.text(), backends);
       // Check backend-specific settings before replacing the current project.
       await client.previewConfig(next);
-      setTargets({});
-      setCatalog((prev) => [...prev.filter((p) => p.id !== next.id), next]);
-      change(next);
+      loadProject({ project: next, path: "", runs: await client.listRuns(next.id).catch(() => []) });
     } catch (e) {
-      setImportError("Could not import project.json. " + String(e));
+      setProjectError("Could not import project.json. " + String(e));
     } finally {
-      setImporting(false);
+      setProjectBusy(false);
     }
   }
 
@@ -211,14 +272,30 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     const next = backends.find((b) => b.id === id)!;
     const sameDomain = (id === "spice") === (project.backend_id === "spice");
     const example = projects.find((p) => p.backend_id === id);
-    const base = sameDomain || !example ? project : example;
+    if (!sameDomain && example) {
+      void selectProject({ project: { ...example, target: project.target }, path: "" });
+      return;
+    }
+    setArtifact(undefined);
     change({
-      ...base,
-      target: project.target,
+      ...project,
       backend_id: id,
-      config: base === project ? {} : base.config,
+      config: {},
       pdk: next.supported_pdks[0],
     });
+  }
+
+  async function selectProject({ project: next, path }: (typeof catalog)[number]) {
+    if (!confirmSwitch()) return;
+    setProjectBusy(true);
+    try {
+      if (path) loadProject(await client.openProject(path));
+      else loadProject({ project: next, path, runs: await client.listRuns(next.id) });
+    } catch (e) {
+      setProjectError(String(e));
+    } finally {
+      setProjectBusy(false);
+    }
   }
 
   function select(id?: string) {
@@ -228,6 +305,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   function run(id?: string) {
     select(id);
     collapse(false);
+    setArtifact(undefined);
     if (current) flow.start(project, id);
   }
   function status() {
@@ -248,13 +326,25 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           </svg>
           Open<span>HIGHWAY</span>
         </div>
+        <ProjectTools
+          client={client} project={project} path={projectPath} dirty={dirty} locked={locked}
+          setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
+          saved={({ path, updated_at }) => {
+            const next = { ...project, updated_at };
+            remember(next, path);
+            setSnapshot(next);
+            setProject(next);
+            setProjectError("");
+          }}
+          importFile={importProject} reportError={setProjectError}
+        />
         <fieldset disabled={locked}>
           <Picker
             label="Project"
             icon={FolderClosed}
             value={project.id}
-            choices={catalog.map((p) => [p.id, p.name])}
-            change={(id) => change(catalog.find((p) => p.id === id)!)}
+            choices={catalog.map(({ project: p }) => [p.id, p.name])}
+            change={(id) => void selectProject(catalog.find((item) => item.project.id === id)!)}
           />
           <Picker
             label="PDK"
@@ -299,37 +389,6 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           )}
         </fieldset>
         <div className="actions">
-          <input
-            ref={fileInput}
-            type="file"
-            accept=".json,application/json"
-            hidden
-            onChange={(e) => {
-              const file = e.target.files?.[0];
-              e.target.value = "";
-              if (file) void importProject(file);
-            }}
-          />
-          <button
-            className="project-file"
-            title="Import project.json"
-            aria-label="Import project.json"
-            disabled={locked}
-            onClick={() => fileInput.current?.click()}
-          >
-            <Upload />
-            <span>Import</span>
-          </button>
-          <button
-            className="project-file"
-            title="Export project.json"
-            aria-label="Export project.json"
-            disabled={!current || !!error || importing}
-            onClick={() => exportProject(project)}
-          >
-            <Download />
-            <span>Export</span>
-          </button>
           <button
             className="primary"
             title={client.mode === "mock" ? "Simulate locally" : "Run using workspace source files"}
@@ -359,7 +418,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           }}
         />
       )}
-      <Navigator {...selection} start={run} disabled={disabled} />
+      <Navigator {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
       <main>
         <nav>
           {tabs.map(([name, Icon]) => (
@@ -369,10 +428,10 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             </button>
           ))}
         </nav>
-        {importError && (
+        {projectError && (
           <div className="error" role="alert">
-            {importError}
-            <button onClick={() => setImportError("")}>Dismiss</button>
+            {projectError}
+            <button onClick={() => setProjectError("")}>Dismiss</button>
           </div>
         )}
         {error && (
@@ -405,22 +464,37 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               selectRun={flow.selectRun}
               live={!!flow.active}
               client={client}
-              open={() => setTab("Layout")}
+              open={() => viewArtifact()}
               analog={project.backend_id === "spice"}
             />
           )}
           {tab === "Layout" && (
             <Layout
-              key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}`}
+              key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}:${layoutRevision}`}
               client={client}
               documentId={documentId}
+              artifact={artifact}
+              checkpoints={checkpoints}
+              checkpointError={checkpointError}
+              refresh={() => reloadCheckpoints((n) => n + 1)}
+              sources={project.source_files}
               metrics={flow.metrics}
             />
           )}
-          {tab === "Sources" && (
-            <Suspense fallback="Loading editor…">
-              <Sources key={JSON.stringify([project.id, project.source_files])} project={project} />
-            </Suspense>
+          {(tab === "Sources" || showSources) && (
+            <div className="source-host" hidden={tab !== "Sources"}>
+              <Suspense fallback="Loading editor…">
+                <Sources
+                  key={opened} client={client} active={tab === "Sources"} sources={project.source_files}
+                  projectPath={projectPath} locked={flow.running || projectBusy} dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
+                  update={(source_files) => change({ ...project, source_files })}
+                  relocate={(path) => remember(snapshot, path)}
+                  openProject={async (path) => {
+                    if (confirmSwitch()) loadProject(await client.openProject(path));
+                  }}
+                />
+              </Suspense>
+            </div>
           )}
           {tab === "Flow Config" && schema?.backend_id === project.backend_id && (
             <Config
@@ -459,6 +533,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           <Activity />
           {status()}
         </span>
+        {projectPath && <code title={projectPath}>{projectPath}</code>}
+        {sourceDirty && <span className="amber">● Unsaved source</span>}
         <span className="push">
           {project.top_module} · {project.pdk}
         </span>

@@ -82,7 +82,6 @@ header fieldset { gap: 0; flex: 1; max-width: 820px }
 .picker svg:last-child, .selector svg:last-child { grid-area: 2 / 3; pointer-events: none; width: 14px; color: var(--muted) }
 .actions { margin-left: auto }
 .actions button { height: 34px; padding: 0 14px; border-radius: 6px; font-weight: 600; font-size: 12.5px }
-.actions .project-file { padding: 0 8px; color: #c6ccda }
 .actions .primary { color: #151128; background: #ac95ff; box-shadow: inset 0 1px 0 #ffffff42 }
 .primary:hover:enabled { color: #171323; background: #c4b5ff }
 .actions svg { width: 14px }
@@ -294,10 +293,6 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
   .progress { margin-block: 6px 12px; padding-top: 10px }
   .stages details { margin-bottom: 4px }
 }
-@media (max-width: 1390px) {
-  .actions .project-file span { display: none }
-  .actions .project-file { border: 1px solid #383d49 }
-}
 @media (max-width: 1280px) {
   header { gap: 12px; padding: 0 12px }
   .picker { padding: 0 10px }
@@ -334,4 +329,71 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
   .progress { font-size: 11px; padding-top: 6px; margin-block: 2px 8px }
   .progress .segments { margin: 7px 0 }
   .stage { padding-block: 4px }
+}
+
+/* Workspace commands */
+header { gap: clamp(8px, 1.1vw, 20px) }
+header .actions { order: 2; margin-left: 0 }
+.hardware { order: 3 }
+.file-button, .doctor-button { border: 1px solid #383d49; padding: 8px 10px; border-radius: 6px; font-size: 12px }
+.doctor-button { order: 1; margin-left: auto }
+.file-button svg { width: 14px }
+.doctor-button svg { color: var(--mint) }
+.dirty { color: var(--amber); font-size: 11px }
+.file-menu { position: fixed; inset: 56px auto auto 192px; padding: 6px; margin: 0; width: 275px; color: var(--text); box-shadow: 0 14px 40px #0007; max-height: calc(100dvh - 64px); overflow: auto }
+.file-menu > small { display: block; padding: 8px 10px; white-space: normal; overflow-wrap: anywhere }
+.file-menu fieldset { display: block }
+.file-menu button, .recents button { padding: 9px 10px; width: 100%; justify-content: flex-start; border-radius: 5px; gap: 10px }
+.file-menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px }
+.file-menu svg, .recents svg { color: var(--accent) }
+.modal { background: var(--panel); color: var(--text); padding: 20px; border-radius: 10px; width: min(520px, 94vw); max-height: 85dvh; border: 1px solid #424857; overflow-wrap: anywhere }
+.modal::backdrop { background: #050710b8 }
+.modal h2 { display: flex; align-items: center; margin-bottom: 18px }
+.modal form, .modal label { display: grid; gap: 12px }
+.modal label { gap: 6px; color: #c6ccda; font-weight: 500 }
+.modal .actions { justify-content: flex-end; margin-top: 12px }
+.modal .danger { color: #220812; background: var(--red) }
+.modal .error { margin: 8px 0 }
+.modal small, .modal code { display: block; margin-top: 4px }
+.modal .template { display: flex; align-items: center; padding: 12px; gap: 12px; border-radius: 7px; border: 1px solid #373b4a; cursor: pointer }
+.template:has(:checked) { background: #28243d; border-color: #8170c7 }
+.template code { color: var(--accent); font-size: 11px }
+.recents button { white-space: normal; text-align: left }
+.doctor section { border-top: 1px solid var(--line); padding: 12px 0 }
+.doctor > h3 { margin-bottom: 12px; justify-content: space-between; text-transform: capitalize }
+.doctor section span { text-transform: uppercase; font-size: 11px }
+.doctor p { line-height: 1.5; margin: 6px 0 }
+.doctor section div { background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; gap: 10px; border-radius: 6px }
+.doctor code { margin: 0; min-width: 0; user-select: all }
+.doctor button { color: var(--accent); font-size: 12px }
+.stage-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px 43px }
+.stage-files small { width: 100% }
+.stage-files button { font: 11px var(--mono); border-radius: 4px; padding: 2px 6px; color: #b9adff; border: 1px solid #403954 }
+.document-picker select { max-width: 29%; padding: 5px; font-size: 12px }
+.viewer-actions { flex-wrap: wrap }
+.source-host { height: 100% }
+.sources { grid-template-columns: clamp(216px, 20vw, 320px) minmax(0, 1fr) }
+.sources aside { display: flex; flex-direction: column; padding: 0 10px 10px; min-height: 0 }
+.sources h3 { padding: 8px 4px }
+.sources aside button { width: auto; padding: 5px; font-size: 12px }
+.sources aside h3 button { height: 25px }
+.tree-tools { display: flex; gap: 7px; padding-bottom: 6px; border-bottom: 1px solid var(--line) }
+.tree-tools button { flex: 1; border: 1px solid #373b4a }
+.sources .tree-tools button, .tree-selection button { justify-content: center }
+.file-tree { overflow: auto; flex: 1; min-height: 60px; padding-block: 6px }
+.file-tree ul { min-width: max-content; list-style: none; padding: 0; margin: 0 }
+.file-tree ul ul { padding-left: 14px; margin-left: 10px; border-left: 1px solid var(--line) }
+.sources .file-tree button { width: 100%; gap: 5px; height: 29px }
+.file-tree button:not([aria-expanded]) svg { margin-left: 19px }
+.file-tree svg { width: 14px; height: 14px }
+.file-tree p { margin: 4px; overflow-wrap: anywhere }
+.tree-selection { display: grid; gap: 6px; border-top: 1px solid var(--line); padding-top: 10px }
+.tree-selection code { color: var(--muted); max-height: 55px; overflow: auto; overflow-wrap: anywhere; font-size: 11px }
+.sources .tree-selection button { justify-content: center; color: #c7baff; background: #29253d }
+.editor .strip code { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+@media (max-width: 1190px) {
+  .file-menu { left: 148px }
+  .doctor-button span { display: none }
+  header { gap: 7px; padding-inline: 8px }
+  .picker { padding-inline: 5px }
 }

@@ -1,0 +1,255 @@
+import type {
+  BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
+  ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, RunRecord, StageCheckpoint, WorkspaceEntry,
+} from "../contracts/protocol";
+import { examples, projects, runs } from "../demo";
+import { parseProject } from "../projectFile";
+import { inside, parentDir, workspacePath, type WorkspaceClient } from "./workspace";
+
+const now = () => new Date().toISOString();
+const templates: ProjectTemplateInfo[] = [
+  {
+    id: "counter_sky130_orfs", name: "8-bit Counter · ORFS", domain: "digital",
+    description: "Synthesize and route a synchronous Verilog counter.",
+    backend_id: "orfs", pdk: "sky130hd", default_filename: "counter_orfs.ohw",
+  },
+  {
+    id: "counter_sky130_librelane", name: "8-bit Counter · LibreLane", domain: "digital",
+    description: "Run the Classic flow through DRC and LVS.",
+    backend_id: "librelane", pdk: "sky130A", default_filename: "counter_librelane.ohw",
+  },
+  {
+    id: "opamp_sky130_spice", name: "Two-stage OpAmp · SPICE", domain: "analog",
+    description: "Measure gain, bandwidth, phase margin and power across PVT corners.",
+    backend_id: "spice", pdk: "sky130A", default_filename: "opamp.ohw",
+  },
+];
+
+type Entry = WorkspaceEntry & { content?: string };
+
+function envelope(project: ProjectManifest) {
+  const file: ProjectFileEnvelope = { format_version: 1, project };
+  return JSON.stringify(file, null, 2) + "\n";
+}
+
+export abstract class MockWorkspace implements WorkspaceClient {
+  abstract listBackends(): Promise<BackendInfo[]>;
+  private entries = new Map<string, Entry>();
+  private recent: RecentProjectEntry[] = [];
+  private history = [...runs];
+  private checkpoints = new Map<string, StageCheckpoint[]>();
+
+  constructor() {
+    for (const [path, content] of Object.entries(examples)) this.put(path, content);
+    for (const project of projects) {
+      this.put(project.top_module + ".ohw", envelope(project));
+      this.seedCheckpoints(project.id, project.backend_id);
+    }
+    this.put("project.json", JSON.stringify(projects[0], null, 2));
+    this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");
+    this.put("wave.vcd", "$timescale 1ns $end\n");
+  }
+
+  private require(path: string) {
+    const entry = this.entries.get(path);
+    if (!entry) throw new Error("Path not found: " + path);
+    return entry;
+  }
+
+  private ensureDir(dir: string, create: boolean) {
+    if (!dir) return;
+    if (!this.entries.has(dir) && create) this.put(dir);
+    if (!this.require(dir).is_dir) throw new Error("Not a directory: " + dir);
+  }
+
+  private put(path: string, content?: string, createDirs = true) {
+    this.ensureDir(parentDir(path), createDirs);
+    if (this.entries.get(path)?.is_dir || (content === undefined && this.entries.has(path)))
+      throw new Error("Path already exists: " + path);
+    const entry: Entry = {
+      path, name: path.split("/").pop()!, is_dir: content === undefined, modified_at: now(),
+      size_bytes: content === undefined ? null : new TextEncoder().encode(content).length,
+    };
+    this.entries.set(path, { ...entry, content });
+    return entry;
+  }
+
+  async listWorkspaceTree(dir = "") {
+    dir = workspacePath(dir, true);
+    this.ensureDir(dir, false);
+    return [...this.entries.values()]
+      .filter((entry) => {
+        const relative = dir ? entry.path.slice(dir.length + 1) : entry.path;
+        return (!dir || entry.path.startsWith(dir + "/")) &&
+          !/(^|\/)(\.git|\.openhighway-work|\.venv|node_modules|target)\//.test(relative);
+      })
+      .map(({ content: _, ...entry }) => entry)
+      .sort((a, b) => a.path.split("/").length - b.path.split("/").length ||
+        Number(b.is_dir) - Number(a.is_dir) || a.path.localeCompare(b.path));
+  }
+
+  async readWorkspaceFile(path: string) {
+    const file = this.require(workspacePath(path));
+    if (file.content === undefined) throw new Error("Cannot read a folder as text.");
+    return { path: file.path, content: file.content, size_bytes: file.size_bytes!, modified_at: file.modified_at };
+  }
+
+  async writeWorkspaceFile(path: string, content: string, createDirs = false) {
+    const file = this.put(workspacePath(path), content, createDirs);
+    return { path: file.path, size_bytes: file.size_bytes!, modified_at: file.modified_at };
+  }
+
+  async createWorkspaceDir(path: string) {
+    return this.put(workspacePath(path));
+  }
+
+  async renameWorkspaceEntry(from: string, to: string) {
+    from = workspacePath(from);
+    to = workspacePath(to);
+    this.require(from);
+    if (inside(to, from) || this.entries.has(to)) throw new Error("Invalid or occupied destination.");
+    this.ensureDir(parentDir(to), false);
+    const move = (path: string) => inside(path, from) ? to + path.slice(from.length) : path;
+    for (const [path, entry] of [...this.entries]) {
+      if (!inside(path, from)) continue;
+      const next = move(path);
+      this.entries.delete(path);
+      this.entries.set(next, { ...entry, path: next, name: next.split("/").pop()! });
+    }
+    this.recent = this.recent.map((e) => ({ ...e, path: move(e.path) }));
+    const { content: _, ...entry } = this.require(to);
+    return entry;
+  }
+
+  async deleteWorkspaceEntry(path: string, recursive = false) {
+    path = workspacePath(path);
+    this.require(path);
+    const paths = [...this.entries.keys()].filter((p) => inside(p, path));
+    if (!recursive && paths.length > 1) throw new Error("Directory is not empty.");
+    for (const item of paths) this.entries.delete(item);
+    this.recent = this.recent.filter((e) => !inside(e.path, path));
+    return { deleted: true };
+  }
+
+  private remember(path: string, { name, backend_id, pdk }: ProjectManifest) {
+    this.recent = [
+      { path, name, backend_id, pdk, opened_at: now() },
+      ...this.recent.filter((e) => e.path !== path),
+    ];
+  }
+
+  private async parse(content: string) {
+    const data = JSON.parse(content);
+    if (data?.format_version != null && data.format_version !== 1)
+      throw new Error("Unsupported .ohw format version.");
+    return parseProject(data?.format_version === 1 ? JSON.stringify(data.project) : content, await this.listBackends());
+  }
+
+  async openProject(path: string) {
+    if (!/\.(ohw|json)$/i.test(path)) throw new Error("Choose an .ohw or .json project.");
+    const file = await this.readWorkspaceFile(path);
+    const project = await this.parse(file.content);
+    this.remember(file.path, project);
+    return { path: file.path, project, runs: await this.listRuns(project.id) };
+  }
+
+  async saveProject(path: string, project: ProjectManifest) {
+    path = workspacePath(path);
+    if (!/\.ohw$/i.test(path)) throw new Error("Save the project with an .ohw extension.");
+    const existing = this.entries.get(path)?.content;
+    if (existing?.trim()) await this.parse(existing);
+    const updated_at = now();
+    this.put(path, envelope({ ...project, updated_at }));
+    this.remember(path, project);
+    return { path, updated_at };
+  }
+
+  async saveProjectAs(path: string, project: ProjectManifest) {
+    return this.saveProject(/\.ohw$/i.test(path) ? path : path + ".ohw", project);
+  }
+  async listRecentProjects() {
+    return structuredClone(this.recent);
+  }
+  async listRuns(projectId: string) {
+    return structuredClone(this.history.filter((run) => run.project_id === projectId));
+  }
+  protected recordRun(record: RunRecord) {
+    this.history.push(record);
+    if (record.succeeded) this.seedCheckpoints(record.project_id, record.backend_id);
+  }
+
+  async listTemplates() {
+    return structuredClone(templates);
+  }
+
+  async createFromTemplate(templateId: string, destinationDir: string, projectName: string) {
+    const template = templates.find((t) => t.id === templateId);
+    if (!template || !projectName.trim()) throw new Error("Select a template and enter a project name.");
+    const dir = workspacePath(destinationDir);
+    const base = projects[template.domain === "analog" ? 2 : 1];
+    const stem = projectName.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean).join("_").slice(0, 64);
+    const path = dir + "/" + (stem ? stem + ".ohw" : template.default_filename);
+    const source = dir + "/" + base.source_files[0].split("/").slice(-2).join("/");
+    if (this.entries.has(path) || this.entries.has(source)) throw new Error("Template files already exist.");
+    const timestamp = now();
+    const project: ProjectManifest = {
+      ...base, id: crypto.randomUUID(), name: projectName.trim(), backend_id: template.backend_id,
+      target: { kind: "docker", mounts: [], image: template.backend_id === "orfs"
+        ? "openroad/orfs:latest" : "hpretl/iic-osic-tools:latest" },
+      pdk: template.pdk, source_files: [source], created_at: timestamp, updated_at: timestamp,
+    };
+    this.put(source, examples[base.source_files[0]]);
+    this.put(path, envelope(project));
+    this.seedCheckpoints(project.id, project.backend_id);
+    return this.openProject(path);
+  }
+
+  async runDoctor(target: ExecutionTargetConfig, backendId = "orfs") {
+    const tool = backendId === "spice" ? "ngspice" : backendId === "librelane" ? "librelane" : "openroad";
+    const checks: DoctorCheck[] = [
+      { id: "tool", label: tool, status: "ok", detail: "Available in the simulated environment." },
+      { id: "pdk", label: "PDK root", status: "warning", detail: "PDK_ROOT is unset.",
+        hint: "Set the path to your installed PDKs.", command_hint: "export PDK_ROOT=$HOME/.volare" },
+    ];
+    if (target.kind === "docker") checks.push({
+      id: "image", label: "Docker image", status: "error", detail: "No simulated image installed.",
+      hint: "Pull the image before running.", command_hint: "docker pull " +
+        (target.image || (backendId === "orfs" ? "openroad/orfs" : "hpretl/iic-osic-tools")),
+    });
+    if (target.kind === "ssh_remote") checks.push({
+      id: "ssh", label: "SSH host", status: target.host ? "ok" : "error", detail: target.host || "Missing host.",
+    });
+    return { target_kind: target.kind, checks, ready: !checks.some((c) => c.status === "error") };
+  }
+
+  private seedCheckpoints(id: string, backend: string) {
+    if (backend === "spice") return;
+    const dir = ".openhighway-work/" + id.replace(/[^a-zA-Z0-9_-]/g, "_") + "/";
+    const stages = ["floorplan", "place", "cts", "route", "finish"];
+    this.checkpoints.set(id, stages.map((node_id, i) => {
+      const final = i === stages.length - 1;
+      const name = final ? "6_final" : (i + 2) + "_" + node_id;
+      const base = dir + name;
+      this.put(base + ".def", "DESIGN " + name + " ;\nEND DESIGN\n");
+      this.put(base + ".odb", "Mock OpenDB");
+      if (final) this.put(base + ".gds", "Mock GDSII");
+      return {
+        node_id, label: name, def_path: base + ".def", odb_path: base + ".odb",
+        gds_path: final ? base + ".gds" : null,
+      };
+    }));
+  }
+
+  async listCheckpoints(projectId: string) {
+    const present = (path?: string | null) => path && this.entries.has(path) ? path : null;
+    return (this.checkpoints.get(projectId) ?? []).map((cp) => ({
+      ...cp, def_path: present(cp.def_path), odb_path: present(cp.odb_path), gds_path: present(cp.gds_path),
+    })).filter((cp) => cp.def_path || cp.odb_path || cp.gds_path);
+  }
+
+  async openExternalViewer(viewer: ExternalViewerKind, artifactPath: string) {
+    const commands = { open_road_gui: "openroad -gui", k_layout: "klayout", xschem: "xschem", surfer: "surfer" };
+    const file = await this.readWorkspaceFile(artifactPath);
+    return { launched: true, command: commands[viewer] + " " + file.path };
+  }
+}
