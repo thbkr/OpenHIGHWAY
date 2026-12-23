@@ -1,0 +1,250 @@
+//! Process-level tests. Docker behaviour is covered twice: against a scripted `docker` stand-in
+//! (always), and against a real daemon (`cargo test -p openhighway-runtime -- --ignored`).
+
+use super::*;
+use openhighway_core::LogSeverity;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        static N: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "openhighway-runtime-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn sh(script: &str, cancel: &CancellationToken) -> ExecRequest {
+    ExecRequest {
+        program: "sh".into(),
+        args: vec!["-c".into(), script.into()],
+        cwd: ".".into(),
+        env: BTreeMap::new(),
+        node_id: Some("n".into()),
+        cancel: cancel.clone(),
+    }
+}
+
+async fn run(rt: &dyn ExecutionRuntime, req: ExecRequest) -> (Result<ExecOutput>, Vec<LogLine>) {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let collect = async {
+        let mut lines = Vec::new();
+        while let Some(l) = rx.recv().await {
+            lines.push(l);
+        }
+        lines
+    };
+    tokio::join!(rt.exec(req, tx), collect)
+}
+
+/// Polls until `check` holds; panics after five seconds.
+async fn eventually(what: &str, check: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !check() {
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "timed out: {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn is_running(pid: &str) -> bool {
+    // A zombie waiting to be reaped by init is not running.
+    std::process::Command::new("ps")
+        .args(["-o", "stat=", "-p", pid.trim()])
+        .output()
+        .is_ok_and(|o| {
+            let stat = String::from_utf8_lossy(&o.stdout).trim().to_string();
+            !stat.is_empty() && !stat.starts_with('Z')
+        })
+}
+
+#[tokio::test]
+async fn local_exec_streams_both_streams_and_exit_code() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    let script = "echo out; echo 'ERROR: bad' >&2; exit 3";
+    let (out, lines) = run(&rt, sh(script, &CancellationToken::new())).await;
+    assert_eq!(out.unwrap().exit_code, 3);
+    let find = |t: &str| lines.iter().find(|l| l.text == t).unwrap();
+    assert_eq!(find("out").severity, LogSeverity::Stdout);
+    assert_eq!(find("ERROR: bad").severity, LogSeverity::Error);
+    assert_eq!(find("out").node_id.as_deref(), Some("n"));
+}
+
+#[tokio::test]
+async fn local_exec_survives_non_utf8_output() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    // More than a pipe buffer after the bad byte: would block forever if reading stopped there.
+    let script = "printf 'bad \\377 byte\\n'; yes x | head -n 100000; echo last";
+    let (out, lines) = run(&rt, sh(script, &CancellationToken::new())).await;
+    assert_eq!(out.unwrap().exit_code, 0);
+    assert_eq!(lines.len(), 100_002);
+    assert_eq!(lines.last().unwrap().text, "last");
+}
+
+#[tokio::test]
+async fn local_cancel_kills_the_whole_process_tree() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    let cancel = CancellationToken::new();
+    let pid_file = dir.0.join("pid");
+    // The grandchild ignores SIGTERM, like a tool stuck in a long native call.
+    let script = "sh -c 'trap \"\" TERM; echo $$ > pid.tmp; mv pid.tmp pid; while :; do sleep 0.1; done' & wait";
+    let started = Instant::now();
+    let ((out, _), ()) = tokio::join!(run(&rt, sh(script, &cancel)), async {
+        eventually("grandchild start", || pid_file.exists()).await;
+        cancel.cancel();
+    });
+    assert!(matches!(out, Err(CoreError::Cancelled)));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    eventually("grandchild exit", || !is_running(&pid)).await;
+}
+
+#[tokio::test]
+async fn dropping_exec_kills_the_process() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    let pid_file = dir.0.join("pid");
+    let (tx, _rx) = mpsc::channel(8);
+    let req = sh(
+        "sleep 60 & echo $! > pid.tmp; mv pid.tmp pid; wait",
+        &CancellationToken::new(),
+    );
+    tokio::select! {
+        _ = rt.exec(req, tx) => panic!("should still be running"),
+        _ = eventually("start", || pid_file.exists()) => {}
+    }
+    let pid = std::fs::read_to_string(&pid_file).unwrap();
+    eventually("exit after drop", || !is_running(&pid)).await;
+}
+
+/// Links the scripted `docker` stand-in into `dir`. It is not written by the test itself: running
+/// a just-written file fails with "text file busy" when another thread forks at that moment.
+fn fake_docker(dir: &Path) -> PathBuf {
+    let bin = dir.join("docker");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures/fake-docker.sh");
+    if !bin.exists() {
+        std::os::unix::fs::symlink(script, &bin).unwrap();
+    }
+    bin
+}
+
+fn fake_runtime(dir: &TempDir, image: &str) -> DockerRuntime {
+    DockerRuntime::new(image.into(), vec![], dir.0.clone()).with_docker_bin(fake_docker(&dir.0))
+}
+
+#[tokio::test]
+async fn docker_health_check_auto_detects_or_explains() {
+    let dir = TempDir::new();
+    let ok = fake_runtime(&dir, "").health_check().await.unwrap();
+    assert!(
+        ok.contains("99.0") && ok.contains("'openroad/orfs:latest'"),
+        "{ok}"
+    );
+
+    let err = fake_runtime(&dir, "openroad/orfs:nope")
+        .health_check()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("docker pull openroad/orfs:nope"), "{err}");
+    assert!(err.contains("hpretl/iic-osic-tools:latest"), "{err}");
+
+    assert!(
+        fake_runtime(&dir, "--privileged")
+            .health_check()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn docker_exec_streams_output_and_reports_start_failure() {
+    let dir = TempDir::new();
+    let rt = fake_runtime(&dir, "openroad/orfs:latest");
+    let cancel = CancellationToken::new();
+    let (out, lines) = run(&rt, sh("true", &cancel)).await;
+    assert_eq!(out.unwrap().exit_code, 0);
+    assert!(lines.iter().any(|l| l.text == "hello"));
+    assert!(lines.iter().any(|l| l.severity == LogSeverity::Warning));
+
+    std::fs::write(dir.0.join("exit"), "2").unwrap();
+    assert_eq!(run(&rt, sh("true", &cancel)).await.0.unwrap().exit_code, 2);
+    std::fs::write(dir.0.join("exit"), "125").unwrap();
+    assert!(run(&rt, sh("true", &cancel)).await.0.is_err());
+}
+
+#[tokio::test]
+async fn docker_cancel_stops_the_container() {
+    let dir = TempDir::new();
+    std::fs::write(dir.0.join("block"), "").unwrap();
+    let rt = fake_runtime(&dir, "openroad/orfs:latest");
+    let cancel = CancellationToken::new();
+    let ((out, _), ()) = tokio::join!(run(&rt, sh("true", &cancel)), async {
+        eventually("container start", || dir.0.join("started").exists()).await;
+        cancel.cancel();
+    });
+    assert!(matches!(out, Err(CoreError::Cancelled)));
+    let calls = std::fs::read_to_string(dir.0.join("calls")).unwrap();
+    let run_line = calls.lines().find(|l| l.starts_with("run ")).unwrap();
+    let name = run_line.split("--name ").nth(1).unwrap();
+    let name = name.split(' ').next().unwrap();
+    assert!(calls.contains(&format!("stop -t 5 {name}")), "{calls}");
+}
+
+/// Needs a Docker daemon and `docker pull busybox`.
+#[tokio::test]
+#[ignore = "requires a running Docker daemon with busybox:latest"]
+async fn real_docker_bind_mount_and_cancel() {
+    let dir = TempDir::new();
+    let rt = DockerRuntime::new("busybox:latest".into(), vec![], dir.0.clone());
+    rt.health_check().await.unwrap();
+    rt.write_text_file("in.txt", "from-host").await.unwrap();
+
+    let cancel = CancellationToken::new();
+    let (out, lines) = run(
+        &rt,
+        sh("cat in.txt; echo from-container > out.txt; exit 7", &cancel),
+    )
+    .await;
+    assert_eq!(out.unwrap().exit_code, 7);
+    assert_eq!(lines[0].text, "from-host");
+    assert_eq!(
+        rt.read_text_file("out.txt").await.unwrap(),
+        "from-container\n"
+    );
+
+    let ((out, _), ()) = tokio::join!(
+        run(&rt, sh("touch up; while :; do sleep 1; done", &cancel)),
+        async {
+            eventually("container start", || dir.0.join("up").exists()).await;
+            cancel.cancel();
+        }
+    );
+    assert!(matches!(out, Err(CoreError::Cancelled)));
+    let prefix = format!("name=openhighway-{}-", std::process::id());
+    eventually("container removal", || {
+        std::process::Command::new("docker")
+            .args(["ps", "-aq", "--filter", &prefix])
+            .output()
+            .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
+    })
+    .await;
+}

@@ -5,30 +5,37 @@
 //! - Headless remote Linux server hosting when desktop Tauri mode is not used
 
 use axum::{
-    extract::{Path, State},
-    http::{header, HeaderMap, HeaderValue, StatusCode},
-    response::IntoResponse,
-    routing::{get, post},
     Json, Router,
+    extract::{
+        Path, Request, State, WebSocketUpgrade,
+        ws::{Message, WebSocket},
+    },
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
+    routing::{get, post},
 };
 use bytes::Bytes;
 use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
-use openhighway_core::{FlowBackend, HardwareProfile, ProjectManifest, ViewportRequest};
-use openhighway_hw_probe::{probe_hardware, DevicePreference};
-use openhighway_renderer::{select_render_backend, RenderBackend};
+use openhighway_core::{CoreError, FlowBackend, HardwareProfile, ProjectManifest, ViewportRequest};
+use openhighway_executor::{EventStream, RunManager, default_workspace_root};
+use openhighway_hw_probe::{DevicePreference, probe_hardware};
+use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::LayoutDocument;
+use serde::Deserialize;
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 struct AppState {
     hardware: HardwareProfile,
     backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
     demo_layout: LayoutDocument,
+    runs: RunManager,
 }
 
 #[tokio::main]
@@ -48,28 +55,181 @@ async fn main() {
         backends.insert(b.info().id, b);
     }
 
+    let workspace = default_workspace_root().expect("current directory is accessible");
+    tracing::info!("workspace: {}", workspace.display());
     let state = Arc::new(AppState {
         hardware,
         backends,
         renderer,
         demo_layout: LayoutDocument::synthetic_demo(),
+        runs: RunManager::new(workspace, [Arc::new(OrfsBackend::new()) as _]),
     });
 
-    let app = Router::new()
+    let app = router(Arc::clone(&state));
+    let addr = SocketAddr::from(([127, 0, 0, 1], 7420));
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    tracing::info!("OpenHIGHWAY server listening on http://{}", addr);
+    tokio::select! {
+        result = axum::serve(listener, app).into_future() => result.unwrap(),
+        _ = shutdown_signal() => {
+            // EDA tools run in process groups and containers of their own, so they would
+            // outlive the server if they were not stopped explicitly.
+            tracing::info!("shutting down, stopping active runs");
+            state.runs.shutdown().await;
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    let interrupt = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate()).expect("SIGTERM handler");
+        tokio::select! {
+            _ = interrupt => {}
+            _ = terminate.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    interrupt.await;
+}
+
+fn router(state: Arc<AppState>) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| is_local_origin(origin)))
+        .allow_methods(Any)
+        .allow_headers(Any)
+        .expose_headers(Any);
+
+    Router::new()
         .route("/api/health", get(health))
         .route("/api/hw", get(get_hw))
         .route("/api/backends", get(list_backends))
         .route("/api/schema/{backend_id}", get(get_schema))
         .route("/api/config/preview", post(preview_config))
         .route("/api/flow/plan", post(plan_flow))
+        .route("/api/flow/run", post(run_flow))
+        .route("/api/flow/cancel", post(cancel_run))
+        .route("/api/events", get(events))
         .route("/api/viz/frame", post(render_frame))
-        .layer(CorsLayer::permissive())
-        .with_state(state);
+        .layer(cors)
+        .layer(middleware::from_fn(reject_foreign_origins))
+        .with_state(state)
+}
 
-    let addr = SocketAddr::from(([127, 0, 0, 1], 7420));
-    tracing::info!("OpenHIGHWAY server listening on http://{}", addr);
-    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
-    axum::serve(listener, app).await.unwrap();
+/// Whether a browser page with this origin is served from this machine (or is the Tauri shell).
+fn is_local_origin(origin: &HeaderValue) -> bool {
+    let Some(uri) = origin.to_str().ok().and_then(|o| o.parse::<Uri>().ok()) else {
+        return false;
+    };
+    matches!(
+        uri.host(),
+        Some("localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost")
+    )
+}
+
+/// This API starts processes, so a random website open in the user's browser must not reach it.
+/// CORS alone does not cover WebSockets or DNS rebinding; browsers send `Origin` in both cases.
+async fn reject_foreign_origins(request: Request, next: Next) -> Response {
+    match request.headers().get(header::ORIGIN) {
+        Some(origin) if !is_local_origin(origin) => {
+            error_response(StatusCode::FORBIDDEN, "origin not allowed")
+        }
+        _ => next.run(request).await,
+    }
+}
+
+fn error_response(status: StatusCode, message: impl std::fmt::Display) -> Response {
+    let body = serde_json::json!({ "error": message.to_string() });
+    (status, Json(body)).into_response()
+}
+
+fn core_error_response(error: CoreError) -> Response {
+    let status = match &error {
+        CoreError::NotFound(_) => StatusCode::NOT_FOUND,
+        CoreError::Conflict(_) => StatusCode::CONFLICT,
+        CoreError::Runtime(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    error_response(status, error)
+}
+
+/// Same fields as `AppCommand::RunFlow`.
+#[derive(Deserialize)]
+struct RunFlowRequest {
+    project: ProjectManifest,
+    #[serde(default)]
+    target_node_id: Option<String>,
+}
+
+/// Same fields as `AppCommand::CancelRun`.
+#[derive(Deserialize)]
+struct CancelRunRequest {
+    run_id: String,
+}
+
+/// Starts a run and returns its id at once. Progress is reported on `/api/events`.
+async fn run_flow(State(state): State<Arc<AppState>>, Json(req): Json<RunFlowRequest>) -> Response {
+    match state.runs.start_run(req.project, req.target_node_id) {
+        Ok(run_id) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "run_id": run_id })),
+        )
+            .into_response(),
+        Err(e) => core_error_response(e),
+    }
+}
+
+/// Requests cancellation. `run_finished` on `/api/events` tells when everything has stopped.
+async fn cancel_run(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<CancelRunRequest>,
+) -> Response {
+    match state.runs.cancel_run(&req.run_id) {
+        Ok(()) => (
+            StatusCode::ACCEPTED,
+            Json(serde_json::json!({ "run_id": req.run_id })),
+        )
+            .into_response(),
+        Err(e) => core_error_response(e),
+    }
+}
+
+/// WebSocket sending one JSON `AppEvent` per text message.
+async fn events(State(state): State<Arc<AppState>>, upgrade: WebSocketUpgrade) -> Response {
+    // Subscribed before the handshake completes: a client that connects first and then starts a
+    // run cannot miss its first events.
+    let stream = state.runs.subscribe();
+    upgrade.on_upgrade(move |socket| forward_events(socket, stream))
+}
+
+async fn forward_events(mut socket: WebSocket, mut stream: EventStream) {
+    loop {
+        tokio::select! {
+            event = stream.next() => {
+                let Some(event) = event else { break };
+                let json = match serde_json::to_string(&event) {
+                    Ok(json) => json,
+                    Err(e) => {
+                        tracing::error!("cannot serialize event: {e}");
+                        continue;
+                    }
+                };
+                if socket.send(Message::Text(json.into())).await.is_err() {
+                    break;
+                }
+            }
+            // Nothing is expected from the client, but reading notices when it disconnects.
+            message = socket.recv() => {
+                if !matches!(message, Some(Ok(_))) {
+                    break;
+                }
+            }
+        }
+    }
 }
 
 async fn health() -> &'static str {
@@ -91,7 +251,10 @@ async fn get_schema(
     Path(backend_id): Path<String>,
 ) -> impl IntoResponse {
     match state.backends.get(&backend_id) {
-        Some(b) => (StatusCode::OK, Json(serde_json::to_value(b.config_schema()).unwrap())),
+        Some(b) => (
+            StatusCode::OK,
+            Json(serde_json::to_value(b.config_schema()).unwrap()),
+        ),
         None => (
             StatusCode::NOT_FOUND,
             Json(serde_json::json!({ "error": format!("unknown backend '{}'", backend_id) })),
@@ -113,7 +276,9 @@ async fn preview_config(
         },
         None => (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) })),
+            Json(
+                serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) }),
+            ),
         ),
     }
 }
@@ -132,7 +297,9 @@ async fn plan_flow(
         },
         None => (
             StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) })),
+            Json(
+                serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) }),
+            ),
         ),
     }
 }
@@ -175,3 +342,6 @@ async fn render_frame(
             .into_response(),
     }
 }
+
+#[cfg(test)]
+mod tests;

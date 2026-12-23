@@ -1,0 +1,436 @@
+use super::*;
+use crate::events::EventHub;
+use async_trait::async_trait;
+use chrono::Utc;
+use openhighway_core::*;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{Barrier, Notify};
+
+/// netlist -> (tt, ss, ff) -> summary, plus an independent `lint` node.
+const GRAPH: &[(&str, &[&str])] = &[
+    ("netlist", &[]),
+    ("lint", &[]),
+    ("tt", &["netlist"]),
+    ("ss", &["netlist"]),
+    ("ff", &["netlist"]),
+    ("summary", &["tt", "ss", "ff"]),
+];
+
+/// Scripted backend; what a node does is chosen through the project config (`node id -> action`).
+#[derive(Default)]
+struct FakeBackend {
+    executed: Mutex<Vec<String>>,
+    corners: Option<Barrier>,
+    blocked: Notify,
+}
+
+#[async_trait]
+impl FlowBackend for FakeBackend {
+    fn info(&self) -> BackendInfo {
+        BackendInfo {
+            id: "fake".into(),
+            display_name: String::new(),
+            description: String::new(),
+            supported_domains: vec![],
+            supported_pdks: vec![],
+        }
+    }
+    fn config_schema(&self) -> ConfigSchema {
+        ConfigSchema {
+            backend_id: "fake".into(),
+            version: "1".into(),
+            sections: vec![],
+        }
+    }
+    fn generate_config(&self, project: &ProjectManifest) -> Result<GeneratedConfigBundle> {
+        if project.top_module.is_empty() {
+            return Err(CoreError::Config("top_module is required".into()));
+        }
+        Ok(GeneratedConfigBundle {
+            files: BTreeMap::new(),
+        })
+    }
+    fn build_flow_graph(&self, _: &ProjectManifest) -> Result<FlowGraph> {
+        let node = |(id, deps): &(&str, &[&str])| FlowNode {
+            id: id.to_string(),
+            label: id.to_string(),
+            kind: NodeKind::Custom(id.to_string()),
+            domain: DesignDomain::Analog,
+            group: "g".into(),
+            depends_on: deps.iter().map(|d| d.to_string()).collect(),
+            inputs: vec![],
+            outputs: vec![],
+            backend_params: BTreeMap::new(),
+            status: NodeStatus::Pending,
+            started_at: None,
+            finished_at: None,
+            produced_artifacts: vec![],
+        };
+        Ok(FlowGraph {
+            id: "g".into(),
+            backend_id: "fake".into(),
+            nodes: GRAPH.iter().map(node).collect(),
+        })
+    }
+    fn parse_metrics(&self, _: &BTreeMap<String, String>) -> Result<RunMetrics> {
+        Ok(RunMetrics::default())
+    }
+}
+
+#[async_trait]
+impl ExecutableBackend for FakeBackend {
+    async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
+        match ctx.project.config.get("prepare") {
+            Some(_) => Err(CoreError::Runtime("no tools".into())),
+            None => Ok(()),
+        }
+    }
+
+    async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
+        self.executed.lock().unwrap().push(node.id.clone());
+        ctx.log(LogSeverity::Info, format!("hello from {}", node.id))
+            .await;
+        let is_corner = ["tt", "ss", "ff"].contains(&node.id.as_str());
+        if let (true, Some(barrier)) = (is_corner, &self.corners) {
+            barrier.wait().await;
+        }
+        let action = ctx.project.config.get(&node.id).and_then(|v| v.as_str());
+        match action {
+            Some("fail") => return Err(CoreError::Runtime("tool exited with 1".into())),
+            Some("panic") => panic!("backend bug"),
+            Some("block") => {
+                self.blocked.notify_one();
+                ctx.cancel.cancelled().await;
+                return Err(CoreError::Cancelled);
+            }
+            _ => {}
+        }
+        let corner = AnalogCornerMetrics {
+            corner_name: node.id.clone(),
+            ..Default::default()
+        };
+        Ok(NodeOutcome {
+            warnings: action == Some("warn"),
+            metrics: is_corner.then(|| RunMetrics {
+                analog_corners: vec![corner],
+                ..Default::default()
+            }),
+        })
+    }
+}
+
+fn project(actions: &[(&str, &str)]) -> ProjectManifest {
+    ProjectManifest {
+        id: "p".into(),
+        name: "Demo".into(),
+        domain: DesignDomain::Analog,
+        pdk: "sky130A".into(),
+        backend_id: "fake".into(),
+        top_module: "top".into(),
+        source_files: vec![],
+        target: ExecutionTargetConfig::Local { tool_root: None },
+        config: actions
+            .iter()
+            .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
+            .collect(),
+        macros: vec![],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+fn manager(backend: &Arc<FakeBackend>) -> RunManager {
+    let backend: Arc<dyn ExecutableBackend> = Arc::clone(backend) as _;
+    RunManager::new(PathBuf::from("."), [backend])
+}
+
+async fn next(stream: &mut EventStream) -> AppEvent {
+    tokio::time::timeout(Duration::from_secs(10), stream.next())
+        .await
+        .expect("timed out waiting for an event")
+        .expect("stream closed")
+}
+
+/// Collects events up to and including `RunFinished`.
+async fn collect(stream: &mut EventStream) -> (Vec<AppEvent>, RunRecord) {
+    let mut events = Vec::new();
+    loop {
+        let event = next(stream).await;
+        events.push(event.clone());
+        if let AppEvent::RunFinished { record } = event {
+            return (events, record);
+        }
+    }
+}
+
+/// Final status per node; nodes without any status event are absent.
+fn final_statuses(events: &[AppEvent]) -> BTreeMap<String, NodeStatus> {
+    events
+        .iter()
+        .filter_map(|e| match e {
+            AppEvent::NodeStatusChanged {
+                node_id, status, ..
+            } => Some((node_id.clone(), *status)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn runs_waves_in_order_with_parallel_nodes() {
+    // The barrier only opens when all three corners are inside `run_node` at the same time.
+    let backend = Arc::new(FakeBackend {
+        corners: Some(Barrier::new(3)),
+        ..Default::default()
+    });
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    let run_id = m.start_run(project(&[("lint", "warn")]), None).unwrap();
+    let (events, record) = collect(&mut stream).await;
+
+    assert!(record.succeeded);
+    assert_eq!(record.run_id, run_id);
+    assert_eq!(record.metrics.analog_corners.len(), 3);
+    let statuses = final_statuses(&events);
+    assert_eq!(statuses["lint"], NodeStatus::SucceededWithWarnings);
+    assert_eq!(statuses["summary"], NodeStatus::Succeeded);
+    let executed = backend.executed.lock().unwrap();
+    assert_eq!(executed.last().unwrap(), "summary");
+
+    match &events[0] {
+        AppEvent::RunStarted { graph, .. } => {
+            assert!(graph.nodes.iter().all(|n| n.status == NodeStatus::Queued))
+        }
+        other => panic!("expected RunStarted, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn logs_are_numbered_and_precede_the_final_status() {
+    let m = manager(&Arc::default());
+    let mut stream = m.subscribe();
+    m.start_run(project(&[("netlist", "fail")]), Some("netlist".into()))
+        .unwrap();
+    let (events, _) = collect(&mut stream).await;
+
+    let mut seqs = Vec::new();
+    let mut error_seen = false;
+    for event in &events {
+        match event {
+            AppEvent::LogBatch { lines, .. } => {
+                seqs.extend(lines.iter().map(|l| l.seq));
+                error_seen |= lines.iter().any(|l| {
+                    l.severity == LogSeverity::Error && l.node_id.as_deref() == Some("netlist")
+                });
+            }
+            AppEvent::NodeStatusChanged {
+                status: NodeStatus::Failed,
+                ..
+            } => assert!(error_seen, "status arrived before its error line"),
+            _ => {}
+        }
+    }
+    assert!(error_seen);
+    assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn target_runs_only_the_required_subgraph() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    m.start_run(project(&[]), Some("ss".into())).unwrap();
+    let (events, record) = collect(&mut stream).await;
+
+    assert!(record.succeeded);
+    assert_eq!(*backend.executed.lock().unwrap(), ["netlist", "ss"]);
+    assert_eq!(final_statuses(&events).len(), 2);
+    let AppEvent::RunStarted { graph, .. } = &events[0] else {
+        panic!("expected RunStarted")
+    };
+    let status = |id| graph.nodes.iter().find(|n| n.id == id).unwrap().status;
+    assert_eq!(status("ss"), NodeStatus::Queued);
+    assert_eq!(status("tt"), NodeStatus::Pending);
+}
+
+#[tokio::test]
+async fn failure_skips_dependents_but_not_siblings() {
+    for action in ["fail", "panic"] {
+        let m = manager(&Arc::default());
+        let mut stream = m.subscribe();
+        m.start_run(project(&[("ss", action)]), None).unwrap();
+        let (events, record) = collect(&mut stream).await;
+
+        assert!(!record.succeeded);
+        let statuses = final_statuses(&events);
+        assert_eq!(statuses["ss"], NodeStatus::Failed);
+        assert_eq!(statuses["tt"], NodeStatus::Succeeded);
+        assert_eq!(statuses["summary"], NodeStatus::Skipped);
+    }
+}
+
+#[tokio::test]
+async fn failed_preparation_skips_everything() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    m.start_run(project(&[("prepare", "fail")]), None).unwrap();
+    let (events, record) = collect(&mut stream).await;
+
+    assert!(!record.succeeded);
+    assert!(backend.executed.lock().unwrap().is_empty());
+    assert!(
+        final_statuses(&events)
+            .values()
+            .all(|s| *s == NodeStatus::Skipped)
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, AppEvent::Error { message } if message.contains("no tools")))
+    );
+}
+
+#[tokio::test]
+async fn cancel_stops_running_and_queued_nodes() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    let run_id = m.start_run(project(&[("ss", "block")]), None).unwrap();
+    backend.blocked.notified().await;
+    m.cancel_run(&run_id).unwrap();
+    let (events, record) = collect(&mut stream).await;
+
+    assert!(!record.succeeded);
+    let statuses = final_statuses(&events);
+    assert_eq!(statuses["ss"], NodeStatus::Cancelled);
+    assert_eq!(statuses["summary"], NodeStatus::Cancelled);
+    assert!(matches!(m.cancel_run(&run_id), Err(CoreError::NotFound(_))));
+}
+
+#[tokio::test]
+async fn rejects_invalid_requests_up_front() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+
+    let mut unknown = project(&[]);
+    unknown.backend_id = "spice".into();
+    assert!(matches!(
+        m.start_run(unknown, None),
+        Err(CoreError::Config(_))
+    ));
+    let mut invalid = project(&[]);
+    invalid.top_module.clear();
+    assert!(matches!(
+        m.start_run(invalid, None),
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        m.start_run(project(&[]), Some("nope".into())),
+        Err(CoreError::NotFound(_))
+    ));
+
+    // One run per project at a time; the project is free again once `RunFinished` arrives.
+    let mut stream = m.subscribe();
+    let first = m.start_run(project(&[("netlist", "block")]), None).unwrap();
+    assert!(matches!(
+        m.start_run(project(&[]), None),
+        Err(CoreError::Conflict(_))
+    ));
+    backend.blocked.notified().await;
+    m.cancel_run(&first).unwrap();
+    collect(&mut stream).await;
+    m.start_run(project(&[]), None).unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_cancels_and_waits_for_runs() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    m.start_run(project(&[("netlist", "block")]), None).unwrap();
+    backend.blocked.notified().await;
+    tokio::time::timeout(Duration::from_secs(5), m.shutdown())
+        .await
+        .unwrap();
+    assert!(!collect(&mut stream).await.1.succeeded);
+    assert!(m.start_run(project(&[]), None).is_err());
+}
+
+#[tokio::test]
+async fn late_subscriber_receives_current_state() {
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    m.start_run(project(&[("ss", "block")]), None).unwrap();
+    backend.blocked.notified().await;
+
+    let mut late = m.subscribe();
+    let AppEvent::RunStarted { graph, .. } = next(&mut late).await else {
+        panic!("expected a RunStarted snapshot")
+    };
+    let node = |id: &str| graph.nodes.iter().find(|n| n.id == id).unwrap();
+    assert_eq!(node("netlist").status, NodeStatus::Succeeded);
+    assert!(node("netlist").finished_at.is_some());
+    assert_eq!(node("ss").status, NodeStatus::Running);
+    assert_eq!(node("summary").status, NodeStatus::Queued);
+    m.shutdown().await;
+}
+
+#[tokio::test]
+async fn lagging_subscriber_is_resynchronised() {
+    let hub = Arc::new(EventHub::with_capacity(4));
+    let graph = |id: &str| {
+        let mut graph = FakeBackend::default()
+            .build_flow_graph(&project(&[]))
+            .unwrap();
+        graph.id = id.into();
+        AppEvent::RunStarted {
+            run_id: id.into(),
+            graph,
+        }
+    };
+    let mut stream = hub.subscribe();
+    hub.publish(graph("ends"));
+    assert!(matches!(
+        next(&mut stream).await,
+        AppEvent::RunStarted { .. }
+    ));
+
+    let now = Utc::now();
+    hub.publish(AppEvent::RunFinished {
+        record: RunRecord {
+            run_id: "ends".into(),
+            label: String::new(),
+            project_id: String::new(),
+            backend_id: String::new(),
+            pdk: String::new(),
+            started_at: now,
+            finished_at: Some(now),
+            duration_secs: Some(0.0),
+            succeeded: true,
+            metrics: RunMetrics::default(),
+        },
+    });
+    hub.publish(graph("live"));
+    for _ in 0..10 {
+        hub.publish(AppEvent::NodeStatusChanged {
+            run_id: "live".into(),
+            node_id: "netlist".into(),
+            status: NodeStatus::Running,
+        });
+    }
+
+    assert!(matches!(next(&mut stream).await, AppEvent::Error { .. }));
+    assert!(matches!(
+        next(&mut stream).await,
+        AppEvent::RunFinished { record } if record.run_id == "ends"
+    ));
+    let AppEvent::RunStarted { run_id, graph } = next(&mut stream).await else {
+        panic!("expected a RunStarted snapshot")
+    };
+    assert_eq!(run_id, "live");
+    assert_eq!(graph.nodes[0].status, NodeStatus::Running);
+}

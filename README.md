@@ -14,6 +14,7 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - `crates/openhighway-core` — Invariant DAG graph, typed artifacts, config schemas, PPA/analog metrics, and IPC contracts (zero UI dependencies).
 - `crates/openhighway-hw-probe` — Automatic dGPU / iGPU / CPU detection & memory-aware cache profiling.
 - `crates/openhighway-runtime` — `ExecutionRuntime` trait (`LocalRuntime`, `DockerRuntime`, `SshRemoteRuntime`).
+- `crates/openhighway-executor` — Async DAG executor: parallel waves, partial runs, cancellation, and `AppEvent` streaming (`RunManager`, `EventStream`).
 - `crates/openhighway-viz-core` — Renderer-independent layout spatial index, frustum culling, and sub-pixel LOD IR.
 - `crates/openhighway-renderer` — `RenderBackend` trait (`wgpu` GPU + `rayon` CPU fallback) emitting raw RGBA8 binary frames.
 - `crates/openhighway-backend-orfs` — Official OpenROAD-flow-scripts adapter (`config.mk` + `constraint.sdc` generator, 6-stage DAG, metrics parser).
@@ -39,6 +40,29 @@ cargo run -p openhighway-server
 
 # Start React UI dev server (port 5173, auto-proxies /api to 7420 or falls back to Mock mode)
 cd apps/desktop/ui && npm install && npm run dev
+```
+
+## Running Flows
+Relative source paths refer to the workspace: `OPENHIGHWAY_WORKSPACE`, or the directory the server / desktop app was started in. Generated configuration and results go to `<workspace>/.openhighway-work/<project id>/`.
+
+| | HTTP server | Tauri command |
+| :--- | :--- | :--- |
+| Start a run | `POST /api/flow/run` `{project, target_node_id?}` → `202 {run_id}` | `run_flow {project, targetNodeId}` → run id |
+| Cancel a run | `POST /api/flow/cancel` `{run_id}` → `202 {run_id}` | `cancel_run {runId}` |
+| Receive events | WebSocket `/api/events`, one JSON `AppEvent` per message | listen to `app-event`, then call `subscribe_events` |
+
+- Subscribe before starting a run; its first events can arrive before the start request returns.
+- A new subscriber first gets a `run_started` with current node statuses for each run in progress, so a reloaded page can restore its state. A client that falls far behind gets an `error` event and is brought up to date the same way.
+- Every run ends with exactly one `run_finished`, also after a failure or cancellation. Nodes outside a partial run stay `pending`.
+- `metrics.extra.overlay_markers` holds DRC and critical path positions as a list of `OverlayMarker`.
+- A project can have one active run at a time (`409` otherwise).
+- The server only accepts browser requests from pages served on `localhost`.
+
+The Docker target never pulls images by itself; run `docker pull openroad/orfs` first. A blank image name selects an installed `openroad/orfs` or `hpretl/iic-osic-tools` image. The latter ships the tools but not the ORFS makefile: mount an ORFS checkout and set *ORFS Location* to its path inside the container.
+
+The Docker runtime also has a test against a real daemon:
+```bash
+docker pull busybox && cargo test -p openhighway-runtime -- --ignored
 ```
 
 ## Multi-Agent Development Guides

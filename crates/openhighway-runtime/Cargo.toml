@@ -9,3 +9,7 @@ async-trait.workspace = true
 chrono.workspace = true
 openhighway-core.workspace = true
 tokio.workspace = true
+tokio-util.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true

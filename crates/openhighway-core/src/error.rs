@@ -16,6 +16,14 @@ pub enum CoreError {
     #[error("runtime execution error: {0}")]
     Runtime(String),
 
+    /// The operation was stopped by a user cancellation request (not a tool failure).
+    #[error("cancelled")]
+    Cancelled,
+
+    /// The request clashes with current state (e.g. a run is already active for the project).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     #[error("not found: {0}")]
     NotFound(String),
 

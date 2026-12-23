@@ -5,22 +5,30 @@
 //! so the exact same flow runs locally, inside Docker, or over SSH on a lab Linux server.
 
 use async_trait::async_trait;
-use chrono::Utc;
-use openhighway_core::{CoreError, ExecutionTargetConfig, LogLine, LogSeverity, Result};
+use openhighway_core::{CoreError, ExecutionTargetConfig, LogLine, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::Command;
 use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+mod docker;
+mod process;
+
+pub use docker::{CONTAINER_WORKSPACE, DockerImageFamily, DockerRuntime};
+use process::StreamedProcess;
 
 #[derive(Debug, Clone)]
 pub struct ExecRequest {
     pub program: String,
     pub args: Vec<String>,
+    /// Working directory relative to the runtime workspace root.
     pub cwd: String,
     pub env: BTreeMap<String, String>,
     pub node_id: Option<String>,
+    /// Cancelling this token stops the command and everything it spawned;
+    /// `exec` then returns `CoreError::Cancelled`.
+    pub cancel: CancellationToken,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +54,7 @@ pub trait ExecutionRuntime: Send + Sync {
 
     /// Pulls a binary artifact (e.g. `.gds`, `.raw`) to a local cache path for local GPU/CPU rendering.
     async fn fetch_artifact_to_local(&self, remote_rel_path: &str, local_dest: &Path)
-        -> Result<()>;
+    -> Result<()>;
 }
 
 /// Factory helper to build the appropriate runtime from a `ProjectManifest`'s target config.
@@ -56,11 +64,11 @@ pub fn build_runtime(
 ) -> Box<dyn ExecutionRuntime> {
     match target {
         ExecutionTargetConfig::Local { .. } => Box::new(LocalRuntime::new(local_workspace)),
-        ExecutionTargetConfig::Docker { image, mounts } => Box::new(DockerRuntime {
-            image: image.clone(),
-            mounts: mounts.clone(),
+        ExecutionTargetConfig::Docker { image, mounts } => Box::new(DockerRuntime::new(
+            image.clone(),
+            mounts.clone(),
             local_workspace,
-        }),
+        )),
         ExecutionTargetConfig::SshRemote {
             host,
             port,
@@ -82,15 +90,11 @@ pub fn build_runtime(
 /// Runs EDA tools directly on the host machine.
 pub struct LocalRuntime {
     workspace_root: PathBuf,
-    seq: AtomicU64,
 }
 
 impl LocalRuntime {
     pub fn new(workspace_root: PathBuf) -> Self {
-        Self {
-            workspace_root,
-            seq: AtomicU64::new(1),
-        }
+        Self { workspace_root }
     }
 
     fn resolve(&self, relative_path: &str) -> PathBuf {
@@ -105,6 +109,12 @@ impl ExecutionRuntime for LocalRuntime {
     }
 
     async fn health_check(&self) -> Result<String> {
+        if !self.workspace_root.is_dir() {
+            return Err(CoreError::Runtime(format!(
+                "workspace directory '{}' does not exist",
+                self.workspace_root.display()
+            )));
+        }
         Ok(format!(
             "Local workspace ready at {}",
             self.workspace_root.display()
@@ -112,73 +122,22 @@ impl ExecutionRuntime for LocalRuntime {
     }
 
     async fn exec(&self, req: ExecRequest, log_tx: mpsc::Sender<LogLine>) -> Result<ExecOutput> {
+        if req.cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
         let mut cmd = Command::new(&req.program);
         cmd.args(&req.args)
             .current_dir(self.resolve(&req.cwd))
-            .envs(&req.env)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
+            .envs(&req.env);
 
-        let mut child = cmd.spawn().map_err(|e| {
-            CoreError::Runtime(format!("failed to spawn '{}': {}", req.program, e))
-        })?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-
-        let node_id_out = req.node_id.clone();
-        let tx_out = log_tx.clone();
-        let out_task = tokio::spawn(async move {
-            if let Some(out) = stdout {
-                let mut lines = BufReader::new(out).lines();
-                let mut idx = 0u64;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    idx += 1;
-                    let _ = tx_out
-                        .send(LogLine {
-                            seq: idx,
-                            timestamp: Utc::now(),
-                            node_id: node_id_out.clone(),
-                            severity: classify_severity(&line, LogSeverity::Stdout),
-                            text: line,
-                        })
-                        .await;
-                }
+        let mut process = StreamedProcess::spawn(cmd, &req.program, req.node_id, log_tx)?;
+        tokio::select! {
+            output = process.wait() => output,
+            _ = req.cancel.cancelled() => {
+                process.terminate().await;
+                Err(CoreError::Cancelled)
             }
-        });
-
-        let node_id_err = req.node_id.clone();
-        let tx_err = log_tx;
-        let err_task = tokio::spawn(async move {
-            if let Some(err) = stderr {
-                let mut lines = BufReader::new(err).lines();
-                let mut idx = 0u64;
-                while let Ok(Some(line)) = lines.next_line().await {
-                    idx += 1;
-                    let _ = tx_err
-                        .send(LogLine {
-                            seq: idx,
-                            timestamp: Utc::now(),
-                            node_id: node_id_err.clone(),
-                            severity: classify_severity(&line, LogSeverity::Stderr),
-                            text: line,
-                        })
-                        .await;
-                }
-            }
-        });
-
-        let status = child
-            .wait()
-            .await
-            .map_err(|e| CoreError::Runtime(format!("process wait failed: {}", e)))?;
-        let _ = out_task.await;
-        let _ = err_task.await;
-        self.seq.fetch_add(1, Ordering::Relaxed);
-
-        Ok(ExecOutput {
-            exit_code: status.code().unwrap_or(-1),
-        })
+        }
     }
 
     async fn write_text_file(&self, relative_path: &str, content: &str) -> Result<()> {
@@ -205,60 +164,6 @@ impl ExecutionRuntime for LocalRuntime {
             if let Some(parent) = local_dest.parent() {
                 tokio::fs::create_dir_all(parent).await?;
             }
-            tokio::fs::copy(src, local_dest).await?;
-        }
-        Ok(())
-    }
-}
-
-/// Runs EDA tools inside a local Docker container (e.g., `openroad/orfs`, `hpretl/iic-osic-tools`).
-/// TODO(Claude): Implement container lifecycle via `bollard` or `docker` CLI with bind mounts & cancellation.
-pub struct DockerRuntime {
-    pub image: String,
-    pub mounts: Vec<String>,
-    pub local_workspace: PathBuf,
-}
-
-#[async_trait]
-impl ExecutionRuntime for DockerRuntime {
-    fn kind_name(&self) -> &'static str {
-        "docker"
-    }
-
-    async fn health_check(&self) -> Result<String> {
-        Ok(format!(
-            "Docker runtime configured for image '{}' (TODO: verify daemon & image)",
-            self.image
-        ))
-    }
-
-    async fn exec(&self, req: ExecRequest, _log_tx: mpsc::Sender<LogLine>) -> Result<ExecOutput> {
-        Err(CoreError::Runtime(format!(
-            "DockerRuntime::exec not yet implemented (image='{}', program='{}')",
-            self.image, req.program
-        )))
-    }
-
-    async fn write_text_file(&self, relative_path: &str, content: &str) -> Result<()> {
-        let full = self.local_workspace.join(relative_path);
-        if let Some(parent) = full.parent() {
-            tokio::fs::create_dir_all(parent).await?;
-        }
-        tokio::fs::write(full, content).await?;
-        Ok(())
-    }
-
-    async fn read_text_file(&self, relative_path: &str) -> Result<String> {
-        Ok(tokio::fs::read_to_string(self.local_workspace.join(relative_path)).await?)
-    }
-
-    async fn fetch_artifact_to_local(
-        &self,
-        remote_rel_path: &str,
-        local_dest: &Path,
-    ) -> Result<()> {
-        let src = self.local_workspace.join(remote_rel_path);
-        if src != local_dest {
             tokio::fs::copy(src, local_dest).await?;
         }
         Ok(())
@@ -323,13 +228,5 @@ impl ExecutionRuntime for SshRemoteRuntime {
     }
 }
 
-fn classify_severity(line: &str, fallback: LogSeverity) -> LogSeverity {
-    let upper = line.to_ascii_uppercase();
-    if upper.contains("[ERROR") || upper.starts_with("ERROR:") {
-        LogSeverity::Error
-    } else if upper.contains("[WARNING") || upper.starts_with("WARNING:") {
-        LogSeverity::Warning
-    } else {
-        fallback
-    }
-}
+#[cfg(all(test, unix))]
+mod tests;
