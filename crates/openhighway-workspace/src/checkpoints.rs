@@ -1,6 +1,7 @@
 //! Finds the layouts that the stages of a flow left in the run directory of a project.
 
 use openhighway_core::{Result, StageCheckpoint};
+use serde::Deserialize;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -56,15 +57,31 @@ const STAGES: [Stage; 6] = [
     },
 ];
 
+/// Written by the LibreLane backend.
+#[derive(Deserialize)]
+struct LibreLaneProgress {
+    stages: Vec<StageCheckpoint>,
+}
+
 /// Layouts of a project by stage, in the order of the flow. Stages without any are left out.
 pub fn stage_checkpoints(workspace_root: &Path, project_id: &str) -> Result<Vec<StageCheckpoint>> {
     let work = PathBuf::from(work_dir(project_id));
     let search = Search { workspace_root };
-    let mut checkpoints = search.orfs(&work.join("results"))?;
-    if checkpoints.is_empty() {
-        checkpoints = search.librelane(&work.join("runs/openhighway"))?;
+    let orfs = search.orfs(&work.join("results"))?;
+    // A project may have been moved from one backend to the other. The latest results count.
+    let path = workspace_root.join(&work).join("stages.json");
+    if let Ok(modified) = path.metadata().and_then(|m| m.modified())
+        && orfs.as_ref().is_none_or(|(time, _)| *time <= modified)
+        && let Ok(progress) = std::fs::read(&path)
+        && let Ok(progress) = serde_json::from_slice::<LibreLaneProgress>(&progress)
+    {
+        let stages = progress.stages.into_iter();
+        return Ok(stages.filter_map(|stage| search.existing(stage)).collect());
     }
-    Ok(checkpoints)
+    match orfs {
+        Some((_, checkpoints)) => Ok(checkpoints),
+        None => search.librelane(&work.join("runs/openhighway")),
+    }
 }
 
 struct Search<'a> {
@@ -75,6 +92,23 @@ struct Search<'a> {
 type Found = (PathBuf, Metadata);
 
 impl Search<'_> {
+    /// Leaves out files that are gone, or that are still on a remote server.
+    fn existing(&self, stage: StageCheckpoint) -> Option<StageCheckpoint> {
+        let existing = |path: Option<String>| {
+            path.filter(|path| {
+                let metadata = self.workspace_root.join(path).metadata();
+                metadata.is_ok_and(|m| m.is_file() && m.len() > 0)
+            })
+        };
+        let stage = StageCheckpoint {
+            def_path: existing(stage.def_path),
+            odb_path: existing(stage.odb_path),
+            gds_path: existing(stage.gds_path),
+            ..stage
+        };
+        has_layout(&stage).then_some(stage)
+    }
+
     /// Entries of a directory by name. None if there is no such directory.
     fn list(&self, dir: &Path) -> Result<Vec<Found>> {
         let entries = match std::fs::read_dir(self.workspace_root.join(dir)) {
@@ -99,7 +133,7 @@ impl Search<'_> {
     }
 
     /// `results/<platform>/<design>/<variant>/2_floorplan.odb`
-    fn orfs(&self, results: &Path) -> Result<Vec<StageCheckpoint>> {
+    fn orfs(&self, results: &Path) -> Result<Option<(SystemTime, Vec<StageCheckpoint>)>> {
         let mut latest: Option<(SystemTime, Vec<StageCheckpoint>)> = None;
         for platform in self.directories(results)? {
             for design in self.directories(&platform)? {
@@ -123,9 +157,10 @@ impl Search<'_> {
                 }
             }
         }
-        Ok(latest.map(|(_, stages)| stages).unwrap_or_default())
+        Ok(latest)
     }
 
+    /// Results from before the flow was divided into stages:
     /// `<run>/13-openroad-floorplan/<design>.def` and `<run>/final/def/<design>.def`
     fn librelane(&self, run: &Path) -> Result<Vec<StageCheckpoint>> {
         let mut steps: Vec<(u32, String, PathBuf)> = Vec::new();
@@ -145,7 +180,11 @@ impl Search<'_> {
                 for kind in ["def", "odb", "gds"] {
                     files.extend(self.list(&run.join("final").join(kind))?);
                 }
-                checkpoints.extend(checkpoint(stage, files.iter()));
+                let stage = Stage {
+                    node_id: "signoff",
+                    ..*stage
+                };
+                checkpoints.extend(checkpoint(&stage, files.iter()));
                 continue;
             }
             for step in stage.librelane {
@@ -187,6 +226,9 @@ fn checkpoint<'a>(
         };
         *slot = Some(crate::paths::portable(path));
     }
-    let any = found.def_path.is_some() || found.odb_path.is_some() || found.gds_path.is_some();
-    any.then_some(found)
+    has_layout(&found).then_some(found)
+}
+
+fn has_layout(stage: &StageCheckpoint) -> bool {
+    stage.def_path.is_some() || stage.odb_path.is_some() || stage.gds_path.is_some()
 }

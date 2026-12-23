@@ -24,6 +24,7 @@ use openhighway_executor::{EventStream, ExecutableBackend, RunManager, default_w
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::LayoutStore;
+use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{ProjectScope, ProjectStore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
@@ -31,12 +32,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
+mod analysis;
 mod workspace;
 
 struct AppState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
+    waveforms: WaveformStore,
     runs: RunManager,
     projects: ProjectStore,
 }
@@ -52,6 +55,7 @@ impl AppState {
             renderer: select_render_backend(&hardware),
             hardware,
             layouts: LayoutStore::new(workspace.clone()),
+            waveforms: WaveformStore::new(workspace.clone()),
             projects: ProjectStore::new(workspace.clone(), ProjectScope::Workspace, recent),
             runs: RunManager::new(workspace, backends),
         }
@@ -119,6 +123,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/viz/document", get(describe_document))
         .route("/api/viz/frame", post(render_frame))
         .merge(workspace::routes())
+        .merge(analysis::routes())
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)

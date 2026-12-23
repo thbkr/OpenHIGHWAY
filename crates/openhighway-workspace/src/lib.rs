@@ -3,6 +3,7 @@
 //! - [`Workspace`]: the file manager, confined to the workspace directory.
 //! - [`ProjectStore`]: opens, saves and creates `.ohw` projects, and remembers recent ones.
 //! - [`load_runs`], [`append_run`]: the persistent run history of a project.
+//! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`open_viewer`]: starts external viewers for results.
 
@@ -13,14 +14,16 @@ mod history;
 mod paths;
 mod projects;
 mod recent;
+mod sweeps;
 mod templates;
 mod viewer;
 
 pub use checkpoints::stage_checkpoints;
 pub use files::Workspace;
 pub use history::{append_run, load_runs};
-pub use paths::{is_plain_path, work_dir};
+pub use paths::{is_plain_path, portable as portable_path, work_dir};
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
+pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::open_viewer;
 

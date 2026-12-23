@@ -1,0 +1,219 @@
+//! Changes that the UI can apply with one click.
+
+use openhighway_core::{ExecutionTargetConfig, ProjectManifest, QuickFix, QuickFixAction};
+use serde_json::{Value, json};
+
+/// Names, units and limits of the settings that a backend has for the same thing.
+struct Knobs {
+    clock_period: &'static str,
+    utilization: &'static str,
+    /// Used if the project does not set it.
+    default_utilization: f64,
+    min_utilization: f64,
+    density: &'static str,
+    /// None if the default depends on the PDK.
+    default_density: Option<f64>,
+    /// What 100 % is.
+    full_density: f64,
+    image: &'static str,
+}
+
+const ORFS: Knobs = Knobs {
+    clock_period: "clock_period_ns",
+    utilization: "core_utilization",
+    default_utilization: 40.0,
+    min_utilization: 5.0,
+    density: "place_density",
+    default_density: Some(0.6),
+    full_density: 1.0,
+    image: "openroad/orfs:latest",
+};
+
+const LIBRELANE: Knobs = Knobs {
+    clock_period: "CLOCK_PERIOD",
+    utilization: "FP_CORE_UTIL",
+    // The PDK may have another default.
+    default_utilization: 50.0,
+    min_utilization: 1.0,
+    density: "PL_TARGET_DENSITY_PCT",
+    default_density: None,
+    full_density: 100.0,
+    image: IIC_OSIC_TOOLS,
+};
+
+const IIC_OSIC_TOOLS: &str = "hpretl/iic-osic-tools:latest";
+
+const DEFAULT_CLOCK_PERIOD_NS: f64 = 10.0;
+const MAX_CLOCK_PERIOD_NS: f64 = 1000.0;
+
+fn knobs(project: &ProjectManifest) -> Option<&'static Knobs> {
+    match project.backend_id.as_str() {
+        "orfs" => Some(&ORFS),
+        "librelane" => Some(&LIBRELANE),
+        _ => None,
+    }
+}
+
+/// Forms send numbers as text.
+fn number(project: &ProjectManifest, key: &str) -> Option<f64> {
+    let value = project.config.get(key)?;
+    let number = match value {
+        Value::String(text) => text.trim().parse().ok(),
+        value => value.as_f64(),
+    };
+    number.filter(|n: &f64| n.is_finite())
+}
+
+fn set(
+    id: &str,
+    label: String,
+    description: &str,
+    key: &str,
+    value: Value,
+    from: &str,
+) -> QuickFix {
+    QuickFix {
+        id: id.into(),
+        label,
+        description: description.into(),
+        action: QuickFixAction::SetConfig {
+            key: key.into(),
+            value,
+            rerun_from_node: Some(from.into()),
+        },
+    }
+}
+
+/// More space for wires: a larger core area, and cells further apart.
+pub(crate) fn relax_layout(project: &ProjectManifest, with_density: bool) -> Vec<QuickFix> {
+    let Some(knobs) = knobs(project) else {
+        return vec![];
+    };
+    let mut fixes = Vec::new();
+    let current = number(project, knobs.utilization).unwrap_or(knobs.default_utilization);
+    let utilization = (current * 0.8).floor().max(knobs.min_utilization);
+    if utilization < current {
+        fixes.push(set(
+            "lower_utilization",
+            format!("Lower core utilization to {utilization}%"),
+            "Makes the core area larger, which leaves more space for wires.",
+            knobs.utilization,
+            json!(utilization as i64),
+            "floorplan",
+        ));
+    }
+    let density = number(project, knobs.density).or(knobs.default_density);
+    if let Some(current) = density.filter(|_| with_density) {
+        let percent = (current / knobs.full_density * 85.0).floor();
+        // Cells cannot be spread over more than the whole core area.
+        if percent >= utilization + 5.0 {
+            let value = match knobs.full_density {
+                1.0 => json!(percent / 100.0),
+                _ => json!(percent),
+            };
+            fixes.push(set(
+                "lower_density",
+                format!("Lower placement density to {percent}%"),
+                "Spreads the cells, which avoids crowded spots.",
+                knobs.density,
+                value,
+                "floorplan",
+            ));
+        }
+    }
+    fixes
+}
+
+/// A clock period that the worst path fits in, with a small margin.
+pub(crate) fn relax_clock(project: &ProjectManifest, slack: Option<f64>) -> Option<QuickFix> {
+    let knobs = knobs(project)?;
+    let current = number(project, knobs.clock_period).unwrap_or(DEFAULT_CLOCK_PERIOD_NS);
+    let needed = match slack {
+        Some(slack) => (current - slack) * 1.02,
+        None => current * 1.2,
+    };
+    let period = ((needed * 100.0).ceil() / 100.0).min(MAX_CLOCK_PERIOD_NS);
+    (period > current).then(|| {
+        set(
+            "relax_clock",
+            format!(
+                "Relax clock period to {period} ns ({:.0} MHz)",
+                1e3 / period
+            ),
+            "Gives the slowest path enough time.",
+            knobs.clock_period,
+            json!(period),
+            "synth",
+        )
+    })
+}
+
+pub(crate) fn open_file(path: &str, line: Option<u32>) -> QuickFix {
+    let name = path.rsplit('/').next().unwrap_or(path);
+    QuickFix {
+        id: "open_file".into(),
+        label: match line {
+            Some(line) => format!("Open {name}:{line}"),
+            None => format!("Open {name}"),
+        },
+        description: format!("Shows {path} in the editor."),
+        action: QuickFixAction::OpenFile {
+            path: path.into(),
+            line,
+        },
+    }
+}
+
+pub(crate) fn command(id: &str, label: &str, description: &str, command: String) -> QuickFix {
+    QuickFix {
+        id: id.into(),
+        label: label.into(),
+        description: description.into(),
+        action: QuickFixAction::RunCommandHint { command },
+    }
+}
+
+/// A Docker image with everything that the backend needs.
+pub(crate) fn image(project: &ProjectManifest) -> &'static str {
+    knobs(project).map_or(IIC_OSIC_TOOLS, |knobs| knobs.image)
+}
+
+pub(crate) fn pull_image(image: &str) -> QuickFix {
+    command(
+        "pull_image",
+        "Download the Docker image",
+        "Several gigabytes. Needed only once.",
+        format!("docker pull {image}"),
+    )
+}
+
+/// None if the project runs in that image already.
+pub(crate) fn use_docker(project: &ProjectManifest, image: &str) -> Option<QuickFix> {
+    let mounts = match &project.target {
+        ExecutionTargetConfig::Docker {
+            image: current,
+            mounts,
+        } => {
+            let repository = |image: &str| {
+                let name = image.rsplit('/').next().unwrap_or(image);
+                name.split([':', '@']).next().unwrap_or(name).to_string()
+            };
+            if repository(current) == repository(image) {
+                return None;
+            }
+            mounts.clone()
+        }
+        _ => vec![],
+    };
+    Some(QuickFix {
+        id: "use_docker".into(),
+        label: format!("Run in Docker ({image})"),
+        description: "The image contains the tools and the PDKs.".into(),
+        action: QuickFixAction::SwitchTarget {
+            target: ExecutionTargetConfig::Docker {
+                image: image.into(),
+                mounts,
+            },
+        },
+    })
+}

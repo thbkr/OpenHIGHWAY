@@ -1,9 +1,10 @@
 //! Runs LibreLane through the `ExecutionRuntime` and collects its results.
 
 use async_trait::async_trait;
-use openhighway_backend_common::{publish_layout, work_dir};
+use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, Result, RunMetrics,
+    StageCheckpoint,
 };
 use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
 use openhighway_runtime::DockerImageFamily;
@@ -12,17 +13,21 @@ use std::collections::BTreeMap;
 use crate::LibreLaneBackend;
 use crate::config::{CONFIG_JSON, tool_settings};
 use crate::reports::{self, METRICS};
+use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
 /// LibreLane keeps every run in `runs/<tag>`. Always the same one is used and replaced.
 const RUN_TAG: &str = "openhighway";
+
+/// Which stages are complete, in the run directory of the project.
+const PROGRESS_JSON: &str = "stages.json";
 
 /// Exit code after violations or a failed step, as opposed to crashes and invalid settings.
 const FLOW_ERROR: i32 = 2;
 
 /// Arguments of the flow: configured LibreLane location, configured PDK root (both may be empty),
-/// PDK, results of the previous run; the rest goes to LibreLane.
+/// PDK, run directory, last step to keep in it (empty for none); the rest goes to LibreLane.
 const READ_ARGUMENTS: &str = r#"
-configured=$1; pdk_root=${2:-$PDK_ROOT}; pdk=$3; run_dir=$4; shift 4
+configured=$1; pdk_root=${2:-$PDK_ROOT}; pdk=$3; run_dir=$4; keep=$5; shift 5
 "#;
 
 /// Locates LibreLane wherever the runtime executes, in `$configured` if that is set. Puts the
@@ -52,32 +57,82 @@ if [ -n "$pdk_root" ]; then
   # Use an installed PDK as it is. Otherwise LibreLane downloads the version it was tested with.
   if [ -d "$pdk_root/$pdk" ]; then set -- "$@" --manual-pdk; fi
 fi
-# Results of an earlier run must not be taken for those of this one.
-rm -rf -- "${run_dir:?}" || exit 1
+# LibreLane continues after the last step it finds. Later results of an earlier run must not be
+# taken for those of this one.
+if [ -z "$keep" ]; then
+  rm -rf -- "${run_dir:?}" || exit 1
+else
+  for step in "$run_dir"/[0-9]*-*; do
+    number=${step##*/}; number=${number%%-*}
+    if [ "$number" -gt "$keep" ] 2>/dev/null; then rm -rf -- "$step" || exit 1; fi
+  done
+  rm -rf -- "${run_dir:?}/final" || exit 1
+fi
 exec "$@"
 "#;
 
-/// Lists the DEF files of the main stages. A DEF does not contain the sizes of cells and the
-/// widths of wires, so a minimal LEF with them is put next to each, where the viewer looks for it.
-/// It is not called `.lef`, because KLayout loads all of those next to a DEF.
-/// `$1` is the run directory.
-const LIST_STAGE_LAYOUTS: &str = r#"
-sizes=$1/stages.cells
-grep -h -o '"[^"]*\.t\{0,1\}lef"' "$1/resolved.json" | tr -d '"' | sort -u | while read -r lef; do
-  if [ -f "$lef" ]; then cat "$lef"; echo; fi
-done | awk '
-  $1 == "LAYER" && NF == 2 && macro == "" { layer = $2 }
-  $1 == "WIDTH" && layer != "" { print "LAYER " layer "\n  WIDTH " $2 " ;\nEND " layer; layer = "" }
-  $1 == "MACRO" { macro = $2; layer = ""; print "MACRO " macro }
-  macro != "" && ($1 == "CLASS" || $1 == "SIZE") { print }
-  $1 == "END" && macro != "" && $2 == macro { print; macro = "" }
-' > "$sizes"
-for def in "$1"/*-openroad-generatepdn/*.def "$1"/*-openroad-detailedplacement/*.def "$1"/*-openroad-cts/*.def "$1"/*-openroad-detailedrouting/*.def "$1"/final/def/*.def; do
-  if [ -s "$def" ]; then
-    ln -f "$sizes" "$def.cells" 2>/dev/null || cp "$sizes" "$def.cells"
-    echo "$def"
+/// Prints the checksums of the given files and of all files that they include or load, and the steps
+/// in the run directory, which is the first argument.
+const INSPECT: &str = r#"
+set -f
+for hash in sha256sum "shasum -a 256" cksum; do
+  if command -v ${hash%% *} >/dev/null 2>&1; then break; fi
+done
+run_dir=$1; shift
+seen="|"
+while [ $# -gt 0 ]; do
+  file=$1; shift
+  case $seen in *"|$file|"*) continue ;; esac
+  seen="$seen$file|"
+  echo "openhighway-source:$($hash "$file" 2>&1)"
+  for name in $(sed -n -e 's/.*`include[[:space:]]*"\([^" ]*\)".*/\1/p' -e 's/.*[$]readmem[hb][[:space:]]*([[:space:]]*"\([^" ]*\)".*/\1/p' "$file" 2>/dev/null); do
+    for found in "$name" "$(dirname "$file")/$name"; do
+      if [ -f "$found" ]; then set -- "$@" "$found"; fi
+    done
+  done
+done
+set +f
+for step in "$run_dir"/[0-9]*-* "$run_dir"/final; do
+  if [ -d "$step" ]; then echo "openhighway-step:${step##*/}"; fi
+done
+"#;
+
+/// Lists the steps after `$2` in the run directory `$1`, and the layouts they left.
+///
+/// A DEF does not contain the sizes of cells and the widths of wires, so a minimal LEF with them is
+/// put next to each, where the viewer looks for it. It is not called `.lef`, because KLayout loads
+/// all of those next to a DEF.
+const LIST_RESULTS: &str = r#"
+run_dir=$1; after=$2
+sizes=$run_dir/stages.cells
+if [ ! -s "$sizes" ]; then
+  grep -h -o '"[^"]*\.t\{0,1\}lef"' "$run_dir/resolved.json" | tr -d '"' | sort -u | while read -r lef; do
+    if [ -f "$lef" ]; then cat "$lef"; echo; fi
+  done | awk '
+    $1 == "LAYER" && NF == 2 && macro == "" { layer = $2 }
+    $1 == "WIDTH" && layer != "" { print "LAYER " layer "\n  WIDTH " $2 " ;\nEND " layer; layer = "" }
+    $1 == "MACRO" { macro = $2; layer = ""; print "MACRO " macro }
+    macro != "" && ($1 == "CLASS" || $1 == "SIZE") { print }
+    $1 == "END" && macro != "" && $2 == macro { print; macro = "" }
+  ' > "$sizes"
+fi
+for step in "$run_dir"/[0-9]*-*; do
+  number=${step##*/}; number=${number%%-*}
+  if [ "$number" -gt "$after" ] 2>/dev/null; then
+    echo "openhighway-step:${step##*/}"
+    for file in "$step"/*.def "$step"/*.odb; do
+      if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
+    done
   fi
 done
+for file in "$run_dir"/final/def/*.def "$run_dir"/final/odb/*.odb "$run_dir"/final/gds/*.gds; do
+  if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
+done
+"#;
+
+/// Puts the sizes from [`LIST_RESULTS`] next to a DEF.
+const ADD_SIZES: &str = r#"
+ln -f "$1/stages.cells" "$2.cells" 2>/dev/null || cp "$1/stages.cells" "$2.cells"
 "#;
 
 /// Finds an installed PDK. It is not required, because LibreLane downloads a missing one.
@@ -121,45 +176,99 @@ impl ExecutableBackend for LibreLaneBackend {
         ]
     }
 
-    /// Writes `config.json` into the run directory of the project.
+    /// Writes `config.json` into the run directory of the project, and finds out which stages of
+    /// an earlier run are still valid.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
-        let sources = &ctx.project.source_files;
+        let project = &ctx.project;
+        let sources = &project.source_files;
         let uploaded = ctx.runtime.sync_inputs(sources).await?;
         if uploaded > 0 {
             let text = format!("Uploaded {uploaded} of {} source files", sources.len());
             ctx.log(LogSeverity::Info, text).await;
         }
-        for (name, content) in self.generate_config(&ctx.project)?.files {
-            let path = format!("{}/{name}", work_dir(&ctx.project));
-            ctx.runtime.write_text_file(&path, &content).await?;
+        let files = self.generate_config(project)?.files;
+        for (name, content) in &files {
+            let path = format!("{}/{name}", work_dir(project));
+            ctx.runtime.write_text_file(&path, content).await?;
             ctx.log(LogSeverity::Info, format!("Wrote {path}")).await;
         }
-        Ok(())
+
+        let run_dir = run_dir(ctx);
+        let mut args = vec![run_dir.as_str()];
+        args.extend(sources.iter().map(String::as_str));
+        let lines = capture(ctx, INSPECT, &args).await?;
+        let steps: Vec<u32> = marked(&lines, STEP).filter_map(step_number).collect();
+        let is_finished = marked(&lines, STEP).any(|step| step == "final");
+        let inputs = stages::inputs(
+            project,
+            &serde_json::from_str(&files[CONFIG_JSON])?,
+            &tool_settings(project, &self.config_schema())?,
+            marked(&lines, SOURCE).map(String::from).collect(),
+        );
+        let mut progress = load_progress(ctx).await?;
+        progress.update(inputs, |stage| {
+            steps.contains(&stage.last_step) && (stage.checkpoint.gds_path.is_none() || is_finished)
+        });
+        save_progress(ctx, &progress).await
     }
 
-    async fn run_node(&self, ctx: &ExecContext, _node: &FlowNode) -> Result<NodeOutcome> {
-        let run_dir = format!("{}/runs/{RUN_TAG}", work_dir(&ctx.project));
-        let exit_code = self.run_librelane(ctx, &run_dir).await?;
-        let failed = |message: String| CoreError::Backend {
-            backend: "librelane".into(),
-            message,
+    async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
+        let index = STAGES.iter().position(|stage| stage.id == node.id);
+        let index = index.ok_or_else(|| CoreError::NotFound(format!("stage '{}'", node.id)))?;
+        let mut progress = load_progress(ctx).await?;
+        if let Some(completed) = progress.stages.get(index) {
+            let text = format!(
+                "{} is up to date: nothing it depends on has changed since the last run",
+                node.label
+            );
+            ctx.log(LogSeverity::Info, text).await;
+            return Ok(NodeOutcome {
+                warnings: completed.warnings,
+                metrics: Some(completed.metrics.clone()),
+            });
+        }
+        if progress.stages.len() < index {
+            return Err(failed("the results of the previous stage are missing"));
+        }
+        let completed = self.run_stage(ctx, index, &progress).await?;
+        let outcome = NodeOutcome {
+            warnings: completed.warnings,
+            metrics: Some(completed.metrics.clone()),
         };
+        progress.stages.push(completed);
+        save_progress(ctx, &progress).await?;
+        Ok(outcome)
+    }
+}
+
+impl LibreLaneBackend {
+    /// Runs the steps of a stage and collects what they left.
+    async fn run_stage(
+        &self,
+        ctx: &ExecContext,
+        index: usize,
+        progress: &Progress,
+    ) -> Result<Completed> {
+        let stage = &STAGES[index];
+        let run_dir = run_dir(ctx);
+        let keep = progress.stages.last().map(|stage| stage.last_step);
+        let exit_code = self.run_librelane(ctx, stage, &run_dir, keep).await?;
         if exit_code != 0 && exit_code != FLOW_ERROR {
             return Err(failed(format!(
                 "LibreLane failed with exit code {exit_code}"
             )));
         }
 
-        // LibreLane also ends with an error if it built a complete layout that has violations.
-        // Like for other backends, that is a result with warnings. Without results, a step failed.
+        // LibreLane also ends with an error if it did everything, but found violations. Like for
+        // other backends, that is a result with warnings. Without results, a step failed.
         let path = format!("{run_dir}/final/{METRICS}");
-        let metrics = match ctx.runtime.read_text_file(&path).await {
-            Ok(text) => text,
-            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-            Err(e) if exit_code == 0 => {
-                return Err(failed(format!("LibreLane left no metrics: {e}")));
+        let metrics = match read_if_exists(ctx, &path).await? {
+            Some(text) => text,
+            None if exit_code == 0 => return Err(failed("LibreLane left no metrics")),
+            None => {
+                let message = format!("a step of the LibreLane flow failed ({})", stage.label);
+                return Err(failed(message));
             }
-            Err(_) => return Err(failed("a step of the LibreLane flow failed".into())),
         };
         let mut warnings = exit_code != 0;
 
@@ -184,34 +293,51 @@ impl ExecutableBackend for LibreLaneBackend {
             ctx.log(LogSeverity::Warning, format!("LVS: {line}")).await;
         }
 
-        let gds = format!("{run_dir}/final/gds/{}.gds", ctx.project.top_module);
-        match publish_layout(ctx, &gds, &mut metrics).await {
-            Ok(()) => {}
-            Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-            Err(e) => {
-                warnings = true;
-                let text = format!("The layout cannot be displayed: {e}");
-                ctx.log(LogSeverity::Warning, text).await;
+        let after = keep.unwrap_or(0).to_string();
+        let lines = capture(ctx, LIST_RESULTS, &[&run_dir, &after]).await?;
+        let last_step = marked(&lines, STEP).filter_map(step_number).max();
+        let is_last = stage.to.is_none();
+        let layouts: Vec<&str> = marked(&lines, LAYOUT).collect();
+        let checkpoint = checkpoint(stage, &run_dir, &layouts);
+        if is_last {
+            let gds = checkpoint.gds_path.clone();
+            let gds = gds
+                .unwrap_or_else(|| format!("{run_dir}/final/gds/{}.gds", ctx.project.top_module));
+            match publish_layout(ctx, &gds, &mut metrics).await {
+                Ok(()) => {}
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(e) => {
+                    warnings = true;
+                    let text = format!("The layout cannot be displayed: {e}");
+                    ctx.log(LogSeverity::Warning, text).await;
+                }
             }
         }
-        match publish_stages(ctx, &run_dir).await {
+        match publish_def(ctx, &run_dir, &checkpoint).await {
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
-            // Only previews are missing. The result is complete.
+            // Only a preview is missing. The result is complete.
             Err(e) => {
-                let text = format!("The layouts of the stages cannot be displayed: {e}");
+                let text = format!("The layout of this stage cannot be displayed: {e}");
                 ctx.log(LogSeverity::Info, text).await;
             }
             Ok(()) => {}
         }
-        Ok(NodeOutcome {
-            warnings: warnings || has_violations(&metrics),
-            metrics: Some(metrics),
+        Ok(Completed {
+            checkpoint,
+            inputs: progress.inputs[index].clone(),
+            last_step: last_step.ok_or_else(|| failed("LibreLane did not run any step"))?,
+            warnings: warnings || has_violations(&metrics, is_last),
+            metrics,
         })
     }
-}
 
-impl LibreLaneBackend {
-    async fn run_librelane(&self, ctx: &ExecContext, run_dir: &str) -> Result<i32> {
+    async fn run_librelane(
+        &self,
+        ctx: &ExecContext,
+        stage: &Stage,
+        run_dir: &str,
+        keep: Option<u32>,
+    ) -> Result<i32> {
         let project = &ctx.project;
         let tools = tool_settings(project, &self.config_schema())?;
         let home = tools.librelane_home.or_else(|| match &project.target {
@@ -227,6 +353,11 @@ impl LibreLaneBackend {
             options.extend(["--scl".into(), library]);
         }
         options.extend(["--run-tag".into(), RUN_TAG.into()]);
+        for (option, step) in [("--from", stage.from), ("--to", stage.to)] {
+            if let Some(step) = step {
+                options.extend([option.into(), step.into()]);
+            }
+        }
         options.push(format!("{}/{CONFIG_JSON}", work_dir(project)));
         let command = format!("$ librelane {}", options.join(" "));
         ctx.log(LogSeverity::Info, command).await;
@@ -239,6 +370,7 @@ impl LibreLaneBackend {
             tools.pdk_root.unwrap_or_default(),
             project.pdk.clone(),
             run_dir.to_string(),
+            keep.map(|step| step.to_string()).unwrap_or_default(),
         ];
         args.extend(options);
         // Without a terminal, messages would be wrapped at 80 columns.
@@ -247,13 +379,84 @@ impl LibreLaneBackend {
     }
 }
 
-/// Makes the layouts of the main stages available to the built-in viewer.
-async fn publish_stages(ctx: &ExecContext, run_dir: &str) -> Result<()> {
-    let args = ["-c", LIST_STAGE_LAYOUTS, "librelane", run_dir];
-    let args = args.map(String::from).to_vec();
-    let (_, lines) = ctx.exec_capture("sh", args).await?;
-    // Container images may print messages of their own.
-    for def in lines.iter().filter(|line| line.starts_with(run_dir)) {
+// What our scripts print is marked, because container images may print messages of their own.
+const STEP: &str = "openhighway-step:";
+const SOURCE: &str = "openhighway-source:";
+const LAYOUT: &str = "openhighway-layout:";
+
+fn marked<'a>(lines: &'a [String], marker: &'a str) -> impl Iterator<Item = &'a str> {
+    lines
+        .iter()
+        .filter_map(move |line| line.strip_prefix(marker))
+}
+
+/// Steps are called `07-openroad-floorplan`.
+fn step_number(step: &str) -> Option<u32> {
+    step.split('-').next()?.parse().ok()
+}
+
+fn failed(message: impl Into<String>) -> CoreError {
+    CoreError::Backend {
+        backend: "librelane".into(),
+        message: message.into(),
+    }
+}
+
+fn run_dir(ctx: &ExecContext) -> String {
+    format!("{}/runs/{RUN_TAG}", work_dir(&ctx.project))
+}
+
+/// Output lines of a script.
+async fn capture(ctx: &ExecContext, script: &str, args: &[&str]) -> Result<Vec<String>> {
+    let fixed = ["-c", script, "librelane"];
+    let args = fixed.iter().chain(args).map(|a| a.to_string());
+    Ok(ctx.exec_capture("sh", args.collect()).await?.1)
+}
+
+fn progress_path(ctx: &ExecContext) -> String {
+    format!("{}/{PROGRESS_JSON}", work_dir(&ctx.project))
+}
+
+async fn load_progress(ctx: &ExecContext) -> Result<Progress> {
+    let text = read_if_exists(ctx, &progress_path(ctx)).await?;
+    // Without a usable file, the flow starts at the beginning.
+    Ok(text
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default())
+}
+
+async fn save_progress(ctx: &ExecContext, progress: &Progress) -> Result<()> {
+    let path = progress_path(ctx);
+    let text = serde_json::to_string(progress)?;
+    ctx.runtime.write_text_file(&path, &text).await?;
+    // The file manager looks for checkpoints there.
+    ctx.fetch_artifact(&path).await
+}
+
+/// The latest layouts of a stage. For the last one, those in `final`.
+fn checkpoint(stage: &Stage, run_dir: &str, layouts: &[&str]) -> StageCheckpoint {
+    let results = format!("{run_dir}/final/");
+    let own = layouts
+        .iter()
+        .filter(|path| path.starts_with(&results) == stage.to.is_none());
+    let latest = |extension: &str| {
+        let files = own.clone().filter(|path| path.ends_with(extension));
+        let step = |path: &&&str| step_number(path.strip_prefix(run_dir)?.trim_matches('/'));
+        files.max_by_key(step).map(|path| path.to_string())
+    };
+    StageCheckpoint {
+        node_id: stage.id.into(),
+        label: stage.label.into(),
+        def_path: latest(".def"),
+        odb_path: latest(".odb"),
+        gds_path: latest(".gds"),
+    }
+}
+
+/// Makes the DEF of a stage available to the built-in viewer.
+async fn publish_def(ctx: &ExecContext, run_dir: &str, checkpoint: &StageCheckpoint) -> Result<()> {
+    if let Some(def) = &checkpoint.def_path {
+        capture(ctx, ADD_SIZES, &[run_dir, def]).await?;
         ctx.fetch_artifact(&format!("{def}.cells")).await?;
         ctx.fetch_artifact(def).await?;
     }
@@ -286,11 +489,12 @@ async fn find_reports(ctx: &ExecContext, run_dir: &str) -> Result<Vec<String>> {
     Ok(paths)
 }
 
-fn has_violations(metrics: &RunMetrics) -> bool {
+/// Timing counts at the end only: earlier stages work with estimates that later ones improve.
+fn has_violations(metrics: &RunMetrics, is_last: bool) -> bool {
     let Some(m) = &metrics.digital else {
         return false;
     };
-    let negative = |slack: Option<f64>| slack.is_some_and(|s| s < 0.0);
+    let negative = |slack: Option<f64>| is_last && slack.is_some_and(|s| s < 0.0);
     [m.drc_violations, m.lvs_errors, m.antenna_violations]
         .into_iter()
         .any(|count| count > Some(0))

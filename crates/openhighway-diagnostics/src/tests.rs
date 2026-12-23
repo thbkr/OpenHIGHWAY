@@ -1,0 +1,422 @@
+use super::*;
+use chrono::Utc;
+use openhighway_core::*;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+fn request(backend: &str, logs: &[&str]) -> AnalyzeDiagnosticsRequest {
+    AnalyzeDiagnosticsRequest {
+        project: ProjectManifest {
+            id: "p".into(),
+            name: "Demo".into(),
+            domain: DesignDomain::Digital,
+            pdk: "sky130A".into(),
+            backend_id: backend.into(),
+            top_module: "top".into(),
+            source_files: vec![
+                "rtl/top.v".into(),
+                "rtl/alu.sv".into(),
+                "tb/ota.spice".into(),
+            ],
+            target: ExecutionTargetConfig::Local { tool_root: None },
+            config: BTreeMap::new(),
+            macros: vec![],
+            created_at: Utc::now(),
+            updated_at: Utc::now(),
+        },
+        logs: logs.iter().map(|text| line(text)).collect(),
+        metrics: None,
+        failed_node_id: Some("failed".into()),
+    }
+}
+
+fn line(text: &str) -> LogLine {
+    LogLine {
+        seq: 1,
+        timestamp: Utc::now(),
+        node_id: Some("node".into()),
+        severity: LogSeverity::Stdout,
+        text: text.into(),
+    }
+}
+
+fn with_metrics(backend: &str, digital: DigitalMetrics) -> AnalyzeDiagnosticsRequest {
+    AnalyzeDiagnosticsRequest {
+        metrics: Some(RunMetrics {
+            digital: Some(digital),
+            ..Default::default()
+        }),
+        failed_node_id: None,
+        ..request(backend, &[])
+    }
+}
+
+/// The only diagnostic.
+fn only(request: &AnalyzeDiagnosticsRequest) -> FlowDiagnostic {
+    let mut found = analyze(request).diagnostics;
+    assert_eq!(found.len(), 1, "{found:#?}");
+    found.remove(0)
+}
+
+fn settings(diagnostic: &FlowDiagnostic) -> Vec<(&str, &Value, &str)> {
+    let fixes = diagnostic.quick_fixes.iter();
+    let settings = fixes.filter_map(|fix| match &fix.action {
+        QuickFixAction::SetConfig {
+            key,
+            value,
+            rerun_from_node,
+        } => Some((key.as_str(), value, rerun_from_node.as_deref().unwrap())),
+        _ => None,
+    });
+    settings.collect()
+}
+
+fn commands(diagnostic: &FlowDiagnostic) -> Vec<&str> {
+    let fixes = diagnostic.quick_fixes.iter();
+    let commands = fixes.filter_map(|fix| match &fix.action {
+        QuickFixAction::RunCommandHint { command } => Some(command.as_str()),
+        _ => None,
+    });
+    commands.collect()
+}
+
+fn image(diagnostic: &FlowDiagnostic) -> Option<&str> {
+    let mut fixes = diagnostic.quick_fixes.iter();
+    fixes.find_map(|fix| match &fix.action {
+        QuickFixAction::SwitchTarget {
+            target: ExecutionTargetConfig::Docker { image, .. },
+        } => Some(image.as_str()),
+        _ => None,
+    })
+}
+
+#[test]
+fn congestion_asks_for_more_space() {
+    let logs = [
+        "[INFO GRT-0096] Final congestion report:",
+        "[ERROR GRT-0116] Global routing finished with congestion. Check the congestion regions in the DRC Viewer.",
+    ];
+    let mut request = request("orfs", &logs);
+    let found = only(&request);
+    assert_eq!(found.rule_id, "routing.congestion");
+    assert_eq!(found.id, "routing.congestion-1");
+    assert_eq!(found.severity, DiagnosticSeverity::Error);
+    assert_eq!(found.node_id.as_deref(), Some("node"));
+    assert_eq!(found.evidence.as_deref(), Some(logs[1]));
+    assert_eq!(
+        settings(&found),
+        [
+            ("core_utilization", &json!(32), "floorplan"),
+            ("place_density", &json!(0.51), "floorplan"),
+        ]
+    );
+
+    request.project.backend_id = "librelane".into();
+    let config = &mut request.project.config;
+    config.insert("FP_CORE_UTIL".into(), json!("70"));
+    config.insert("PL_TARGET_DENSITY_PCT".into(), json!(80));
+    let found = only(&request);
+    assert_eq!(
+        settings(&found),
+        [
+            ("FP_CORE_UTIL", &json!(56), "floorplan"),
+            ("PL_TARGET_DENSITY_PCT", &json!(68.0), "floorplan"),
+        ]
+    );
+    // It cannot get any lower.
+    request.project.config = BTreeMap::from([("FP_CORE_UTIL".into(), json!(1))]);
+    assert!(only(&request).quick_fixes.is_empty());
+}
+
+#[test]
+fn cells_that_do_not_fit_are_not_spread() {
+    for text in [
+        "[ERROR GPL-0301] Utilization 104.180 % exceeds 100%.",
+        "[ERROR PDN-0185] Insufficient width (24.38 um) to add straps on layer met4 in grid \"grid\"",
+    ] {
+        let found = only(&request("orfs", &[text]));
+        assert_eq!(found.title, "Core area is too small");
+        let settings = settings(&found);
+        assert_eq!(settings, [("core_utilization", &json!(32), "floorplan")]);
+    }
+}
+
+#[test]
+fn setup_violations_relax_the_clock() {
+    let violated = DigitalMetrics {
+        wns_ns: Some(-0.35),
+        ..Default::default()
+    };
+    let mut request = with_metrics("orfs", violated);
+    request.project.config = BTreeMap::from([("clock_period_ns".into(), json!("2"))]);
+    let found = only(&request);
+    assert_eq!(found.rule_id, "timing.setup_violation");
+    assert_eq!(found.severity, DiagnosticSeverity::Warning);
+    assert_eq!(found.evidence.as_deref(), Some("wns_ns = -0.350"));
+    let period = json!(2.4);
+    assert_eq!(settings(&found), [("clock_period_ns", &period, "synth")]);
+
+    // Metrics decide if there are any.
+    request.logs = vec![line("setup violation count 3"), line("wns max -0.8")];
+    request.metrics.as_mut().unwrap().digital = Some(DigitalMetrics {
+        wns_ns: Some(0.1),
+        ..Default::default()
+    });
+    assert!(analyze(&request).diagnostics.is_empty());
+    request.metrics = None;
+    let found = only(&request);
+    assert_eq!(found.evidence.as_deref(), Some("wns max -0.8"));
+    let period = json!(2.86);
+    assert_eq!(settings(&found), [("clock_period_ns", &period, "synth")]);
+
+    request.project.backend_id = "librelane".into();
+    request.logs = vec![line(
+        "[12:00:00] WARNING  [Checker.SetupViolations] Setup violations found in the following corners:",
+    )];
+    let period = json!(12.0);
+    let found = only(&request);
+    assert_eq!(settings(&found), [("CLOCK_PERIOD", &period, "synth")]);
+}
+
+#[test]
+fn clean_logs_are_left_alone() {
+    let logs = [
+        "setup violation count 0",
+        "No setup violations found",
+        "worst slack max 1.25",
+        "worst slack min -0.10",
+        "wns 0.00",
+        "[INFO DRT-0199]   Number of violations = 0.",
+        "%Warning-WIDTHTRUNC: rtl/top.v:3:5: Operator ASSIGN expects 4 bits",
+        "rtl/top.v:3: warning: implicit definition of wire 'a'. No error.",
+        "Parsing Verilog input from `rtl/top.v' to AST representation.",
+        "0 Magic DRC errors found.",
+        "PDK found at /pdks",
+        "overflow: 0.91",
+        "Warning: singular matrix:  check node x",
+    ];
+    let mut request = request("orfs", &logs);
+    request.failed_node_id = None;
+    let found = analyze(&request).diagnostics;
+    assert!(found.is_empty(), "{found:#?}");
+}
+
+#[test]
+fn rtl_errors_open_the_file() {
+    // As printed by Yosys, Verilator and Icarus Verilog.
+    for (text, path, line) in [
+        (
+            "rtl/top.v:3: ERROR: syntax error, unexpected ';'",
+            "rtl/top.v",
+            3,
+        ),
+        (
+            "%Error: rtl/alu.sv:12:14: syntax error, unexpected ';', expecting IDENTIFIER-for-type",
+            "rtl/alu.sv",
+            12,
+        ),
+        (
+            "%Error-PINNOTFOUND: ./rtl/top.v:7:21: Pin not found: 'nope'",
+            "rtl/top.v",
+            7,
+        ),
+        (
+            "/workspace/rtl/top.v:4: error: Unknown module type: missing",
+            "rtl/top.v",
+            4,
+        ),
+        (
+            "ERROR: syntax error in `inc/other.vh:9:' somewhere",
+            "inc/other.vh",
+            9,
+        ),
+    ] {
+        let found = only(&request("orfs", &[text, text]));
+        assert_eq!(found.rule_id, "rtl.syntax_or_port_error", "{text}");
+        assert_eq!(found.file_path.as_deref(), Some(path), "{text}");
+        assert_eq!(found.line_number, Some(line), "{text}");
+        let fix = json!(found.quick_fixes[0].action);
+        assert_eq!(
+            fix,
+            json!({ "kind": "open_file", "path": path, "line": line })
+        );
+    }
+    // Not in the workspace.
+    let elsewhere = "/usr/share/yosys/cells.v:3: ERROR: syntax error";
+    assert!(only(&request("orfs", &[elsewhere])).quick_fixes.is_empty());
+    let many: Vec<String> = (1..20)
+        .map(|i| format!("rtl/top.v:{i}: syntax error"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    assert_eq!(analyze(&request("orfs", &many)).diagnostics.len(), 5);
+}
+
+#[test]
+fn missing_modules_and_ports_are_explained() {
+    for (text, title) in [
+        ("ERROR: Module `top' not found!", "Module is missing"),
+        (
+            "ERROR: Module `\\missing' referenced in module `\\top' in cell `\\m' is not part of the design.",
+            "Module is missing",
+        ),
+        (
+            "[WARNING STA-0366] port 'clk' not found.",
+            "Port is missing",
+        ),
+    ] {
+        let found = only(&request("orfs", &[text]));
+        assert_eq!(found.title, title);
+        assert!(found.summary.contains("'top'"));
+        assert_eq!(found.file_path.as_deref(), Some("rtl/top.v"));
+        assert_eq!(found.line_number, None);
+    }
+}
+
+#[test]
+fn drc_and_lvs_point_to_the_layout() {
+    let mut request = with_metrics(
+        "librelane",
+        DigitalMetrics {
+            drc_violations: Some(3),
+            lvs_errors: Some(1),
+            ..Default::default()
+        },
+    );
+    let found = only(&request);
+    assert_eq!(found.rule_id, "drc.violations_present");
+    assert_eq!(found.severity, DiagnosticSeverity::Warning);
+    assert!(found.summary.contains("3 DRC violations and 1 LVS error."));
+    let evidence = "drc_violations = 3, lvs_errors = 1";
+    assert_eq!(found.evidence.as_deref(), Some(evidence));
+    let settings = settings(&found);
+    assert_eq!(settings, [("FP_CORE_UTIL", &json!(40), "floorplan")]);
+
+    request.metrics = None;
+    request.logs = vec![line("3 LVS errors found.")];
+    let found = only(&request);
+    assert_eq!(found.title, "Layout does not match the netlist");
+    assert_eq!(found.evidence.as_deref(), Some("3 LVS errors found."));
+    assert!(found.quick_fixes.is_empty());
+}
+
+#[test]
+fn spice_problems() {
+    let text = "doAnalyses: TRAN:  Timestep too small; time = 1.2e-09, timestep = 1e-21: trouble with node \"out\"";
+    let found = only(&request("spice", &[text]));
+    assert_eq!(found.rule_id, "spice.convergence_or_model");
+    assert_eq!(found.file_path.as_deref(), Some("tb/ota.spice"));
+    assert!(commands(&found)[0].starts_with(".options "));
+
+    let text = "could not find a valid modelname";
+    let found = only(&request("spice", &[text]));
+    assert_eq!(found.title, "SPICE model is missing");
+    assert!(commands(&found)[0].contains("ciel enable --pdk-family sky130 "));
+    let open = json!(found.quick_fixes[0].action);
+    assert_eq!(open["path"], "tb/ota.spice");
+}
+
+#[test]
+fn missing_tools_lead_to_docker() {
+    let iic = "hpretl/iic-osic-tools:latest";
+    let orfs = "openroad/orfs:latest";
+    for (backend, text, wanted) in [
+        ("orfs", "failed to spawn 'sh': program not found", orfs),
+        (
+            "librelane",
+            "[ERROR] LibreLane not found. Install it, or set 'LibreLane Location'",
+            iic,
+        ),
+        ("orfs", "/bin/sh: 1: yosys: not found", orfs),
+        (
+            "orfs",
+            "Icarus Verilog and Verilator were not found on the execution target.",
+            iic,
+        ),
+        ("spice", "[ERROR] PDK sky130A not found.", iic),
+    ] {
+        let found = only(&request(backend, &[text]));
+        assert_eq!(found.rule_id, "env.missing_tool_or_shell", "{text}");
+        assert_eq!(image(&found), Some(wanted), "{text}");
+        assert_eq!(commands(&found)[0], format!("docker pull {wanted}"));
+    }
+}
+
+#[test]
+fn docker_problems() {
+    let docker = |image: &str| ExecutionTargetConfig::Docker {
+        image: image.into(),
+        mounts: vec!["/pdks:/pdks".into()],
+    };
+    let mut request = request(
+        "librelane",
+        &["Docker image 'me/tools' is not available (x); run `docker pull me/tools`"],
+    );
+    request.project.target = docker("me/tools");
+    let found = only(&request);
+    assert_eq!(commands(&found), ["docker pull me/tools"]);
+    assert_eq!(image(&found), Some("hpretl/iic-osic-tools:latest"));
+    let switched = json!(found.quick_fixes[1].action);
+    assert_eq!(switched["target"]["mounts"], json!(["/pdks:/pdks"]));
+
+    // The right one is used already.
+    request.project.target = docker("hpretl/iic-osic-tools:2026.10");
+    assert_eq!(image(&only(&request)), None);
+
+    request.logs = vec![line(
+        "Cannot connect to the Docker daemon at unix:///var/run/docker.sock.",
+    )];
+    let found = only(&request);
+    assert_eq!(found.title, "Docker is not available");
+    assert_eq!(commands(&found), ["docker info"]);
+}
+
+#[test]
+fn causes_come_before_consequences() {
+    let mut request = request(
+        "orfs",
+        &[
+            "[ERROR GRT-0116] Global routing finished with congestion.",
+            "rtl/top.v:3: ERROR: syntax error",
+            "yosys: command not found",
+        ],
+    );
+    request.metrics = Some(RunMetrics {
+        digital: Some(DigitalMetrics {
+            wns_ns: Some(-1.0),
+            drc_violations: Some(1),
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let found = analyze(&request);
+    let ids: Vec<&str> = found.diagnostics.iter().map(|d| d.id.as_str()).collect();
+    assert_eq!(
+        ids,
+        [
+            "env.missing_tool_or_shell-1",
+            "rtl.syntax_or_port_error-2",
+            "routing.congestion-3",
+            "timing.setup_violation-4",
+            "drc.violations_present-5",
+        ]
+    );
+    assert_eq!(json!(analyze(&request)), json!(found));
+}
+
+#[test]
+fn long_logs_are_read_from_the_end() {
+    let filler =
+        "[INFO GRT-0101] Running extra iterations to remove überflow in rtl/top.v ".repeat(20);
+    let mut request = request("orfs", &["rtl/top.v:3: ERROR: syntax error"]);
+    request.logs.extend((0..100_000).map(|_| line(&filler)));
+    assert!(analyze(&request).diagnostics.is_empty());
+    request.logs.push(line("rtl/top.v:4: ERROR: syntax error"));
+    let start = Instant::now();
+    assert_eq!(only(&request).line_number, Some(4));
+    let elapsed = start.elapsed();
+    println!("{} lines took {elapsed:?}", request.logs.len());
+    // The limit of 5 ms is for optimized builds.
+    let limit = if cfg!(debug_assertions) { 500 } else { 5 };
+    assert!(elapsed.as_millis() < limit, "{elapsed:?}");
+}

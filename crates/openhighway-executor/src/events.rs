@@ -1,5 +1,5 @@
 use chrono::Utc;
-use openhighway_core::{AppEvent, FlowGraph, NodeStatus, RunMetrics, RunRecord};
+use openhighway_core::{AppEvent, FlowGraph, NodeStatus, RunMetrics, RunRecord, SweepRecord};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -8,7 +8,8 @@ use tokio::sync::broadcast::{self, error::RecvError};
 /// this corresponds to minutes of output from a busy run.
 const CHANNEL_CAPACITY: usize = 4096;
 
-/// Finished runs remembered so lagging subscribers still learn how their runs ended.
+/// Finished runs, and as many sweeps, remembered so lagging subscribers still learn how theirs
+/// ended.
 const FINISHED_HISTORY: usize = 64;
 
 struct LiveRun {
@@ -21,6 +22,15 @@ struct LiveRun {
 struct HubState {
     live: BTreeMap<String, LiveRun>,
     finished: VecDeque<RunRecord>,
+    live_sweeps: BTreeMap<String, SweepRecord>,
+    finished_sweeps: VecDeque<SweepRecord>,
+}
+
+fn remember<T>(finished: &mut VecDeque<T>, record: T) {
+    if finished.len() == FINISHED_HISTORY {
+        finished.pop_front();
+    }
+    finished.push_back(record);
 }
 
 impl HubState {
@@ -69,16 +79,22 @@ impl HubState {
             }
             AppEvent::RunFinished { record } => {
                 self.live.remove(&record.run_id);
-                if self.finished.len() == FINISHED_HISTORY {
-                    self.finished.pop_front();
+                remember(&mut self.finished, record.clone());
+            }
+            AppEvent::SweepUpdated { sweep } => {
+                if sweep.completed {
+                    self.live_sweeps.remove(&sweep.sweep_id);
+                    remember(&mut self.finished_sweeps, sweep.clone());
+                } else {
+                    let id = sweep.sweep_id.clone();
+                    self.live_sweeps.insert(id, sweep.clone());
                 }
-                self.finished.push_back(record.clone());
             }
             _ => {}
         }
     }
 
-    /// Events that bring a new subscriber up to date with the runs in progress.
+    /// Events that bring a new subscriber up to date with the runs and sweeps in progress.
     fn snapshot(&self) -> VecDeque<AppEvent> {
         let mut events = VecDeque::new();
         for (run_id, run) in &self.live {
@@ -93,6 +109,8 @@ impl HubState {
                 });
             }
         }
+        let sweeps = self.live_sweeps.values().cloned();
+        events.extend(sweeps.map(|sweep| AppEvent::SweepUpdated { sweep }));
         events
     }
 }
@@ -135,6 +153,7 @@ impl EventHub {
             rx: self.tx.subscribe(),
             pending: state.snapshot(),
             open_runs: HashSet::new(),
+            open_sweeps: HashSet::new(),
             hub: Arc::clone(self),
         }
     }
@@ -143,7 +162,7 @@ impl EventHub {
 /// One client's stream of `AppEvent`s.
 ///
 /// It starts with a `RunStarted` (current node statuses included) for every run already in
-/// progress. A client too slow to keep up loses buffered events, gets an `Error` event saying so,
+/// progress, and a `SweepUpdated` for every active sweep. A client too slow to keep up loses buffered events, gets an `Error` event saying so,
 /// and is then brought up to date the same way, so it never misses that a run has ended.
 pub struct EventStream {
     hub: Arc<EventHub>,
@@ -151,6 +170,8 @@ pub struct EventStream {
     pending: VecDeque<AppEvent>,
     /// Runs this client saw start but not finish.
     open_runs: HashSet<String>,
+    /// The same for sweeps.
+    open_sweeps: HashSet<String>,
 }
 
 impl EventStream {
@@ -175,6 +196,12 @@ impl EventStream {
                 AppEvent::RunFinished { record } => {
                     self.open_runs.remove(&record.run_id);
                 }
+                AppEvent::SweepUpdated { sweep } if sweep.completed => {
+                    self.open_sweeps.remove(&sweep.sweep_id);
+                }
+                AppEvent::SweepUpdated { sweep } => {
+                    self.open_sweeps.insert(sweep.sweep_id.clone());
+                }
                 _ => {}
             }
             return Some(event);
@@ -198,6 +225,12 @@ impl EventStream {
         self.pending
             .extend(ended.map(|record| AppEvent::RunFinished {
                 record: record.clone(),
+            }));
+        let sweeps = state.finished_sweeps.iter();
+        let ended = sweeps.filter(|s| self.open_sweeps.contains(&s.sweep_id));
+        self.pending
+            .extend(ended.map(|sweep| AppEvent::SweepUpdated {
+                sweep: sweep.clone(),
             }));
         self.pending.extend(state.snapshot());
     }

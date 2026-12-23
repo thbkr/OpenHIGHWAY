@@ -16,11 +16,13 @@ use openhighway_executor::RunManager;
 use openhighway_hw_probe::{probe_hardware, DevicePreference};
 use openhighway_renderer::{select_render_backend, RenderBackend};
 use openhighway_viz_core::{LayoutInfo, LayoutStore};
+use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{ProjectScope, ProjectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::{async_runtime::JoinHandle, App, Emitter, Manager, RunEvent, State, WebviewWindow};
 
+mod analysis;
 mod launch;
 mod workspace;
 
@@ -36,9 +38,36 @@ struct DesktopState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
+    waveforms: WaveformStore,
     runs: RunManager,
     projects: ProjectStore,
     event_forwarder: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl DesktopState {
+    fn new(
+        hardware: HardwareProfile,
+        renderer: Box<dyn RenderBackend>,
+        workspace: PathBuf,
+        recent_projects: PathBuf,
+    ) -> Self {
+        Self {
+            hardware,
+            renderer,
+            layouts: LayoutStore::new(workspace.clone()),
+            waveforms: WaveformStore::new(workspace.clone()),
+            runs: RunManager::new(
+                workspace.clone(),
+                [
+                    Arc::new(OrfsBackend::new()) as _,
+                    Arc::new(LibreLaneBackend::new()) as _,
+                    Arc::new(SpiceBackend::new()) as _,
+                ],
+            ),
+            projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
+            event_forwarder: Mutex::new(None),
+        }
+    }
 }
 
 #[tauri::command]
@@ -190,21 +219,12 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         app.state::<LaunchProject>().set(file);
     }
 
-    app.manage(DesktopState {
+    app.manage(DesktopState::new(
         hardware,
         renderer,
-        layouts: LayoutStore::new(workspace.clone()),
-        runs: RunManager::new(
-            workspace.clone(),
-            [
-                Arc::new(OrfsBackend::new()) as _,
-                Arc::new(LibreLaneBackend::new()) as _,
-                Arc::new(SpiceBackend::new()) as _,
-            ],
-        ),
-        projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
-        event_forwarder: Mutex::new(None),
-    });
+        workspace,
+        recent_projects,
+    ));
     Ok(())
 }
 
@@ -242,6 +262,14 @@ fn main() {
             workspace::list_templates,
             workspace::create_from_template,
             workspace::open_external_viewer,
+            analysis::list_waveforms,
+            analysis::describe_waveform,
+            analysis::query_waveform,
+            analysis::run_rtl_sim,
+            analysis::run_sweep,
+            analysis::cancel_sweep,
+            analysis::list_sweeps,
+            analysis::analyze_diagnostics,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenHIGHWAY desktop")

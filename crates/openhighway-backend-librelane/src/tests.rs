@@ -1,8 +1,8 @@
 use super::*;
 use chrono::Utc;
 use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY};
-use openhighway_core::{CoreError, ExecutionTargetConfig, OverlayMarker};
-use serde_json::Value;
+use openhighway_core::{CoreError, ExecutionTargetConfig, NodeStatus, OverlayMarker};
+use serde_json::{Value, json};
 
 /// The reports come from LibreLane 3 and the tools in it: a counter for sky130A, the same with
 /// extra shapes on met1, and with an inverter missing in the layout.
@@ -204,6 +204,30 @@ fn reports_lvs_mismatches() {
     assert_eq!(metrics.digital.unwrap().lvs_errors, Some(0));
 }
 
+#[test]
+fn the_flow_has_six_stages() {
+    let graph = LibreLaneBackend::new()
+        .build_flow_graph(&sample_project())
+        .unwrap();
+    let nodes: Vec<_> = graph
+        .nodes
+        .iter()
+        .map(|n| (&*n.id, &*n.label, &*n.group, n.depends_on.join(",")))
+        .collect();
+    let node = |id, label, group, after: &str| (id, label, group, after.to_string());
+    assert_eq!(
+        nodes,
+        [
+            node("synth", "Synthesis", "Frontend", ""),
+            node("floorplan", "Floorplan", "Physical", "synth"),
+            node("place", "Placement", "Physical", "floorplan"),
+            node("cts", "Clock Tree Synthesis", "Physical", "place"),
+            node("route", "Routing", "Physical", "cts"),
+            node("signoff", "Signoff (DRC / LVS / GDSII)", "Signoff", "route"),
+        ]
+    );
+}
+
 /// Full runs through `RunManager` and `LocalRuntime` against a stand-in for LibreLane.
 #[cfg(unix)]
 mod flow {
@@ -240,11 +264,28 @@ mod flow {
 
     struct Finished {
         record: RunRecord,
-        status: NodeStatus,
+        /// Last status of each stage.
+        stages: BTreeMap<String, NodeStatus>,
         logs: Vec<LogLine>,
+        /// Number of updates.
+        metrics: usize,
     }
 
     impl Finished {
+        fn status(&self, stage: &str) -> NodeStatus {
+            self.stages[stage]
+        }
+
+        /// Stages that LibreLane was started for.
+        fn executed(&self) -> Vec<&str> {
+            let logs = self
+                .logs
+                .iter()
+                .filter(|l| l.text.starts_with("$ librelane"));
+            let nodes = logs.map(|l| l.node_id.as_deref().unwrap());
+            nodes.collect()
+        }
+
         fn has_log(&self, text: &str) -> bool {
             self.logs.iter().any(|l| l.text.contains(text))
         }
@@ -256,16 +297,22 @@ mod flow {
     }
 
     async fn finish(events: &mut EventStream) -> Finished {
-        let (mut last, mut logs) = (NodeStatus::Pending, vec![]);
+        let (mut stages, mut logs, mut metrics) = (BTreeMap::new(), vec![], 0);
         loop {
             match next(events).await {
-                AppEvent::NodeStatusChanged { status, .. } => last = status,
+                AppEvent::NodeStatusChanged {
+                    node_id, status, ..
+                } => {
+                    stages.insert(node_id, status);
+                }
+                AppEvent::RunMetricsUpdated { .. } => metrics += 1,
                 AppEvent::LogBatch { lines, .. } => logs.extend(lines),
                 AppEvent::RunFinished { record } => {
                     return Finished {
                         record,
-                        status: last,
+                        stages,
                         logs,
+                        metrics,
                     };
                 }
                 _ => {}
@@ -274,11 +321,18 @@ mod flow {
     }
 
     async fn run(ws: &Workspace, project: ProjectManifest) -> Finished {
+        run_to(ws, project, None).await
+    }
+
+    async fn run_to(ws: &Workspace, project: ProjectManifest, stage: Option<&str>) -> Finished {
         let manager = ws.manager();
         let mut events = manager.subscribe();
-        manager.start_run(project, None).unwrap();
+        let target = stage.map(String::from);
+        manager.start_run(project, target).unwrap();
         finish(&mut events).await
     }
+
+    const ALL: [&str; 6] = ["synth", "floorplan", "place", "cts", "route", "signoff"];
 
     fn project() -> ProjectManifest {
         let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
@@ -297,19 +351,86 @@ mod flow {
         project
             .config
             .insert("STD_CELL_LIBRARY".into(), json!("sky130_fd_sc_hs"));
-        // The second run has to replace the results of the first one.
-        for _ in 0..2 {
-            let done = run(&ws, project.clone()).await;
-            assert!(done.record.succeeded, "{:#?}", done.logs);
-            assert_eq!(done.status, NodeStatus::Succeeded);
-            assert!(done.has_log("--pdk sky130A --scl sky130_fd_sc_hs --run-tag openhighway"));
-            assert!(done.has_log("columns=200"));
-            let metrics = &done.record.metrics;
-            assert_eq!(metrics.digital.as_ref().unwrap().instance_count, Some(87));
-            let layout = metrics.extra[LAYOUT_DOCUMENT_KEY].as_str().unwrap();
-            assert!(ws.0.join(layout).is_file());
-            assert!(ws.0.join(format!("{layout}.markers.json")).is_file());
-        }
+        let done = run(&ws, project.clone()).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(done.stages.len(), 6);
+        assert!(done.stages.values().all(|s| *s == NodeStatus::Succeeded));
+        assert_eq!(done.executed(), ALL);
+        assert_eq!(done.metrics, 6);
+        assert!(done.has_log(
+            "--pdk sky130A --scl sky130_fd_sc_hs --run-tag openhighway --to OpenROAD.STAPrePNR "
+        ));
+        assert!(done.has_log("columns=200"));
+        let metrics = &done.record.metrics;
+        assert_eq!(metrics.digital.as_ref().unwrap().instance_count, Some(87));
+        let layout = metrics.extra[LAYOUT_DOCUMENT_KEY].as_str().unwrap();
+        assert!(ws.0.join(layout).is_file());
+        assert!(ws.0.join(format!("{layout}.markers.json")).is_file());
+
+        // Nothing has changed, so nothing has to be done again.
+        let again = run(&ws, project).await;
+        assert!(again.record.succeeded);
+        assert!(again.executed().is_empty());
+        assert!(again.has_log("Routing is up to date"));
+        assert_eq!(json!(again.record.metrics), json!(done.record.metrics));
+    }
+
+    #[tokio::test]
+    async fn only_what_changed_is_repeated() {
+        let ws = Workspace::new(
+            "changes",
+            "`include \"width.vh\"\nmodule counter; endmodule",
+        );
+        std::fs::write(ws.0.join("src/width.vh"), "`define WIDTH 8").unwrap();
+        let mut project = project();
+        let first = run_to(&ws, project.clone(), Some("place")).await;
+        assert!(first.record.succeeded, "{:#?}", first.logs);
+        assert_eq!(first.executed(), ALL[..3]);
+        let metrics = first.record.metrics.digital.as_ref().unwrap();
+        assert_eq!(metrics.die_area_um2, Some(1698.5));
+        assert_eq!(run(&ws, project.clone()).await.executed(), ALL[3..]);
+
+        let mut set = |key: &str, value: Value| {
+            project.config.insert(key.into(), value);
+            project.clone()
+        };
+        let denser = set("PL_TARGET_DENSITY_PCT", json!(60));
+        assert_eq!(run(&ws, denser).await.executed(), ALL[2..]);
+        let smaller = set("FP_CORE_UTIL", json!(30));
+        let done = run_to(&ws, smaller, Some("floorplan")).await;
+        assert_eq!(done.executed(), ["floorplan"]);
+        // Written differently, but the same.
+        let same = set("FP_CORE_UTIL", json!("30.0"));
+        assert_eq!(run(&ws, same.clone()).await.executed(), ALL[2..]);
+        let faster = set("CLOCK_PERIOD", json!(5));
+        assert_eq!(run(&ws, faster.clone()).await.executed(), ALL);
+        std::fs::write(ws.0.join("src/width.vh"), "`define WIDTH 9").unwrap();
+        assert_eq!(run(&ws, faster.clone()).await.executed(), ALL);
+
+        // Results that were deleted are made again.
+        let run_dir = ws.0.join(".openhighway-work/proj-1/runs/openhighway");
+        std::fs::remove_dir_all(run_dir.join("38-openroad-stamidpnr-2")).unwrap();
+        assert_eq!(run(&ws, faster.clone()).await.executed(), ALL[3..]);
+        std::fs::remove_dir_all(run_dir).unwrap();
+        assert_eq!(run(&ws, faster).await.executed(), ALL);
+    }
+
+    #[tokio::test]
+    async fn a_failed_stage_is_repeated() {
+        let ws = Workspace::new("unroutable", "module counter; endmodule // unroutable");
+        let done = run(&ws, project()).await;
+        assert!(!done.record.succeeded);
+        assert_eq!(done.status("cts"), NodeStatus::Succeeded);
+        assert_eq!(done.status("route"), NodeStatus::Failed);
+        assert_eq!(done.status("signoff"), NodeStatus::Skipped);
+        assert!(done.has_log("a step of the LibreLane flow failed (Routing)"));
+        // What is known up to there is kept.
+        let metrics = done.record.metrics.digital.unwrap();
+        assert_eq!(metrics.instance_count, Some(70));
+
+        let again = run(&ws, project()).await;
+        assert_eq!(again.executed(), ["route"]);
+        assert!(!again.record.succeeded);
     }
 
     #[tokio::test]
@@ -317,17 +438,31 @@ mod flow {
         let ws = Workspace::new("stages", "module counter; endmodule");
         let done = run(&ws, project()).await;
         assert!(done.record.succeeded, "{:#?}", done.logs);
-        let run_dir = ws.0.join(format!(
-            ".openhighway-work/{}/runs/openhighway",
-            project().id
-        ));
-        for def in [
-            "21-openroad-generatepdn/counter.def",
-            "final/def/counter.def",
-        ] {
-            assert!(run_dir.join(def).is_file());
-            let sizes = std::fs::read_to_string(run_dir.join(format!("{def}.cells"))).unwrap();
+        let run_dir = ".openhighway-work/proj-1/runs/openhighway";
+        let checkpoints = openhighway_workspace::stage_checkpoints(&ws.0, "proj-1").unwrap();
+        let layouts: Vec<_> = checkpoints
+            .iter()
+            .map(|c| (&*c.node_id, c.def_path.as_deref().unwrap()))
+            .map(|(id, def)| (id, def.strip_prefix(run_dir).unwrap()))
+            .collect();
+        assert_eq!(
+            layouts,
+            [
+                ("floorplan", "/21-openroad-generatepdn/counter.def"),
+                ("place", "/34-openroad-detailedplacement/counter.def"),
+                ("cts", "/35-openroad-cts/counter.def"),
+                ("route", "/44-openroad-detailedrouting/counter.def"),
+                ("signoff", "/final/def/counter.def"),
+            ]
+        );
+        assert_eq!(checkpoints[4].label, "Signoff (DRC / LVS / GDSII)");
+        let gds = format!("{run_dir}/final/gds/counter.gds");
+        assert_eq!(checkpoints[4].gds_path, Some(gds));
+        assert!(checkpoints[..4].iter().all(|c| c.odb_path.is_some()));
+        for (_, def) in layouts {
+            let sizes = ws.0.join(format!("{run_dir}{def}.cells"));
             // The minimum needed to draw cells and wires.
+            let sizes = std::fs::read_to_string(sizes).unwrap();
             let words: Vec<_> = sizes.split_whitespace().collect();
             assert_eq!(
                 words.join(" "),
@@ -342,7 +477,8 @@ mod flow {
         let ws = Workspace::new("violations", "module counter; endmodule // violations");
         let done = run(&ws, project()).await;
         assert!(done.record.succeeded, "{:#?}", done.logs);
-        assert_eq!(done.status, NodeStatus::SucceededWithWarnings);
+        assert_eq!(done.status("synth"), NodeStatus::Succeeded);
+        assert_eq!(done.status("signoff"), NodeStatus::SucceededWithWarnings);
         let metrics = &done.record.metrics;
         let digital = metrics.digital.as_ref().unwrap();
         assert_eq!(digital.drc_violations, Some(3));
@@ -366,7 +502,7 @@ mod flow {
             std::fs::write(ws.0.join("src/counter.v"), source).unwrap();
             let done = run(&ws, project()).await;
             assert!(!done.record.succeeded);
-            assert_eq!(done.status, NodeStatus::Failed);
+            assert_eq!(done.status("synth"), NodeStatus::Failed);
             assert!(done.has_log(message), "{:#?}", done.logs);
             assert!(done.record.metrics.digital.is_none());
         }
@@ -388,7 +524,7 @@ mod flow {
         manager.cancel_run(&run_id).unwrap();
         let done = finish(&mut events).await;
         assert!(!done.record.succeeded);
-        assert_eq!(done.status, NodeStatus::Cancelled);
+        assert_eq!(done.status("synth"), NodeStatus::Cancelled);
     }
 
     #[tokio::test]

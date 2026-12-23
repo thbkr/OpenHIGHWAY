@@ -468,7 +468,7 @@ fn finds_the_checkpoints_of_both_digital_flows() {
     }
     let found = find();
     let stages: Vec<&str> = found.iter().map(|c| c.node_id.as_str()).collect();
-    assert_eq!(stages, ["floorplan", "place", "finish"]);
+    assert_eq!(stages, ["floorplan", "place", "signoff"]);
     let def = |i: usize| found[i].def_path.clone().unwrap();
     assert_eq!(def(0), format!("{run}/20-openroad-generatepdn/top.def"));
     assert_eq!(
@@ -495,6 +495,68 @@ fn finds_the_checkpoints_of_both_digital_flows() {
         found[0].def_path.as_deref(),
         Some(&*format!("{results}/2_floorplan.def"))
     );
+
+    // Newer than the results of ORFS. Files that are gone are left out.
+    fixture.put(
+        ".openhighway-work/p1/stages.json",
+        &format!(
+            r#"{{ "inputs": [], "stages": [
+                {{ "node_id": "synth", "label": "Synthesis", "last_step": 12 }},
+                {{ "node_id": "floorplan", "label": "Floorplan", "last_step": 23, "warnings": false,
+                   "def_path": "{run}/13-openroad-floorplan/top.def", "odb_path": "{run}/gone.odb" }}
+            ] }}"#
+        ),
+    );
+    let found = find();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].node_id, "floorplan");
+    assert_eq!(
+        found[0].def_path.as_deref(),
+        Some(&*format!("{run}/13-openroad-floorplan/top.def"))
+    );
+    assert_eq!(found[0].odb_path, None);
+}
+
+#[test]
+fn sweeps_are_replaced_while_they_run() {
+    let fixture = Fixture::new();
+    let sweep = |id: &str, completed| openhighway_core::SweepRecord {
+        sweep_id: id.into(),
+        project_id: "p1".into(),
+        name: String::new(),
+        backend_id: String::new(),
+        pdk: String::new(),
+        axes: vec![],
+        started_at: chrono::Utc::now(),
+        finished_at: None,
+        completed,
+        cancelled: false,
+        points: vec![],
+    };
+    let (first, second) = (sweep("a", false), sweep("b", false));
+    for record in [&first, &second] {
+        save_sweep(&fixture.root, record).unwrap();
+    }
+    let finished = openhighway_core::SweepRecord {
+        completed: true,
+        ..first
+    };
+    save_sweep(&fixture.root, &finished).unwrap();
+    let load = || {
+        let sweeps = load_sweeps(&fixture.root, "p1").unwrap().into_iter();
+        sweeps
+            .map(|s| (s.sweep_id, s.completed))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(load(), [("a".into(), true), ("b".into(), false)]);
+
+    let file = format!("{}/sweeps.json", work_dir("p1"));
+    fixture.put(&file, "[{");
+    assert!(load_sweeps(&fixture.root, "p1").is_err());
+    save_sweep(&fixture.root, &second).unwrap();
+    assert_eq!(load(), [("b".into(), false)]);
+    let damaged = fixture.root.join(file).with_extension("damaged.json");
+    assert_eq!(std::fs::read_to_string(damaged).unwrap(), "[{");
 }
 
 #[test]

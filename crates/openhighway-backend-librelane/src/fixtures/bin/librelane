@@ -4,10 +4,12 @@
 samples=$(dirname "$(readlink -f "$0")")/..
 printf '%s ' "$@"
 echo
-pdk_dir=
+pdk_dir= from= to=
 while [ $# -gt 0 ]; do
   case $1 in
     --flow | --pdk | --scl) shift 2 ;;
+    --from) from=$2; shift 2 ;;
+    --to) to=$2; shift 2 ;;
     --pdk-root) pdk_dir=$2; shift 2 ;;
     --run-tag) tag=$2; shift 2 ;;
     --*) shift ;;
@@ -16,22 +18,51 @@ while [ $# -gt 0 ]; do
 done
 echo "columns=$COLUMNS scl=$STD_CELL_LIBRARY pdk_root=$pdk_dir"
 run=$(dirname "$config")/runs/$tag
-if [ -e "$run" ]; then echo "[00:00:00] ERROR    $run exists"; exit 1; fi
 source=$(sed -n 's/^ *"\(.*\.v\)",*$/\1/p' "$config")
 has() { grep -q "$1" "$source"; }
 
-mkdir -p "$run"
+# Steps of each part, and the last step of the part before it.
+case "$from $to" in
+  " OpenROAD.STAPrePNR") previous= steps="06-yosys-synthesis 12-openroad-staprepnr" ;;
+  "OpenROAD.Floorplan Odb.AddRoutingObstructions")
+    previous=12-openroad-staprepnr steps="13-openroad-floorplan 21-openroad-generatepdn 23-odb-addroutingobstructions" ;;
+  "OpenROAD.GlobalPlacementSkipIO OpenROAD.DetailedPlacement")
+    previous=23-odb-addroutingobstructions steps="24-openroad-globalplacementskipio 34-openroad-detailedplacement" ;;
+  "OpenROAD.CTS OpenROAD.STAMidPNR-2") previous=34-openroad-detailedplacement steps="35-openroad-cts 38-openroad-stamidpnr-2" ;;
+  "OpenROAD.GlobalRouting Checker.WireLength") previous=38-openroad-stamidpnr-2 steps="44-openroad-detailedrouting 51-checker-wirelength" ;;
+  "OpenROAD.FillInsertion ") previous=51-checker-wirelength steps="52-openroad-fillinsertion 64-magic-drc 65-klayout-drc 70-netgen-lvs" ;;
+  *) echo "[00:00:00] ERROR    unexpected steps: $from to $to"; exit 1 ;;
+esac
+# The real one continues after the last step that it finds, whatever it is.
+found=$(ls -d "$run"/[0-9]* 2>/dev/null | tail -n 1)
+if [ "${found##*/}" != "$previous" ] || [ -e "$run/final" ]; then
+  echo "[00:00:00] ERROR    unexpected results in $run: $found"; exit 1
+fi
+
+for step in $steps; do
+  mkdir -p "$run/$step"
+  case $step in
+    06-* | 12-* | 23-* | 38-* | 51-* | 6* | 7*) ;;
+    *) echo "$step" > "$run/$step/counter.def"; echo "$step" > "$run/$step/counter.odb" ;;
+  esac
+done
 if has crash; then exit 1; fi
 if has hang; then echo waiting; sleep 60; fi
 if has broken; then echo "[00:00:00] ERROR    Synthesis failed   "; exit 2; fi
+if has unroutable && [ "$from" = OpenROAD.GlobalRouting ]; then echo "[00:00:00] ERROR    Routing congestion too high   "; exit 2; fi
 
-mkdir -p "$run/final/gds" "$run/44-openroad-detailedrouting" "$run/70-netgen-lvs/reports"
-: > "$run/44-openroad-detailedrouting/counter.drc"
-echo layout > "$run/final/gds/counter.gds"
-mkdir -p "$run/21-openroad-generatepdn" "$run/final/def"
-echo floorplan > "$run/21-openroad-generatepdn/counter.def"
+mkdir -p "$run/final/def"
 echo final > "$run/final/def/counter.def"
 printf '{ "TECH_LEFS": { "nom_*": "%s" },\n  "CELL_LEFS": ["%s"] }\n' "$samples/tech.tlef" "$samples/cells.lef" > "$run/resolved.json"
+case $from in
+  "") echo '{ "design__instance__count": 60, "timing__setup__ws": -1.5 }' > "$run/final/metrics.json"; exit ;;
+  OpenROAD.FillInsertion) ;;
+  *) echo '{ "design__instance__count": 70, "design__die__area": 1698.5 }' > "$run/final/metrics.json"; exit ;;
+esac
+
+mkdir -p "$run/final/gds" "$run/70-netgen-lvs/reports"
+: > "$run/44-openroad-detailedrouting/counter.drc"
+echo layout > "$run/final/gds/counter.gds"
 if has violations; then
   mkdir -p "$run/64-magic-drc/reports" "$run/65-klayout-drc/reports"
   cp "$samples/drc.magic.rpt" "$run/64-magic-drc/reports"

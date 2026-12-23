@@ -79,3 +79,43 @@ Replace LibreLane's single `classic_flow` node with 6 canonical stages matching 
   - Claude implements Rust crates (`crates/openhighway-waveform`, `crates/openhighway-backend-librelane`, `crates/openhighway-executor`, `crates/openhighway-workspace`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`) without touching `apps/desktop/ui/**`.
   - GPT implements `apps/desktop/ui/**` (Waveforms tab + 120fps canvas, Sweep & Pareto explorer, Diagnostics Quick-Fix bar, 6-stage LibreLane mock/UI polish) without touching Rust files.
   - Neither agent changes `crates/openhighway-core/src/v03.rs` or `apps/desktop/ui/src/contracts/protocol.ts` without coordinating first.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not say. Nothing here changes them.
+
+**Waveforms**
+- `list_waveforms` returns the files in the run directory of the project and in the workspace, latest first. `demo_waveform` is not listed. `.raw` and `.csv` files are listed only if their content is a waveform.
+- `max_buckets` is clamped to 64..=4096. At most 1024 signals can be queried at once (`400`). An unknown signal is a `404`.
+- `initial_value` is the value at `x_range[0]`, and `null` before the first change.
+- There is at most one transition per bucket. If a signal changes more often than that, the bucket has one with `is_multi: true`, at the first change and with the last value. Draw the busy pattern up to the next transition. If the signal is quiet after it, a transition with `is_multi: false` follows at the end of the bucket.
+- Analog buckets have the position of their first sample. The first and last one are interpolated at the edges of `x_range`. If `x_is_log`, buckets are distributed logarithmically, so draw on a logarithmic axis.
+- Time is scaled to a readable unit, see `x_unit`. AC results are listed three times: magnitude, `db(...)` and `phase(...)`. `real` signals of a VCD are analog.
+
+**RTL simulation**
+- The request is answered when the simulation has ended. Failures of the tools are `200` with `succeeded: false` and `error`, along with the output. `4xx` means that the request itself is wrong.
+- A project can have one simulation at a time (`409`).
+
+**Sweeps**
+- `POST /api/sweep/run` and `/api/sweep/cancel` answer `202`, like `/api/flow/run`. A project can have one active sweep (`409`). A normal run may be active at the same time.
+- Everything is checked before anything is started: unknown keys, keys given twice and invalid values of any point are refused.
+- The runs of the points send no `run_started`, `log_batch` or other events. Only `sweep_updated` tells about them, always with the whole record.
+- Every sweep ends with one `sweep_updated` with `completed: true`, also after a cancellation (then with `cancelled: true`). Points that did not run are `cancelled`.
+- `max_parallel` is 2 if it is `null`.
+- `is_pareto` is updated after each point. A point without a value for one of the objectives counts as the worst there.
+- `metrics.extra.overlay_markers` is left out. `run_id` is not in the run history.
+- Sweeps that were interrupted by the end of the application are listed as completed and cancelled, without `finished_at`.
+
+**LibreLane stages**
+- The step ranges are larger than in the table of section 3, whose ranges leave out steps between the stages, such as the power grid (`OpenROAD.GeneratePDN`): `synth` starts at the beginning and ends with `OpenROAD.STAPrePNR`, `floorplan` ends with `Odb.AddRoutingObstructions`, `cts` with `OpenROAD.STAMidPNR-2`, and `route` with `Checker.WireLength`. `--from` of the others is as in the table.
+- Unchanged stages go through `running` to `succeeded` at once, with their metrics and a line in the log.
+- The last checkpoint is called `signoff`. For ORFS it is still `finish`.
+- `classic_flow` does not exist any more. `target_node_id: "classic_flow"` is a `404`.
+
+**Diagnostics**
+- `diagnostics` is empty if no rule applies. The order is that in which problems should be solved.
+- `node_id` is that of the log line, or `failed_node_id`. For metrics of a successful run it is `null`.
+- Send `metrics` if there are any: they decide about timing, DRC and LVS, and logs are used only without them. Of logs, the last megabyte is read.
+- `SetConfig` values are numbers. `RunCommandHint` with the id `relax_solver` is a line for a SPICE netlist, all others are for a terminal.

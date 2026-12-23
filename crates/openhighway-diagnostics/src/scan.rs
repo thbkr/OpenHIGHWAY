@@ -1,0 +1,260 @@
+//! Finds the lines that matter in a log.
+
+use aho_corasick::AhoCorasick;
+use openhighway_core::LogLine;
+use std::collections::{BTreeMap, HashSet};
+use std::sync::LazyLock;
+
+/// What a line says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Signal {
+    NoShell,
+    NoDocker,
+    NoImage,
+    NoTool,
+    NoPdk,
+    /// Position in a Verilog file. Counts only together with an error.
+    Position,
+    NoModule,
+    NoPort,
+    Convergence,
+    /// The same if the simulation failed. ngspice may recover from these.
+    MaybeConvergence,
+    NoModel,
+    Congestion,
+    /// The core area is too small for the cells or the power grid.
+    Overfull,
+    SetupViolation,
+    Slack,
+    Drc,
+    Lvs,
+}
+
+/// Case does not matter.
+const PATTERNS: &[(&str, Signal)] = &[
+    ("failed to spawn 'sh'", Signal::NoShell),
+    ("failed to spawn 'docker'", Signal::NoDocker),
+    ("cannot connect to the docker daemon", Signal::NoDocker),
+    ("failed to connect to the docker api", Signal::NoDocker),
+    ("docker daemon is not running", Signal::NoDocker),
+    ("open //./pipe/docker", Signal::NoDocker),
+    ("no docker image with the tools", Signal::NoImage),
+    ("run `docker pull", Signal::NoImage),
+    ("unable to find image", Signal::NoImage),
+    ("pull access denied", Signal::NoImage),
+    ("no such image", Signal::NoImage),
+    ("librelane not found", Signal::NoTool),
+    ("openroad-flow-scripts not found", Signal::NoTool),
+    ("ngspice not found", Signal::NoTool),
+    ("xschem not found", Signal::NoTool),
+    ("verilator were not found", Signal::NoTool),
+    ("icarus verilog was not found", Signal::NoTool),
+    ("verilator was not found", Signal::NoTool),
+    ("command not found", Signal::NoTool),
+    ("sh: 1: ", Signal::NoTool),
+    (
+        "is not recognized as an internal or external command",
+        Signal::NoTool,
+    ),
+    ("no module named 'librelane'", Signal::NoTool),
+    ("pdk ", Signal::NoPdk),
+    (".v:", Signal::Position),
+    (".sv:", Signal::Position),
+    (".vh:", Signal::Position),
+    (".svh:", Signal::Position),
+    ("' not found!", Signal::NoModule),
+    ("is not part of the design", Signal::NoModule),
+    ("cannot find file containing module", Signal::NoModule),
+    ("can't open input file", Signal::NoModule),
+    ("port '", Signal::NoPort),
+    ("timestep too small", Signal::Convergence),
+    ("iteration limit reached", Signal::MaybeConvergence),
+    ("no convergence", Signal::MaybeConvergence),
+    ("singular matrix", Signal::MaybeConvergence),
+    ("could not find a valid modelname", Signal::NoModel),
+    ("can't find model", Signal::NoModel),
+    ("unable to find definition of model", Signal::NoModel),
+    ("unknown subckt", Signal::NoModel),
+    ("could not find include file", Signal::NoModel),
+    ("could not find library file", Signal::NoModel),
+    ("no such parameter on this device", Signal::NoModel),
+    ("finished with congestion", Signal::Congestion),
+    ("finished with overflow", Signal::Congestion),
+    ("congestion too high", Signal::Congestion),
+    ("grt-0116", Signal::Congestion),
+    ("grt-0118", Signal::Congestion),
+    ("grt-0119", Signal::Congestion),
+    ("exceeds 100%", Signal::Overfull),
+    ("utilization is probably too high", Signal::Overfull),
+    ("utilization greater than 100%", Signal::Overfull),
+    ("pdn-0185", Signal::Overfull),
+    ("gpl-0301", Signal::Overfull),
+    ("gpl-0302", Signal::Overfull),
+    ("dpl-0036", Signal::Overfull),
+    ("detailed placement failed", Signal::Overfull),
+    ("setup violation", Signal::SetupViolation),
+    ("worst slack", Signal::Slack),
+    ("wns ", Signal::Slack),
+    ("drc errors found", Signal::Drc),
+    ("lvs errors found", Signal::Lvs),
+    ("netlists do not match", Signal::Lvs),
+];
+
+static MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {
+    let patterns = PATTERNS.iter().map(|(text, _)| text);
+    AhoCorasick::builder()
+        .ascii_case_insensitive(true)
+        .build(patterns)
+        .expect("valid patterns")
+});
+
+/// Only the end of longer logs is read, to stay within a few milliseconds. The reason of a failure
+/// is there.
+const MAX_BYTES: usize = 1024 * 1024;
+const MAX_LINE_BYTES: usize = 1000;
+/// Evidence is shown in one line.
+const MAX_EVIDENCE_CHARS: usize = 300;
+/// Syntax errors tend to cause others.
+const MAX_POSITIONS: usize = 5;
+
+#[derive(Debug, Clone)]
+pub(crate) struct Evidence {
+    pub(crate) text: String,
+    pub(crate) node_id: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct Found {
+    /// First line with each signal.
+    first: BTreeMap<Signal, Evidence>,
+    /// Errors at a position in a Verilog file.
+    pub(crate) positions: Vec<(Position, Evidence)>,
+    /// Last worst setup slack that was printed.
+    pub(crate) slack: Option<(f64, Evidence)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Position {
+    pub(crate) path: String,
+    pub(crate) line: u32,
+}
+
+impl Found {
+    pub(crate) fn get(&self, signal: Signal) -> Option<&Evidence> {
+        self.first.get(&signal)
+    }
+}
+
+pub(crate) fn scan(logs: &[LogLine]) -> Found {
+    let mut bytes = 0;
+    let recent = logs.iter().rev().take_while(|line| {
+        bytes += line.text.len().min(MAX_LINE_BYTES);
+        bytes <= MAX_BYTES
+    });
+    let start = logs.len() - recent.count();
+
+    let mut found = Found::default();
+    let mut positions = HashSet::new();
+    for line in &logs[start..] {
+        let text = truncated(&line.text, MAX_LINE_BYTES);
+        let evidence = || Evidence {
+            text: text.trim().chars().take(MAX_EVIDENCE_CHARS).collect(),
+            node_id: line.node_id.clone(),
+        };
+        for hit in MATCHER.find_overlapping_iter(text) {
+            let signal = PATTERNS[hit.pattern().as_usize()].1;
+            match signal {
+                Signal::Position => {
+                    if found.positions.len() < MAX_POSITIONS
+                        && is_error(text)
+                        && let Some(position) = position(text, hit.end())
+                        && positions.insert(position.clone())
+                    {
+                        found.positions.push((position, evidence()));
+                    }
+                }
+                Signal::Slack => {
+                    if let Some(slack) = setup_slack(text) {
+                        found.slack = Some((slack, evidence()));
+                    }
+                }
+                _ if found.first.contains_key(&signal) => {}
+                _ if is_meant(signal, text, hit.start()) => {
+                    found.first.insert(signal, evidence());
+                }
+                _ => {}
+            }
+        }
+    }
+    found
+}
+
+fn truncated(text: &str, max: usize) -> &str {
+    &text[..text.floor_char_boundary(max)]
+}
+
+fn contains(text: &str, part: &str) -> bool {
+    let (text, part) = (text.as_bytes(), part.as_bytes());
+    text.windows(part.len())
+        .any(|window| window.eq_ignore_ascii_case(part))
+}
+
+fn is_error(text: &str) -> bool {
+    contains(text, "error") && !contains(text, "warning")
+}
+
+/// Patterns that are too general by themselves.
+fn is_meant(signal: Signal, text: &str, start: usize) -> bool {
+    match signal {
+        // `sh: 1: yosys: not found`
+        Signal::NoTool if text[start..].starts_with("sh: 1: ") => text.ends_with("not found"),
+        Signal::NoPdk => contains(text, "not found") && is_error(text),
+        // `port 'clk' not found`
+        Signal::NoPort => contains(&text[start..], "' not found"),
+        // `ERROR: Module `top' not found!`
+        Signal::NoModule => is_error(text),
+        // `setup violation count 0`, and `No setup violations found`
+        Signal::SetupViolation => {
+            let last = text.split_whitespace().next_back().unwrap_or_default();
+            last.parse() != Ok(0) && !contains(&text[..start], "no ")
+        }
+        Signal::Drc | Signal::Lvs => {
+            let mut words = text[..start].split_whitespace().rev();
+            words.find_map(|word| word.parse::<u64>().ok()) != Some(0)
+        }
+        _ => true,
+    }
+}
+
+/// The position around `.v:`, which ends at `end`.
+fn position(text: &str, end: usize) -> Option<Position> {
+    let digits = text[end..].bytes().take_while(u8::is_ascii_digit).count();
+    let line = text[end..end + digits].parse().ok()?;
+    let head = &text[..end - 1];
+    let separators = |c: char| c.is_whitespace() || "\"'`([<".contains(c);
+    let start = head.rfind(separators).map_or(0, |i| {
+        i + head[i..].chars().next().map_or(1, char::len_utf8)
+    });
+    let path = head[start..].trim_start_matches("./");
+    (!path.is_empty() && line > 0).then(|| Position {
+        path: path.into(),
+        line,
+    })
+}
+
+/// From lines such as `wns max -0.35` and `worst slack -0.35`.
+fn setup_slack(text: &str) -> Option<f64> {
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let (value, name) = words.split_last()?;
+    let name: Vec<&str> = name.iter().map(String::as_str).collect();
+    let is_setup = matches!(
+        name[..],
+        ["wns"] | ["wns", "max"] | ["worst", "slack"] | ["worst", "slack", "max"]
+    );
+    let slack = value.parse().ok().filter(|_| is_setup);
+    // OpenSTA prints a huge number if there are no paths.
+    slack.filter(|slack: &f64| slack.abs() < 1e29)
+}

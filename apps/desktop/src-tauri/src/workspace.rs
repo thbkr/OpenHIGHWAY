@@ -15,10 +15,10 @@ use tauri::State;
 use crate::DesktopState;
 use crate::launch::LaunchProject;
 
-type Desktop<'a> = State<'a, DesktopState>;
-type Answer<T> = Result<T, String>;
+pub(crate) type Desktop<'a> = State<'a, DesktopState>;
+pub(crate) type Answer<T> = Result<T, String>;
 
-fn answer<T>(result: CoreResult<T>) -> Answer<T> {
+pub(crate) fn answer<T>(result: CoreResult<T>) -> Answer<T> {
     result.map_err(|e| e.to_string())
 }
 
@@ -27,12 +27,13 @@ impl DesktopState {
         self.projects.workspace()
     }
 
-    /// Opening a project may change the workspace, which runs and layouts have to follow.
+    /// Opening a project may change the workspace, which everything else has to follow.
     fn entered(&self, opened: CoreResult<OpenedProject>) -> Answer<OpenedProject> {
         if opened.is_ok() {
             let root = self.projects.workspace_root();
             self.runs.set_workspace_root(root.clone());
-            self.layouts.set_workspace_root(root);
+            self.layouts.set_workspace_root(root.clone());
+            self.waveforms.set_workspace_root(root);
         }
         answer(opened)
     }

@@ -92,7 +92,7 @@ impl Workspace {
     }
 
     /// Location of an existing file for other programs, with symlinks resolved.
-    pub(crate) fn locate(&self, path: &str) -> Result<PathBuf> {
+    pub fn locate(&self, path: &str) -> Result<PathBuf> {
         let relative = self.entry_path(path)?;
         let real = self.dir.canonicalize(&relative);
         Ok(self.real_root.join(real.map_err(failed(path))?))
