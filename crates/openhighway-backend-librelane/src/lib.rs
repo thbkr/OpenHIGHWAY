@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 use openhighway_core::{
     BackendInfo, ConfigField, ConfigFieldType, ConfigSchema, ConfigSection, DesignDomain,
-    FlowBackend, FlowGraph, GeneratedConfigBundle, ProjectManifest, Result, RunMetrics,
+    EnumOption, FlowBackend, FlowGraph, GeneratedConfigBundle, ProjectManifest, Result, RunMetrics,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -95,6 +95,33 @@ impl FlowBackend for LibreLaneBackend {
                             unit: Some("ns".into()),
                             advanced: false,
                         },
+                        ConfigField {
+                            key: "USE_SLANG".into(),
+                            label: "SystemVerilog Frontend (slang)".into(),
+                            description: "Reads packages and other SystemVerilog that Yosys \
+                                          itself does not support. Needs LibreLane 3"
+                                .into(),
+                            field_type: ConfigFieldType::Enum {
+                                options: vec![
+                                    EnumOption {
+                                        value: "auto".into(),
+                                        label: "Automatic (for .sv / .svh)".into(),
+                                    },
+                                    EnumOption {
+                                        value: "true".into(),
+                                        label: "On".into(),
+                                    },
+                                    EnumOption {
+                                        value: "false".into(),
+                                        label: "Off".into(),
+                                    },
+                                ],
+                            },
+                            required: false,
+                            default_value: Some(json!("auto")),
+                            unit: None,
+                            advanced: false,
+                        },
                     ],
                 },
                 ConfigSection {
@@ -105,13 +132,27 @@ impl FlowBackend for LibreLaneBackend {
                         optional(
                             "FP_CORE_UTIL",
                             "Core Utilization",
-                            "Share of the core area covered by cells",
+                            "Share of the core area covered by cells. Not used if a die area is set",
                             ConfigFieldType::Float {
                                 min: Some(1.0),
                                 max: Some(100.0),
                                 step: Some(1.0),
                             },
                             Some("%"),
+                        ),
+                        optional(
+                            "DIE_AREA",
+                            "Die Area",
+                            "Left, bottom, right and top edge, e.g. 0 0 800 800. Replaces the core utilization",
+                            ConfigFieldType::String,
+                            Some("µm"),
+                        ),
+                        optional(
+                            "CORE_AREA",
+                            "Core Area",
+                            "Area for cells inside of the die area, e.g. 10 10 790 790. Leaves the margin of LibreLane if blank",
+                            ConfigFieldType::String,
+                            Some("µm"),
                         ),
                         optional(
                             "PL_TARGET_DENSITY_PCT",

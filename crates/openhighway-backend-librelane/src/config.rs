@@ -3,7 +3,10 @@
 //! LibreLane evaluates strings such as `expr::...` and expands `$` and `*` in paths, so values are
 //! checked here before they are written.
 
-use openhighway_backend_common::{Settings, check, is_identifier, is_name_char, is_plain_path};
+use openhighway_backend_common::{
+    SLANG_SINGLE_UNIT, Settings, check, include_dirs, is_identifier, is_name_char, is_plain_path,
+    is_systemverilog,
+};
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -57,6 +60,29 @@ pub(crate) fn generate(
     for key in ["FP_CORE_UTIL", "PL_TARGET_DENSITY_PCT"] {
         if let Some(value) = settings.optional_number(key)? {
             config.insert(key.into(), json!(value));
+        }
+    }
+
+    let use_slang = match settings.text("USE_SLANG")?.as_str() {
+        "auto" => project.source_files.iter().any(|f| is_systemverilog(f)),
+        choice => choice == "true",
+    };
+    let include_dirs = include_dirs(&project.source_files);
+    if use_slang {
+        config.insert("USE_SLANG".into(), json!(true));
+        if !include_dirs.is_empty() {
+            config.insert("SLANG_ARGUMENTS".into(), json!([SLANG_SINGLE_UNIT]));
+        }
+    }
+    if !include_dirs.is_empty() {
+        config.insert("VERILOG_INCLUDE_DIRS".into(), json!(include_dirs));
+    }
+    if let Some(floorplan) = settings.floorplan("DIE_AREA", "CORE_AREA")? {
+        config.remove("FP_CORE_UTIL");
+        config.insert("FP_SIZING".into(), json!("absolute"));
+        config.insert("DIE_AREA".into(), json!(floorplan.die));
+        if let Some(core) = floorplan.core {
+            config.insert("CORE_AREA".into(), json!(core));
         }
     }
 

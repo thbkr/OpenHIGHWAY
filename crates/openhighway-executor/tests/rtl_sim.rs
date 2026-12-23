@@ -28,6 +28,16 @@ if [ -f fail ]; then exit 1; fi
 if grep -q dumpvars rtl/tb.v; then echo data > out.fst; else echo data > .openhighway-work/p/sim/waves.vcd; fi
 "#;
 
+/// Compiles to a script that records its arguments.
+const FAKE_VERILATOR: &str = r#"#!/bin/sh
+if [ "$1" = --version ]; then cat tools/version; exit; fi
+printf '%s\n' "$@" > verilator.args
+while [ "$1" != --Mdir ]; do shift; done
+mkdir -p "$2"
+printf '#!/bin/sh\nprintf "%%s\\n" "$@" > simv.args\nif [ -d results ]; then echo data > results/xcelium/tb.vcd; fi\n' > "$2/simv"
+chmod +x "$2/simv"
+"#;
+
 const DUT: &str = "module dut(input clk, output reg [3:0] q);\n  initial q = 0;\n  always @(posedge clk) q <= q + 1;\nendmodule\n";
 const TB: &str = "`timescale 1ns/1ps\nmodule tb;\n  reg clk = 0;\n  wire [3:0] q;\n  dut u(.clk(clk), .q(q));\n  always #5 clk = ~clk;\n  initial #100 $finish;\nendmodule\n";
 
@@ -64,14 +74,27 @@ impl Workspace {
         RunManager::new(self.0.clone(), [])
     }
 
+    fn write_tool(&self, name: &str, script: &str) {
+        let path = format!("tools/bin/{name}");
+        self.write(&path, script);
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(self.0.join(path), executable).unwrap();
+    }
+
+    /// A request that uses the stand-ins, with a choice between both simulators.
+    fn fake_auto(&self, verilator_version: &str) -> RtlSimRequest {
+        self.write("tools/version", verilator_version);
+        self.write_tool("verilator", FAKE_VERILATOR);
+        RtlSimRequest {
+            simulator: RtlSimulator::Auto,
+            ..self.fake()
+        }
+    }
+
     /// A request that uses the stand-ins.
     fn fake(&self) -> RtlSimRequest {
-        for (name, script) in [("iverilog", FAKE_IVERILOG), ("vvp", FAKE_VVP)] {
-            let path = format!("tools/bin/{name}");
-            self.write(&path, script);
-            let executable = std::fs::Permissions::from_mode(0o755);
-            std::fs::set_permissions(self.0.join(path), executable).unwrap();
-        }
+        self.write_tool("iverilog", FAKE_IVERILOG);
+        self.write_tool("vvp", FAKE_VVP);
         let mut request = request(RtlSimulator::Iverilog);
         request.project.target = ExecutionTargetConfig::Local {
             tool_root: Some(self.0.join("tools").to_str().unwrap().into()),
@@ -157,6 +180,83 @@ async fn respects_the_dump_of_the_testbench() {
 }
 
 #[tokio::test]
+async fn testbenches_get_plusargs_and_directories() {
+    let workspace = Workspace::new();
+    let dump = "initial begin\n  $dumpfile(\n    \"results/xcelium/tb.vcd\"\n  );\n  $dumpvars;\nend\nendmodule";
+    workspace.write("rtl/tb.v", &TB.replace("endmodule", dump));
+    let manager = workspace.manager();
+    let plusargs = ["+DUMP_VCD", "+N_CYCLES=1000"].map(String::from);
+    let mut request = workspace.fake_auto("Verilator 5.020 2024-01-01");
+    request.plusargs = plusargs.to_vec();
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    assert_eq!(result.simulator_used, "iverilog");
+    let args = workspace.read("vvp.args");
+    assert!(
+        args.ends_with("simv\n+DUMP_VCD\n+N_CYCLES=1000\n"),
+        "{args}"
+    );
+    assert!(!workspace.read("iverilog.args").contains('+'));
+    assert!(workspace.0.join("results/xcelium").is_dir());
+
+    std::fs::remove_dir_all(workspace.0.join("results")).unwrap();
+    request.simulator = RtlSimulator::Verilator;
+    let result = manager.run_rtl_sim(request).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    assert_eq!(workspace.read("simv.args"), "+DUMP_VCD\n+N_CYCLES=1000\n");
+    let args = workspace.read("verilator.args");
+    assert!(!args.contains('+') && !args.contains("results"), "{args}");
+    assert_eq!(
+        result.waveform_path.as_deref(),
+        Some("results/xcelium/tb.vcd")
+    );
+}
+
+#[tokio::test]
+async fn systemverilog_prefers_verilator() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let used = async |request: RtlSimRequest| {
+        let result = manager.run_rtl_sim(request).await.unwrap();
+        assert!(result.succeeded, "{result:?}");
+        result.simulator_used
+    };
+    const VERSION: &str = "Verilator 5.020 2024-01-01 rev";
+    let verilog = workspace.fake_auto(VERSION);
+    assert_eq!(used(verilog.clone()).await, "iverilog");
+
+    workspace.write("rtl/pkg.sv", "package p; endpackage");
+    workspace.write("rtl/defs.svh", "");
+    for source in ["rtl/pkg.sv", "rtl/defs.svh"] {
+        let mut request = verilog.clone();
+        request.project.source_files.insert(0, source.into());
+        assert_eq!(used(request.clone()).await, "verilator", "{source}");
+        request.simulator = RtlSimulator::Iverilog;
+        assert_eq!(used(request).await, "iverilog");
+    }
+    let mut systemverilog = verilog.clone();
+    systemverilog.extra_sources = vec!["rtl/pkg.sv".into()];
+    assert_eq!(used(systemverilog.clone()).await, "verilator");
+    workspace.write(
+        "rtl/tb.v",
+        &TB.replace(
+            "endmodule",
+            "assert property (@(posedge clk) 1);\nendmodule",
+        ),
+    );
+    assert_eq!(used(verilog).await, "verilator");
+
+    // This version cannot run testbenches.
+    workspace.write("tools/version", "Verilator 4.038 2020-07-11 rev");
+    assert_eq!(used(systemverilog.clone()).await, "iverilog");
+    std::fs::remove_file(workspace.0.join("tools/bin/verilator")).unwrap();
+    // One that is really installed would be found as well.
+    if !installed("verilator") {
+        assert_eq!(used(systemverilog).await, "iverilog");
+    }
+}
+
+#[tokio::test]
 async fn failures_are_results() {
     let workspace = Workspace::new();
     let manager = workspace.manager();
@@ -209,6 +309,10 @@ async fn invalid_requests_are_refused() {
     assert!(matches!(e, CoreError::Config(_)), "{e:?}");
     let e = refused(&|r| r.top_module = Some("tb; reboot".into())).await;
     assert!(matches!(e, CoreError::Config(_)), "{e:?}");
+    for plusarg in ["DUMP", "+A B", "+A;reboot", "+A=$(reboot)", ""] {
+        let e = refused(&|r| r.plusargs = vec!["+OK".into(), plusarg.into()]).await;
+        assert!(matches!(e, CoreError::Config(_)), "{plusarg}: {e:?}");
+    }
     let e = refused(&|r| r.testbench_file = "../tb.v".into()).await;
     assert!(matches!(e, CoreError::Config(_)), "{e:?}");
 }
@@ -283,6 +387,48 @@ async fn real_simulators_write_waveforms() {
         let error = result.error.unwrap();
         assert!(error.contains("rtl/dut.v:2"), "{error}");
     }
+}
+
+/// Packages, enumerations, headers and assertions over several files, which Icarus Verilog does not
+/// support. Runs only where Verilator is installed.
+#[tokio::test]
+async fn real_verilator_runs_systemverilog() {
+    if !installed("verilator") {
+        eprintln!("verilator is not installed");
+        return;
+    }
+    let workspace = Workspace::new();
+    workspace.write(
+        "rtl/counter_pkg.sv",
+        "package counter_pkg;\n  parameter int WIDTH = 4;\n  typedef enum logic [1:0] {IDLE, RUN} state_e;\nendpackage\n",
+    );
+    workspace.write("inc/defs.svh", "`define RESET '0\n");
+    workspace.write(
+        "rtl/counter.sv",
+        "`include \"defs.svh\"\nmodule counter import counter_pkg::*; (input logic clk, rst_n, output logic [WIDTH-1:0] q);\n  state_e state;\n  always_ff @(posedge clk or negedge rst_n)\n    if (!rst_n) begin state <= IDLE; q <= `RESET; end\n    else begin state <= RUN; if (state == RUN) q <= q + 1; end\nendmodule\n",
+    );
+    let testbench = "`timescale 1ns/1ps\nmodule tb;\n  logic clk = 0, rst_n = 0;\n  logic [counter_pkg::WIDTH-1:0] q;\n  int cycles = 1;\n  counter dut (.*);\n  always #5 clk = ~clk;\n  initial begin\n    if ($test$plusargs(\"DUMP_VCD\")) begin\n      $dumpfile(\n        \"results/xcelium/tb.vcd\"\n      );\n      $dumpvars(0, tb);\n    end\n    void'($value$plusargs(\"N_CYCLES=%d\", cycles));\n    #12 rst_n = 1;\n    repeat (cycles) @(posedge clk);\n    #1 $display(\"q=%0d\", q);\n    $finish;\n  end\n  assert property (@(posedge clk) disable iff (!rst_n) q < LIMIT);\nendmodule\n";
+    workspace.write("tb/tb.sv", &testbench.replace("LIMIT", "10"));
+    let mut request = request(RtlSimulator::Auto);
+    request.project.source_files = ["rtl/counter_pkg.sv", "inc/defs.svh", "rtl/counter.sv"]
+        .map(String::from)
+        .to_vec();
+    request.testbench_file = "tb/tb.sv".into();
+    request.plusargs = vec!["+DUMP_VCD".into(), "+N_CYCLES=6".into()];
+    let manager = workspace.manager();
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    assert_eq!(result.simulator_used, "verilator");
+    assert!(result.stdout.contains("q=5"), "{result:?}");
+    let waveform = result.waveform_path.unwrap();
+    assert_eq!(waveform, "results/xcelium/tb.vcd");
+    assert!(is_not_empty(&workspace.0.join(waveform)));
+
+    // Assertions are not ignored.
+    workspace.write("tb/tb.sv", &testbench.replace("LIMIT", "3"));
+    let result = manager.run_rtl_sim(request).await.unwrap();
+    assert!(!result.succeeded, "{result:?}");
+    assert!(result.stdout.contains("Assertion failed"), "{result:?}");
 }
 
 fn is_not_empty(path: &Path) -> bool {

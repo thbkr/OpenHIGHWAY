@@ -10,6 +10,8 @@ struct Knobs {
     /// Used if the project does not set it.
     default_utilization: f64,
     min_utilization: f64,
+    /// Replaces the utilization if it is set.
+    die_area: &'static str,
     density: &'static str,
     /// None if the default depends on the PDK.
     default_density: Option<f64>,
@@ -23,6 +25,7 @@ const ORFS: Knobs = Knobs {
     utilization: "core_utilization",
     default_utilization: 40.0,
     min_utilization: 5.0,
+    die_area: "die_area",
     density: "place_density",
     default_density: Some(0.6),
     full_density: 1.0,
@@ -35,6 +38,7 @@ const LIBRELANE: Knobs = Knobs {
     // The PDK may have another default.
     default_utilization: 50.0,
     min_utilization: 1.0,
+    die_area: "DIE_AREA",
     density: "PL_TARGET_DENSITY_PCT",
     default_density: None,
     full_density: 100.0,
@@ -92,7 +96,9 @@ pub(crate) fn relax_layout(project: &ProjectManifest, with_density: bool) -> Vec
     let mut fixes = Vec::new();
     let current = number(project, knobs.utilization).unwrap_or(knobs.default_utilization);
     let utilization = (current * 0.8).floor().max(knobs.min_utilization);
-    if utilization < current {
+    let die_area = project.config.get(knobs.die_area).and_then(Value::as_str);
+    let has_die_area = die_area.is_some_and(|area| !area.trim().is_empty());
+    if utilization < current && !has_die_area {
         fixes.push(set(
             "lower_utilization",
             format!("Lower core utilization to {utilization}%"),

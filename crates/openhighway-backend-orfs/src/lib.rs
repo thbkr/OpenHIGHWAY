@@ -53,10 +53,52 @@ impl FlowBackend for OrfsBackend {
     }
 
     fn config_schema(&self) -> ConfigSchema {
+        let area = |key: &str, label: &str, description: &str| ConfigField {
+            key: key.into(),
+            label: label.into(),
+            description: description.into(),
+            field_type: ConfigFieldType::String,
+            required: false,
+            default_value: None,
+            unit: Some("µm".into()),
+            advanced: true,
+        };
         ConfigSchema {
             backend_id: "orfs".into(),
             version: "1.0".into(),
             sections: vec![
+                ConfigSection {
+                    id: "sources".into(),
+                    title: "RTL Sources".into(),
+                    description: None,
+                    fields: vec![ConfigField {
+                        key: "hdl_frontend".into(),
+                        label: "HDL Frontend".into(),
+                        description: "Reads the sources for synthesis. slang supports packages \
+                                      and other SystemVerilog that Yosys itself does not"
+                            .into(),
+                        field_type: ConfigFieldType::Enum {
+                            options: vec![
+                                EnumOption {
+                                    value: "auto".into(),
+                                    label: "Automatic (slang for .sv / .svh)".into(),
+                                },
+                                EnumOption {
+                                    value: "default".into(),
+                                    label: "Yosys".into(),
+                                },
+                                EnumOption {
+                                    value: "slang".into(),
+                                    label: "slang (SystemVerilog)".into(),
+                                },
+                            ],
+                        },
+                        required: false,
+                        default_value: Some(json!("auto")),
+                        unit: None,
+                        advanced: false,
+                    }],
+                },
                 ConfigSection {
                     id: "timing".into(),
                     title: "Clock & Timing".into(),
@@ -100,7 +142,8 @@ impl FlowBackend for OrfsBackend {
                         ConfigField {
                             key: "core_utilization".into(),
                             label: "Core Utilization".into(),
-                            description: "Percentage of core area occupied by standard cells"
+                            description: "Percentage of core area occupied by standard cells. \
+                                          Not used if a die area is set"
                                 .into(),
                             field_type: ConfigFieldType::Integer {
                                 min: Some(5),
@@ -111,6 +154,18 @@ impl FlowBackend for OrfsBackend {
                             unit: Some("%".into()),
                             advanced: false,
                         },
+                        area(
+                            "die_area",
+                            "Die Area",
+                            "Left, bottom, right and top edge, e.g. 0 0 800 800. Replaces the \
+                             core utilization",
+                        ),
+                        area(
+                            "core_area",
+                            "Core Area",
+                            "Area for cells inside of the die area, e.g. 10 10 790 790. Leaves a \
+                             small margin if blank",
+                        ),
                         ConfigField {
                             key: "place_density".into(),
                             label: "Placement Density".into(),

@@ -601,8 +601,12 @@ async fn simulations_and_diagnostics_answer_in_the_agreed_form() {
         "module tb; reg a = 0; initial #1 a = 1; endmodule",
     )
     .unwrap();
-    // Succeeds only where Icarus Verilog is installed. The answer has the same form anyway.
+    sim["plusargs"] = json!(["+A; reboot"]);
     sim["testbench_file"] = json!("tb.v");
+    let (status, reply) = post_json(&app, "/api/sim/rtl", sim.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    sim["plusargs"] = json!(["+DUMP_VCD"]);
+    // Succeeds only where Icarus Verilog is installed. The answer has the same form anyway.
     let (status, reply) = post_json(&app, "/api/sim/rtl", sim).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     assert_eq!(reply["simulator_used"], "iverilog");

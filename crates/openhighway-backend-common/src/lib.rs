@@ -6,8 +6,12 @@ use openhighway_executor::ExecContext;
 
 mod settings;
 
-pub use openhighway_workspace::is_plain_path;
-pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
+pub use openhighway_workspace::{is_plain_path, is_systemverilog, is_verilog_header};
+pub use settings::{Area, Floorplan, Settings, check, is_identifier, is_name_char, work_dir};
+
+/// Makes slang read all files as one, like the other tools do. Otherwise, macros of a listed header
+/// are unknown to the files after it, and a package in it is defined again where it is included.
+pub const SLANG_SINGLE_UNIT: &str = "--single-unit";
 
 /// `RunMetrics::extra` key holding the `OverlayMarker` list.
 pub const OVERLAY_MARKERS_KEY: &str = "overlay_markers";
@@ -25,6 +29,18 @@ pub async fn read_if_exists(ctx: &ExecContext, path: &str) -> Result<Option<Stri
         Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// Directories of the headers among the source files.
+pub fn include_dirs(sources: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for file in sources.iter().filter(|file| is_verilog_header(file)) {
+        let dir = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
+        if !dirs.iter().any(|known| known == dir) {
+            dirs.push(dir.into());
+        }
+    }
+    dirs
 }
 
 /// Brings the final layout and its markers to the local workspace, where the viewer opens them.
