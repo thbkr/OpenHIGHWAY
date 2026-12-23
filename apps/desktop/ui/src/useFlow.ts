@@ -1,164 +1,149 @@
 import { useEffect, useState } from "react";
-import type { FlowGraph, FlowNode, LogLine, NodeStatus } from "./contracts/protocol";
+import type {
+  AppEvent,
+  FlowGraph,
+  FlowNode,
+  LogLine,
+  ProjectManifest,
+  RunMetrics,
+  RunRecord,
+} from "./contracts/protocol";
+import { projects, runs as samples } from "./demo";
+import type { OpenHighwayClient } from "./transport/client";
+import { sampleSession } from "./transport/simulate";
 
 type Session = {
   nodes: FlowNode[];
   logs: LogLine[];
-  queue: string[];
+  runId?: string;
+  active?: boolean;
+  cancelling?: boolean;
+  metrics?: RunMetrics;
 };
 
-function line(
-  text: string,
-  node_id?: string,
-  severity: LogLine["severity"] = "info",
-  time = Date.now(),
-): LogLine {
-  return { seq: 0, timestamp: new Date(time).toISOString(), node_id, severity, text };
-}
-
-function append(logs: LogLine[], ...entries: LogLine[]) {
-  return logs.concat(entries.map((entry, i) => ({ ...entry, seq: logs.length + i + 1 })));
-}
-
-const sampleStages: Record<string, [number, string]> = {
-  synth: [43, "Mapped RTL to sky130_fd_sc_hd standard cells."],
-  floorplan: [18, "Floorplan and power distribution network initialized."],
-  place: [84, "Placement legalized. No overlapping instances."],
-  cts: [32, "Clock tree synthesized for core_clock."],
-  route: [156, "Detailed routing complete. DRC violations: 0"],
-  finish: [49, "Static timing analysis complete. WNS: +0.36 ns   TNS: 0.00 ns"],
-};
-
-function initialSession(graph: FlowGraph, sample: boolean): Session {
-  let logs: LogLine[] = [];
-  let time = Date.now() - 382000;
-  const nodes = graph.nodes.map((node) => {
-    if (!sample || !sampleStages[node.id] || node.status !== "pending") {
-      logs = append(logs, line(node.label + " · " + node.status, node.id));
-      return node;
-    }
-    const [seconds, message] = sampleStages[node.id];
-    const started_at = new Date(time).toISOString();
-    time += seconds * 1000;
-    if (node.id === "route")
-      logs = append(
-        logs,
-        line(
-          "High routing demand near macro boundary. Rerouting local nets.",
-          node.id,
-          "warning",
-          time - 8000,
-        ),
-      );
-    logs = append(logs, line(message, node.id, "info", time));
-    if (node.id === "finish")
-      logs = append(
-        logs,
-        line("Writing GDSII stream to results/sky130hd/picorv32/6_final.gds", node.id, "stdout", time),
-        line("Demo flow completed successfully in 00:06:22.", node.id, "info", time),
-      );
-    const status: NodeStatus = node.id === "route" ? "succeeded_with_warnings" : "succeeded";
-    return { ...node, status, started_at, finished_at: new Date(time).toISOString() };
-  });
-  return { nodes, logs, queue: [] };
-}
-
-// Walk dependencies, not the displayed group order (SPICE corners are siblings).
-export function executionOrder(nodes: FlowNode[], target_node_id?: string) {
-  const byId = new Map(nodes.map((n) => [n.id, n]));
-  const order = new Set<string>();
-  const visiting = new Set<string>();
-  function visit(id: string) {
-    if (order.has(id)) return;
-    const node = byId.get(id);
-    if (!node || visiting.has(id)) throw new Error("Invalid dependency at " + id);
-    visiting.add(id);
-    node.depends_on.forEach(visit);
-    visiting.delete(id);
-    order.add(id);
+function update(session: Session, event: AppEvent, now: string): Session {
+  if (event.event === "run_started") {
+    // Replayed on reconnect or stream lag. Replace statuses, retain logs already received.
+    const previous = session.runId === event.run_id ? session : { logs: [] };
+    return { ...previous, nodes: event.graph.nodes, runId: event.run_id, active: true };
   }
-  if (target_node_id) visit(target_node_id);
-  else nodes.forEach((node) => visit(node.id));
-  return [...order];
-}
-
-// Local rehearsal only. No execution/cancellation transport is exposed yet.
-export function useFlow(graph: FlowGraph | null, sample: boolean) {
-  const [session, setSession] = useState<Session>({ nodes: [], logs: [], queue: [] });
-  useEffect(() => {
-    if (graph) setSession(initialSession(graph, sample));
-  }, [graph, sample]);
-
-  function start(target_node_id?: string) {
-    if (!graph || session.queue.length) return;
-    try {
-      const queue = executionOrder(graph.nodes, target_node_id);
-      const nodes = graph.nodes.map(
-        (node): FlowNode => ({
-          ...node,
-          status: node.id === queue[0] ? "running" : queue.includes(node.id) ? "queued" : "pending",
-          started_at: node.id === queue[0] ? new Date().toISOString() : null,
-          finished_at: null,
-        }),
-      );
-      setSession({
-        nodes,
-        queue,
-        logs: append(
-          session.logs,
-          line("Simulation started · no EDA tools will run."),
-          line("Starting " + nodes.find((n) => n.id === queue[0])?.label, queue[0]),
-        ),
+  if (event.event === "run_finished") {
+    if (event.record.run_id !== session.runId) return session;
+    return { ...session, active: false, cancelling: false, metrics: event.record.metrics };
+  }
+  if (!("run_id" in event) || event.run_id !== session.runId) return session;
+  switch (event.event) {
+    case "node_status_changed": {
+      const { node_id, status } = event;
+      const nodes = session.nodes.map((node) => {
+        if (node.id !== node_id) return node;
+        if (status === "pending" || status === "queued") return { ...node, status };
+        if (status === "running") return { ...node, status, started_at: now };
+        return { ...node, status, finished_at: now };
       });
-    } catch (error) {
-      setSession({ ...session, logs: append(session.logs, line(String(error), undefined, "error")) });
+      return { ...session, nodes };
+    }
+    case "log_batch":
+      return { ...session, logs: session.logs.concat(event.lines) };
+    case "run_metrics_updated":
+      return { ...session, metrics: event.metrics };
+  }
+}
+
+export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph?: FlowGraph) {
+  const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
+  const [history, setHistory] = useState<RunRecord[]>(client.mode === "mock" ? samples : []);
+  const [review, selectRun] = useState<string>();
+  const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
+  const connected = !!graph && graph === subscribedGraph;
+  const [starting, setStarting] = useState(false);
+  const [error, setError] = useState("");
+
+  useEffect(() => {
+    setError("");
+    selectRun(undefined);
+    if (!graph) {
+      setSession({ nodes: [], logs: [] });
+      return;
+    }
+    setSession(
+      client.mode === "mock" && project === projects[0]
+        ? sampleSession(graph)
+        : { nodes: graph.nodes, logs: [] },
+    );
+
+    // The stream covers every project. Match the planned graph before adopting a run ID.
+    return client.subscribeEvents(
+      (event) => {
+        if (event.event === "error") {
+          setError(event.message);
+          return;
+        }
+        if (event.event === "run_started") {
+          if (event.graph.id !== graph.id || event.graph.backend_id !== graph.backend_id) return;
+          setStarting(false);
+          selectRun(undefined);
+        }
+        if (event.event === "run_finished") {
+          const { record } = event;
+          setHistory((prev) => (prev.some((r) => r.run_id === record.run_id) ? prev : [...prev, record]));
+        }
+        const now = new Date().toISOString();
+        setSession((prev) => update(prev, event, now));
+      },
+      (ready) => {
+        setSubscribedGraph(ready ? graph : undefined);
+        // Only active runs will be replayed. Don't leave a run stuck if it ends offline.
+        if (!ready) {
+          setStarting(false);
+          setSession((prev) =>
+            prev.active ? { ...prev, active: false, cancelling: false, nodes: graph.nodes } : prev,
+          );
+        }
+      },
+    );
+  }, [client, graph, project]);
+
+  const running = starting || !!session.active;
+  async function start(manifest: ProjectManifest, targetNodeId?: string) {
+    if (!connected || running) return;
+    setStarting(true);
+    setError("");
+    try {
+      // Only run_started sets the active ID. Even run_finished can precede the response.
+      await client.runFlow(manifest, targetNodeId);
+    } catch (e) {
+      setStarting(false);
+      setError(String(e));
     }
   }
-  useEffect(() => {
-    if (!session.queue.length) return;
-    const timer = setTimeout(
-      () =>
-        setSession((prev) => {
-          const [id, ...queue] = prev.queue;
-          if (!id) return prev;
-          const now = new Date().toISOString();
-          const nodes = prev.nodes.map((node): FlowNode => {
-            if (node.id === id) return { ...node, status: "succeeded", finished_at: now };
-            if (node.id === queue[0]) return { ...node, status: "running", started_at: now };
-            return node;
-          });
-          const next = nodes.find((n) => n.id === queue[0]);
-          return {
-            nodes,
-            queue,
-            logs: append(
-              prev.logs,
-              line(nodes.find((n) => n.id === id)?.label + " complete (simulated).", id),
-              next ? line("Starting " + next.label, next.id) : line("Simulation complete."),
-            ),
-          };
-        }),
-      1600,
-    );
-    return () => clearTimeout(timer);
-  }, [session.queue]);
 
-  function cancel() {
-    setSession((prev) => ({
-      queue: [],
-      logs: append(prev.logs, line("Simulation cancelled.", prev.queue[0], "warning")),
-      nodes: prev.nodes.map((node) =>
-        node.status === "running" || node.status === "queued"
-          ? { ...node, status: "cancelled", finished_at: new Date().toISOString() }
-          : node,
-      ),
-    }));
+  async function cancel() {
+    const { runId } = session;
+    if (!runId || !session.active || session.cancelling) return;
+    setSession((prev) => ({ ...prev, cancelling: true }));
+    try {
+      await client.cancelRun(runId);
+    } catch (e) {
+      setSession((prev) => (prev.runId === runId ? { ...prev, cancelling: false } : prev));
+      setError(String(e));
+    }
   }
+
+  const runs = history.filter((r) => r.project_id === project.id && r.backend_id === project.backend_id);
+  const selected = runs.find((r) => r.run_id === review) ?? (session.active ? undefined : runs.at(-1));
   return {
     ...session,
+    runs,
+    selected,
+    selectRun,
+    metrics: selected?.metrics ?? session.metrics,
+    connected,
+    error,
+    dismiss: () => setError(""),
     start,
     cancel,
-    running: !!session.queue.length,
+    running,
     clear: () => setSession((prev) => ({ ...prev, logs: [] })),
   };
 }

@@ -11,9 +11,8 @@ import {
   Gauge,
   Zap,
 } from "lucide-react";
-import type { DigitalMetrics, RunRecord } from "./contracts/protocol";
+import type { DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { runs } from "./demo";
 import { LayoutPreview } from "./Layout";
 
 function fmt(value?: number | null, decimals = 2, signed = false) {
@@ -78,8 +77,11 @@ function Trend({
 }) {
   const [hover, setHover] = useState<number>();
   const [hidden, setHidden] = useState<string>();
-  const x = (i: number) => (i * 100) / (records.length - 1);
-  const y = (v: number) => 50 - v * 125;
+  const x = (i: number) => (records.length === 1 ? 50 : (i * 100) / (records.length - 1));
+  const values = records.flatMap(({ metrics }) => series.map(([key]) => metrics.digital?.[key]));
+  const extent = values.reduce<number>((max, value) => Math.max(max, Math.abs(value ?? 0)), 0.4);
+  const limit = Math.ceil(extent * 5) / 5;
+  const y = (v: number) => 50 - (v / limit) * 50;
   const active = hover ?? selected;
   return (
     <div className="panel trend">
@@ -97,68 +99,74 @@ function Trend({
           </button>
         ))}
       </div>
-      <div className="plot" onMouseLeave={() => setHover(undefined)}>
-        {[0.4, 0.2, 0, -0.2, -0.4].map((tick) => (
-          <div className={"gridline " + (tick === 0 ? "zero" : "")} key={tick} style={{ top: y(tick) + "%" }}>
-            <code>{tick.toFixed(1)}</code>
-          </div>
-        ))}
-        <svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
-          {series.map(([key, , color]) => {
-            if (hidden === key) return null;
-            const points = records
-              .map((record, i) => [x(i), y(record.metrics.digital![key]!)].join(","))
-              .join(" ");
-            return (
-              <g key={key}>
-                <defs>
-                  <linearGradient id={key} x2="0" y2="1">
-                    <stop stopColor={color} stopOpacity=".21" />
-                    <stop offset="1" stopColor={color} stopOpacity="0" />
-                  </linearGradient>
-                </defs>
-                <polygon points={points + " 100,100 0,100"} fill={`url(#${key})`} />
-                <polyline
-                  points={points}
+      {!values.some((v) => v != null) ? (
+        <p className="empty">No timing results yet.</p>
+      ) : (
+        <div className="plot" onMouseLeave={() => setHover(undefined)}>
+          {[limit, limit / 2, 0, -limit / 2, -limit].map((tick) => (
+            <div
+              className={"gridline " + (tick === 0 ? "zero" : "")}
+              key={tick}
+              style={{ top: y(tick) + "%" }}
+            >
+              <code>{tick.toFixed(1)}</code>
+            </div>
+          ))}
+          <svg width="100%" height="100%" viewBox="0 0 100 100" preserveAspectRatio="none" aria-hidden="true">
+            {series.map(([key, , color]) => {
+              if (hidden === key) return null;
+              const path = records.map(({ metrics }, i) => {
+                const value = metrics.digital?.[key];
+                if (value == null) return "";
+                const command = records[i - 1]?.metrics.digital?.[key] == null ? "M" : "L";
+                return command + x(i) + "," + y(value);
+              });
+              return (
+                <path
+                  key={key}
+                  d={path.join(" ")}
                   fill="none"
                   stroke={color}
                   vectorEffect="non-scaling-stroke"
                   strokeWidth="2.1"
                   strokeLinejoin="round"
                 />
-              </g>
-            );
-          })}
-        </svg>
-        {records.map(({ run_id, metrics: { digital } }, i) => (
-          <button
-            key={run_id}
-            className="plot-point"
-            style={{ left: x(i) + "%" }}
-            aria-label={"View run " + run_id}
-            onFocus={() => setHover(i)}
-            onBlur={() => setHover(undefined)}
-            onMouseEnter={() => setHover(i)}
-            onClick={() => select(i)}
-          >
-            {series.map(
-              ([key, , color]) =>
-                hidden !== key && <i key={key} style={{ top: y(digital![key]!) + "%", color }} />,
-            )}
-            <code className={active === i ? "purple" : ""}>#{run_id}</code>
-          </button>
-        ))}
-        {hover != null && (
-          <div className="tooltip" style={{ left: Math.min(x(hover), 70) + "%" }}>
-            Run #{records[hover].run_id}
-            {series.map(([key, label, color]) => (
-              <div key={key} style={{ color }}>
-                {label} {fmt(records[hover].metrics.digital![key])} ns
-              </div>
-            ))}
-          </div>
-        )}
-      </div>
+              );
+            })}
+          </svg>
+          {records.map(({ run_id, metrics: { digital } }, i) => (
+            <button
+              key={run_id}
+              className="plot-point"
+              style={{ left: x(i) + "%", width: Math.min(10.5, 100 / records.length) + "%" }}
+              aria-label={"View run " + run_id}
+              onFocus={() => setHover(i)}
+              onBlur={() => setHover(undefined)}
+              onMouseEnter={() => setHover(i)}
+              onClick={() => select(i)}
+            >
+              {series.map(
+                ([key, , color]) =>
+                  hidden !== key &&
+                  digital?.[key] != null && <i key={key} style={{ top: y(digital[key]) + "%", color }} />,
+              )}
+              {i % Math.ceil(records.length / 10) === 0 && (
+                <code className={active === i ? "purple" : ""}>#{i + 1}</code>
+              )}
+            </button>
+          ))}
+          {hover != null && records[hover] && (
+            <div className="tooltip" style={{ left: Math.min(x(hover), 70) + "%" }}>
+              Run #{hover + 1} · {records[hover].label}
+              {series.map(([key, label, color]) => (
+                <div key={key} style={{ color }}>
+                  {label} {fmt(records[hover].metrics.digital?.[key])} ns
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -179,37 +187,60 @@ export function Dashboard({
   client,
   open,
   analog,
+  projectName,
+  runs,
+  metrics,
+  selected,
+  selectRun,
+  live,
 }: {
   client: OpenHighwayClient;
   open: () => void;
   analog: boolean;
+  projectName: string;
+  runs: RunRecord[];
+  metrics?: RunMetrics;
+  selected?: RunRecord;
+  selectRun: (id?: string) => void;
+  live: boolean;
 }) {
-  const [index, select] = useState(runs.length - 1);
   const [pvt, setPvt] = useState(analog);
-  const run = runs[index];
-  const data = run.metrics.digital!;
+  const index = runs.findIndex((r) => r.run_id === selected?.run_id);
+  const select = (i: number) => selectRun(runs[i]?.run_id);
+  const data = metrics?.digital ?? {};
+  const corners = metrics?.analog_corners ?? [];
+  const count = pvt ? corners.length : runs.length;
   return (
     <div className="dashboard">
       <div className="dash-head">
         <h2>Run overview</h2>
         <label className="selector">
           <Activity />
-          <select aria-label="Review run" value={index} onChange={(e) => select(+e.target.value)}>
+          <select
+            aria-label="Review run"
+            title={selected?.run_id}
+            value={index}
+            disabled={!runs.length}
+            onChange={(e) => select(+e.target.value)}
+          >
+            {live && <option value={-1}>Live run</option>}
+            {!live && !runs.length && <option value={-1}>No runs yet</option>}
             {runs
               .map((r, i) => (
-                <option value={i} key={i}>
-                  Run #{r.run_id} · {r.label}
+                <option value={i} key={r.run_id}>
+                  Run #{i + 1} · {r.label}
                 </option>
               ))
               .reverse()}
           </select>
           <ChevronDown />
         </label>
-        <small title="Example data for PicoRV32 and an analog amplifier">Sample data</small>
+        {client.mode === "mock" && <small>Sample data</small>}
         <div className="checks">
           {checks.map(([label, key]) => (
             <span key={key} className={data[key] === 0 ? "green" : data[key] == null ? "amber" : "red"}>
-              {data[key] === 0 ? <Check /> : <CircleX />} {label} {fmt(data[key], 0)}
+              {data[key] == null ? null : data[key] === 0 ? <Check /> : <CircleX />} {label}{" "}
+              {fmt(data[key], 0)}
             </span>
           ))}
         </div>
@@ -227,7 +258,10 @@ export function Dashboard({
           <button aria-pressed={pvt} onClick={() => setPvt(true)}>
             PVT corners
           </button>
-          <small className="push">{pvt ? "OpAmp · 3 corners" : "PicoRV32 · 10 runs"}</small>
+          <small className="push">
+            {projectName} · {count} {pvt ? "corner" : "run"}
+            {count !== 1 && "s"}
+          </small>
         </div>
         <div className="table-wrap">
           {pvt ? (
@@ -250,7 +284,7 @@ export function Dashboard({
                 </tr>
               </thead>
               <tbody>
-                {run.metrics.analog_corners.map((c) => (
+                {corners.map((c) => (
                   <tr key={c.corner_name}>
                     <td>{c.corner_name}</td>
                     <td>{c.process}</td>
@@ -273,7 +307,7 @@ export function Dashboard({
                 <tr>
                   {[
                     "Run",
-                    "Clock",
+                    "Label",
                     "Area (µm²)",
                     "Utilization",
                     "WNS (ns)",
@@ -289,16 +323,23 @@ export function Dashboard({
               <tbody>
                 {runs
                   .map(({ run_id, label, metrics, succeeded }, i) => {
-                    const d = metrics.digital!;
+                    const d = metrics.digital ?? {};
                     return (
                       <tr key={run_id} className={index === i ? "current" : ""} onClick={() => select(i)}>
                         <td>
-                          <button onClick={() => select(i)}>#{run_id}</button>
+                          <button title={run_id} onClick={() => select(i)}>
+                            #{i + 1}
+                          </button>
                         </td>
                         <td>{label}</td>
                         <td>{fmt(d.die_area_um2, 0)}</td>
-                        <td>{fmt(d.utilization_pct, 1)}%</td>
-                        <td className={d.wns_ns! < 0 ? "red" : "green"}>{fmt(d.wns_ns, 2, true)}</td>
+                        <td>
+                          {fmt(d.utilization_pct, 1)}
+                          {d.utilization_pct != null && "%"}
+                        </td>
+                        <td className={d.wns_ns == null ? "" : d.wns_ns < 0 ? "red" : "green"}>
+                          {fmt(d.wns_ns, 2, true)}
+                        </td>
                         <td>{fmt(d.tns_ns)}</td>
                         <td>{fmt(d.fmax_mhz, 1)}</td>
                         <td>{fmt(d.total_power_mw, 1)}</td>
@@ -312,6 +353,7 @@ export function Dashboard({
               </tbody>
             </table>
           )}
+          {!count && <p className="empty">{pvt ? "No corner data." : "Completed runs will appear here."}</p>}
         </div>
       </div>
     </div>

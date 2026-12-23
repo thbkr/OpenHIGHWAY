@@ -214,3 +214,48 @@ export interface LogLine {
   severity: "info" | "warning" | "error" | "stdout" | "stderr";
   text: string;
 }
+
+export interface LayerDescriptor {
+  gds_layer: number;
+  gds_datatype: number;
+  name: string;
+  color_hex: string;
+  opacity: number;
+  visible_by_default: boolean;
+}
+
+export interface PdkDescriptor {
+  id: string;
+  display_name: string;
+  foundry: string;
+  node_nm: number;
+  manufacturable: boolean;
+  license: string;
+  supported_backends: string[];
+  layers: LayerDescriptor[];
+  extra: Record<string, unknown>;
+}
+
+export type OverlayKind = "drc_violation" | "timing_path" | "antenna_violation" | "macro_boundary";
+
+export interface OverlayMarker {
+  id: string;
+  kind: OverlayKind;
+  label: string;
+  bounds_um: [number, number, number, number];
+  details: string | null;
+}
+
+export type AppEvent =
+  | { event: "hardware_probed"; profile: HardwareProfile }
+  | { event: "backends_listed"; backends: BackendInfo[] }
+  | { event: "pdks_listed"; pdks: PdkDescriptor[] }
+  | { event: "config_schema_loaded"; schema: ConfigSchema }
+  | { event: "config_preview_ready"; bundle: GeneratedConfigBundle }
+  | { event: "flow_planned"; graph: FlowGraph }
+  | { event: "run_started"; run_id: string; graph: FlowGraph }
+  | { event: "node_status_changed"; run_id: string; node_id: string; status: NodeStatus }
+  | { event: "log_batch"; run_id: string; lines: LogLine[] }
+  | { event: "run_metrics_updated"; run_id: string; metrics: RunMetrics }
+  | { event: "run_finished"; record: RunRecord }
+  | { event: "error"; message: string };

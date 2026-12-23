@@ -1,4 +1,8 @@
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { simulate } from "./simulate";
 import type {
+  AppEvent,
   BackendInfo,
   ConfigSchema,
   ConfigField,
@@ -9,6 +13,9 @@ import type {
   ViewportRequest,
 } from "../contracts/protocol";
 
+type EventHandler = (event: AppEvent) => void;
+type ConnectionHandler = (connected: boolean) => void;
+
 export interface OpenHighwayClient {
   mode: "tauri" | "http" | "mock";
   probeHardware(): Promise<HardwareProfile>;
@@ -16,44 +23,59 @@ export interface OpenHighwayClient {
   getConfigSchema(backendId: string): Promise<ConfigSchema>;
   previewConfig(project: ProjectManifest): Promise<GeneratedConfigBundle>;
   planFlow(project: ProjectManifest): Promise<FlowGraph>;
+  runFlow(project: ProjectManifest, targetNodeId?: string): Promise<string>;
+  cancelRun(runId: string): Promise<void>;
+  // Returns cleanup immediately, even while the event stream is connecting.
+  subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler): () => void;
   renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray>;
-}
-
-declare global {
-  interface Window {
-    __TAURI_INTERNALS__?: {
-      invoke: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
-    };
-  }
 }
 
 class TauriTransport implements OpenHighwayClient {
   mode = "tauri" as const;
 
-  private invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
-    if (!window.__TAURI_INTERNALS__) {
-      throw new Error("Tauri IPC not available");
-    }
-    return window.__TAURI_INTERNALS__.invoke<T>(cmd, args);
-  }
-
   probeHardware() {
-    return this.invoke<HardwareProfile>("probe_hw");
+    return invoke<HardwareProfile>("probe_hw");
   }
   listBackends() {
-    return this.invoke<BackendInfo[]>("list_backends");
+    return invoke<BackendInfo[]>("list_backends");
   }
   getConfigSchema(backendId: string) {
-    return this.invoke<ConfigSchema>("get_config_schema", { backendId });
+    return invoke<ConfigSchema>("get_config_schema", { backendId });
   }
   previewConfig(project: ProjectManifest) {
-    return this.invoke<GeneratedConfigBundle>("preview_generated_config", { project });
+    return invoke<GeneratedConfigBundle>("preview_generated_config", { project });
   }
   planFlow(project: ProjectManifest) {
-    return this.invoke<FlowGraph>("plan_flow", { project });
+    return invoke<FlowGraph>("plan_flow", { project });
+  }
+  runFlow(project: ProjectManifest, targetNodeId?: string) {
+    return invoke<string>("run_flow", { project, targetNodeId });
+  }
+  cancelRun(runId: string) {
+    return invoke<void>("cancel_run", { runId });
+  }
+  subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    async function connect() {
+      const stop = await listen<AppEvent>("app-event", ({ payload }) => {
+        if (!disposed) onEvent(payload);
+      });
+      if (disposed) return stop();
+      unlisten = stop;
+      await invoke("subscribe_events");
+      if (!disposed) onConnection?.(true);
+    }
+    connect().catch((error) => {
+      if (!disposed) onEvent({ event: "error", message: String(error) });
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
-    const buf = await this.invoke<ArrayBuffer>("render_layout_frame", { req });
+    const buf = await invoke<ArrayBuffer>("render_layout_frame", { req });
     return new Uint8ClampedArray(buf);
   }
 }
@@ -75,7 +97,10 @@ class HttpTransport implements OpenHighwayClient {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(body),
     });
-    if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      throw new Error(body?.error ?? `HTTP ${res.status} on ${path}`);
+    }
     return res.json() as Promise<T>;
   }
 
@@ -93,6 +118,51 @@ class HttpTransport implements OpenHighwayClient {
   }
   planFlow(project: ProjectManifest) {
     return this.postJson<FlowGraph>("/api/flow/plan", project);
+  }
+  async runFlow(project: ProjectManifest, targetNodeId?: string) {
+    const { run_id } = await this.postJson<{ run_id: string }>("/api/flow/run", {
+      project,
+      target_node_id: targetNodeId,
+    });
+    return run_id;
+  }
+  async cancelRun(runId: string) {
+    await this.postJson("/api/flow/cancel", { run_id: runId });
+  }
+  subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
+    const url = new URL(this.baseUrl + "/api/events", window.location.href);
+    url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+    let socket: WebSocket;
+    let retry: number | undefined;
+    let delay = 500;
+    function connect() {
+      socket = new WebSocket(url);
+      socket.onopen = () => {
+        delay = 500;
+        onConnection?.(true);
+      };
+      socket.onmessage = ({ data }) => {
+        let event: AppEvent;
+        try {
+          event = JSON.parse(data);
+        } catch {
+          onEvent({ event: "error", message: "Invalid event JSON" });
+          return;
+        }
+        onEvent(event);
+      };
+      socket.onclose = () => {
+        onConnection?.(false);
+        retry = window.setTimeout(connect, delay);
+        delay = Math.min(delay * 2, 10000);
+      };
+    }
+    connect();
+    return () => {
+      window.clearTimeout(retry);
+      socket.onopen = socket.onmessage = socket.onclose = null;
+      socket.close();
+    };
   }
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const res = await fetch(`${this.baseUrl}/api/viz/frame`, {
@@ -310,6 +380,29 @@ export PLACE_DENSITY = ${config.place_density}`,
     };
   }
 
+  private listeners = new Set<EventHandler>();
+  private simulation?: ReturnType<typeof simulate>;
+
+  subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
+    this.listeners.add(onEvent);
+    onConnection?.(true);
+    return () => {
+      this.listeners.delete(onEvent);
+    };
+  }
+  async runFlow(project: ProjectManifest, targetNodeId?: string) {
+    const graph = await this.planFlow(project);
+    if (this.simulation) throw new Error("Simulation already running");
+    this.simulation = simulate(project, graph, targetNodeId, (event) => {
+      if (event.event === "run_finished") this.simulation = undefined;
+      this.listeners.forEach((listener) => listener(event));
+    });
+    return this.simulation.runId;
+  }
+  async cancelRun(runId: string) {
+    if (this.simulation?.runId === runId) this.simulation.cancel();
+  }
+
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const {
       width_px: w,
@@ -357,7 +450,7 @@ export PLACE_DENSITY = ${config.place_density}`,
 }
 
 export async function createClient(): Promise<OpenHighwayClient> {
-  if (typeof window !== "undefined" && window.__TAURI_INTERNALS__) {
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     return new TauriTransport();
   }
   const http = new HttpTransport();

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { ViewportRequest } from "./contracts/protocol";
+import type { OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 // The sole document served by both transports is demo_soc (200 × 200 µm).
@@ -20,17 +20,64 @@ function scale(camera: Camera, width: number, height: number) {
   return (Math.min(width, height) * camera.zoom) / 220;
 }
 
+function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
+  const markers = metrics?.extra.overlay_markers;
+  if (!Array.isArray(markers)) return [];
+  return markers.filter(
+    (m): m is OverlayMarker =>
+      (m?.kind === "drc_violation" || m?.kind === "timing_path") &&
+      typeof m.id === "string" &&
+      typeof m.label === "string" &&
+      (m.details === null || typeof m.details === "string") &&
+      Array.isArray(m.bounds_um) &&
+      m.bounds_um.length === 4 &&
+      m.bounds_um.every(Number.isFinite),
+  );
+}
+
+function focusMarker({ bounds_um: [x0, y0, x1, y1] }: OverlayMarker): Camera {
+  return {
+    x: (x0 + x1) / 2,
+    y: (y0 + y1) / 2,
+    zoom: Math.max(0.25, Math.min(128, 140 / Math.max(x1 - x0, y1 - y0))),
+  };
+}
+
+function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, markers: OverlayMarker[]) {
+  const [left, bottom, right, top] = req.world_bounds_um;
+  const sx = req.width_px / (right - left);
+  const sy = req.height_px / (top - bottom);
+  const pixel = req.width_px / ctx.canvas.clientWidth;
+  ctx.lineWidth = 2 * pixel;
+  for (const marker of markers) {
+    const [x0, y0, x1, y1] = marker.bounds_um;
+    const { x, y } = focusMarker(marker);
+    // Match the renderer's upward Y axis and keep subpixel violations visible.
+    const w = Math.max(6 * pixel, (x1 - x0) * sx);
+    const h = Math.max(6 * pixel, (y1 - y0) * sy);
+    const px = (x - left) * sx - w / 2;
+    const py = (top - y) * sy - h / 2;
+    const color = marker.kind === "drc_violation" ? "#ff7889" : "#f3b95e";
+    ctx.fillStyle = color + "30";
+    ctx.strokeStyle = color;
+    ctx.fillRect(px, py, w, h);
+    ctx.strokeRect(px, py, w, h);
+  }
+}
+
 function Frame({
   client,
   camera,
   visible,
   overlays,
+  markers,
   move,
 }: {
   client: OpenHighwayClient;
   camera: Camera;
   visible: number[];
   overlays: boolean;
+  markers?: OverlayMarker[];
   move?: (c: Camera) => void;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -95,6 +142,7 @@ function Frame({
         if (canvas.width !== width) canvas.width = width;
         if (canvas.height !== height) canvas.height = height;
         ctx.putImageData(image, 0, 0);
+        if (overlays && markers) drawMarkers(ctx, req, markers);
         setError("");
       } catch (e) {
         if (!disposed) setError(String(e));
@@ -111,7 +159,7 @@ function Frame({
       pending.current = undefined;
       cancelAnimationFrame(handle);
     };
-  }, [client, camera, visible, overlays, size]);
+  }, [client, camera, visible, overlays, markers, size]);
 
   useEffect(() => {
     if (!move) return;
@@ -165,7 +213,8 @@ export function LayoutPreview({ client, open }: { client: OpenHighwayClient; ope
   );
 }
 
-export function Layout({ client }: { client: OpenHighwayClient }) {
+export function Layout({ client, metrics }: { client: OpenHighwayClient; metrics?: RunMetrics }) {
+  const markers = useMemo(() => diagnostics(metrics), [metrics]);
   const [camera, move] = useState(fit);
   const [visible, setVisible] = useState<number[]>(all);
   const [overlays, setOverlays] = useState(true);
@@ -192,7 +241,14 @@ export function Layout({ client }: { client: OpenHighwayClient }) {
             <Expand /> Fit
           </button>
         </div>
-        <Frame client={client} camera={camera} visible={visible} overlays={overlays} move={move} />
+        <Frame
+          client={client}
+          camera={camera}
+          visible={visible}
+          overlays={overlays}
+          markers={markers}
+          move={move}
+        />
         <div className="strip">
           <Crosshair />
           <code>
@@ -224,6 +280,32 @@ export function Layout({ client }: { client: OpenHighwayClient }) {
         <label>
           <input type="checkbox" checked={overlays} onChange={() => setOverlays(!overlays)} /> Show overlays
         </label>
+        <h3>
+          Diagnostics <small className="push">{markers.length}</small>
+        </h3>
+        <div className="diagnostics">
+          {!markers.length && <small>No DRC or timing markers.</small>}
+          {markers.map((marker) => {
+            const camera = focusMarker(marker);
+            const drc = marker.kind === "drc_violation";
+            return (
+              <button
+                key={marker.id}
+                title={marker.details ?? marker.label}
+                onClick={() => {
+                  setOverlays(true);
+                  move(camera);
+                }}
+              >
+                <span className={drc ? "red" : "amber"}>{drc ? "DRC" : "Timing"}</span>
+                {marker.label}
+                <code>
+                  {camera.x.toFixed(2)}, {camera.y.toFixed(2)} µm
+                </code>
+              </button>
+            );
+          })}
+        </div>
         <h3>Jump to coordinates</h3>
         <form
           onSubmit={(e) => {
