@@ -192,7 +192,7 @@ jobs:
         run: |
           mkdir -p dist
           find apps/desktop/src-tauri/target/release/bundle -type f \
-            \( -name '*.deb' -o -name '*.AppImage' -o -name '*.dmg' -o -name '*.msi' \) \
+            \( -iname 'openhighway*.deb' -o -iname 'openhighway*.AppImage' -o -iname 'openhighway*.dmg' -o -iname 'openhighway*.msi' \) \
             -exec cp {} dist/ \;
           ls -l dist
 

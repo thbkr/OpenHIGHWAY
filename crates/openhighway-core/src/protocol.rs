@@ -128,5 +128,6 @@ pub enum AppEvent {
     LogBatch { run_id: String, lines: Vec<LogLine> },
     RunMetricsUpdated { run_id: String, metrics: RunMetrics },
     RunFinished { record: RunRecord },
+    SweepUpdated { sweep: crate::SweepRecord },
     Error { message: String },
 }

@@ -273,6 +273,7 @@ export type AppEvent =
   | { event: "log_batch"; run_id: string; lines: LogLine[] }
   | { event: "run_metrics_updated"; run_id: string; metrics: RunMetrics }
   | { event: "run_finished"; record: RunRecord }
+  | { event: "sweep_updated"; sweep: SweepRecord }
   | { event: "error"; message: string };
 
 // --- v0.2 Contracts (crates/openhighway-core/src/workspace.rs & protocol.rs) ---
@@ -357,4 +358,205 @@ export interface StageCheckpoint {
   def_path?: string | null;
   odb_path?: string | null;
   gds_path?: string | null;
+}
+
+// --- v0.3 Contracts (crates/openhighway-core/src/v03.rs) ---
+
+export type WaveformFormat = "vcd" | "fst" | "spice_raw" | "csv";
+export type WaveformDomain = "digital" | "analog";
+export type SignalKind =
+  | "wire"
+  | "reg"
+  | "integer"
+  | "real"
+  | "voltage"
+  | "current"
+  | "frequency"
+  | "other";
+
+export interface WaveformSignalInfo {
+  id: string;
+  scope: string;
+  name: string;
+  bit_width: number;
+  kind: SignalKind;
+  domain: WaveformDomain;
+  unit?: string | null;
+}
+
+export interface WaveformInfo {
+  document_id: string;
+  format: WaveformFormat;
+  x_axis_label: string;
+  x_unit: string;
+  x_is_log: boolean;
+  x_bounds: [number, number];
+  signals: WaveformSignalInfo[];
+}
+
+export interface WaveformArtifact {
+  path: string;
+  label: string;
+  format: WaveformFormat;
+  size_bytes: number;
+  modified_at?: string | null;
+}
+
+export interface WaveformQueryRequest {
+  document_id: string;
+  signal_ids: string[];
+  x_range: [number, number];
+  max_buckets: number;
+}
+
+export interface DigitalTransition {
+  x: number;
+  value: string;
+  is_multi: boolean;
+}
+
+export interface AnalogBucket {
+  x: number;
+  min: number;
+  max: number;
+  first: number;
+  last: number;
+}
+
+export type WaveformSeries =
+  | {
+      domain: "digital";
+      signal_id: string;
+      bit_width: number;
+      initial_value?: string | null;
+      transitions: DigitalTransition[];
+    }
+  | {
+      domain: "analog";
+      signal_id: string;
+      unit?: string | null;
+      y_bounds: [number, number];
+      buckets: AnalogBucket[];
+    };
+
+export interface WaveformQueryResponse {
+  document_id: string;
+  x_range: [number, number];
+  series: WaveformSeries[];
+}
+
+export type RtlSimulator = "auto" | "iverilog" | "verilator";
+
+export interface RtlSimRequest {
+  project: ProjectManifest;
+  testbench_file: string;
+  top_module?: string | null;
+  simulator: RtlSimulator;
+  extra_sources: string[];
+}
+
+export interface RtlSimResult {
+  succeeded: boolean;
+  simulator_used: string;
+  duration_ms: number;
+  waveform_path?: string | null;
+  stdout: string;
+  stderr: string;
+  error?: string | null;
+}
+
+export interface SweepAxis {
+  key: string;
+  label: string;
+  values: unknown[];
+}
+
+export interface SweepRequest {
+  project: ProjectManifest;
+  name: string;
+  axes: SweepAxis[];
+  max_parallel?: number | null;
+  target_node_id?: string | null;
+}
+
+export type SweepPointStatus = "pending" | "running" | "succeeded" | "failed" | "cancelled";
+
+export interface SweepPoint {
+  index: number;
+  label: string;
+  overrides: Record<string, unknown>;
+  status: SweepPointStatus;
+  run_id?: string | null;
+  metrics?: RunMetrics | null;
+  duration_ms?: number | null;
+  error?: string | null;
+  is_pareto: boolean;
+}
+
+export interface SweepRecord {
+  sweep_id: string;
+  project_id: string;
+  name: string;
+  backend_id: string;
+  pdk: string;
+  axes: SweepAxis[];
+  started_at: string;
+  finished_at?: string | null;
+  completed: boolean;
+  cancelled: boolean;
+  points: SweepPoint[];
+}
+
+export type DiagnosticSeverity = "error" | "warning" | "info";
+
+export type QuickFixAction =
+  | {
+      kind: "set_config";
+      key: string;
+      value: unknown;
+      rerun_from_node?: string | null;
+    }
+  | {
+      kind: "switch_target";
+      target: ExecutionTargetConfig;
+    }
+  | {
+      kind: "open_file";
+      path: string;
+      line?: number | null;
+    }
+  | {
+      kind: "run_command_hint";
+      command: string;
+    };
+
+export interface QuickFix {
+  id: string;
+  label: string;
+  description: string;
+  action: QuickFixAction;
+}
+
+export interface FlowDiagnostic {
+  id: string;
+  rule_id: string;
+  severity: DiagnosticSeverity;
+  node_id?: string | null;
+  title: string;
+  summary: string;
+  evidence?: string | null;
+  file_path?: string | null;
+  line_number?: number | null;
+  quick_fixes: QuickFix[];
+}
+
+export interface AnalyzeDiagnosticsRequest {
+  project: ProjectManifest;
+  logs: LogLine[];
+  metrics?: RunMetrics | null;
+  failed_node_id?: string | null;
+}
+
+export interface AnalyzeDiagnosticsResponse {
+  diagnostics: FlowDiagnostic[];
 }
