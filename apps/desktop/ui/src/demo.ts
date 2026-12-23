@@ -2,6 +2,11 @@ import type { AnalogCornerMetrics, ProjectManifest, RunRecord } from "./contract
 
 const exampleRoot = "apps/desktop/ui/examples/";
 const created = "2026-01-01T00:00:00Z";
+const defaultTarget: ProjectManifest["target"] =
+  typeof navigator !== "undefined" && /Win/i.test(navigator.platform || navigator.userAgent)
+    ? { kind: "docker", image: "", mounts: [] }
+    : { kind: "local" };
+
 function project(top: string, name: string, files: string[], backend: string): ProjectManifest {
   const analog = backend === "spice";
   return {
@@ -12,7 +17,7 @@ function project(top: string, name: string, files: string[], backend: string): P
     backend_id: backend,
     top_module: top,
     source_files: files.map((file) => exampleRoot + file),
-    target: { kind: "local" },
+    target: defaultTarget,
     config: analog ? { load_pdk_models: false } : {},
     macros: [],
     created_at: created,
