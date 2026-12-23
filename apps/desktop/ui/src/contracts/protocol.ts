@@ -274,3 +274,87 @@ export type AppEvent =
   | { event: "run_metrics_updated"; run_id: string; metrics: RunMetrics }
   | { event: "run_finished"; record: RunRecord }
   | { event: "error"; message: string };
+
+// --- v0.2 Contracts (crates/openhighway-core/src/workspace.rs & protocol.rs) ---
+
+export type ExternalViewerKind = "open_road_gui" | "k_layout" | "surfer" | "xschem";
+
+export interface ProjectFileEnvelope {
+  format_version: number;
+  project: ProjectManifest;
+}
+
+export interface OpenedProject {
+  path: string;
+  project: ProjectManifest;
+  runs: RunRecord[];
+}
+
+export interface SaveProjectResponse {
+  path: string;
+  updated_at: string;
+}
+
+export interface RecentProjectEntry {
+  path: string;
+  name: string;
+  backend_id: string;
+  pdk: string;
+  opened_at: string;
+}
+
+export interface WorkspaceEntry {
+  path: string;
+  name: string;
+  is_dir: boolean;
+  size_bytes?: number | null;
+  modified_at?: string | null;
+}
+
+export interface WorkspaceFileContent {
+  path: string;
+  content: string;
+  size_bytes: number;
+  modified_at?: string | null;
+}
+
+export interface WriteFileResponse {
+  path: string;
+  size_bytes: number;
+  modified_at?: string | null;
+}
+
+export type DoctorStatus = "ok" | "warning" | "error";
+
+export interface DoctorCheck {
+  id: string;
+  label: string;
+  status: DoctorStatus;
+  detail: string;
+  hint?: string | null;
+  command_hint?: string | null;
+}
+
+export interface DoctorReport {
+  target_kind: string;
+  checks: DoctorCheck[];
+  ready: boolean;
+}
+
+export interface ProjectTemplateInfo {
+  id: string;
+  name: string;
+  description: string;
+  domain: DesignDomain;
+  backend_id: string;
+  pdk: string;
+  default_filename: string;
+}
+
+export interface StageCheckpoint {
+  node_id: string;
+  label: string;
+  def_path?: string | null;
+  odb_path?: string | null;
+  gds_path?: string | null;
+}

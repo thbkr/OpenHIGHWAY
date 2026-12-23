@@ -14,6 +14,7 @@ pub mod metrics;
 pub mod project;
 pub mod protocol;
 pub mod schema;
+pub mod workspace;
 
 pub use backend::*;
 pub use error::*;
@@ -22,3 +23,4 @@ pub use metrics::*;
 pub use project::*;
 pub use protocol::*;
 pub use schema::*;
+pub use workspace::*;
