@@ -1,14 +1,13 @@
 //! LibreLane (formerly OpenLane 2) backend adapter.
 //!
-//! Generates `config.json`, runs the Classic flow from RTL to a checked GDSII layout through an
-//! `ExecutionRuntime`, and parses `final/metrics.json` and the DRC and LVS reports into unified
+//! Generates `config.json`, runs the Classic flow from RTL to a checked GDSII layout in six
+//! stages through an `ExecutionRuntime`, and parses `final/metrics.json` and the DRC and LVS reports into unified
 //! `RunMetrics`.
 
 use async_trait::async_trait;
 use openhighway_core::{
-    ArtifactKind, BackendInfo, ConfigField, ConfigFieldType, ConfigSchema, ConfigSection,
-    DesignDomain, FlowBackend, FlowGraph, FlowNode, GeneratedConfigBundle, NodeKind, NodeStatus,
-    ProjectManifest, Result, RunMetrics,
+    BackendInfo, ConfigField, ConfigFieldType, ConfigSchema, ConfigSection, DesignDomain,
+    FlowBackend, FlowGraph, GeneratedConfigBundle, ProjectManifest, Result, RunMetrics,
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -16,6 +15,7 @@ use std::collections::BTreeMap;
 mod config;
 mod exec;
 mod reports;
+mod stages;
 
 pub use reports::SIGNOFF_KEY;
 
@@ -168,26 +168,7 @@ impl FlowBackend for LibreLaneBackend {
         Ok(FlowGraph {
             id: format!("librelane-{}", project.id),
             backend_id: "librelane".into(),
-            nodes: vec![FlowNode {
-                id: "classic_flow".into(),
-                label: "LibreLane Classic Flow (RTL → Signoff GDSII)".into(),
-                kind: NodeKind::Finishing,
-                domain: DesignDomain::Digital,
-                group: "LibreLane".into(),
-                depends_on: vec![],
-                inputs: vec![ArtifactKind::Verilog],
-                outputs: vec![
-                    ArtifactKind::Gdsii,
-                    ArtifactKind::DrcReport,
-                    ArtifactKind::LvsReport,
-                    ArtifactKind::MetricsJson,
-                ],
-                backend_params: BTreeMap::from([("flow".into(), json!("Classic"))]),
-                status: NodeStatus::Pending,
-                started_at: None,
-                finished_at: None,
-                produced_artifacts: vec![],
-            }],
+            nodes: stages::nodes(),
         })
     }
 

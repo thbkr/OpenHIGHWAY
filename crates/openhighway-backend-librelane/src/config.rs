@@ -5,13 +5,14 @@
 
 use openhighway_backend_common::{Settings, check, is_identifier, is_name_char, is_plain_path};
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
+use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 pub(crate) const CONFIG_JSON: &str = "config.json";
 
 /// Where to find LibreLane and the PDK on the machine that runs the flow.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default, PartialEq, Serialize)]
 pub(crate) struct ToolSettings {
     pub(crate) librelane_home: Option<String>,
     pub(crate) pdk_root: Option<String>,
