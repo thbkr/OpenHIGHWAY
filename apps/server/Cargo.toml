@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Render layouts on the GPU if there is one.
+gpu = ["openhighway-hw-probe/gpu", "openhighway-renderer/gpu"]
+
 [dependencies]
 axum.workspace = true
 bytes.workspace = true

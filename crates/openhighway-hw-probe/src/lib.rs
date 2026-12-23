@@ -56,22 +56,22 @@ fn cpu_fallback_profile(
 }
 
 #[cfg(feature = "gpu")]
-fn probe_wgpu_adapter(
-    cpu_logical_cores: usize,
-    system_memory_mib: u64,
-) -> Option<HardwareProfile> {
+fn probe_wgpu_adapter(cpu_logical_cores: usize, system_memory_mib: u64) -> Option<HardwareProfile> {
     let instance = wgpu::Instance::default();
     let adapters = instance.enumerate_adapters(wgpu::Backends::all());
 
     // Pick DiscreteGpu first, then IntegratedGpu (great on Apple Silicon / modern APUs).
-    let best = adapters
-        .into_iter()
-        .max_by_key(|a| match a.get_info().device_type {
+    let best = adapters.into_iter().max_by_key(|a| {
+        let info = a.get_info();
+        let device = match info.device_type {
             wgpu::DeviceType::DiscreteGpu => 3,
             wgpu::DeviceType::IntegratedGpu => 2,
             wgpu::DeviceType::VirtualGpu => 1,
             _ => 0,
-        })?;
+        };
+        // The same device may be listed again as an OpenGL adapter, with fewer capabilities.
+        (device, info.backend != wgpu::Backend::Gl)
+    })?;
 
     let info = best.get_info();
     let (device_class, unified_memory) = match info.device_type {
@@ -102,7 +102,10 @@ fn detect_system_memory_mib() -> u64 {
     if let Ok(meminfo) = std::fs::read_to_string("/proc/meminfo") {
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|v| v.parse::<u64>().ok())
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok())
                 {
                     return kb / 1024;
                 }

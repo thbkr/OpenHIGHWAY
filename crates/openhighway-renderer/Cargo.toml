@@ -6,10 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-gpu = ["dep:wgpu"]
+# GPU rendering through wgpu (Metal / Vulkan / DX12), with automatic fallback to the CPU.
+gpu = ["dep:wgpu", "dep:bytemuck", "dep:tracing"]
 
 [dependencies]
+bytemuck = { workspace = true, optional = true }
 openhighway-core.workspace = true
 openhighway-viz-core.workspace = true
 rayon.workspace = true
+tracing = { workspace = true, optional = true }
 wgpu = { version = "24", optional = true }

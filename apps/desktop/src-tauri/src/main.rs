@@ -15,7 +15,7 @@ use openhighway_core::{
 use openhighway_executor::{default_workspace_root, RunManager};
 use openhighway_hw_probe::{probe_hardware, DevicePreference};
 use openhighway_renderer::{select_render_backend, RenderBackend};
-use openhighway_viz_core::LayoutDocument;
+use openhighway_viz_core::{LayoutInfo, LayoutStore};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{async_runtime::JoinHandle, Emitter, Manager, RunEvent, State, WebviewWindow};
@@ -27,7 +27,7 @@ struct DesktopState {
     hardware: HardwareProfile,
     backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
-    demo_layout: LayoutDocument,
+    layouts: LayoutStore,
     runs: RunManager,
     event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
@@ -123,16 +123,27 @@ fn subscribe_events(state: State<'_, DesktopState>, window: WebviewWindow) {
     }
 }
 
+/// Bounds and layers of a layout, for the initial view and the layer list.
+#[tauri::command(async)]
+fn describe_layout(
+    state: State<'_, DesktopState>,
+    document_id: String,
+) -> Result<LayoutInfo, String> {
+    let document = state.layouts.open(&document_id).map_err(|e| e.to_string())?;
+    Ok(document.info())
+}
+
 /// Binary RGBA8 layout frame command — zero JSON polygon overhead.
-#[tauri::command]
+// `async` runs it on a worker thread: loading a large layout must not freeze the window.
+#[tauri::command(async)]
 fn render_layout_frame(
     state: State<'_, DesktopState>,
     req: ViewportRequest,
 ) -> Result<tauri::ipc::Response, String> {
-    let scene = state.demo_layout.extract_scene(&req);
     let frame = state
-        .renderer
-        .render(&scene)
+        .layouts
+        .open(&req.document_id)
+        .and_then(|document| state.renderer.render(&document.extract_scene(&req)?))
         .map_err(|e| e.to_string())?;
     Ok(tauri::ipc::Response::new(frame.rgba))
 }
@@ -151,15 +162,13 @@ fn main() {
         backends.insert(b.info().id, b);
     }
 
+    let workspace = default_workspace_root().expect("current directory is accessible");
     let state = DesktopState {
         hardware,
         backends,
         renderer,
-        demo_layout: LayoutDocument::synthetic_demo(),
-        runs: RunManager::new(
-            default_workspace_root().expect("current directory is accessible"),
-            [Arc::new(OrfsBackend::new()) as _],
-        ),
+        layouts: LayoutStore::new(workspace.clone()),
+        runs: RunManager::new(workspace, [Arc::new(OrfsBackend::new()) as _]),
         event_forwarder: Mutex::new(None),
     };
 
@@ -174,6 +183,7 @@ fn main() {
             run_flow,
             cancel_run,
             subscribe_events,
+            describe_layout,
             render_layout_frame,
         ])
         .build(tauri::generate_context!())
