@@ -15,6 +15,7 @@ route: cts
 finish: route
 	@mkdir -p $(RESULTS) && cp $(SAMPLES)/6_final.def $(RESULTS)
 	@cp $(SAMPLES)/6_finish.rpt $(REPORTS)
+	@echo layout > $(RESULTS)/6_final.gds
 clean_all:
 	@echo clean_all >> $(WORK_HOME)/history
 clean_metadata:

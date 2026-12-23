@@ -1,0 +1,2 @@
+#!/bin/sh
+case "$*" in *--partition=eda*) echo eda ;; esac

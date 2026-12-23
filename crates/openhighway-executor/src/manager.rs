@@ -105,6 +105,7 @@ impl RunManager {
             project: Arc::new(project),
             backend: Arc::clone(backend),
             runtime,
+            workspace_root: self.workspace_root.clone(),
             hub: Arc::clone(&self.hub),
             cancel,
             graph,

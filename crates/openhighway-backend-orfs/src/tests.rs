@@ -379,6 +379,13 @@ mod flow {
         let kinds: Vec<_> = markers(metrics).iter().map(|m| m.kind).collect();
         assert!(kinds.contains(&OverlayKind::DrcViolation));
         assert!(kinds.contains(&OverlayKind::TimingPath));
+
+        // The viewer opens the layout by this path and expects the markers next to it.
+        let layout = metrics.extra[LAYOUT_DOCUMENT_KEY].as_str().unwrap();
+        assert!(ws.0.join(layout).is_file());
+        let saved = std::fs::read(ws.0.join(format!("{layout}.markers.json"))).unwrap();
+        let saved: Vec<OverlayMarker> = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(saved.len(), kinds.len());
     }
 
     #[tokio::test]

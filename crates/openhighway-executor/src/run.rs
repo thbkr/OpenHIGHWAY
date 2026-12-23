@@ -6,6 +6,7 @@ use openhighway_core::{
 use openhighway_runtime::ExecutionRuntime;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -41,6 +42,7 @@ pub(crate) struct Run {
     pub(crate) project: Arc<ProjectManifest>,
     pub(crate) backend: Arc<dyn ExecutableBackend>,
     pub(crate) runtime: Arc<dyn ExecutionRuntime>,
+    pub(crate) workspace_root: PathBuf,
     pub(crate) hub: Arc<EventHub>,
     pub(crate) cancel: CancellationToken,
     pub(crate) graph: FlowGraph,
@@ -214,6 +216,7 @@ impl Run {
             project: Arc::clone(&self.project),
             runtime: Arc::clone(&self.runtime),
             cancel: self.cancel.clone(),
+            workspace_root: self.workspace_root.clone(),
             node_id: node_id.clone(),
             log_tx: log_tx.clone(),
         };

@@ -19,7 +19,7 @@ mod config;
 mod exec;
 mod reports;
 
-pub use reports::OVERLAY_MARKERS_KEY;
+pub use reports::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY};
 
 pub struct OrfsBackend;
 
