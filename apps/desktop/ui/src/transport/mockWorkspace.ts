@@ -47,6 +47,10 @@ export abstract class MockWorkspace implements WorkspaceClient {
     }
     this.put("project.json", JSON.stringify(projects[0], null, 2));
     this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");
+    this.put("tb.sv", "module tb; initial $dumpfile(\"wave.vcd\"); endmodule\n");
+    this.put("tran.csv", "time,v(in),v(out)\n");
+    this.put("ac.raw", "Mock AC analysis\n");
+    this.put("counter.fst", "Mock FST\n");
     this.put("wave.vcd", "$timescale 1ns $end\n");
   }
 
@@ -225,10 +229,11 @@ export abstract class MockWorkspace implements WorkspaceClient {
   private seedCheckpoints(id: string, backend: string) {
     if (backend === "spice") return;
     const dir = ".openhighway-work/" + id.replace(/[^a-zA-Z0-9_-]/g, "_") + "/";
-    const stages = ["floorplan", "place", "cts", "route", "finish"];
+    const stages = backend === "librelane" ? ["synth", "floorplan", "place", "cts", "route", "signoff"]
+      : ["floorplan", "place", "cts", "route", "finish"];
     this.checkpoints.set(id, stages.map((node_id, i) => {
       const final = i === stages.length - 1;
-      const name = final ? "6_final" : (i + 2) + "_" + node_id;
+      const name = final ? "6_final" : (i + 7 - stages.length) + "_" + node_id;
       const base = dir + name;
       this.put(base + ".def", "DESIGN " + name + " ;\nEND DESIGN\n");
       this.put(base + ".odb", "Mock OpenDB");

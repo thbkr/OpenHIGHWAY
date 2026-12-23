@@ -7,6 +7,7 @@ import type {
   ProjectManifest,
   RunMetrics,
   RunRecord,
+  SweepRecord,
 } from "./contracts/protocol";
 import { projects, runs as samples } from "./demo";
 import type { OpenHighwayClient } from "./transport/client";
@@ -53,6 +54,8 @@ function update(session: Session, event: AppEvent, now: string): Session {
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph?: FlowGraph) {
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState<RunRecord[]>(client.mode === "mock" ? samples : []);
+  const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
+  const [sweepError, setSweepError] = useState("");
   const [review, selectRun] = useState<string>();
   const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
   const connected = !!graph && graph === subscribedGraph;
@@ -73,8 +76,24 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     );
 
     // The stream covers every project. Match the planned graph before adopting a run ID.
-    return client.subscribeEvents(
+    // A replay or point update may arrive before the persistence snapshot resolves.
+    let generation = 0;
+    const streamed = new Map<string, SweepRecord>();
+    function merge(records: SweepRecord[]) {
+      const merged = new Map(records.map(record => [record.sweep_id, record]));
+      streamed.forEach((record, id) => merged.set(id, record));
+      return [...merged.values()].sort((a, b) => Date.parse(a.started_at) - Date.parse(b.started_at));
+    }
+    const unsubscribe = client.subscribeEvents(
       (event) => {
+        if (event.event === "sweep_updated") {
+          const { sweep } = event;
+          if (sweep.project_id === project.id) {
+            streamed.set(sweep.sweep_id, sweep);
+            setSweeps(prev => merge(prev));
+          }
+          return;
+        }
         if (event.event === "error") {
           setError(event.message);
           return;
@@ -92,6 +111,14 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         setSession((prev) => update(prev, event, now));
       },
       (ready) => {
+        const token = ++generation;
+        if (ready) {
+          setSweepError("");
+          client.listSweeps(project.id).then(
+            records => { if (token === generation) setSweeps(merge(records)); },
+            e => { if (token === generation) setSweepError(String(e)); },
+          );
+        } else streamed.clear();
         setSubscribedGraph(ready ? graph : undefined);
         // Only active runs will be replayed. Don't leave a run stuck if it ends offline.
         if (!ready) {
@@ -102,6 +129,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         }
       },
     );
+    return () => { ++generation; unsubscribe(); };
   }, [client, graph, project]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
@@ -142,6 +170,8 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const selected = runs.find((r) => r.run_id === review) ?? (session.active ? undefined : runs.at(-1));
   return {
     ...session,
+    sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
+    sweepError,
     runs,
     restoreRuns,
     selected,

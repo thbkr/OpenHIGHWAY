@@ -1,0 +1,45 @@
+import type { AnalogCornerMetrics, DigitalMetrics, RunMetrics, SweepPoint } from "./contracts/protocol";
+
+export type Objective = {
+  label: string;
+  maximize: boolean;
+  value: (metrics: RunMetrics) => number | null | undefined;
+};
+
+function digital(key: keyof DigitalMetrics, label: string, maximize = false): Objective {
+  return { label, maximize, value: m => m.digital?.[key] };
+}
+
+function worst(key: keyof AnalogCornerMetrics, label: string, maximize = true): Objective {
+  return {
+    label, maximize,
+    value: m => {
+      const values = m.analog_corners.map(c => c[key]).filter((n): n is number => typeof n === "number");
+      if (values.length) return (maximize ? Math.min : Math.max)(...values);
+    },
+  };
+}
+
+export const digitalAxes = [
+  digital("total_power_mw", "Power (mW)"), digital("fmax_mhz", "Fmax (MHz)", true),
+  digital("die_area_um2", "Die area (µm²)"), digital("wns_ns", "WNS (ns)", true),
+  digital("total_wirelength_um", "Wire length (µm)"), digital("drc_violations", "DRC"),
+];
+export const analogAxes = [
+  worst("power_mw", "Max power (mW)", false), worst("dc_gain_db", "Min gain (dB)"),
+  worst("ugbw_hz", "Min UGBW (Hz)"), worst("phase_margin_deg", "Min phase margin (°)"),
+];
+
+export function frontier(points: SweepPoint[], objectives: Objective[]) {
+  const candidates = points.flatMap(point => {
+    if (point.status !== "succeeded" || !point.metrics || point.metrics.digital?.drc_violations) return [];
+    const scores = objectives.map(axis => {
+      const n = axis.value(point.metrics!);
+      return n == null ? NaN : axis.maximize ? n : -n;
+    });
+    return scores.every(Number.isFinite) ? [{ index: point.index, scores }] : [];
+  });
+  return new Set(candidates.filter(({ scores }) => !candidates.some(other =>
+    other.scores.every((s, i) => s >= scores[i]) && other.scores.some((s, i) => s > scores[i]),
+  )).map(p => p.index));
+}

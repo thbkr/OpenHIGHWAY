@@ -46,11 +46,13 @@ const colors = syntaxHighlighting(
   ]),
 );
 
-type Buffer = { path: string; saved: string; text: string };
+export type SourceLocation = { path: string; line?: number | null };
+type Buffer = { location?: SourceLocation; path: string; saved: string; text: string };
 type Action = "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
-function Editor({ path, text, edit }: { path: string; text: string; edit: (text: string) => void }) {
+function Editor({ location, path, text, edit }: { location?: SourceLocation; path: string; text: string; edit: (text: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
+  const editor = useRef<EditorView | null>(null);
   const onEdit = useRef(edit);
   onEdit.current = edit;
   useEffect(() => {
@@ -74,8 +76,16 @@ function Editor({ path, text, edit }: { path: string; text: string; edit: (text:
         }),
       ],
     });
+    editor.current = view;
     return () => view.destroy();
   }, [path]);
+  useEffect(() => {
+    const view = editor.current;
+    if (!view || !location) return;
+    const line = Math.max(1, Math.min(location.line ?? 1, view.state.doc.lines));
+    view.dispatch({ selection: { anchor: view.state.doc.line(line).from }, scrollIntoView: true });
+    view.focus();
+  }, [location]);
   return <div ref={ref} className="cm-host" />;
 }
 
@@ -85,7 +95,8 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ client, active, sources, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
+export default function Sources({ location, client, active, sources, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
+  location?: SourceLocation;
   client: WorkspaceClient;
   active: boolean;
   sources: string[];
@@ -144,17 +155,24 @@ export default function Sources({ client, active, sources, projectPath, locked, 
   }
 
   useEffect(() => {
-    const path = sources[0];
+    const path = location?.path ?? sources[0];
     if (!path) return;
+    if (path === buffer?.path) {
+      reveal({ path, name: path.split("/").pop()!, is_dir: false });
+      setBuffer({ ...buffer, location });
+      return;
+    }
+    if (!discard()) return;
+    setError("");
     let active = true;
-    select({ path, name: path.split("/").pop()!, is_dir: false });
+    reveal({ path, name: path.split("/").pop()!, is_dir: false });
     setBusy(true);
     client.readWorkspaceFile(path).then((file) => {
-      if (active) setBuffer({ path: file.path, saved: file.content, text: file.content });
+      if (active) setBuffer({ location, path: file.path, saved: file.content, text: file.content });
     }, (e) => { if (active) setError(String(e)); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
-  }, []);
+  }, [location]);
 
   function discard() {
     return !dirty || window.confirm("Discard unsaved changes to " + buffer!.path + "?");
@@ -287,7 +305,7 @@ export default function Sources({ client, active, sources, projectPath, locked, 
           <button disabled={disabled || !buffer} onClick={() => save(true)} title="Save file as (Ctrl+Shift+S)"><SaveAll />Save As…</button>
         </div>
         {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
-        {buffer ? <Editor path={buffer.path} text={buffer.text} edit={(text) => setBuffer((b) => b && { ...b, text })} />
+        {buffer ? <Editor location={buffer.location} path={buffer.path} text={buffer.text} edit={(text) => setBuffer((b) => b && { ...b, text })} />
           : <p className="empty">{busy ? "Loading…" : "Select a text file or create one in the workspace."}</p>}
       </div>
       {action && (
