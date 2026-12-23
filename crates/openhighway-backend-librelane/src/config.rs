@@ -68,17 +68,63 @@ pub(crate) fn generate(
         choice => choice == "true",
     };
     let include_dirs = include_dirs(&project.source_files);
+    let keep_hierarchy = settings.flag("SYNTH_NO_FLAT")?;
+    if keep_hierarchy {
+        config.insert("SYNTH_NO_FLAT".into(), json!(true));
+    }
     if use_slang {
         config.insert("USE_SLANG".into(), json!(true));
+        let mut arguments = Vec::new();
         if !include_dirs.is_empty() {
-            config.insert("SLANG_ARGUMENTS".into(), json!([SLANG_SINGLE_UNIT]));
+            arguments.push(SLANG_SINGLE_UNIT);
+        }
+        if keep_hierarchy {
+            // Otherwise slang already flattens the design while it reads it.
+            arguments.push("--keep-hierarchy");
+        }
+        if !arguments.is_empty() {
+            config.insert("SLANG_ARGUMENTS".into(), json!(arguments));
         }
     }
     if !include_dirs.is_empty() {
         config.insert("VERILOG_INCLUDE_DIRS".into(), json!(include_dirs));
     }
+    let defines = settings.defines("VERILOG_DEFINES")?;
+    if !defines.is_empty() {
+        config.insert("VERILOG_DEFINES".into(), json!(defines));
+    }
+    if let Some(strategy) = settings
+        .optional_text("SYNTH_STRATEGY")?
+        .filter(|s| !s.is_empty())
+    {
+        config.insert("SYNTH_STRATEGY".into(), json!(strategy));
+    }
+    if let Some(file) = settings.optional_sdc_file("PNR_SDC_FILE")? {
+        config.insert("PNR_SDC_FILE".into(), json!(file));
+    }
+    for key in ["FP_ASPECT_RATIO", "GRT_ADJUSTMENT"] {
+        if let Some(value) = settings.optional_number(key)? {
+            config.insert(key.into(), json!(value));
+        }
+    }
+    for key in ["RT_MIN_LAYER", "RT_MAX_LAYER"] {
+        if let Some(layer) = settings.optional_checked(key, "routing layer", is_identifier)? {
+            config.insert(key.into(), json!(layer));
+        }
+    }
+    for key in [
+        "GRT_REPAIR_ANTENNAS",
+        "RUN_MAGIC_DRC",
+        "RUN_KLAYOUT_DRC",
+        "RUN_LVS",
+    ] {
+        if let Some(choice) = settings.choice(key)? {
+            config.insert(key.into(), json!(choice));
+        }
+    }
     if let Some(floorplan) = settings.floorplan("DIE_AREA", "CORE_AREA")? {
         config.remove("FP_CORE_UTIL");
+        config.remove("FP_ASPECT_RATIO");
         config.insert("FP_SIZING".into(), json!("absolute"));
         config.insert("DIE_AREA".into(), json!(floorplan.die));
         if let Some(core) = floorplan.core {
@@ -86,11 +132,83 @@ pub(crate) fn generate(
         }
     }
 
+    config.extend(extra_settings(&settings, design)?);
+
     let mut text = serde_json::to_string_pretty(&Value::Object(config))?;
     text.push('\n');
     Ok(GeneratedConfigBundle {
         files: BTreeMap::from([(CONFIG_JSON.into(), text)]),
     })
+}
+
+/// Whatever LibreLane knows beyond the other settings.
+fn extra_settings(settings: &Settings, design: &str) -> Result<Map<String, Value>> {
+    const KEY: &str = "extra_json";
+    let mut extra = Map::new();
+    for (name, value) in settings.key_values(KEY)? {
+        let invalid =
+            |problem: &str| CoreError::Config(format!("'{KEY}': '{name}' {problem}, got {value}"));
+        let is_name = |c: char| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_';
+        if !name.starts_with(|c: char| c.is_ascii_uppercase()) || !name.chars().all(is_name) {
+            return Err(CoreError::Config(format!(
+                "'{KEY}': '{name}' is not a name of upper case letters, digits and '_'"
+            )));
+        }
+        // Simple forms only have text fields. LibreLane insists on the right type.
+        let value = match &value {
+            Value::String(text) => {
+                serde_json::from_str(text).unwrap_or_else(|_| json!(text.trim()))
+            }
+            other => other.clone(),
+        };
+        if has_control_characters(&value) {
+            return Err(invalid("must not have line breaks or control characters"));
+        }
+        let is_file = |v: &Value| {
+            v.as_str()
+                .is_some_and(|f| !f.is_empty() && is_plain_path(f))
+        };
+        match name.as_str() {
+            // The results are named after it.
+            "DESIGN_NAME" if value != json!(design) => {
+                return Err(invalid("must be the top module of the project"));
+            }
+            "VERILOG_FILES"
+                if !value
+                    .as_array()
+                    .is_some_and(|files| !files.is_empty() && files.iter().all(is_file)) =>
+            {
+                return Err(invalid("must be a list of source files"));
+            }
+            "CLOCK_PERIOD" if !value.as_f64().is_some_and(|period| period > 0.0) => {
+                return Err(invalid("must be a positive number"));
+            }
+            _ => {}
+        }
+        extra.insert(name, value);
+    }
+    Ok(extra)
+}
+
+fn has_control_characters(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains(char::is_control),
+        Value::Array(values) => values.iter().any(has_control_characters),
+        Value::Object(map) => map
+            .iter()
+            .any(|(key, value)| key.contains(char::is_control) || has_control_characters(value)),
+        _ => false,
+    }
+}
+
+/// Files that the flow reads according to its configuration.
+pub(crate) fn input_files(config: &Value) -> Vec<String> {
+    let sources = config["VERILOG_FILES"].as_array().into_iter().flatten();
+    let constraints = [&config["PNR_SDC_FILE"], &config["SIGNOFF_SDC_FILE"]];
+    let files = sources.chain(constraints).filter_map(Value::as_str);
+    // Others refer to variables or directories of LibreLane.
+    let files = files.filter(|file| is_plain_path(file));
+    files.map(String::from).collect()
 }
 
 pub(crate) fn tool_settings(

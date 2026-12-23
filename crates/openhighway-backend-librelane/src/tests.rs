@@ -128,6 +128,112 @@ fn explicit_areas_replace_the_utilization() {
     }
 }
 
+fn with_settings(settings: Value) -> Result<Value> {
+    generate(|p| p.config.extend(settings.as_object().unwrap().clone()))
+}
+
+#[test]
+fn advanced_settings_have_the_types_that_librelane_expects() {
+    let config = with_settings(json!({
+        "VERILOG_DEFINES": "SYNTHESIS DEPTH=16",
+        "SYNTH_NO_FLAT": true,
+        "SYNTH_STRATEGY": "DELAY 2",
+        "PNR_SDC_FILE": "constraints/pnr.sdc",
+        "FP_ASPECT_RATIO": "1.5",
+        "GRT_ADJUSTMENT": 0.25,
+        "RT_MIN_LAYER": "met1",
+        "RT_MAX_LAYER": "met4",
+        "GRT_REPAIR_ANTENNAS": "true",
+        "RUN_MAGIC_DRC": "false",
+        "RUN_KLAYOUT_DRC": "default",
+        "RUN_LVS": "false",
+    }));
+    let config = config.unwrap();
+    let expected = json!({
+        "DESIGN_NAME": "counter",
+        "VERILOG_FILES": ["src/counter.v"],
+        "CLOCK_PORT": "clk",
+        "CLOCK_PERIOD": 10.0,
+        "VERILOG_DEFINES": ["SYNTHESIS", "DEPTH=16"],
+        "SYNTH_NO_FLAT": true,
+        "SYNTH_STRATEGY": "DELAY 2",
+        "PNR_SDC_FILE": "constraints/pnr.sdc",
+        "FP_ASPECT_RATIO": 1.5,
+        "GRT_ADJUSTMENT": 0.25,
+        "RT_MIN_LAYER": "met1",
+        "RT_MAX_LAYER": "met4",
+        "GRT_REPAIR_ANTENNAS": true,
+        "RUN_MAGIC_DRC": false,
+        "RUN_LVS": false,
+    });
+    assert_eq!(config, expected);
+    assert_eq!(
+        config::input_files(&config),
+        ["src/counter.v", "constraints/pnr.sdc"]
+    );
+
+    let unset = json!({
+        "VERILOG_DEFINES": "", "SYNTH_NO_FLAT": false, "SYNTH_STRATEGY": "", "PNR_SDC_FILE": " ",
+        "FP_ASPECT_RATIO": "", "GRT_ADJUSTMENT": null, "RT_MIN_LAYER": "",
+        "GRT_REPAIR_ANTENNAS": "default", "extra_json": {},
+    });
+    assert_eq!(with_settings(unset).unwrap(), generate(|_| {}).unwrap());
+
+    let fixed = json!({"FP_ASPECT_RATIO": 2, "DIE_AREA": "0 0 90 90"});
+    assert_eq!(with_settings(fixed).unwrap().get("FP_ASPECT_RATIO"), None);
+
+    let slang = json!({"SYNTH_NO_FLAT": "true", "USE_SLANG": "true"});
+    let arguments = &with_settings(slang).unwrap()["SLANG_ARGUMENTS"];
+    assert_eq!(arguments, &json!(["--keep-hierarchy"]));
+}
+
+#[test]
+fn extra_settings_are_merged_into_the_configuration() {
+    let config = with_settings(json!({"extra_json": {
+        "CLOCK_PERIOD": "12.5",
+        "PL_RESIZER_HOLD_SLACK_MARGIN": 0.2,
+        "MACROS": {"sram": {"gds": ["dir::sram.gds"]}},
+        "RUN_KLAYOUT_XOR": "false",
+        "FP_PIN_ORDER_CFG": "pins.cfg",
+        "VERILOG_FILES": ["src/counter.v", "src/extra.v"],
+        "DESIGN_NAME": "counter",
+    }}));
+    let config = config.unwrap();
+    // Fields of simple forms are text.
+    assert_eq!(config["CLOCK_PERIOD"], json!(12.5));
+    assert_eq!(config["RUN_KLAYOUT_XOR"], json!(false));
+    assert_eq!(config["FP_PIN_ORDER_CFG"], json!("pins.cfg"));
+    assert_eq!(config["PL_RESIZER_HOLD_SLACK_MARGIN"], json!(0.2));
+    assert_eq!(config["MACROS"]["sram"]["gds"][0], "dir::sram.gds");
+    assert_eq!(config["VERILOG_FILES"][1], "src/extra.v");
+}
+
+#[test]
+fn rejects_unsafe_advanced_settings() {
+    for settings in [
+        json!({"VERILOG_DEFINES": "A=$(id)"}),
+        json!({"SYNTH_STRATEGY": "AREA 9"}),
+        json!({"PNR_SDC_FILE": "../pnr.sdc"}),
+        json!({"PNR_SDC_FILE": "pnr.tcl"}),
+        json!({"FP_ASPECT_RATIO": 0.1}),
+        json!({"GRT_ADJUSTMENT": 1}),
+        json!({"RT_MAX_LAYER": "met4; exit"}),
+        json!({"RUN_LVS": "maybe"}),
+        json!({"extra_json": ["A"]}),
+        json!({"extra_json": {"lower": 1}}),
+        json!({"extra_json": {"DESIGN_NAME": "other"}}),
+        json!({"extra_json": {"DESIGN_NAME": 5}}),
+        json!({"extra_json": {"VERILOG_FILES": "src/counter.v"}}),
+        json!({"extra_json": {"VERILOG_FILES": []}}),
+        json!({"extra_json": {"VERILOG_FILES": [1]}}),
+        json!({"extra_json": {"CLOCK_PERIOD": "fast"}}),
+        json!({"extra_json": {"A": "x\ny"}}),
+    ] {
+        let result = with_settings(settings.clone());
+        assert!(matches!(result, Err(CoreError::Config(_))), "{settings}");
+    }
+}
+
 #[test]
 fn rejects_invalid_or_unsafe_settings() {
     type Edit = fn(&mut ProjectManifest);

@@ -656,6 +656,7 @@ impl Reader {
         Library {
             um_per_dbu: 1.0 / self.dbu_per_um,
             cells: self.cells,
+            layer_names: numbers.into_iter().zip(self.layers).collect(),
         }
     }
 

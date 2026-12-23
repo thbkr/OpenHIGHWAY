@@ -22,6 +22,7 @@ openhighway-core.workspace = true
 openhighway-diagnostics.workspace = true
 openhighway-executor.workspace = true
 openhighway-hw-probe.workspace = true
+openhighway-reports.workspace = true
 openhighway-waveform.workspace = true
 openhighway-workspace.workspace = true
 serde_json.workspace = true

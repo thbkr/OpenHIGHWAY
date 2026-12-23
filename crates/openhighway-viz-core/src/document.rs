@@ -1,6 +1,6 @@
 use openhighway_core::{CoreError, OverlayMarker, Result, ViewportRequest};
 use serde::Serialize;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
@@ -13,6 +13,7 @@ use crate::gds::{self, Library, RawCell};
 use crate::geometry::{Bounds, DbuRect, EMPTY};
 use crate::hierarchy::{Hierarchy, PIXELS_PER_DETAIL, Query};
 use crate::overlay;
+use crate::pdk::{LayerNames, Pdk};
 use crate::scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};
 use crate::store::DEMO_DOCUMENT_ID;
 
@@ -31,6 +32,8 @@ pub struct LayoutDocument {
     pub bounds_um: [f64; 4],
     pub overlays: Vec<OverlayMarker>,
     hierarchy: Hierarchy,
+    pdk: Option<&'static Pdk>,
+    layer_names: BTreeMap<(u16, u16), String>,
     scenes: Mutex<VecDeque<(SceneKey, Arc<SceneGeometry>)>>,
 }
 
@@ -122,15 +125,21 @@ impl LayoutDocument {
             gds::read(input)?
         };
         let overlays = overlay::read_markers(path)?;
-        Self::new(id.into(), library, overlays)
+        Self::new(id.into(), library, overlays, Some(path))
     }
 
     /// Parses GDSII data in memory.
     pub fn from_gds(id: impl Into<String>, data: &[u8]) -> Result<Self> {
-        Self::new(id.into(), gds::read(data)?, vec![])
+        Self::new(id.into(), gds::read(data)?, vec![], None)
     }
 
-    fn new(id: String, library: Library, overlays: Vec<OverlayMarker>) -> Result<Self> {
+    fn new(
+        id: String,
+        mut library: Library,
+        overlays: Vec<OverlayMarker>,
+        path: Option<&Path>,
+    ) -> Result<Self> {
+        let layer_names = std::mem::take(&mut library.layer_names);
         let hierarchy = Hierarchy::build(library, paint_order)?;
         let bounds = hierarchy.bounds();
         Ok(Self {
@@ -142,20 +151,27 @@ impl LayoutDocument {
                 bounds.map(|v| v * hierarchy.um_per_dbu)
             },
             overlays,
+            pdk: Pdk::detect(path, &hierarchy.layers),
+            layer_names,
             hierarchy,
             scenes: Mutex::default(),
         })
     }
 
     pub fn info(&self) -> LayoutInfo {
+        let names = LayerNames {
+            pdk: self.pdk,
+            own: Some(&self.layer_names),
+        };
         let layers = self.hierarchy.used_layers().map(|(layer, datatype)| {
             let c = default_layer_color((layer, datatype));
+            let (name, category) = names.describe((layer, datatype)).unzip();
             LayerInfo {
                 gds_layer: layer,
                 gds_datatype: datatype,
                 color_hex: format!("#{:02X}{:02X}{:02X}", c.r, c.g, c.b),
-                name: None,
-                category: None,
+                name,
+                category: category.map(|c| c.as_str().into()),
             }
         });
         LayoutInfo {
@@ -202,8 +218,9 @@ impl LayoutDocument {
         let library = Library {
             um_per_dbu: 0.001,
             cells: vec![top],
+            layer_names: BTreeMap::new(),
         };
-        Self::new(DEMO_DOCUMENT_ID.into(), library, vec![]).expect("the demo layout is valid")
+        Self::new(DEMO_DOCUMENT_ID.into(), library, vec![], None).expect("the demo layout is valid")
     }
 
     /// Culls and simplifies the geometry for the requested viewport, and projects the markers.

@@ -46,7 +46,15 @@ pub(crate) const STAGES: [Stage; 6] = [
         from: Some("OpenROAD.Floorplan"),
         to: Some("Odb.AddRoutingObstructions"),
         outputs: &[ArtifactKind::Def, ArtifactKind::Odb],
-        settings: &["FP_CORE_UTIL", "FP_SIZING", "DIE_AREA", "CORE_AREA"],
+        settings: &[
+            "FP_CORE_UTIL",
+            "FP_ASPECT_RATIO",
+            "FP_SIZING",
+            "DIE_AREA",
+            "CORE_AREA",
+            "RT_MIN_LAYER",
+            "RT_MAX_LAYER",
+        ],
     },
     Stage {
         id: "place",
@@ -56,7 +64,7 @@ pub(crate) const STAGES: [Stage; 6] = [
         from: Some("OpenROAD.GlobalPlacementSkipIO"),
         to: Some("OpenROAD.DetailedPlacement"),
         outputs: &[ArtifactKind::Def, ArtifactKind::Odb],
-        settings: &["PL_TARGET_DENSITY_PCT"],
+        settings: &["PL_TARGET_DENSITY_PCT", "GRT_ADJUSTMENT"],
     },
     Stage {
         id: "cts",
@@ -81,7 +89,7 @@ pub(crate) const STAGES: [Stage; 6] = [
             ArtifactKind::Odb,
             ArtifactKind::DrcReport,
         ],
-        settings: &[],
+        settings: &["GRT_REPAIR_ANTENNAS"],
     },
     Stage {
         id: "signoff",
@@ -96,7 +104,7 @@ pub(crate) const STAGES: [Stage; 6] = [
             ArtifactKind::LvsReport,
             ArtifactKind::MetricsJson,
         ],
-        settings: &[],
+        settings: &["RUN_MAGIC_DRC", "RUN_KLAYOUT_DRC", "RUN_LVS"],
     },
 ];
 

@@ -11,6 +11,7 @@ mod geometry;
 mod hierarchy;
 mod index;
 mod overlay;
+mod pdk;
 mod scene;
 mod store;
 

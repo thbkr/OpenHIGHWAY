@@ -8,6 +8,7 @@ members = [
     "crates/openhighway-executor",
     "crates/openhighway-waveform",
     "crates/openhighway-diagnostics",
+    "crates/openhighway-reports",
     "crates/openhighway-viz-core",
     "crates/openhighway-renderer",
     "crates/openhighway-backend-common",
@@ -57,6 +58,7 @@ openhighway-core = { path = "crates/openhighway-core" }
 openhighway-diagnostics = { path = "crates/openhighway-diagnostics" }
 openhighway-executor = { path = "crates/openhighway-executor" }
 openhighway-hw-probe = { path = "crates/openhighway-hw-probe" }
+openhighway-reports = { path = "crates/openhighway-reports" }
 openhighway-runtime = { path = "crates/openhighway-runtime" }
 openhighway-workspace = { path = "crates/openhighway-workspace" }
 openhighway-viz-core = { path = "crates/openhighway-viz-core" }

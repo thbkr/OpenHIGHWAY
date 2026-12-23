@@ -3,10 +3,9 @@
 
 use openhighway_backend_common::{OVERLAY_MARKERS_KEY, drc_markers};
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
+use openhighway_reports::{sta, time_unit_ns};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
-
-use crate::config::sdc_time_unit_ns;
 
 /// Metrics of the run itself, written by `make metadata-generate`.
 pub(crate) const METADATA: &str = "metadata.json";
@@ -64,7 +63,7 @@ pub(crate) fn run_metrics(
             .map(|def| component_origins_um(def))
             .unwrap_or_default();
         markers.extend(timing_markers(
-            &timing_paths(report),
+            &sta::timing_paths(report),
             &placements,
             time_unit_ns,
         ));
@@ -123,115 +122,6 @@ fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> Digi
     }
 }
 
-/// Time unit of slack values: recorded by recent ORFS versions, otherwise implied by the PDK.
-fn time_unit_ns(metadata: &Value) -> f64 {
-    let text = |key: &str| metadata.get(key).and_then(Value::as_str);
-    if let Some(unit) = text("run__flow__platform__time_units") {
-        let digits = unit.trim_end_matches(|c: char| c.is_ascii_alphabetic());
-        let scale = match &unit[digits.len()..] {
-            "ps" => Some(1e-3),
-            "ns" => Some(1.0),
-            "us" => Some(1e3),
-            _ => None,
-        };
-        let factor = if digits.is_empty() {
-            Some(1.0)
-        } else {
-            digits.trim().parse::<f64>().ok()
-        };
-        if let (Some(scale), Some(factor)) = (scale, factor) {
-            return scale * factor;
-        }
-    }
-    sdc_time_unit_ns(text("run__flow__platform").unwrap_or_default())
-}
-
-/// One path of an OpenSTA `report_checks` listing, in the time unit of the report.
-#[derive(Debug, Clone, PartialEq)]
-pub(crate) struct TimingPath {
-    pub(crate) startpoint: String,
-    pub(crate) endpoint: String,
-    pub(crate) group: String,
-    /// `max` (setup) or `min` (hold).
-    pub(crate) path_type: String,
-    pub(crate) arrival: f64,
-    pub(crate) slack: f64,
-    /// Data path cells in signal order, without the launching clock tree.
-    pub(crate) instances: Vec<String>,
-}
-
-/// Extracts the constrained worst paths. A path listed in several sections is returned once.
-pub(crate) fn timing_paths(report: &str) -> Vec<TimingPath> {
-    let mut paths: Vec<TimingPath> = Vec::new();
-    let mut current: Option<TimingPath> = None;
-    for line in report.lines() {
-        let line = line.trim();
-        if let Some(name) = line.strip_prefix("Startpoint:") {
-            current = Some(TimingPath {
-                startpoint: first_word(name),
-                endpoint: String::new(),
-                group: String::new(),
-                path_type: String::new(),
-                arrival: f64::NAN,
-                slack: f64::NAN,
-                instances: vec![],
-            });
-            continue;
-        }
-        let Some(path) = current.as_mut() else {
-            continue;
-        };
-        if let Some(name) = line.strip_prefix("Endpoint:") {
-            path.endpoint = first_word(name);
-        } else if let Some(group) = line.strip_prefix("Path Group:") {
-            path.group = group.trim().into();
-        } else if let Some(kind) = line.strip_prefix("Path Type:") {
-            path.path_type = kind.trim().into();
-        } else if let Some(time) = line.strip_suffix("data arrival time") {
-            // Repeated, negated, in the slack calculation at the end.
-            if path.arrival.is_nan() {
-                path.arrival = time.trim().parse().unwrap_or(f64::NAN);
-            }
-        } else if let Some((slack, _)) = line.split_once("slack (") {
-            path.slack = slack.trim().parse().unwrap_or(f64::NAN);
-            let mut path = current.take().expect("inside a path");
-            if let Some(launch) = path.instances.iter().position(|i| *i == path.startpoint) {
-                path.instances.drain(..launch);
-            }
-            let known = paths.iter().any(|p| {
-                (&p.startpoint, &p.endpoint, &p.path_type)
-                    == (&path.startpoint, &path.endpoint, &path.path_type)
-            });
-            if path.slack.is_finite() && !known {
-                paths.push(path);
-            }
-        } else if path.arrival.is_nan()
-            && let Some(instance) = instance_of_pin_line(line)
-            && path.instances.last() != Some(&instance)
-        {
-            path.instances.push(instance);
-        }
-    }
-    paths
-}
-
-fn first_word(text: &str) -> String {
-    text.split_whitespace().next().unwrap_or_default().into()
-}
-
-/// `... 0.60 ^ u1/_391_/B2 (cell)` -> `u1/_391_`. Net and top-level port lines yield nothing.
-fn instance_of_pin_line(line: &str) -> Option<String> {
-    let mut words = line.split_whitespace().rev();
-    let cell = words.next()?;
-    let pin = words.next()?;
-    let edge = words.next()?;
-    let is_cell = cell.starts_with('(') && !["(net)", "(in)", "(out)", "(inout)"].contains(&cell);
-    if !is_cell || !["^", "v"].contains(&edge) {
-        return None;
-    }
-    pin.rsplit_once('/').map(|(instance, _)| instance.into())
-}
-
 /// Reads placed component origins from DEF text, keyed by unescaped instance name.
 fn component_origins_um(def: &str) -> HashMap<String, (f64, f64)> {
     let mut dbu_per_um = 1000.0;
@@ -260,7 +150,7 @@ fn component_origins_um(def: &str) -> HashMap<String, (f64, f64)> {
 
 /// One marker per path, spanning the origins of its cells. Paths without placement are left out.
 fn timing_markers(
-    paths: &[TimingPath],
+    paths: &[sta::Path],
     origins: &HashMap<String, (f64, f64)>,
     time_unit_ns: f64,
 ) -> Vec<OverlayMarker> {

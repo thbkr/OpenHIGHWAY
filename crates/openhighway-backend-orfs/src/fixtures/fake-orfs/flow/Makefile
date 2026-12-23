@@ -5,6 +5,8 @@ LAYOUT  = $(PLATFORM)/$(DESIGN_NAME)/base
 REPORTS = $(WORK_HOME)/reports/$(LAYOUT)
 RESULTS = $(WORK_HOME)/results/$(LAYOUT)
 SAMPLES = $(FLOW_HOME)/../..
+RESULTS_DIR  = $(RESULTS)
+OPENROAD_CMD = sh -c 'test -f "$$ODB_FILE" && test -f "$$0" && cp $(SAMPLES)/6_finish.rpt $(REPORTS)/$$OPENHIGHWAY_REPORT'
 
 DATABASE_synth     = 1_synth
 DATABASE_floorplan = 2_floorplan

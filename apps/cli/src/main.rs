@@ -5,6 +5,7 @@ use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{RtlSimRequest, RtlSimulator, SweepAxis, SweepRequest};
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
+use openhighway_reports::design_report;
 use openhighway_waveform::WaveformStore;
 use openhighway_workspace::read_project;
 use std::path::PathBuf;
@@ -101,6 +102,13 @@ enum Commands {
         #[command(flatten)]
         workspace: WorkspaceArgs,
     },
+    /// Print the critical paths, power and module areas of the latest results of a project as JSON
+    Report {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+    },
     /// List the signals of a .vcd, .fst, .raw or .csv file
     Waves {
         /// Path relative to the project directory, or `demo_waveform`
@@ -188,6 +196,11 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             for (name, content) in backend.generate_config(&project)?.files {
                 println!("==> {name} <==\n{content}");
             }
+        }
+        Commands::Report { project, workspace } => {
+            let project = read_project(&project)?;
+            let report = design_report(&workspace.root()?, &project.id)?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Plan { project } => {
             let project = read_project(&project)?;

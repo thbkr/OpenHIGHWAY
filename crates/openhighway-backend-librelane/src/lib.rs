@@ -62,6 +62,42 @@ impl FlowBackend for LibreLaneBackend {
             unit: unit.map(String::from),
             advanced: true,
         };
+        let text = |key, label, description| {
+            optional(key, label, description, ConfigFieldType::String, None)
+        };
+        let ratio = |key, label, description, min, max, step| {
+            let range = ConfigFieldType::Float {
+                min: Some(min),
+                max: Some(max),
+                step: Some(step),
+            };
+            optional(key, label, description, range, None)
+        };
+        let option = |value: &str, label: &str| EnumOption {
+            value: value.into(),
+            label: label.into(),
+        };
+        // On, off, or whatever LibreLane does by default.
+        let toggle = |key, label, description| {
+            let options = vec![
+                option("default", "Default"),
+                option("true", "On"),
+                option("false", "Off"),
+            ];
+            ConfigField {
+                default_value: Some(json!("default")),
+                ..optional(
+                    key,
+                    label,
+                    description,
+                    ConfigFieldType::Enum { options },
+                    None,
+                )
+            }
+        };
+        let strategies = std::iter::once(option("", "Default"))
+            .chain((0..4).map(|i| option(&format!("AREA {i}"), &format!("Area {i}"))))
+            .chain((0..5).map(|i| option(&format!("DELAY {i}"), &format!("Delay {i}"))));
         ConfigSchema {
             backend_id: "librelane".into(),
             version: "1.0".into(),
@@ -122,6 +158,45 @@ impl FlowBackend for LibreLaneBackend {
                             unit: None,
                             advanced: false,
                         },
+                        text(
+                            "VERILOG_DEFINES",
+                            "Verilog Defines",
+                            "Macros separated by spaces, e.g. SYNTHESIS DATA_W=32",
+                        ),
+                        text(
+                            "PNR_SDC_FILE",
+                            "Custom SDC File",
+                            "Constraints of your own for the implementation, e.g. constraints/top.sdc. Signoff uses those of LibreLane unless SIGNOFF_SDC_FILE is set in the additional settings",
+                        ),
+                    ],
+                },
+                ConfigSection {
+                    id: "synthesis".into(),
+                    title: "Synthesis".into(),
+                    description: None,
+                    fields: vec![
+                        ConfigField {
+                            default_value: Some(json!("")),
+                            ..optional(
+                                "SYNTH_STRATEGY",
+                                "Synthesis Strategy",
+                                "Area strategies usually give smaller designs, delay strategies faster ones",
+                                ConfigFieldType::Enum {
+                                    options: strategies.collect(),
+                                },
+                                None,
+                            )
+                        },
+                        ConfigField {
+                            default_value: Some(json!(false)),
+                            ..optional(
+                                "SYNTH_NO_FLAT",
+                                "Keep Hierarchy in Synthesis",
+                                "Flattens the design only after synthesis, which also gives an area report per module",
+                                ConfigFieldType::Boolean,
+                                None,
+                            )
+                        },
                     ],
                 },
                 ConfigSection {
@@ -154,6 +229,14 @@ impl FlowBackend for LibreLaneBackend {
                             ConfigFieldType::String,
                             Some("µm"),
                         ),
+                        ratio(
+                            "FP_ASPECT_RATIO",
+                            "Core Aspect Ratio",
+                            "Height divided by width. Not used if a die area is set",
+                            0.2,
+                            5.0,
+                            0.1,
+                        ),
                         optional(
                             "PL_TARGET_DENSITY_PCT",
                             "Placement Density",
@@ -173,6 +256,71 @@ impl FlowBackend for LibreLaneBackend {
                             None,
                         ),
                     ],
+                },
+                ConfigSection {
+                    id: "routing".into(),
+                    title: "Routing".into(),
+                    description: Some("Blank fields use the defaults of the PDK.".into()),
+                    fields: vec![
+                        text(
+                            "RT_MIN_LAYER",
+                            "Lowest Routing Layer",
+                            "Name of a metal layer of the PDK, e.g. met1",
+                        ),
+                        text(
+                            "RT_MAX_LAYER",
+                            "Highest Routing Layer",
+                            "Name of a metal layer of the PDK, e.g. met4",
+                        ),
+                        ratio(
+                            "GRT_ADJUSTMENT",
+                            "Routing Capacity Reduction",
+                            "Share of the routing tracks that global routing leaves free. Higher values ease detailed routing",
+                            0.0,
+                            0.95,
+                            0.05,
+                        ),
+                        toggle(
+                            "GRT_REPAIR_ANTENNAS",
+                            "Antenna Repair",
+                            "Inserts diodes at nets that violate antenna rules",
+                        ),
+                    ],
+                },
+                ConfigSection {
+                    id: "signoff".into(),
+                    title: "Signoff Checks".into(),
+                    description: Some(
+                        "Turn checks off to explore a design faster. All of them are needed before a tapeout."
+                            .into(),
+                    ),
+                    fields: vec![
+                        toggle("RUN_MAGIC_DRC", "Magic DRC", "Design rule check with Magic"),
+                        toggle(
+                            "RUN_KLAYOUT_DRC",
+                            "KLayout DRC",
+                            "Design rule check with KLayout",
+                        ),
+                        toggle(
+                            "RUN_LVS",
+                            "LVS",
+                            "Comparison of the layout with the netlist with Netgen",
+                        ),
+                    ],
+                },
+                ConfigSection {
+                    id: "extra".into(),
+                    title: "Additional Settings".into(),
+                    description: Some(
+                        "For everything LibreLane supports that has no field of its own.".into(),
+                    ),
+                    fields: vec![optional(
+                        "extra_json",
+                        "Extra config.json Settings",
+                        "Added to config.json, e.g. {\"PL_TIMING_DRIVEN\": false}. They replace the values of other fields",
+                        ConfigFieldType::KeyValueMap,
+                        None,
+                    )],
                 },
                 ConfigSection {
                     id: "environment".into(),
