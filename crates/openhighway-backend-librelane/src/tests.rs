@@ -313,6 +313,31 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn stages_leave_layouts_for_the_viewer() {
+        let ws = Workspace::new("stages", "module counter; endmodule");
+        let done = run(&ws, project()).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        let run_dir = ws.0.join(format!(
+            ".openhighway-work/{}/runs/openhighway",
+            project().id
+        ));
+        for def in [
+            "21-openroad-generatepdn/counter.def",
+            "final/def/counter.def",
+        ] {
+            assert!(run_dir.join(def).is_file());
+            let sizes = std::fs::read_to_string(run_dir.join(format!("{def}.cells"))).unwrap();
+            // The minimum needed to draw cells and wires.
+            let words: Vec<_> = sizes.split_whitespace().collect();
+            assert_eq!(
+                words.join(" "),
+                "MACRO inv CLASS CORE ; SIZE 1.38 BY 2.72 ; END inv \
+                 LAYER met1 WIDTH 0.14 ; END met1"
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn violations_are_a_result_with_warnings() {
         let ws = Workspace::new("violations", "module counter; endmodule // violations");
         let done = run(&ws, project()).await;

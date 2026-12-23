@@ -4,9 +4,9 @@
   "version": "0.1.0",
   "identifier": "org.openhighway.desktop",
   "build": {
-    "beforeDevCommand": "npm --prefix ../ui run dev",
+    "beforeDevCommand": { "script": "npm run dev", "cwd": "../ui" },
     "devUrl": "http://localhost:5173",
-    "beforeBuildCommand": "npm --prefix ../ui run build",
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "../ui" },
     "frontendDist": "../ui/dist"
   },
   "app": {
@@ -21,6 +21,50 @@
     ],
     "security": {
       "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["deb", "appimage", "app", "dmg", "msi"],
+    "category": "DeveloperTool",
+    "shortDescription": "Open-source ASIC design workbench",
+    "longDescription": "Digital RTL-to-GDSII flows with OpenROAD-flow-scripts and LibreLane, and analog corner sweeps with ngspice, on this computer, in Docker, or on a lab server.",
+    "license": "Apache-2.0",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "fileAssociations": [
+      {
+        "ext": ["ohw"],
+        "name": "OpenHIGHWAY Project",
+        "description": "OpenHIGHWAY Project",
+        "mimeType": "application/vnd.openhighway.project+json",
+        "role": "Editor",
+        "exportedType": {
+          "identifier": "org.openhighway.project",
+          "conformsTo": ["public.json"]
+        }
+      }
+    ],
+    "linux": {
+      "deb": {
+        "files": {
+          "/usr/share/mime/packages/org.openhighway.desktop.xml": "linux/mime-type.xml"
+        }
+      },
+      "appimage": {
+        "files": {
+          "/usr/share/mime/packages/org.openhighway.desktop.xml": "linux/mime-type.xml"
+        }
+      }
+    },
+    "macOS": {
+      "signingIdentity": "-"
     }
   }
 }

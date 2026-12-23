@@ -5,11 +5,12 @@
 //! - [`EventStream`]: a per-client view of `AppEvent`s that stays consistent for late or slow clients.
 
 mod backend;
+mod doctor;
 mod events;
 mod manager;
 mod run;
 
-pub use backend::{ExecContext, ExecutableBackend, NodeOutcome};
+pub use backend::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};
 

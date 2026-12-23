@@ -4,6 +4,7 @@ members = [
     "crates/openhighway-core",
     "crates/openhighway-hw-probe",
     "crates/openhighway-runtime",
+    "crates/openhighway-workspace",
     "crates/openhighway-executor",
     "crates/openhighway-viz-core",
     "crates/openhighway-renderer",
@@ -31,6 +32,7 @@ async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 bytemuck = { version = "1", features = ["derive"] }
 bytes = "1"
+cap-std = "4"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 libc = "0.2"
@@ -50,6 +52,7 @@ openhighway-core = { path = "crates/openhighway-core" }
 openhighway-executor = { path = "crates/openhighway-executor" }
 openhighway-hw-probe = { path = "crates/openhighway-hw-probe" }
 openhighway-runtime = { path = "crates/openhighway-runtime" }
+openhighway-workspace = { path = "crates/openhighway-workspace" }
 openhighway-viz-core = { path = "crates/openhighway-viz-core" }
 openhighway-renderer = { path = "crates/openhighway-renderer" }
 openhighway-backend-common = { path = "crates/openhighway-backend-common" }

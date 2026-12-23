@@ -36,7 +36,7 @@ impl DockerImageFamily {
     pub const EDA: &'static [Self] = &[Self::Orfs, Self::IicOsicTools];
 
     /// What `docker pull` gets a usable image of this family with.
-    fn default_image(self) -> &'static str {
+    pub fn default_image(self) -> &'static str {
         match self {
             Self::IicOsicTools => "hpretl/iic-osic-tools:latest",
             Self::Orfs | Self::Other => "openroad/orfs:latest",
@@ -109,6 +109,17 @@ impl DockerRuntime {
             .docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
             .await?;
         Ok(known_eda_images(&listing, self.auto_images))
+    }
+
+    /// Version of the Docker daemon. Fails if it cannot be reached.
+    pub async fn server_version(&self) -> Result<String> {
+        self.docker(&["version", "--format", "{{.Server.Version}}"])
+            .await
+    }
+
+    /// The image that commands are run in. Fails if it is not installed.
+    pub async fn image(&self) -> Result<&str> {
+        self.resolve_image().await
     }
 
     async fn resolve_image(&self) -> Result<&str> {
@@ -252,9 +263,7 @@ impl ExecutionRuntime for DockerRuntime {
     }
 
     async fn health_check(&self) -> Result<String> {
-        let version = self
-            .docker(&["version", "--format", "{{.Server.Version}}"])
-            .await?;
+        let version = self.server_version().await?;
         let image = self.resolve_image().await?;
         self.files.health_check().await?;
         Ok(format!(

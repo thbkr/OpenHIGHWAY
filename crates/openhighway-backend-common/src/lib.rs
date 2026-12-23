@@ -6,7 +6,8 @@ use openhighway_executor::ExecContext;
 
 mod settings;
 
-pub use settings::{Settings, check, is_identifier, is_name_char, is_plain_path, work_dir};
+pub use openhighway_workspace::is_plain_path;
+pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
 
 /// `RunMetrics::extra` key holding the `OverlayMarker` list.
 pub const OVERLAY_MARKERS_KEY: &str = "overlay_markers";

@@ -9,6 +9,7 @@ async-trait.workspace = true
 chrono.workspace = true
 openhighway-core.workspace = true
 openhighway-runtime.workspace = true
+openhighway-workspace.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 

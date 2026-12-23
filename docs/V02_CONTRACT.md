@@ -76,3 +76,24 @@ Built-in starter templates (materialized with real `.ohw` + runnable source file
 - Configure `bundle` + `fileAssociations` for `.ohw` (`application/vnd.openhighway.project+json`) in `apps/desktop/src-tauri/tauri.conf.json`.
 - Handle CLI launch argument / OS file-open event (`openhighway-desktop path/to/my_chip.ohw`) so double-clicking a `.ohw` file opens it in the workbench immediately.
 - Add Tauri desktop bundle build jobs (`.AppImage`/`.deb`, `.dmg`, `.msi`) to `.github/workflows/release.yml`.
+
+### Opening a Project at Launch (needed by the UI)
+
+| Action | Tauri Command | Response |
+| :--- | :--- | :--- |
+| Project file that the app was started with | `take_launch_project` | `string \| null`, an absolute path |
+
+- The UI calls `take_launch_project` once it has loaded, and passes a returned path to `open_project`. Every path is returned only once, so a reloaded page does not open the project again.
+- On macOS, a file can also be double-clicked while the app is running. The app then emits the Tauri event `launch-project` (no payload), after which the UI calls `take_launch_project` again.
+
+---
+
+## 6. Implementation Notes
+
+- **File tree:** `WorkspaceEntry[]` is a flat list of everything below `dir`, parents before their contents and directories before files. `.git`, `.openhighway-work`, `.venv`, `node_modules`, `target` and links to directories are listed without their contents; pass one as `dir` to see inside. At most 20,000 entries.
+- **Paths in desktop mode:** `open_project`, `save_project` and `save_project_as` return absolute paths, because projects can be anywhere. Paths of workspace files stay relative to the workspace, which may change with `open_project` and `create_from_template`: reload the file tree after these.
+- **Save as:** `.ohw` is appended to a name without `.ohw` or `.json`. A file that is not a project is never replaced (`409`).
+- **Runs** are sorted oldest first, so the latest is the last one.
+- **HTTP errors:** `400` for invalid paths, `403` for links that lead out of the workspace, `404` for missing files, `409` if something exists already.
+- **DEF layers:** wires use the GDSII layers of the PDK. Virtual ones are `10000/0` core area, `/1` fill and tap cells, `/2` cells, `/3` macros, `/4` pins.
+- **Viewers** are started on the computer that the server or desktop app runs on. `open_road_gui` shows the `.odb` next to a `.def`, if there is one.

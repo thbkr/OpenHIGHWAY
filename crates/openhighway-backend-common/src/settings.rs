@@ -5,19 +5,7 @@ use serde_json::Value;
 
 /// Run directory of a project, relative to the workspace root.
 pub fn work_dir(project: &ProjectManifest) -> String {
-    let id = &project.id;
-    let mut slug: String = id
-        .chars()
-        .map(|c| if is_name_char(c) { c } else { '_' })
-        .collect();
-    if slug.is_empty() || slug != *id {
-        // Keep ids apart that only differ in replaced characters (FNV-1a, stable across builds).
-        let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        slug = format!("{slug}-{hash:016x}");
-    }
-    format!(".openhighway-work/{slug}")
+    openhighway_workspace::work_dir(&project.id)
 }
 
 /// Reads configured values, falling back to the defaults of the schema.
@@ -137,13 +125,4 @@ pub fn is_name_char(c: char) -> bool {
 pub fn is_identifier(s: &str) -> bool {
     s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Rejects characters that are special to make, Tcl, the shell, or file name patterns. Make
-/// cannot quote spaces in lists.
-pub fn is_plain_path(s: &str) -> bool {
-    !s.starts_with('-')
-        && !s
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "$#%:;\\'\"`*?[](){}|&<>!=".contains(c))
 }

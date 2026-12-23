@@ -19,6 +19,21 @@ pub struct NodeOutcome {
     pub metrics: Option<RunMetrics>,
 }
 
+/// A tool that a backend needs on the execution target, for the Environment Doctor.
+#[derive(Debug, Clone)]
+pub struct ToolCheck {
+    pub id: &'static str,
+    pub label: &'static str,
+    /// `sh` commands that print one line about the tool, such as its version, and fail if it is
+    /// missing. `$1` is the tool location of the target, which may be empty.
+    pub script: String,
+    /// Whether nothing works without it.
+    pub required: bool,
+    /// What to do if it is missing.
+    pub hint: &'static str,
+    pub command_hint: Option<&'static str>,
+}
+
 /// A `FlowBackend` whose flow graph can be executed.
 ///
 /// Implementations must do all command and file work through [`ExecContext::runtime`] (or the
@@ -40,6 +55,11 @@ pub trait ExecutableBackend: FlowBackend {
     /// automatically if a project does not name an image.
     fn docker_images(&self) -> &'static [DockerImageFamily] {
         DockerImageFamily::EDA
+    }
+
+    /// What the Environment Doctor looks for on the execution target.
+    fn tool_checks(&self) -> Vec<ToolCheck> {
+        vec![]
     }
 }
 

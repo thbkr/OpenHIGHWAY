@@ -1,0 +1,49 @@
+//! Finished runs of a project, kept in `runs.json` of its run directory.
+
+use openhighway_core::{CoreError, Result, RunRecord};
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use crate::{atomic, work_dir};
+
+/// Records include the markers of violations, so the file would grow without a limit.
+const MAX_RUNS: usize = 200;
+
+fn runs_path(workspace_root: &Path, project_id: &str) -> PathBuf {
+    workspace_root.join(work_dir(project_id)).join("runs.json")
+}
+
+/// Finished runs of a project, the latest one last. Empty if there are none yet.
+pub fn load_runs(workspace_root: &Path, project_id: &str) -> Result<Vec<RunRecord>> {
+    let path = runs_path(workspace_root, project_id);
+    match std::fs::read(&path) {
+        Ok(json) => serde_json::from_slice(&json).map_err(|e| {
+            CoreError::Runtime(format!("run history '{}' is damaged: {e}", path.display()))
+        }),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(vec![]),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Adds a finished run to the history of its project.
+pub fn append_run(workspace_root: &Path, record: &RunRecord) -> Result<()> {
+    // Reading and writing back has to happen in one piece.
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let path = runs_path(workspace_root, &record.project_id);
+    let mut runs = match load_runs(workspace_root, &record.project_id) {
+        Ok(runs) => runs,
+        // Start over, but leave the damaged file for inspection.
+        Err(CoreError::Runtime(_)) => {
+            std::fs::rename(&path, path.with_extension("damaged.json"))?;
+            vec![]
+        }
+        Err(e) => return Err(e),
+    };
+    runs.retain(|run| run.run_id != record.run_id);
+    runs.push(record.clone());
+    runs.drain(..runs.len().saturating_sub(MAX_RUNS));
+    Ok(atomic::write_path(&path, &serde_json::to_vec(&runs)?)?)
+}
