@@ -9,20 +9,66 @@ const DESIGN_SECTION: &str = "design hierarchy";
 #[derive(Debug, Default)]
 struct Module {
     name: String,
+    usage: Usage,
+    /// Whether that has everything inside of submodules, too.
+    inclusive: bool,
+    /// Kinds of cells with their number. Some are modules of the design.
+    parts: Vec<(String, u64)>,
+    /// Whether instances of modules are among the cells.
+    submodules_are_cells: bool,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Usage {
     cells: u64,
     sequential_cells: u64,
     area: Option<f64>,
     sequential_area: Option<f64>,
 }
 
-/// Modules with the cells and the area of everything inside them, the largest first. (Before
-/// version 0.50, Yosys only counts what is directly in a module.) Flattened designs have only one.
+impl Usage {
+    fn add(&mut self, other: Usage, times: u64) {
+        let add = |a: Option<f64>, b: Option<f64>| match b {
+            Some(b) => Some(a.unwrap_or(0.0) + b * times as f64),
+            None => a,
+        };
+        self.cells += other.cells * times;
+        self.sequential_cells += other.sequential_cells * times;
+        self.area = add(self.area, other.area);
+        self.sequential_area = add(self.sequential_area, other.sequential_area);
+    }
+}
+
+/// Usage of a module and everything inside of it. `known` has the results so far.
+fn inclusive_usage(modules: &[Module], index: usize, known: &mut HashMap<usize, Usage>) -> Usage {
+    if let Some(usage) = known.get(&index) {
+        return *usage;
+    }
+    let module = &modules[index];
+    let mut usage = module.usage;
+    // Ends the recursion should a damaged report have a module inside of itself.
+    known.insert(index, usage);
+    if !module.inclusive {
+        for (name, count) in &module.parts {
+            let Some(part) = modules.iter().position(|m| m.name == *name) else {
+                continue;
+            };
+            if module.submodules_are_cells {
+                usage.cells = usage.cells.saturating_sub(*count);
+            }
+            usage.add(inclusive_usage(modules, part, known), *count);
+        }
+        known.insert(index, usage);
+    }
+    usage
+}
+
+/// Modules with the cells and the area of everything inside them, the largest first. Yosys may only
+/// count what is directly in a module, which is summed up then. Flattened designs have only one.
 pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
     let mut modules: Vec<Module> = Vec::new();
     let mut top_area = None;
     let mut in_design = false;
-    // Whether the first two of four columns include submodules.
-    let mut inclusive = false;
     let mut in_submodules = false;
     for line in report.lines() {
         let line = line.trim();
@@ -31,7 +77,7 @@ pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
             .and_then(|l| l.strip_suffix(" ==="));
         if let Some(name) = section {
             in_design = name == DESIGN_SECTION;
-            (inclusive, in_submodules) = (false, false);
+            in_submodules = false;
             // The report may be repeated, for example before and after mapping. The last one counts.
             modules.retain(|m| in_design || m.name != name);
             if !in_design {
@@ -47,7 +93,7 @@ pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
             if text.starts_with("top module") {
                 top_area = area;
             } else if let Some(module) = modules.last_mut().filter(|_| !in_design) {
-                module.area = area;
+                module.usage.area = area;
             }
             continue;
         }
@@ -55,15 +101,17 @@ pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
             continue;
         };
         if let Some(text) = line.strip_prefix("of which used for sequential elements:") {
-            module.sequential_area = text.split_whitespace().next().and_then(|a| a.parse().ok());
+            module.usage.sequential_area =
+                text.split_whitespace().next().and_then(|a| a.parse().ok());
             continue;
         }
         if line.contains("including submodules") {
-            inclusive = true;
+            module.inclusive = true;
         }
         // `Number of cells:   239`
         if let Some(count) = line.strip_prefix("Number of cells:") {
-            module.cells = count.trim().parse().unwrap_or(0);
+            module.usage.cells = count.trim().parse().unwrap_or(0);
+            module.submodules_are_cells = true;
             continue;
         }
         let words: Vec<&str> = line.split_whitespace().collect();
@@ -72,27 +120,40 @@ pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
         match (numbers, &words[numbers..]) {
             // `239 2.71E+03 239 2.71E+03 cells`: columns come in pairs of count and area, though
             // the area is missing without a library.
-            (1.., ["cells"]) => module.cells = words[0].parse().unwrap_or(0),
+            (1.., ["cells"]) => module.usage.cells = words[0].parse().unwrap_or(0),
             (1.., ["submodules"]) => in_submodules = true,
-            (1.., [name]) if !in_submodules && is_sequential(name) => {
-                module.sequential_cells += words[0].parse::<u64>().unwrap_or(0);
+            (1.., [name]) => {
+                let count = words[0].parse::<u64>().unwrap_or(0);
+                if !in_submodules && is_sequential(name) {
+                    module.usage.sequential_cells += count;
+                }
+                module.parts.push((name.to_string(), count));
             }
             // `sky130_fd_sc_hd__dfrtp_1   16`
-            (0, [name, count]) if !inclusive && is_sequential(name) => {
-                module.sequential_cells += count.parse::<u64>().unwrap_or(0);
+            (0, [name, count]) if !module.inclusive => {
+                let count = count.parse::<u64>().unwrap_or(0);
+                if is_sequential(name) {
+                    module.usage.sequential_cells += count;
+                }
+                module.parts.push((name.to_string(), count));
             }
             _ => {}
         }
     }
 
-    let largest = modules.iter().filter_map(|m| m.area).reduce(f64::max);
+    let mut known = HashMap::new();
+    let usages = (0..modules.len()).map(|i| inclusive_usage(&modules, i, &mut known));
+    let usages: Vec<Usage> = usages.collect();
+    let names = display_names(&modules);
+    let mut modules: Vec<(String, Usage)> = names.into_iter().zip(usages).collect();
+
+    let largest = modules.iter().filter_map(|(_, m)| m.area).reduce(f64::max);
     let total = top_area.or(largest).filter(|a| *a > 0.0);
-    modules.sort_by(|a, b| {
+    modules.sort_by(|(_, a), (_, b)| {
         let area = b.area.partial_cmp(&a.area).unwrap_or(Ordering::Equal);
         area.then(b.cells.cmp(&a.cells))
     });
-    let names = display_names(&modules);
-    let entries = modules.iter().zip(names).map(|(module, module_name)| {
+    let entries = modules.into_iter().map(|(module_name, module)| {
         // The names of the cells are unknown, but there are some.
         let unknown = module.sequential_cells == 0 && module.sequential_area > Some(0.0);
         ModuleAreaEntry {

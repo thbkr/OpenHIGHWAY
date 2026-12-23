@@ -1,5 +1,6 @@
 use super::*;
 use crate::events::EventHub;
+use crate::manager::lock;
 use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::*;
@@ -819,4 +820,48 @@ async fn lagging_subscriber_learns_that_a_sweep_has_ended() {
         };
         assert_eq!((&*sweep.sweep_id, sweep.completed), expected);
     }
+}
+
+#[tokio::test]
+async fn results_are_only_cleaned_while_nothing_runs() {
+    use serde_json::json;
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    let clean = || m.clean_project("p".into(), true);
+
+    let run = m.start_run(project(&[("ss", "block")]), None).unwrap();
+    backend.blocked.notified().await;
+    assert!(matches!(clean().await, Err(CoreError::Conflict(_))));
+    // Others are not affected.
+    m.clean_project("q".into(), true).await.unwrap();
+    m.cancel_run(&run).unwrap();
+    collect(&mut stream).await;
+
+    let request = sweep(vec![axis("ss", json!(["block"]))]);
+    let id = m.run_sweep(request.clone()).unwrap();
+    backend.blocked.notified().await;
+    assert!(matches!(clean().await, Err(CoreError::Conflict(_))));
+    m.cancel_sweep(&id).unwrap();
+    collect_sweep(&mut stream).await;
+
+    let work = m.workspace.join(".openhighway-work/p");
+    std::fs::write(work.join("results.log"), "12345").unwrap();
+    assert!(clean().await.unwrap().removed_bytes >= 5);
+    let mut left: Vec<_> = std::fs::read_dir(&work)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .collect();
+    left.sort();
+    assert_eq!(left, ["runs.json", "sweeps.json"]);
+    assert_eq!(m.list_sweeps("p".into()).await.unwrap().len(), 1);
+
+    // Nothing starts in the meantime.
+    lock(&m.cleaning).insert("p".into());
+    let started = m.start_run(project(&[]), None);
+    assert!(matches!(started, Err(CoreError::Conflict(_))));
+    assert!(matches!(m.run_sweep(request), Err(CoreError::Conflict(_))));
+    assert!(matches!(clean().await, Err(CoreError::Conflict(_))));
+    lock(&m.cleaning).remove("p");
+    m.start_run(project(&[]), None).unwrap();
 }

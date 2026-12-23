@@ -2,13 +2,15 @@
 
 use chrono::Utc;
 use openhighway_core::{
-    CoreError, OHW_EXTENSION, OHW_FORMAT_VERSION, OpenedProject, ProjectFileEnvelope,
-    ProjectManifest, RecentProjectEntry, Result, SaveProjectResponse,
+    CoreError, ImportFilesRequest, ImportFilesResponse, OHW_EXTENSION, OHW_FORMAT_VERSION,
+    OpenedProject, ProjectFileEnvelope, ProjectManifest, RecentProjectEntry, Result,
+    SaveProjectResponse,
 };
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
 use crate::files::{Workspace, failed};
+use crate::import::import_files;
 use crate::recent::RecentProjects;
 use crate::{atomic, load_runs, templates};
 
@@ -110,6 +112,11 @@ impl ProjectStore {
     /// The file manager of the current workspace.
     pub fn workspace(&self) -> Result<Workspace> {
         Workspace::open(&self.workspace_root())
+    }
+
+    /// Copies files and directories into the workspace, from where the [`ProjectScope`] allows.
+    pub fn import_files(&self, request: &ImportFilesRequest) -> Result<ImportFilesResponse> {
+        import_files(&self.workspace()?, self.scope, request)
     }
 
     fn enter(&self, root: PathBuf) {

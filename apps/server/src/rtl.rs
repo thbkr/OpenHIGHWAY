@@ -1,0 +1,77 @@
+//! Endpoints for design reports, RTL files, checks before a run, and cleaning up.
+//! Contract: `docs/V032_CONTRACT.md`.
+
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, Query, State},
+    response::Response,
+    routing::{get, post},
+};
+use openhighway_core::{
+    ImportFilelistRequest, ImportFilesRequest, PreflightRequest, RtlScanRequest,
+};
+use openhighway_reports::design_report;
+use openhighway_rtl::{import_filelist, preflight, scan};
+use openhighway_workspace::reveal;
+use serde::Deserialize;
+use std::sync::Arc;
+
+use crate::workspace::{MAX_BODY_BYTES, PathArgument, Shared, with_projects};
+use crate::{AppState, json_response};
+
+pub(crate) fn routes() -> Router<Arc<AppState>> {
+    Router::new()
+        .route("/api/project/{project_id}/report", get(get_design_report))
+        .route("/api/project/{project_id}/clean", post(clean_project))
+        .route("/api/project/preflight", post(preflight_project))
+        .route("/api/rtl/scan", post(scan_rtl))
+        .route("/api/rtl/import-filelist", post(read_filelist))
+        .route("/api/files/import", post(import_files))
+        .route("/api/files/reveal", post(reveal_path))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+}
+
+/// Empty as long as there are no results.
+async fn get_design_report(State(state): Shared, Path(project_id): Path<String>) -> Response {
+    with_projects(state, move |p| {
+        design_report(&p.workspace_root(), &project_id)
+    })
+    .await
+}
+
+async fn scan_rtl(State(state): Shared, Json(req): Json<RtlScanRequest>) -> Response {
+    with_projects(state, move |p| scan(&p.workspace()?, &req)).await
+}
+
+async fn read_filelist(State(state): Shared, Json(req): Json<ImportFilelistRequest>) -> Response {
+    with_projects(state, move |p| import_filelist(&p.workspace()?, &req)).await
+}
+
+/// Copies inside the workspace only. The files of the client's computer are not here.
+async fn import_files(State(state): Shared, Json(req): Json<ImportFilesRequest>) -> Response {
+    with_projects(state, move |p| p.import_files(&req)).await
+}
+
+async fn preflight_project(State(state): Shared, Json(req): Json<PreflightRequest>) -> Response {
+    with_projects(state, move |p| preflight(&p.workspace()?, &req)).await
+}
+
+#[derive(Deserialize)]
+struct CleanQuery {
+    #[serde(default)]
+    keep_history: Option<bool>,
+}
+
+async fn clean_project(
+    State(state): Shared,
+    Path(project_id): Path<String>,
+    Query(query): Query<CleanQuery>,
+) -> Response {
+    let keep_history = query.keep_history.unwrap_or(true);
+    json_response(state.runs.clean_project(project_id, keep_history).await)
+}
+
+/// Opens the file manager on the computer that this server runs on.
+async fn reveal_path(State(state): Shared, Json(req): Json<PathArgument>) -> Response {
+    with_projects(state, move |p| reveal(&p.workspace()?, &req.path)).await
+}

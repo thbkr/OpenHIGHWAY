@@ -18,13 +18,15 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - `crates/openhighway-workspace` — Project files (`.ohw`), run history, sandboxed workspace files, starter templates, stage checkpoints and external viewers.
 - `crates/openhighway-viz-core` — Streaming GDSII reader, DEF reader, R-tree per cell of the hierarchy, culling and LOD, and marker projection.
 - `crates/openhighway-waveform` — Waveform engine: VCD, FST, ngspice `.raw` and CSV readers, and queries reduced to the width of the screen.
+- `crates/openhighway-rtl` — Reads Verilog and SystemVerilog without a tool: finds the top module, sorts files, reads `.f` lists, checks projects before a run.
+- `crates/openhighway-reports` — Critical paths, power and area per module from the reports of ORFS and LibreLane.
 - `crates/openhighway-diagnostics` — Rules that explain failed runs and offer quick fixes.
 - `crates/openhighway-renderer` — `RenderBackend` trait (`wgpu` GPU + `rayon` CPU fallback) emitting raw RGBA8 binary frames.
 - `crates/openhighway-backend-common` — What the flow backends share: settings validation, DRC markers, and publishing layouts.
 - `crates/openhighway-backend-orfs` — Official OpenROAD-flow-scripts adapter (`config.mk` + `constraint.sdc` generator, 6-stage DAG, metrics parser).
 - `crates/openhighway-backend-librelane` — LibreLane adapter (`config.json` generator, Classic flow in 6 resumable stages, metrics, DRC and LVS report parsers).
 - `crates/openhighway-backend-spice` — Analog `ngspice` adapter (deck per PVT corner, parallel sweep, testbench generator, Xschem export, measurement parser).
-- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`, `config`, `plan`, `run`, `sweep`, `sim`, `waves`).
+- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`, `config`, `plan`, `run`, `report`, `scan`, `check`, `sweep`, `sim`, `waves`).
 - `apps/server` — Axum HTTP/WebSocket + binary `/api/viz/frame` server (browser & remote server mode).
 - `apps/remote-agent` — Rootless single-binary SSH agent for lab Linux servers.
 - `apps/desktop/src-tauri` — Thin Tauri v2 desktop wrapper.
@@ -84,6 +86,9 @@ All three backends (`orfs`, `librelane`, `spice`) run this way, on every target.
 cargo run -p openhighway-cli -- run project.ohw               # Ctrl-C cancels; exit code 0 only if the run succeeded
 cargo run -p openhighway-cli -- run project.ohw --to synth    # only this node and what it depends on
 cargo run -p openhighway-cli -- run project.ohw --json        # one AppEvent per line
+cargo run -p openhighway-cli -- check project.ohw             # finds mistakes without starting a tool
+cargo run -p openhighway-cli -- report project.ohw            # critical paths, power and area per module as JSON
+cargo run -p openhighway-cli -- scan rtl                      # sorts RTL files and finds the top module
 ```
 If something went wrong, `run` also explains it with the rules of `openhighway-diagnostics`. `config` and `plan` print the generated tool configuration and the flow graph without running anything.
 

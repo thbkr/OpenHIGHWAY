@@ -2,12 +2,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
-use openhighway_core::{RtlSimRequest, RtlSimulator, SweepAxis, SweepRequest};
+use openhighway_core::{
+    DiagnosticSeverity, PreflightRequest, RtlScanRequest, RtlSimRequest, RtlSimulator, SweepAxis,
+    SweepRequest,
+};
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_reports::design_report;
+use openhighway_rtl::{preflight, scan};
 use openhighway_waveform::WaveformStore;
-use openhighway_workspace::read_project;
+use openhighway_workspace::{Workspace, read_project};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -99,6 +103,20 @@ enum Commands {
         /// Argument for the testbench, e.g. `+DUMP_VCD` or `+N_CYCLES=1000`. May be repeated
         #[arg(long = "plusarg", value_name = "+NAME[=VALUE]")]
         plusargs: Vec<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+    },
+    /// Sort the RTL files of a directory into design and testbench, and find the top module. Prints JSON
+    Scan {
+        /// Files or directories, relative to the project directory. All of it if there are none
+        paths: Vec<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+    },
+    /// Check a project for mistakes without starting any tool
+    Check {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
         #[command(flatten)]
         workspace: WorkspaceArgs,
     },
@@ -196,6 +214,28 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             for (name, content) in backend.generate_config(&project)?.files {
                 println!("==> {name} <==\n{content}");
             }
+        }
+        Commands::Scan { paths, workspace } => {
+            let workspace = Workspace::open(&workspace.root()?)?;
+            let report = scan(&workspace, &RtlScanRequest { paths })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Check { project, workspace } => {
+            let project = read_project(&project)?;
+            let workspace = Workspace::open(&workspace.root()?)?;
+            let response = preflight(&workspace, &PreflightRequest { project })?;
+            for issue in &response.issues {
+                let severity = match issue.severity {
+                    DiagnosticSeverity::Error => "error",
+                    DiagnosticSeverity::Warning => "warning",
+                    DiagnosticSeverity::Info => "info",
+                };
+                println!("{severity}: {}: {}", issue.title, issue.detail);
+            }
+            if !response.ready {
+                return Ok(ExitCode::FAILURE);
+            }
+            println!("Ready to run");
         }
         Commands::Report { project, workspace } => {
             let project = read_project(&project)?;

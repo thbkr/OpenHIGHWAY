@@ -185,6 +185,14 @@ fn advanced_settings_have_the_types_that_librelane_expects() {
     let slang = json!({"SYNTH_NO_FLAT": "true", "USE_SLANG": "true"});
     let arguments = &with_settings(slang).unwrap()["SLANG_ARGUMENTS"];
     assert_eq!(arguments, &json!(["--keep-hierarchy"]));
+
+    // LibreLane 3 would prefer the old name.
+    let mode = json!({"SYNTH_HIERARCHY_MODE": "keep"});
+    let both = json!({"SYNTH_NO_FLAT": true, "USE_SLANG": "true", "extra_json": mode});
+    let both = with_settings(both).unwrap();
+    assert_eq!(both.get("SYNTH_NO_FLAT"), None);
+    assert_eq!(both["SYNTH_HIERARCHY_MODE"], "keep");
+    assert_eq!(both["SLANG_ARGUMENTS"], json!(["--keep-hierarchy"]));
 }
 
 #[test]

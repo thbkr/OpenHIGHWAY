@@ -192,7 +192,7 @@ impl FlowBackend for LibreLaneBackend {
                             ..optional(
                                 "SYNTH_NO_FLAT",
                                 "Keep Hierarchy in Synthesis",
-                                "Flattens the design only after synthesis, which also gives an area report per module",
+                                "Flattens the design only after synthesis. To keep it for area reports per module, set SYNTH_HIERARCHY_MODE to keep in the extra settings",
                                 ConfigFieldType::Boolean,
                                 None,
                             )

@@ -164,6 +164,14 @@ fn setup_violations_relax_the_clock() {
     let period = json!(2.4);
     assert_eq!(settings(&found), [("clock_period_ns", &period, "synth")]);
 
+    // The setting has no effect if the user brings the constraints.
+    let mut custom = request.clone();
+    let sdc = ("custom_sdc_file".to_string(), json!("rtl/top.sdc"));
+    custom.project.config.extend([sdc]);
+    let found = only(&custom);
+    assert!(settings(&found).is_empty());
+    assert_eq!(found.quick_fixes[0].label, "Open top.sdc");
+
     // Metrics decide if there are any.
     request.logs = vec![line("setup violation count 3"), line("wns max -0.8")];
     request.metrics.as_mut().unwrap().digital = Some(DigitalMetrics {

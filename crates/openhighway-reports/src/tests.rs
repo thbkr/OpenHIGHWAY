@@ -128,6 +128,22 @@ fn sums_up_the_area_of_modules() {
         (643, Some(100.0))
     );
     assert!(yosys::hierarchy_area("").is_empty());
+
+    // Only has what is directly in each module.
+    let kept = yosys::hierarchy_area(include_str!("fixtures/librelane_stat_keep.rpt"));
+    let summary: Vec<_> = kept
+        .iter()
+        .map(|m| (m.module_name.as_str(), m.instance_count, m.area_pct))
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("demo_top", 403, Some(100.0)),
+            ("accum", 330, Some(64.05)),
+            ("sync_fifo", 72, Some(35.86)),
+        ]
+    );
+    assert_eq!(kept[0].sequential_count, Some(54));
 }
 
 #[test]
@@ -156,19 +172,22 @@ fn reads_statistics_of_older_yosys_versions() {
 
 === top ===
 
-   Number of cells:                  2
+   Number of cells:                  3
+     $paramod\fifo\DEPTH=s32'00000000000000000000000000000100 1
      $paramod$0123abcd\fifo          1
+     sky130_fd_sc_hd__inv_1          1
 
    Chip area for module '\top': 0.500000
 
 === design hierarchy ===
 
    top                               1
+     $paramod\fifo\DEPTH=s32'00000000000000000000000000000100 1
      $paramod$0123abcd\fifo          1
 
-   Number of cells:                 92
+   Number of cells:                 91
 
-   Chip area for top module '\top': 82.000000
+   Chip area for top module '\top': 62.000000
 ";
     let modules = yosys::hierarchy_area(report);
     let summary: Vec<_> = modules
@@ -185,14 +204,14 @@ fn reads_statistics_of_older_yosys_versions() {
     assert_eq!(
         summary,
         [
-            ("fifo (0123abcd)", 60, Some(18), Some(50.0)),
+            ("top", 91, Some(30), Some(100.0)),
+            ("fifo (0123abcd)", 60, Some(18), Some(66.13)),
             (
                 "fifo (DEPTH=s32'00000000000000000000000000000100)",
                 30,
                 Some(12),
-                Some(25.0)
+                Some(33.06)
             ),
-            ("top", 2, Some(0), Some(0.61)),
         ]
     );
 }

@@ -22,7 +22,7 @@ const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 /// Entries listed at most. Upper levels are complete first.
 const MAX_TREE_ENTRIES: usize = 20_000;
 /// Listed, but only opened when asked for: they have many files that nobody edits.
-const CLOSED_DIRS: [&str; 5] = [
+pub(crate) const CLOSED_DIRS: [&str; 5] = [
     ".git",
     ".openhighway-work",
     ".venv",
@@ -35,8 +35,8 @@ const CLOSED_DIRS: [&str; 5] = [
 pub struct Workspace {
     root: PathBuf,
     /// The root with symlinks resolved.
-    real_root: PathBuf,
-    dir: Dir,
+    pub(crate) real_root: PathBuf,
+    pub(crate) dir: Dir,
 }
 
 impl Workspace {
@@ -98,6 +98,22 @@ impl Workspace {
         Ok(self.real_root.join(real.map_err(failed(path))?))
     }
 
+    /// A path in the form that all responses have, whether it exists or not. The workspace itself
+    /// is `""`. Fails for paths outside.
+    pub fn relative_path(&self, path: &str) -> Result<String> {
+        self.relative(path).map(|path| portable(&path))
+    }
+
+    /// Whether there is a directory at a path. The workspace itself is one.
+    pub fn is_dir(&self, path: &str) -> Result<bool> {
+        let relative = self.relative(path)?;
+        if relative.as_os_str().is_empty() {
+            return Ok(true);
+        }
+        let metadata = self.dir.metadata(&relative).map_err(failed(path))?;
+        Ok(metadata.is_dir())
+    }
+
     /// Everything below a directory as a flat list; parents precede their children. Directories
     /// such as `.git` and the run directories are listed but not entered, unless `dir` is inside.
     pub fn tree(&self, dir: &str) -> Result<Vec<WorkspaceEntry>> {
@@ -157,7 +173,26 @@ impl Workspace {
 
     pub fn read(&self, path: &str) -> Result<WorkspaceFileContent> {
         let relative = self.entry_path(path)?;
-        let metadata = self.dir.metadata(&relative).map_err(failed(path))?;
+        let (bytes, metadata) = self.read_bytes(&relative, path)?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| CoreError::Config(format!("'{path}' is not a UTF-8 text file")))?;
+        Ok(WorkspaceFileContent {
+            path: portable(&relative),
+            size_bytes: content.len() as u64,
+            content,
+            modified_at: modified(&metadata),
+        })
+    }
+
+    /// Text of a file that is only looked at. Comments in other encodings do not matter then.
+    pub fn read_lossy(&self, path: &str) -> Result<String> {
+        let (bytes, _) = self.read_bytes(&self.entry_path(path)?, path)?;
+        Ok(String::from_utf8(bytes)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    fn read_bytes(&self, relative: &Path, path: &str) -> Result<(Vec<u8>, Metadata)> {
+        let metadata = self.dir.metadata(relative).map_err(failed(path))?;
         // Reading a pipe or device could block forever.
         if !metadata.is_file() {
             return Err(CoreError::Config(format!("'{path}' is not a file")));
@@ -168,15 +203,8 @@ impl Workspace {
                 metadata.len() / (1024 * 1024)
             )));
         }
-        let bytes = self.dir.read(&relative).map_err(failed(path))?;
-        let content = String::from_utf8(bytes)
-            .map_err(|_| CoreError::Config(format!("'{path}' is not a UTF-8 text file")))?;
-        Ok(WorkspaceFileContent {
-            path: portable(&relative),
-            size_bytes: content.len() as u64,
-            content,
-            modified_at: modified(&metadata),
-        })
+        let bytes = self.dir.read(relative).map_err(failed(path))?;
+        Ok((bytes, metadata))
     }
 
     /// Creates or replaces a file atomically.

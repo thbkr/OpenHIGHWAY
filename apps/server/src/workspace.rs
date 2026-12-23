@@ -16,7 +16,7 @@ use std::sync::Arc;
 use crate::{AppState, blocking, json_response};
 
 /// The text files that can be read have to fit when they are written back, escaped as JSON.
-const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -39,10 +39,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
-type Shared = State<Arc<AppState>>;
+pub(crate) type Shared = State<Arc<AppState>>;
 
 /// Runs file operations on a thread that may block.
-async fn with_projects<T: Serialize + Send + 'static>(
+pub(crate) async fn with_projects<T: Serialize + Send + 'static>(
     state: Arc<AppState>,
     work: impl FnOnce(&ProjectStore) -> Result<T> + Send + 'static,
 ) -> Response {
@@ -50,8 +50,8 @@ async fn with_projects<T: Serialize + Send + 'static>(
 }
 
 #[derive(Deserialize)]
-struct PathArgument {
-    path: String,
+pub(crate) struct PathArgument {
+    pub(crate) path: String,
 }
 
 #[derive(Deserialize)]

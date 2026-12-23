@@ -10,6 +10,7 @@ use crate::{sta, time_unit_ns, yosys};
 /// Written by our ORFS backend after the last stage. The reports of ORFS itself have only the worst
 /// path of each kind.
 pub const TIMING_REPORT: &str = "6_openhighway_timing.rpt";
+const FINISH_REPORT: &str = "6_finish.rpt";
 const SYNTH_STAT: &str = "synth_stat.txt";
 
 /// Reports by stage, in the order of the flow. The most accurate one of a stage comes first.
@@ -26,7 +27,7 @@ const STAGES: [(&str, &[&str]); 6] = [
     ),
     ("cts", &["4_cts_final.rpt"]),
     ("route", &["5_global_route.rpt"]),
-    ("finish", &["6_finish.rpt", TIMING_REPORT]),
+    ("finish", &[TIMING_REPORT, FINISH_REPORT]),
 ];
 
 /// Names of the reports of a stage that [`crate::design_report`] understands.
@@ -84,16 +85,17 @@ fn read_report(dir: &Path, platform: &str) -> DesignReport {
     for file in files.iter().filter(|file| **file != SYNTH_STAT) {
         // The report with more paths is of no use if it was made for an earlier result.
         let path = dir.join(file);
-        if *file == TIMING_REPORT && modified(&path) < modified(&dir.join(files[0])) {
+        if *file == TIMING_REPORT && modified(&path) < modified(&dir.join(FINISH_REPORT)) {
             continue;
         }
         let Some(text) = read(&path) else { continue };
-        paths.extend(sta::timing_paths(&text).into_iter().map(|p| (p, unit)));
-        report.power = report.power.or_else(|| sta::power(&text));
-        if stage != "finish" && !paths.is_empty() {
-            break;
+        // Not of several reports: they round the same path differently.
+        if paths.is_empty() {
+            paths = sta::timing_paths(&text);
         }
+        report.power = report.power.or_else(|| sta::power(&text));
     }
+    let paths = paths.into_iter().map(|path| (path, unit)).collect();
     report.critical_paths = critical_paths(paths);
     if let Some(text) = read(&dir.join(SYNTH_STAT)) {
         report.hierarchy_area = yosys::hierarchy_area(&text);

@@ -1,4 +1,7 @@
-use openhighway_core::{CoreError, ExternalViewerKind, ProjectManifest, RunMetrics, RunRecord};
+use openhighway_core::{
+    CoreError, ExternalViewerKind, ImportFilesRequest, ImportFilesResponse, ProjectManifest,
+    Result, RunMetrics, RunRecord,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -618,4 +621,173 @@ fn viewers_that_fail_to_start_are_reported() {
     ));
     let failed = launch(&["ls"], "/openhighway missing").unwrap_err();
     assert!(failed.to_string().contains("closed at once"), "{failed}");
+}
+
+fn import(store: &ProjectStore, sources: &[&str], target_dir: &str) -> Result<ImportFilesResponse> {
+    store.import_files(&ImportFilesRequest {
+        source_paths: sources.iter().map(|s| s.to_string()).collect(),
+        target_dir: target_dir.into(),
+    })
+}
+
+#[test]
+fn files_of_the_computer_are_imported() {
+    let fixture = Fixture::new();
+    let store = fixture.store(ProjectScope::AnyLocation);
+    let host = fixture.base.join("outside");
+    for (path, content) in [
+        ("ip/a.sv", "a"),
+        ("ip/sub/b.sv", "b"),
+        ("ip/.git/config", ""),
+        ("ip/.hidden", ""),
+        ("ip/target/x.v", ""),
+        ("top.v", "top"),
+    ] {
+        std::fs::create_dir_all(host.join(path).parent().unwrap()).unwrap();
+        std::fs::write(host.join(path), content).unwrap();
+    }
+    let outside = |path: &str| host.join(path).to_string_lossy().into_owned();
+    let sources = [outside("ip"), outside("top.v"), outside("none.v")];
+    let sources = sources.each_ref().map(String::as_str);
+
+    let imported = import(&store, &sources, "rtl/vendor").unwrap();
+    let expected = [
+        "rtl/vendor/ip/a.sv",
+        "rtl/vendor/ip/sub/b.sv",
+        "rtl/vendor/top.v",
+    ];
+    assert_eq!(imported.imported_paths, expected);
+    assert_eq!(imported.skipped.len(), 4, "{:?}", imported.skipped);
+    assert!(imported.skipped[3].ends_with("none.v: does not exist"));
+    let file = fixture.files().read("rtl/vendor/ip/sub/b.sv").unwrap();
+    assert_eq!(file.content, "b");
+
+    // The same again changes nothing. Other content is kept.
+    fixture.put("rtl/vendor/top.v", "mine");
+    let again = import(&store, &sources, "rtl/vendor").unwrap();
+    assert_eq!(again.imported_paths, expected[..2]);
+    assert!(again.skipped[4].contains("'rtl/vendor/top.v' already exists"));
+    let file = fixture.files().read("rtl/vendor/top.v").unwrap();
+    assert_eq!(file.content, "mine");
+
+    // Files that already are where they should be.
+    let inside = fixture.root.join("rtl/vendor");
+    let inside = import(&store, &[inside.to_str().unwrap()], "rtl").unwrap();
+    assert_eq!(inside.imported_paths, expected);
+    let around = import(&store, &[fixture.base.to_str().unwrap()], "rtl").unwrap();
+    assert!(around.imported_paths.is_empty());
+    assert!(around.skipped[0].ends_with("contains the directory to copy to"));
+
+    for target in ["../outside", "/tmp", "rtl/vendor/top.v"] {
+        let result = import(&store, &sources, target);
+        assert!(matches!(result, Err(CoreError::Config(_))), "{target}");
+    }
+    assert!(import(&store, &["/"], "rtl").is_err());
+}
+
+#[test]
+fn servers_only_import_from_the_workspace() {
+    let fixture = Fixture::new();
+    fixture.put("vendor/a.v", "a");
+    let store = fixture.store(ProjectScope::Workspace);
+    let imported = import(&store, &["vendor/a.v"], "src").unwrap();
+    assert_eq!(imported.imported_paths, ["src/a.v"]);
+    let imported = import(&store, &["vendor"], "rtl").unwrap();
+    assert_eq!(imported.imported_paths, ["rtl/vendor/a.v"]);
+
+    let secret = fixture.base.join("outside/secret.txt");
+    for source in [secret.to_str().unwrap(), "../outside/secret.txt", ""] {
+        let result = import(&store, &[source], "rtl");
+        assert!(matches!(result, Err(CoreError::Config(_))), "{source}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn imports_do_not_follow_links_inside_directories() {
+    use std::os::unix::fs::symlink;
+    let fixture = Fixture::new();
+    let host = fixture.base.join("outside");
+    std::fs::create_dir(host.join("ip")).unwrap();
+    symlink(host.join("secret.txt"), host.join("ip/link.v")).unwrap();
+    symlink(host.join("secret.txt"), host.join("chosen.v")).unwrap();
+    symlink(&host, fixture.root.join("escape")).unwrap();
+    let store = fixture.store(ProjectScope::AnyLocation);
+    let (dir, chosen) = (host.join("ip"), host.join("chosen.v"));
+
+    let sources = [dir.to_str().unwrap(), chosen.to_str().unwrap()];
+    let imported = import(&store, &sources, "rtl").unwrap();
+    // The user has chosen the second one.
+    assert_eq!(imported.imported_paths, ["rtl/chosen.v"]);
+    assert_eq!(imported.skipped.len(), 1);
+
+    fixture.put("a.v", "");
+    let store = fixture.store(ProjectScope::Workspace);
+    assert!(import(&store, &["a.v"], "escape").is_err());
+    assert!(!host.join("a.v").exists());
+    assert!(import(&store, &["escape/secret.txt"], "rtl").is_err());
+}
+
+#[test]
+fn cleaning_keeps_the_history() {
+    let fixture = Fixture::new();
+    let work = work_dir("p");
+    let clean = |keep| clean_work_dir(&fixture.root, "p", keep).unwrap();
+    assert_eq!(clean(true).removed_bytes, 0);
+    let put_all = || {
+        fixture.put(&format!("{work}/runs.json"), "[]");
+        fixture.put(&format!("{work}/sweeps.json"), "[ ]");
+        fixture.put(&format!("{work}/config.mk"), "12345");
+        fixture.put(&format!("{work}/results/6_final.gds"), "1234567");
+    };
+    put_all();
+    fixture.put(".openhighway-work/p2/config.mk", "");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        fixture.base.join("outside"),
+        fixture.root.join(&work).join("l"),
+    )
+    .unwrap();
+
+    let cleaned = clean(true);
+    assert!(cleaned.cleaned && cleaned.removed_bytes >= 12);
+    let left = std::fs::read_dir(fixture.root.join(&work)).unwrap();
+    assert_eq!(left.count(), 2);
+    assert!(fixture.base.join("outside/secret.txt").exists());
+
+    put_all();
+    assert_eq!(clean(false).removed_bytes, 17);
+    assert!(!fixture.root.join(&work).exists());
+    assert!(fixture.root.join(".openhighway-work/p2/config.mk").exists());
+}
+
+#[cfg(not(windows))]
+#[test]
+fn file_managers_never_open_the_file_itself() {
+    let fixture = Fixture::new();
+    let args = |path: &str, is_dir, is_macos| {
+        let launch = reveal::launch(Path::new(path), is_dir, is_macos);
+        let args = launch.args.iter().map(|a| a.to_str().unwrap());
+        args.collect::<Vec<_>>().join(" ")
+    };
+    assert_eq!(args("/w/rtl/a.sh", false, false), "/w/rtl");
+    assert_eq!(args("/w/rtl", true, false), "/w/rtl");
+    assert_eq!(args("/w/rtl/a.sh", false, true), "-R /w/rtl/a.sh");
+    assert_eq!(args("/w/rtl", true, true), "/w/rtl");
+    assert_eq!(args("/w/x.app", true, true), "-R /w/x.app");
+
+    let reveal = |path: &str| reveal(&fixture.files(), path).unwrap_err();
+    assert!(matches!(reveal("none.v"), CoreError::NotFound(_)));
+    assert!(matches!(reveal("../outside"), CoreError::Config(_)));
+}
+
+#[test]
+fn explorer_gets_usual_paths() {
+    for (path, expected) in [
+        (r"\\?\C:\w\a b.v", r"C:\w\a b.v"),
+        (r"\\?\UNC\lab\w", r"\\lab\w"),
+        (r"C:\w", r"C:\w"),
+    ] {
+        assert_eq!(reveal::explorer_path(path), expected);
+    }
 }

@@ -1,10 +1,10 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest, Result,
-    RtlSimRequest, RtlSimResult, RunRecord, SweepRecord, SweepRequest,
+    AppEvent, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest,
+    Result, RtlSimRequest, RtlSimResult, RunRecord, SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
-use openhighway_workspace::append_run;
+use openhighway_workspace::{append_run, clean_work_dir};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -41,21 +41,25 @@ pub struct RunManager {
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
     /// Projects with a running RTL simulation.
-    simulating: Mutex<HashSet<String>>,
+    simulating: Projects,
+    /// Projects whose results are being deleted.
+    pub(crate) cleaning: Projects,
     /// Cancelled on shutdown.
     stopping: CancellationToken,
     tasks: TaskTracker,
 }
 
-/// Releases a project when its simulation ends, even if nobody waits for it any more.
-struct Simulating<'a> {
-    projects: &'a Mutex<HashSet<String>>,
+pub(crate) type Projects = Arc<Mutex<HashSet<String>>>;
+
+/// Releases a project when its simulation or cleanup ends, even if nobody waits for it any more.
+struct Claim {
+    projects: Projects,
     project_id: String,
 }
 
-impl Drop for Simulating<'_> {
+impl Drop for Claim {
     fn drop(&mut self) {
-        lock(self.projects).remove(&self.project_id);
+        lock(&self.projects).remove(&self.project_id);
     }
 }
 
@@ -71,7 +75,8 @@ impl RunManager {
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
-            simulating: Mutex::default(),
+            simulating: Projects::default(),
+            cleaning: Projects::default(),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
@@ -144,6 +149,7 @@ impl RunManager {
                     project.id
                 )));
             }
+            self.require_not_cleaning(&project.id)?;
             if self.tasks.is_closed() {
                 return Err(CoreError::Runtime("shutting down".into()));
             }
@@ -229,6 +235,7 @@ impl RunManager {
                     "project '{project_id}' already has an active sweep ('{id}')"
                 )));
             }
+            self.require_not_cleaning(project_id)?;
             if self.tasks.is_closed() {
                 return Err(CoreError::Runtime("shutting down".into()));
             }
@@ -276,17 +283,74 @@ impl RunManager {
     pub async fn run_rtl_sim(&self, request: RtlSimRequest) -> Result<RtlSimResult> {
         let project_id = request.project.id.clone();
         let simulation = Simulation::new(request, self.workspace_root())?;
-        // Simulations of one project share a directory.
-        if !lock(&self.simulating).insert(project_id.clone()) {
-            return Err(CoreError::Conflict(format!(
-                "project '{project_id}' already has a running simulation"
-            )));
+        {
+            let mut simulating = lock(&self.simulating);
+            self.require_not_cleaning(&project_id)?;
+            // Simulations of one project share a directory.
+            if !simulating.insert(project_id.clone()) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' already has a running simulation"
+                )));
+            }
         }
-        let _simulating = Simulating {
-            projects: &self.simulating,
+        let _simulating = Claim {
+            projects: Arc::clone(&self.simulating),
             project_id,
         };
         simulation.run(&self.stopping, rtl_sim::timeout()).await
+    }
+
+    /// Must be called with the lock of what is about to start, which [`Self::clean_project`] also
+    /// takes.
+    fn require_not_cleaning(&self, project_id: &str) -> Result<()> {
+        if lock(&self.cleaning).contains(project_id) {
+            return Err(CoreError::Conflict(format!(
+                "the results of project '{project_id}' are being deleted"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deletes the results of a project, by default except for its run history and sweeps. Fails
+    /// with `Conflict` while something runs, and nothing can start before it is done.
+    pub async fn clean_project(
+        &self,
+        project_id: String,
+        keep_history: bool,
+    ) -> Result<CleanWorkResponse> {
+        let claim = {
+            let active = lock(&self.active);
+            let sweeps = lock(&self.sweeps);
+            let simulating = lock(&self.simulating);
+            let running = if active.values().any(|r| r.project_id == project_id) {
+                Some("run")
+            } else if sweeps.values().any(|s| s.record.project_id == project_id) {
+                Some("sweep")
+            } else if simulating.contains(&project_id) {
+                Some("simulation")
+            } else {
+                None
+            };
+            if let Some(running) = running {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' has an active {running}; stop it before cleaning"
+                )));
+            }
+            if !lock(&self.cleaning).insert(project_id.clone()) {
+                return Err(CoreError::Conflict(format!(
+                    "the results of project '{project_id}' are already being deleted"
+                )));
+            }
+            Claim {
+                projects: Arc::clone(&self.cleaning),
+                project_id,
+            }
+        };
+        let root = self.workspace_root();
+        // Goes on if the client disconnects, and so does the claim.
+        tokio::task::spawn_blocking(move || clean_work_dir(&root, &claim.project_id, keep_history))
+            .await
+            .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
     }
 
     /// Cancels all runs, sweeps and simulations, refuses new ones, and waits until every process has been stopped.

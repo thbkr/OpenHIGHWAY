@@ -638,3 +638,104 @@ async fn simulations_and_diagnostics_answer_in_the_agreed_form() {
     );
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn rtl_is_scanned_imported_and_checked() {
+    let root = new_workspace("server-rtl");
+    let app = app_in(root.clone(), []);
+    let post = |path: &'static str, body: Value| {
+        let app = app.clone();
+        async move { post_json(&app, path, body).await }
+    };
+    let counter = "module counter(input clk, output reg [3:0] q); endmodule";
+    std::fs::create_dir_all(root.join("ip")).unwrap();
+    std::fs::write(root.join("ip/counter.v"), counter).unwrap();
+    std::fs::write(root.join("ip/files.f"), "+define+A=1\ncounter.v").unwrap();
+    std::fs::write(root.join("tb_counter.v"), "module tb_counter; endmodule").unwrap();
+
+    let import = json!({ "source_paths": ["ip/counter.v"], "target_dir": "rtl" });
+    let (status, imported) = post("/api/files/import", import).await;
+    assert_eq!(status, StatusCode::OK);
+    let expected = json!({ "imported_paths": ["rtl/counter.v"], "skipped": [] });
+    assert_eq!(imported, expected);
+    let outside = json!({ "source_paths": ["/etc/hostname"], "target_dir": "rtl" });
+    let (status, _) = post("/api/files/import", outside).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, scanned) = post("/api/rtl/scan", json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(scanned["suggested_top_module"], "counter");
+    assert_eq!(scanned["suggested_clock_port"], "clk");
+    assert_eq!(scanned["estimated_io_pins"], 5);
+    assert_eq!(scanned["testbench_files"], json!(["tb_counter.v"]));
+
+    let (_, list) = post("/api/rtl/import-filelist", json!({ "path": "ip/files.f" })).await;
+    assert_eq!(list["source_files"], json!(["ip/counter.v"]));
+    assert_eq!(list["defines"], json!(["A=1"]));
+    let (status, _) = post("/api/rtl/import-filelist", json!({ "path": "../x.f" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let mut project = project();
+    let check = |project: &Value| post("/api/project/preflight", json!({ "project": project }));
+    let (status, checked) = check(&project).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(checked["ready"], false);
+    assert_eq!(checked["issues"][0]["code"], "missing_source");
+    assert_eq!(checked["issues"][0]["severity"], "error");
+    project["source_files"] = json!(["rtl/counter.v"]);
+    let (_, checked) = check(&project).await;
+    assert_eq!(checked, json!({ "issues": [], "ready": true }), "{checked}");
+
+    for (path, expected) in [("none.v", 404), ("../", 400), ("/etc", 400)] {
+        let (status, _) = post("/api/files/reveal", json!({ "path": path })).await;
+        assert_eq!(status.as_u16(), expected, "{path}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn results_are_reported_and_cleaned() {
+    let root = new_workspace("server-clean");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    let (status, report) = call(&app, "GET", "/api/project/p1/report", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let empty = json!({
+        "project_id": "p1", "backend_id": "", "stage": null, "power": null,
+        "critical_paths": [], "hierarchy_area": [],
+    });
+    assert_eq!(report, empty);
+
+    let work = root.join(".openhighway-work/p1");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(work.join("config.mk"), "12345").unwrap();
+    std::fs::write(work.join("runs.json"), "[]").unwrap();
+    let (status, run) = post_json(&app, "/api/flow/run", json!({ "project": project() })).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+    let clean = "/api/project/p1/clean";
+    let (status, _) = call(&app, "POST", clean, None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(work.join("config.mk").exists());
+
+    post_json(&app, "/api/flow/cancel", run).await;
+    let mut cleaned = call(&app, "POST", clean, None).await;
+    for _ in 0..500 {
+        if cleaned.0 != StatusCode::CONFLICT {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        cleaned = call(&app, "POST", clean, None).await;
+    }
+    assert_eq!(cleaned.0, StatusCode::OK);
+    assert_eq!(cleaned.1["cleaned"], true);
+    assert!(cleaned.1["removed_bytes"].as_u64() >= Some(5));
+    assert!(work.join("runs.json").exists() && !work.join("config.mk").exists());
+
+    let uri = format!("{clean}?keep_history=false");
+    let (status, _) = call(&app, "POST", &uri, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!work.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}

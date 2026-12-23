@@ -68,8 +68,14 @@ pub(crate) fn generate(
         choice => choice == "true",
     };
     let include_dirs = include_dirs(&project.source_files);
-    let keep_hierarchy = settings.flag("SYNTH_NO_FLAT")?;
-    if keep_hierarchy {
+    let extra = extra_settings(&settings, design)?;
+    let no_flat = settings.flag("SYNTH_NO_FLAT")?;
+    let keep_hierarchy = match extra.get(HIERARCHY_MODE) {
+        Some(mode) => mode != "flatten",
+        None => no_flat,
+    };
+    // LibreLane 3 takes it for the old name of the other one, and would prefer it.
+    if no_flat && !extra.contains_key(HIERARCHY_MODE) {
         config.insert("SYNTH_NO_FLAT".into(), json!(true));
     }
     if use_slang {
@@ -132,7 +138,7 @@ pub(crate) fn generate(
         }
     }
 
-    config.extend(extra_settings(&settings, design)?);
+    config.extend(extra);
 
     let mut text = serde_json::to_string_pretty(&Value::Object(config))?;
     text.push('\n');
@@ -140,6 +146,9 @@ pub(crate) fn generate(
         files: BTreeMap::from([(CONFIG_JSON.into(), text)]),
     })
 }
+
+/// `flatten`, `deferred_flatten` or `keep`.
+const HIERARCHY_MODE: &str = "SYNTH_HIERARCHY_MODE";
 
 /// Whatever LibreLane knows beyond the other settings.
 fn extra_settings(settings: &Settings, design: &str) -> Result<Map<String, Value>> {
