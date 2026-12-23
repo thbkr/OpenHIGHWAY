@@ -1,9 +1,10 @@
-//! Invariant #3: Renderer-independent visualization IR (`ViewportScene`) for GDSII layouts & waveforms.
+//! Invariant #3: Renderer-independent visualization IR (`ViewportScene`) for GDSII and DEF layouts & waveforms.
 //!
-//! GDSII files are parsed, spatially indexed (an R-tree per cell of the hierarchy), and LOD-culled
+//! Layout files are parsed, spatially indexed (an R-tree per cell of the hierarchy), and LOD-culled
 //! in Rust here — independent of whether the final pixels are drawn by `wgpu` (dGPU/iGPU) or `rayon` (CPU).
 
 mod color;
+mod def;
 mod document;
 mod gds;
 mod geometry;

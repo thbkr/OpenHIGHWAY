@@ -21,5 +21,6 @@ openhighway-backend-spice.workspace = true
 openhighway-core.workspace = true
 openhighway-executor.workspace = true
 openhighway-hw-probe.workspace = true
+openhighway-workspace.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

@@ -6,7 +6,7 @@ use openhighway_core::{
     AnalogCornerMetrics, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity,
     ProjectManifest, Result, RunMetrics,
 };
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome};
+use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
 use openhighway_runtime::DockerImageFamily;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -97,6 +97,29 @@ OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}; export OMP_NUM_THREADS
 exit "$(cat .exit_code)"
 "#;
 
+/// For the Environment Doctor. `$1` is the tool location of the target (may be empty).
+const CHECK_NGSPICE: &str = r#"
+ngspice=ngspice
+if [ -n "$1" ]; then
+  for file in "$1" "$1/ngspice" "$1/bin/ngspice"; do
+    if [ -f "$file" ] && [ -x "$file" ]; then ngspice=$file; break; fi
+  done
+fi
+command -v "$ngspice" >/dev/null || { echo "ngspice not found"; exit 1; }
+"$ngspice" --version | grep -o 'ngspice-[^ ]*'
+"#;
+
+/// Looks for models in the same places as [`LINK_PDK`].
+const CHECK_MODELS: &str = r#"
+for root in "$PDK_ROOT" "$HOME/.ciel" "$HOME/.volare" /usr/local/share/pdk /usr/share/pdk; do
+  if [ -n "$root" ]; then for dir in "$root"/*/libs.tech/ngspice; do
+    if [ -d "$dir" ]; then pdk=${dir%/libs.tech/ngspice}; names="$names ${pdk##*/}"; fi
+  done; fi
+  if [ -n "$names" ]; then echo "$root:$names"; exit 0; fi
+done
+echo "No PDK with ngspice models found"; exit 1
+"#;
+
 fn failed(message: impl Into<String>) -> CoreError {
     CoreError::Backend {
         backend: "spice".into(),
@@ -115,6 +138,35 @@ impl ExecutableBackend for SpiceBackend {
     /// `openroad/orfs` has no ngspice.
     fn docker_images(&self) -> &'static [DockerImageFamily] {
         &[DockerImageFamily::IicOsicTools]
+    }
+
+    fn tool_checks(&self) -> Vec<ToolCheck> {
+        vec![
+            ToolCheck {
+                id: "ngspice",
+                label: "ngspice",
+                script: CHECK_NGSPICE.into(),
+                required: true,
+                hint: "Install ngspice and set its location, or use the Docker image hpretl/iic-osic-tools.",
+                command_hint: Some("sudo apt-get install ngspice"),
+            },
+            ToolCheck {
+                id: "xschem",
+                label: "Xschem",
+                script: "command -v xschem && xschem --version | head -n 1".into(),
+                required: false,
+                hint: "Only needed for schematics (.sch). Netlists work without it.",
+                command_hint: None,
+            },
+            ToolCheck {
+                id: "spice_models",
+                label: "PDK Device Models",
+                script: CHECK_MODELS.into(),
+                required: false,
+                hint: "Set PDK_ROOT to the directory with the PDK, or turn off 'Load PDK Models' if the netlist includes its own.",
+                command_hint: None,
+            },
+        ]
     }
 
     fn max_parallel_nodes(&self, project: &ProjectManifest) -> Option<usize> {

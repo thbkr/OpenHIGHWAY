@@ -1,0 +1,6 @@
+#!/bin/sh
+# Stand-in for OpenROAD that "converts" a database by copying it.
+for script in "$@"; do :; done
+if ! [ -f "$script" ]; then echo "no script"; exit 1; fi
+echo "MACRO cell" > "$OPENHIGHWAY_DEF.cells"
+if [ "$OPENHIGHWAY_WRITE_DEF" = 1 ]; then cp "$OPENHIGHWAY_ODB" "$OPENHIGHWAY_DEF"; fi

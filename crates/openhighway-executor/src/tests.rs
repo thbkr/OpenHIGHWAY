@@ -5,6 +5,7 @@ use chrono::Utc;
 use openhighway_core::*;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::{Barrier, Notify};
@@ -96,6 +97,22 @@ impl ExecutableBackend for FakeBackend {
         self.limit
     }
 
+    fn tool_checks(&self) -> Vec<ToolCheck> {
+        let check = |id, script: &str, required| ToolCheck {
+            id,
+            label: "Tool",
+            script: script.into(),
+            required,
+            hint: "Install it.",
+            command_hint: Some("apt install it"),
+        };
+        vec![
+            check("present", "echo; echo Tool 1.2", true),
+            check("configured", r#"[ "$1" = /opt/tools ] && echo "$1""#, true),
+            check("missing", "echo '[ERROR] not here' >&2; exit 3", false),
+        ]
+    }
+
     async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
         self.executed.lock().unwrap().push(node.id.clone());
         ctx.log(LogSeverity::Info, format!("hello from {}", node.id))
@@ -158,9 +175,36 @@ fn project(actions: &[(&str, &str)]) -> ProjectManifest {
     }
 }
 
-fn manager(backend: &Arc<FakeBackend>) -> RunManager {
+/// A manager with a workspace of its own, because finished runs are saved there.
+struct TestManager {
+    manager: RunManager,
+    workspace: PathBuf,
+}
+
+impl std::ops::Deref for TestManager {
+    type Target = RunManager;
+    fn deref(&self) -> &RunManager {
+        &self.manager
+    }
+}
+
+impl Drop for TestManager {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.workspace);
+    }
+}
+
+fn manager(backend: &Arc<FakeBackend>) -> TestManager {
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    let count = COUNT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("openhighway-executor-{}-{count}", std::process::id());
+    let workspace = std::env::temp_dir().join(name);
+    std::fs::create_dir_all(&workspace).unwrap();
     let backend: Arc<dyn ExecutableBackend> = Arc::clone(backend) as _;
-    RunManager::new(PathBuf::from("."), [backend])
+    TestManager {
+        manager: RunManager::new(workspace.clone(), [backend]),
+        workspace,
+    }
 }
 
 async fn next(stream: &mut EventStream) -> AppEvent {
@@ -464,4 +508,55 @@ async fn lagging_subscriber_is_resynchronised() {
     };
     assert_eq!(run_id, "live");
     assert_eq!(graph.nodes[0].status, NodeStatus::Running);
+}
+
+#[tokio::test]
+async fn finished_runs_are_saved_before_they_are_announced() {
+    let m = manager(&Arc::default());
+    let mut events = m.subscribe();
+    let mut expected = Vec::new();
+    for action in ["fail", "ok"] {
+        m.start_run(project(&[("tt", action)]), None).unwrap();
+        let (_, record) = collect(&mut events).await;
+        expected.push((record.run_id, action == "ok"));
+        let saved = openhighway_workspace::load_runs(&m.workspace, "p").unwrap();
+        let saved: Vec<_> = saved.into_iter().map(|r| (r.run_id, r.succeeded)).collect();
+        assert_eq!(saved, expected);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn the_doctor_looks_for_the_tools_of_a_backend() {
+    let m = manager(&Arc::default());
+    let local = |tool_root: Option<&str>| ExecutionTargetConfig::Local {
+        tool_root: tool_root.map(String::from),
+    };
+    let find = |report: &DoctorReport, id: &str| {
+        let check = report.checks.iter().find(|c| c.id == id);
+        check.unwrap_or_else(|| panic!("{report:?}")).clone()
+    };
+
+    let report = m.run_doctor(&local(None), Some("fake")).await.unwrap();
+    assert_eq!(report.target_kind, "local");
+    assert!(!report.ready);
+    assert_eq!(find(&report, "workspace").status, DoctorStatus::Ok);
+    let present = find(&report, "present");
+    assert_eq!(present.status, DoctorStatus::Ok);
+    assert_eq!(present.detail, "Tool 1.2");
+    assert_eq!(present.hint, None);
+    assert_eq!(find(&report, "configured").status, DoctorStatus::Error);
+    let missing = find(&report, "missing");
+    assert_eq!(missing.status, DoctorStatus::Warning);
+    assert_eq!(missing.detail, "not here");
+    assert_eq!(missing.command_hint.as_deref(), Some("apt install it"));
+
+    // Optional tools do not matter for being ready.
+    let target = local(Some("/opt/tools"));
+    let report = m.run_doctor(&target, Some("fake")).await.unwrap();
+    assert!(report.ready, "{report:?}");
+    let report = m.run_doctor(&target, None).await.unwrap();
+    assert!(report.ready, "{report:?}");
+
+    assert!(m.run_doctor(&target, Some("unknown")).await.is_err());
 }

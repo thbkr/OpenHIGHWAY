@@ -6,16 +6,23 @@ REPORTS = $(WORK_HOME)/reports/$(LAYOUT)
 RESULTS = $(WORK_HOME)/results/$(LAYOUT)
 SAMPLES = $(FLOW_HOME)/../..
 
+DATABASE_synth     = 1_synth
+DATABASE_floorplan = 2_floorplan
+DATABASE_place     = 3_place
+DATABASE_cts       = 4_cts
+
 .PHONY: synth floorplan place cts route finish clean_all clean_metadata metadata-generate
 synth floorplan place cts:
 	@test -f $(SDC_FILE) && test -f $(VERILOG_FILES)
 	@echo "ran $@ util=$(CORE_UTILIZATION)" | tee -a $(WORK_HOME)/history
+	@mkdir -p $(RESULTS) && echo "$@ database" > $(RESULTS)/$(DATABASE_$@).odb
 route: cts
 	@mkdir -p $(REPORTS) && cp $(SAMPLES)/5_route_drc.rpt $(REPORTS)
 finish: route
 	@mkdir -p $(RESULTS) && cp $(SAMPLES)/6_final.def $(RESULTS)
 	@cp $(SAMPLES)/6_finish.rpt $(REPORTS)
 	@echo layout > $(RESULTS)/6_final.gds
+	@echo "final database" > $(RESULTS)/6_final.odb
 clean_all:
 	@echo clean_all >> $(WORK_HOME)/history
 clean_metadata:

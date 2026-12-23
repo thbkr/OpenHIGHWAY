@@ -24,16 +24,38 @@ use openhighway_executor::{EventStream, ExecutableBackend, RunManager, default_w
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::LayoutStore;
+use openhighway_workspace::{ProjectScope, ProjectStore};
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
+
+mod workspace;
 
 struct AppState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
     runs: RunManager,
+    projects: ProjectStore,
+}
+
+impl AppState {
+    fn new(
+        hardware: HardwareProfile,
+        workspace: PathBuf,
+        backends: impl IntoIterator<Item = Arc<dyn ExecutableBackend>>,
+    ) -> Self {
+        let recent = workspace.join(".openhighway-work/recent.json");
+        Self {
+            renderer: select_render_backend(&hardware),
+            hardware,
+            layouts: LayoutStore::new(workspace.clone()),
+            projects: ProjectStore::new(workspace.clone(), ProjectScope::Workspace, recent),
+            runs: RunManager::new(workspace, backends),
+        }
+    }
 }
 
 #[tokio::main]
@@ -41,16 +63,9 @@ async fn main() {
     tracing_subscriber::fmt::init();
 
     let hardware = probe_hardware(DevicePreference::Auto);
-    let renderer = select_render_backend(&hardware);
-
     let workspace = default_workspace_root().expect("current directory is accessible");
     tracing::info!("workspace: {}", workspace.display());
-    let state = Arc::new(AppState {
-        hardware,
-        renderer,
-        layouts: LayoutStore::new(workspace.clone()),
-        runs: RunManager::new(workspace, flow_backends()),
-    });
+    let state = Arc::new(AppState::new(hardware, workspace, flow_backends()));
 
     let app = router(Arc::clone(&state));
     let addr = SocketAddr::from(([127, 0, 0, 1], 7420));
@@ -103,6 +118,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/events", get(events))
         .route("/api/viz/document", get(describe_document))
         .route("/api/viz/frame", post(render_frame))
+        .merge(workspace::routes())
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)
@@ -139,6 +155,10 @@ fn core_error_response(error: CoreError) -> Response {
     let status = match &error {
         CoreError::NotFound(_) => StatusCode::NOT_FOUND,
         CoreError::Conflict(_) => StatusCode::CONFLICT,
+        // Also what a symlink leading out of the workspace results in.
+        CoreError::Io(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            StatusCode::FORBIDDEN
+        }
         CoreError::Runtime(_) | CoreError::Io(_) => StatusCode::INTERNAL_SERVER_ERROR,
         _ => StatusCode::BAD_REQUEST,
     };

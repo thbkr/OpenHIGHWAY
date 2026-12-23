@@ -1,0 +1,301 @@
+//! File manager confined to the workspace.
+//!
+//! Every access goes through a directory handle of `cap-std`, which resolves paths one component
+//! at a time and refuses to leave the directory. Unlike comparing resolved paths beforehand, that
+//! also holds if a running tool swaps a directory for a symlink in the meantime.
+
+use cap_std::ambient_authority;
+use cap_std::fs::{Dir, Metadata};
+use chrono::{DateTime, Utc};
+use openhighway_core::{
+    CoreError, Result, WorkspaceEntry, WorkspaceFileContent, WriteFileResponse,
+};
+use std::collections::VecDeque;
+use std::io::{self, ErrorKind};
+use std::path::{Component, Path, PathBuf};
+
+use crate::atomic;
+use crate::paths::portable;
+
+/// Larger files are results or logs that no editor should load as a whole.
+const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
+/// Entries listed at most. Upper levels are complete first.
+const MAX_TREE_ENTRIES: usize = 20_000;
+/// Listed, but only opened when asked for: they have many files that nobody edits.
+const CLOSED_DIRS: [&str; 5] = [
+    ".git",
+    ".openhighway-work",
+    ".venv",
+    "node_modules",
+    "target",
+];
+
+/// An opened workspace directory.
+#[derive(Debug)]
+pub struct Workspace {
+    root: PathBuf,
+    /// The root with symlinks resolved.
+    real_root: PathBuf,
+    dir: Dir,
+}
+
+impl Workspace {
+    pub fn open(root: &Path) -> Result<Self> {
+        let unavailable = |e: io::Error| {
+            CoreError::Runtime(format!(
+                "workspace '{}' cannot be opened: {e}",
+                root.display()
+            ))
+        };
+        Ok(Self {
+            root: root.into(),
+            real_root: root.canonicalize().map_err(unavailable)?,
+            dir: Dir::open_ambient_dir(root, ambient_authority()).map_err(unavailable)?,
+        })
+    }
+
+    /// Checks a path given by a client and makes it relative to the workspace. Absolute paths are
+    /// only accepted below the workspace, `..` never.
+    pub(crate) fn relative(&self, path: &str) -> Result<PathBuf> {
+        let given = Path::new(path);
+        let inside = if given.has_root() {
+            given
+                .strip_prefix(&self.root)
+                .or_else(|_| given.strip_prefix(&self.real_root))
+                .ok()
+        } else {
+            Some(given)
+        };
+        let mut relative = PathBuf::new();
+        for component in inside.into_iter().flat_map(Path::components) {
+            match component {
+                Component::Normal(name) => relative.push(name),
+                Component::CurDir => {}
+                _ => return Err(outside(path)),
+            }
+        }
+        if inside.is_none() || path.contains('\0') {
+            return Err(outside(path));
+        }
+        Ok(relative)
+    }
+
+    /// Like [`Self::relative`], for operations that make no sense on the workspace itself.
+    pub(crate) fn entry_path(&self, path: &str) -> Result<PathBuf> {
+        let relative = self.relative(path)?;
+        if relative.as_os_str().is_empty() {
+            return Err(CoreError::Config(
+                "a path inside the workspace is required".into(),
+            ));
+        }
+        Ok(relative)
+    }
+
+    /// Location of an existing file for other programs, with symlinks resolved.
+    pub(crate) fn locate(&self, path: &str) -> Result<PathBuf> {
+        let relative = self.entry_path(path)?;
+        let real = self.dir.canonicalize(&relative);
+        Ok(self.real_root.join(real.map_err(failed(path))?))
+    }
+
+    /// Everything below a directory as a flat list; parents precede their children. Directories
+    /// such as `.git` and the run directories are listed but not entered, unless `dir` is inside.
+    pub fn tree(&self, dir: &str) -> Result<Vec<WorkspaceEntry>> {
+        let start = self.relative(dir)?;
+        let mut pending = VecDeque::from([start.clone()]);
+        let mut entries = Vec::new();
+        while let Some(parent) = pending.pop_front() {
+            let listing = if parent.as_os_str().is_empty() {
+                self.dir.entries()
+            } else {
+                self.dir.read_dir(&parent)
+            };
+            let listing = match listing {
+                Ok(listing) => listing,
+                // Directories may vanish or be unreadable while the tree is walked.
+                Err(_) if parent != start => continue,
+                Err(e) => return Err(failed(dir)(e)),
+            };
+            for entry in listing.flatten() {
+                if entries.len() == MAX_TREE_ENTRIES {
+                    pending.clear();
+                    break;
+                }
+                let path = parent.join(entry.file_name());
+                let is_link = entry.file_type().is_ok_and(|t| t.is_symlink());
+                // Fails for links that lead nowhere or outside. They cannot be used here.
+                let Ok(metadata) = self.dir.metadata(&path) else {
+                    continue;
+                };
+                let name = entry.file_name().to_string_lossy().into_owned();
+                // Links may form cycles.
+                let closed = is_link || CLOSED_DIRS.contains(&name.as_str());
+                if metadata.is_dir() && !closed {
+                    pending.push_back(path.clone());
+                }
+                entries.push(describe(&path, &metadata));
+            }
+        }
+        entries.sort_by_cached_key(|e| {
+            // By level: directories first, then by name without regard to case.
+            let parts: Vec<&str> = e.path.split('/').collect();
+            let last = parts.len() - 1;
+            parts
+                .iter()
+                .enumerate()
+                .map(|(i, part)| {
+                    (
+                        i == last && !e.is_dir,
+                        part.to_lowercase(),
+                        part.to_string(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+        Ok(entries)
+    }
+
+    pub fn read(&self, path: &str) -> Result<WorkspaceFileContent> {
+        let relative = self.entry_path(path)?;
+        let metadata = self.dir.metadata(&relative).map_err(failed(path))?;
+        // Reading a pipe or device could block forever.
+        if !metadata.is_file() {
+            return Err(CoreError::Config(format!("'{path}' is not a file")));
+        }
+        if metadata.len() > MAX_TEXT_BYTES {
+            return Err(CoreError::Config(format!(
+                "'{path}' is too large for the editor ({} MiB)",
+                metadata.len() / (1024 * 1024)
+            )));
+        }
+        let bytes = self.dir.read(&relative).map_err(failed(path))?;
+        let content = String::from_utf8(bytes)
+            .map_err(|_| CoreError::Config(format!("'{path}' is not a UTF-8 text file")))?;
+        Ok(WorkspaceFileContent {
+            path: portable(&relative),
+            size_bytes: content.len() as u64,
+            content,
+            modified_at: modified(&metadata),
+        })
+    }
+
+    /// Creates or replaces a file atomically.
+    pub fn write(&self, path: &str, content: &str, create_dirs: bool) -> Result<WriteFileResponse> {
+        let relative = self.entry_path(path)?;
+        let is_link = |m: Metadata| m.file_type().is_symlink();
+        // Write to the target of a link instead of replacing the link. Fails if it leads outside.
+        let target = if self.dir.symlink_metadata(&relative).is_ok_and(is_link) {
+            self.dir.canonicalize(&relative).map_err(failed(path))?
+        } else {
+            relative.clone()
+        };
+        if self.dir.metadata(&target).is_ok_and(|m| !m.is_file()) {
+            return Err(CoreError::Conflict(format!("'{path}' is not a file")));
+        }
+        let name = Path::new(target.file_name().expect("checked by `entry_path`"));
+        let parent = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut dir = self.dir.open_dir(parent);
+        if create_dirs && matches!(&dir, Err(e) if e.kind() == ErrorKind::NotFound) {
+            self.dir.create_dir_all(parent).map_err(failed(path))?;
+            dir = self.dir.open_dir(parent);
+        }
+        let dir = dir.map_err(failed(path))?;
+        atomic::write(&dir, name, content.as_bytes()).map_err(failed(path))?;
+        let metadata = dir.metadata(name).map_err(failed(path))?;
+        Ok(WriteFileResponse {
+            path: portable(&relative),
+            size_bytes: metadata.len(),
+            modified_at: modified(&metadata),
+        })
+    }
+
+    /// Creates a directory, and the ones above it if necessary.
+    pub fn create_dir(&self, path: &str) -> Result<WorkspaceEntry> {
+        let relative = self.entry_path(path)?;
+        self.require_free(&relative, path)?;
+        self.dir.create_dir_all(&relative).map_err(failed(path))?;
+        self.entry(&relative, path)
+    }
+
+    /// Moves a file or directory. Never replaces an existing one.
+    pub fn rename(&self, from: &str, to: &str) -> Result<WorkspaceEntry> {
+        let (source, target) = (self.entry_path(from)?, self.entry_path(to)?);
+        self.dir.symlink_metadata(&source).map_err(failed(from))?;
+        if target != source {
+            if target.starts_with(&source) {
+                return Err(CoreError::Config(format!(
+                    "'{from}' cannot be moved into itself"
+                )));
+            }
+            self.require_free(&target, to)?;
+            let renamed = self.dir.rename(&source, &self.dir, &target);
+            renamed.map_err(failed(to))?;
+        }
+        self.entry(&target, to)
+    }
+
+    /// Deletes a file, a link (not what it points to), or a directory. Directories with content
+    /// are only deleted if `recursive` is set.
+    pub fn delete(&self, path: &str, recursive: bool) -> Result<()> {
+        let relative = self.entry_path(path)?;
+        let metadata = self.dir.symlink_metadata(&relative);
+        let deleted = if !metadata.map_err(failed(path))?.is_dir() {
+            self.dir.remove_file(&relative)
+        } else if recursive {
+            self.dir.remove_dir_all(&relative)
+        } else {
+            self.dir.remove_dir(&relative)
+        };
+        deleted.map_err(failed(path))
+    }
+
+    fn entry(&self, relative: &Path, path: &str) -> Result<WorkspaceEntry> {
+        // Of the link itself, which can be renamed even if its target is missing.
+        let metadata = self.dir.metadata(relative);
+        let metadata = metadata.or_else(|_| self.dir.symlink_metadata(relative));
+        Ok(describe(relative, &metadata.map_err(failed(path))?))
+    }
+
+    fn require_free(&self, relative: &Path, path: &str) -> Result<()> {
+        match self.dir.symlink_metadata(relative) {
+            Ok(_) => Err(CoreError::Conflict(format!("'{path}' already exists"))),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(failed(path)(e)),
+        }
+    }
+}
+
+fn outside(path: &str) -> CoreError {
+    CoreError::Config(format!("'{path}' is not a path inside the workspace"))
+}
+
+/// Names the path in an I/O error. Paths leading outside through links are `PermissionDenied`.
+pub(crate) fn failed(path: &str) -> impl Fn(io::Error) -> CoreError {
+    move |e| match e.kind() {
+        ErrorKind::NotFound => CoreError::NotFound(format!("'{path}'")),
+        ErrorKind::AlreadyExists => CoreError::Conflict(format!("'{path}' already exists")),
+        ErrorKind::DirectoryNotEmpty => CoreError::Conflict(format!("'{path}' is not empty")),
+        ErrorKind::NotADirectory | ErrorKind::IsADirectory => {
+            CoreError::Config(format!("'{path}': {e}"))
+        }
+        kind => CoreError::Io(io::Error::new(kind, format!("'{path}': {e}"))),
+    }
+}
+
+fn describe(relative: &Path, metadata: &Metadata) -> WorkspaceEntry {
+    let name = relative.file_name().unwrap_or_default();
+    WorkspaceEntry {
+        path: portable(relative),
+        name: name.to_string_lossy().into(),
+        is_dir: metadata.is_dir(),
+        size_bytes: metadata.is_file().then(|| metadata.len()),
+        modified_at: modified(metadata),
+    }
+}
+
+fn modified(metadata: &Metadata) -> Option<DateTime<Utc>> {
+    metadata.modified().ok().map(|t| t.into_std().into())
+}

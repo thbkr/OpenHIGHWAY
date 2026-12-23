@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::color::{default_layer_color, paint_order};
+use crate::def::{self, TechSizes};
 use crate::gds::{self, Library, RawCell};
 use crate::geometry::{Bounds, DbuRect, EMPTY};
 use crate::hierarchy::{Hierarchy, PIXELS_PER_DETAIL, Query};
@@ -100,7 +101,7 @@ impl SceneKey {
 }
 
 impl LayoutDocument {
-    /// Reads a GDSII file, and the markers stored next to it.
+    /// Reads a GDSII file, or a DEF if that is its extension, and the markers stored next to it.
     pub fn open(id: impl Into<String>, path: &Path) -> Result<Self> {
         let file = File::open(path).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => {
@@ -108,7 +109,12 @@ impl LayoutDocument {
             }
             _ => e.into(),
         })?;
-        let library = gds::read(BufReader::with_capacity(1 << 20, file))?;
+        let input = BufReader::with_capacity(1 << 20, file);
+        let library = if is_def(path) {
+            def::read(input, TechSizes::find(path)?)?
+        } else {
+            gds::read(input)?
+        };
         let overlays = overlay::read_markers(path)?;
         Self::new(id.into(), library, overlays)
     }
@@ -281,6 +287,11 @@ impl LayoutDocument {
             rects,
         }
     }
+}
+
+pub(crate) fn is_def(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("def"))
 }
 
 #[cfg(test)]

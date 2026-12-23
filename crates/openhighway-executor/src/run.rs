@@ -51,8 +51,8 @@ pub(crate) struct Run {
 }
 
 impl Run {
-    /// Runs all planned waves. Returns the `RunFinished` event for the caller to publish.
-    pub(crate) async fn execute(mut self) -> AppEvent {
+    /// Runs all planned waves. Returns the record of the run for the caller to publish.
+    pub(crate) async fn execute(mut self) -> RunRecord {
         let started_at = Utc::now();
         let planned: HashSet<&String> = self.waves.iter().flatten().collect();
         for node in &mut self.graph.nodes {
@@ -87,22 +87,20 @@ impl Run {
         }
 
         let finished_at = Utc::now();
-        AppEvent::RunFinished {
-            record: RunRecord {
-                run_id: run.run_id.clone(),
-                label: match &run.target_node_id {
-                    Some(target) => format!("{} (to {target})", run.project.name),
-                    None => run.project.name.clone(),
-                },
-                project_id: run.project.id.clone(),
-                backend_id: run.project.backend_id.clone(),
-                pdk: run.project.pdk.clone(),
-                started_at,
-                finished_at: Some(finished_at),
-                duration_secs: Some((finished_at - started_at).as_seconds_f64()),
-                succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
-                metrics,
+        RunRecord {
+            run_id: run.run_id.clone(),
+            label: match &run.target_node_id {
+                Some(target) => format!("{} (to {target})", run.project.name),
+                None => run.project.name.clone(),
             },
+            project_id: run.project.id.clone(),
+            backend_id: run.project.backend_id.clone(),
+            pdk: run.project.pdk.clone(),
+            started_at,
+            finished_at: Some(finished_at),
+            duration_secs: Some((finished_at - started_at).as_seconds_f64()),
+            succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
+            metrics,
         }
     }
 

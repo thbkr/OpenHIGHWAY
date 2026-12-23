@@ -1,0 +1,41 @@
+//! Names and locations shared by everything that deals with project files.
+
+use std::path::Path;
+
+/// Run directory of a project, relative to the workspace root.
+pub fn work_dir(project_id: &str) -> String {
+    let mut slug: String = project_id
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' => c,
+            _ => '_',
+        })
+        .collect();
+    if slug.is_empty() || slug != project_id {
+        // Keep ids apart that only differ in replaced characters (FNV-1a, stable across builds).
+        let hash = project_id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+        });
+        slug = format!("{slug}-{hash:016x}");
+    }
+    format!(".openhighway-work/{slug}")
+}
+
+/// Rejects characters that are special to make, Tcl, the shell, or file name patterns. Make
+/// cannot quote spaces in lists.
+pub fn is_plain_path(s: &str) -> bool {
+    !s.starts_with('-')
+        && !s
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "$#%:;\\'\"`*?[](){}|&<>!=".contains(c))
+}
+
+/// Path with `/` on every platform, as used in all responses. The workspace itself is `""`.
+pub(crate) fn portable(path: &Path) -> String {
+    let parts: Vec<_> = path
+        .components()
+        .filter(|c| matches!(c, std::path::Component::Normal(_)))
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect();
+    parts.join("/")
+}

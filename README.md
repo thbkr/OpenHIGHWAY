@@ -15,7 +15,8 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - `crates/openhighway-hw-probe` — Automatic dGPU / iGPU / CPU detection & memory-aware cache profiling.
 - `crates/openhighway-runtime` — `ExecutionRuntime` trait (`LocalRuntime`, `DockerRuntime`, `SshRemoteRuntime`).
 - `crates/openhighway-executor` — Async DAG executor: parallel waves, partial runs, cancellation, and `AppEvent` streaming (`RunManager`, `EventStream`).
-- `crates/openhighway-viz-core` — Streaming GDSII reader, R-tree per cell of the hierarchy, culling and LOD, and marker projection.
+- `crates/openhighway-workspace` — Project files (`.ohw`), run history, sandboxed workspace files, starter templates, stage checkpoints and external viewers.
+- `crates/openhighway-viz-core` — Streaming GDSII reader, DEF reader, R-tree per cell of the hierarchy, culling and LOD, and marker projection.
 - `crates/openhighway-renderer` — `RenderBackend` trait (`wgpu` GPU + `rayon` CPU fallback) emitting raw RGBA8 binary frames.
 - `crates/openhighway-backend-common` — What the flow backends share: settings validation, DRC markers, and publishing layouts.
 - `crates/openhighway-backend-orfs` — Official OpenROAD-flow-scripts adapter (`config.mk` + `constraint.sdc` generator, 6-stage DAG, metrics parser).
@@ -43,8 +44,25 @@ cargo run -p openhighway-server
 cd apps/desktop/ui && npm install && npm run dev
 ```
 
+## Projects
+A project file (`.ohw`) is JSON: `{"format_version": 1, "project": ProjectManifest}`. Bare `ProjectManifest` files (`.json`) of earlier versions can still be opened, and stay in that format when saved. The endpoints and Tauri commands for projects, workspace files, templates, stage checkpoints and the Environment Doctor are listed in [docs/V02_CONTRACT.md](./docs/V02_CONTRACT.md).
+
+- The last 200 runs of a project are kept in `.openhighway-work/<project id>/runs.json` and returned when it is opened.
+- The server only opens and changes files inside its workspace. Neither `..` nor symbolic links lead out of it.
+- The desktop app opens projects anywhere. The workspace becomes the directory that the sources of the project are relative to: the one last used with it, that of the project file, or one above.
+- The Environment Doctor starts the tools of a backend on the selected target and tells what is missing and how to get it. It knows the location configured in the target, but not those in the settings of a project (`flow_home`, `librelane_home`, `pdk_root`).
+
+## Desktop App
+```bash
+cd apps/desktop/ui && npm ci
+cd ../src-tauri && npx @tauri-apps/cli@2 build     # or `dev`
+```
+On Ubuntu, this needs `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf`. The installers end up in `target/release/bundle`, and are attached to GitHub releases: `.deb` and `.AppImage`, `.dmg` (Apple Silicon) and `.msi`. They are not signed with a certificate, so macOS and Windows warn about them.
+
+`.ohw` files are associated with the app by the `.deb`, `.dmg` and `.msi`. `openhighway-desktop my_chip.ohw` opens a project as well.
+
 ## Running Flows
-Relative source paths refer to the workspace: `OPENHIGHWAY_WORKSPACE`, or the directory the server / desktop app was started in. Generated configuration and results go to `<workspace>/.openhighway-work/<project id>/`.
+Relative source paths refer to the workspace: `OPENHIGHWAY_WORKSPACE`, or the directory the server / desktop app was started in. A desktop app started from a menu uses `OpenHIGHWAY` in the documents of the user. Generated configuration and results go to `<workspace>/.openhighway-work/<project id>/`.
 
 | | HTTP server | Tauri command |
 | :--- | :--- | :--- |
@@ -59,11 +77,11 @@ Relative source paths refer to the workspace: `OPENHIGHWAY_WORKSPACE`, or the di
 - A project can have one active run at a time (`409` otherwise).
 - The server only accepts browser requests from pages served on `localhost`.
 
-All three backends (`orfs`, `librelane`, `spice`) run this way, on every target. The CLI runs a project file, which is a `ProjectManifest` as JSON:
+All three backends (`orfs`, `librelane`, `spice`) run this way, on every target. The CLI runs a project file:
 ```bash
-cargo run -p openhighway-cli -- run project.json              # Ctrl-C cancels; exit code 0 only if the run succeeded
-cargo run -p openhighway-cli -- run project.json --to synth   # only this node and what it depends on
-cargo run -p openhighway-cli -- run project.json --json       # one AppEvent per line
+cargo run -p openhighway-cli -- run project.ohw               # Ctrl-C cancels; exit code 0 only if the run succeeded
+cargo run -p openhighway-cli -- run project.ohw --to synth    # only this node and what it depends on
+cargo run -p openhighway-cli -- run project.ohw --json        # one AppEvent per line
 ```
 `config` and `plan` print the generated tool configuration and the flow graph without running anything.
 
@@ -123,7 +141,8 @@ So does the SPICE backend, against an installed ngspice: `cargo test -p openhigh
 | Bounds, layers and colors | `GET /api/viz/document?id=<document_id>` | `describe_layout {documentId}` |
 | RGBA frame of a region | `POST /api/viz/frame` `ViewportRequest` | `render_layout_frame {req}` |
 
-- `document_id` is the path of a `.gds` file relative to the workspace, or `demo_soc` for the built-in demo. After a finished run it is in `metrics.extra.layout_document`.
+- `document_id` is the path of a `.gds` or `.def` file relative to the workspace, or `demo_soc` for the built-in demo. After a finished run it is in `metrics.extra.layout_document`.
+- A `.def` shows the die and core area, cells and macros as boxes, pins, and wires. The layer numbers of what has none in GDSII begin at 10000. Sizes of cells and widths of wires are read from `<layout>.def.cells`, a minimal LEF that the ORFS and LibreLane backends write for the result of each stage. Without it, a DEF from elsewhere shows cells as estimates.
 - Markers are read from `<layout>.gds.markers.json`, which the ORFS and LibreLane backends write. A changed file is reloaded automatically.
 - An empty `visible_layers` shows all layers.
 - Edges that are not horizontal or vertical are drawn as fine stairs, and round path ends as squares.

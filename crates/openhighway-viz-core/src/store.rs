@@ -1,10 +1,11 @@
 use openhighway_core::{CoreError, Result};
 use std::collections::VecDeque;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
-use crate::document::LayoutDocument;
+use crate::def::cells_path;
+use crate::document::{LayoutDocument, is_def};
 use crate::overlay::markers_path;
 
 /// Built-in layout for trying out the viewer.
@@ -13,30 +14,37 @@ pub const DEMO_DOCUMENT_ID: &str = "demo_soc";
 /// Layouts can take gigabytes, so only a few stay loaded.
 const OPEN_DOCUMENTS: usize = 3;
 
-/// Opens layouts of a workspace by `document_id`: the path of a GDSII file relative to the
-/// workspace, or [`DEMO_DOCUMENT_ID`].
+/// Opens layouts of a workspace by `document_id`: the path of a GDSII or DEF file relative to
+/// the workspace, or [`DEMO_DOCUMENT_ID`].
 pub struct LayoutStore {
-    workspace_root: PathBuf,
+    workspace_root: RwLock<PathBuf>,
     demo: Arc<LayoutDocument>,
     documents: Mutex<VecDeque<Arc<Entry>>>,
 }
 
 struct Entry {
-    id: String,
+    path: PathBuf,
     /// Locked while loading, so simultaneous requests for a document load it once.
     loaded: Mutex<Option<(FileStamp, Arc<LayoutDocument>)>>,
 }
 
-/// Changes when the layout or its markers are replaced, e.g. by another run.
-type FileStamp = [Option<(SystemTime, u64)>; 2];
+/// Changes when the layout, its markers or its cell sizes are replaced, e.g. by another run.
+type FileStamp = [Option<(SystemTime, u64)>; 3];
 
 impl LayoutStore {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
-            workspace_root,
+            workspace_root: RwLock::new(workspace_root),
             demo: Arc::new(LayoutDocument::synthetic_demo()),
             documents: Mutex::default(),
         }
+    }
+
+    /// Changes the workspace and closes all documents, because ids are relative to it.
+    pub fn set_workspace_root(&self, workspace_root: PathBuf) {
+        let root = self.workspace_root.write();
+        *root.unwrap_or_else(PoisonError::into_inner) = workspace_root;
+        lock(&self.documents).clear();
     }
 
     /// Returns the document in its current state, loading it if necessary. Blocking: large files
@@ -52,13 +60,14 @@ impl LayoutStore {
         let is_gds = relative
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("gds"));
-        if !inside || !is_gds {
+        if !inside || !(is_gds || is_def(relative)) {
             return Err(CoreError::Config(format!(
-                "'{document_id}' is not a .gds file inside the workspace"
+                "'{document_id}' is not a .gds or .def file inside the workspace"
             )));
         }
-        let path = self.workspace_root.join(relative);
-        let stamp = [path.clone(), markers_path(&path)].map(|p| {
+        let root = self.workspace_root.read();
+        let path = root.unwrap_or_else(PoisonError::into_inner).join(relative);
+        let stamp = [path.clone(), markers_path(&path), cells_path(&path)].map(|p| {
             let metadata = std::fs::metadata(p).ok()?;
             Some((metadata.modified().ok()?, metadata.len()))
         });
@@ -66,7 +75,7 @@ impl LayoutStore {
             return Err(CoreError::NotFound(format!("layout '{document_id}'")));
         }
 
-        let entry = self.entry(document_id);
+        let entry = self.entry(&path);
         let mut loaded = lock(&entry.loaded);
         if let Some((_, document)) = loaded.as_ref().filter(|(s, _)| *s == stamp) {
             return Ok(Arc::clone(document));
@@ -78,16 +87,19 @@ impl LayoutStore {
         Ok(document)
     }
 
-    fn entry(&self, id: &str) -> Arc<Entry> {
+    fn entry(&self, path: &Path) -> Arc<Entry> {
         let mut documents = lock(&self.documents);
-        let entry = match documents.iter().position(|e| e.id == id) {
+        let entry = match documents
+            .iter()
+            .position(|e| e.path.as_os_str() == path.as_os_str())
+        {
             Some(i) => documents.remove(i).expect("position is valid"),
             None => {
                 if documents.len() == OPEN_DOCUMENTS {
                     documents.pop_front();
                 }
                 Arc::new(Entry {
-                    id: id.into(),
+                    path: path.into(),
                     loaded: Mutex::default(),
                 })
             }

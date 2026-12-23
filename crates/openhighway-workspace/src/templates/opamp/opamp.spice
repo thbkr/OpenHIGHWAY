@@ -1,0 +1,29 @@
+* Two-stage Miller-compensated operational amplifier, SKY130 1.8 V devices.
+*
+* First stage:  PMOS input pair M1/M2 with NMOS mirror load M3/M4.
+* Second stage: common-source M6 with current source M7.
+* Compensation: Cc with nulling resistor Rz between the two stages.
+* Bias:         resistor Rb sets the current of the PMOS mirror M8 -> M5, M7.
+*
+* The device models of each PVT corner are loaded by OpenHIGHWAY.
+
+.subckt opamp inp inn out vdd vss
+* Bias, about 10 uA
+XM8 bias bias vdd vdd sky130_fd_pr__pfet_01v8 L=1 W=10 nf=1 m=1
+Rb  bias vss 85k
+
+* First stage. The output inverts again, so inn drives the diode side.
+XM5 tail bias vdd vdd sky130_fd_pr__pfet_01v8 L=1 W=10 nf=1 m=2
+XM1 d1  inn tail vdd sky130_fd_pr__pfet_01v8_lvt L=0.5 W=10 nf=1 m=4
+XM2 d2  inp tail vdd sky130_fd_pr__pfet_01v8_lvt L=0.5 W=10 nf=1 m=4
+XM3 d1  d1  vss vss sky130_fd_pr__nfet_01v8 L=1 W=5 nf=1 m=1
+XM4 d2  d1  vss vss sky130_fd_pr__nfet_01v8 L=1 W=5 nf=1 m=1
+
+* Second stage
+XM6 out d2  vss vss sky130_fd_pr__nfet_01v8 L=0.5 W=5 nf=1 m=6
+XM7 out bias vdd vdd sky130_fd_pr__pfet_01v8 L=1 W=10 nf=1 m=8
+
+* Compensation
+Rz  d2  c1  1k
+Cc  c1  out 1p
+.ends opamp

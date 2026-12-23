@@ -28,6 +28,10 @@ if has broken; then echo "[00:00:00] ERROR    Synthesis failed   "; exit 2; fi
 mkdir -p "$run/final/gds" "$run/44-openroad-detailedrouting" "$run/70-netgen-lvs/reports"
 : > "$run/44-openroad-detailedrouting/counter.drc"
 echo layout > "$run/final/gds/counter.gds"
+mkdir -p "$run/21-openroad-generatepdn" "$run/final/def"
+echo floorplan > "$run/21-openroad-generatepdn/counter.def"
+echo final > "$run/final/def/counter.def"
+printf '{ "TECH_LEFS": { "nom_*": "%s" },\n  "CELL_LEFS": ["%s"] }\n' "$samples/tech.tlef" "$samples/cells.lef" > "$run/resolved.json"
 if has violations; then
   mkdir -p "$run/64-magic-drc/reports" "$run/65-klayout-drc/reports"
   cp "$samples/drc.magic.rpt" "$run/64-magic-drc/reports"

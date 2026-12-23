@@ -389,6 +389,29 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn stages_leave_layouts_for_the_viewer() {
+        let ws = Workspace::new("stages");
+        let done = run(&ws, project(), None).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        let results = ws.0.join(format!(
+            ".openhighway-work/proj-1/results/{}/{}/base",
+            done.record.pdk,
+            project().top_module
+        ));
+        let read = |file: &str| std::fs::read_to_string(results.join(file)).unwrap();
+        assert_eq!(read("2_floorplan.def"), "floorplan database\n");
+        assert_eq!(read("3_place.def"), "place database\n");
+        assert_eq!(read("4_cts.def"), "cts database\n");
+        assert_eq!(read("4_cts.def.cells"), "MACRO cell\n");
+        // Written by the flow itself, which must not find it changed.
+        assert_eq!(read("6_final.def"), FINAL_DEF);
+        assert_eq!(read("6_final.def.cells"), "MACRO cell\n");
+        // This one has no database, which is not a problem of the stage.
+        assert!(!results.join("5_route.def").exists());
+        assert_eq!(done.statuses["cts"], NodeStatus::Succeeded);
+    }
+
+    #[tokio::test]
     async fn changed_settings_discard_previous_results() {
         let ws = Workspace::new("settings");
         for utilization in [45, 45, 50] {

@@ -2,10 +2,10 @@ use clap::{Parser, Subcommand};
 use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
-use openhighway_core::ProjectManifest;
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
-use std::path::{Path, PathBuf};
+use openhighway_workspace::read_project;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
@@ -37,17 +37,17 @@ enum Commands {
     },
     /// Print the tool configuration generated for a project
     Config {
-        /// Project manifest (JSON)
+        /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
     },
     /// Print the flow graph of a project
     Plan {
-        /// Project manifest (JSON)
+        /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
     },
     /// Run the flow of a project. Ctrl-C cancels it
     Run {
-        /// Project manifest (JSON)
+        /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
         /// Only run this node and the ones it depends on
         #[arg(long, value_name = "NODE")]
@@ -63,11 +63,6 @@ enum Commands {
 }
 
 type Error = Box<dyn std::error::Error>;
-
-fn read_project(path: &Path) -> Result<ProjectManifest, Error> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(serde_json::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?)
-}
 
 fn run_manager(workspace: PathBuf) -> RunManager {
     RunManager::new(

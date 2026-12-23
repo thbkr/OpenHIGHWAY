@@ -12,21 +12,32 @@ use openhighway_core::{
     BackendInfo, ConfigSchema, FlowGraph, GeneratedConfigBundle, HardwareProfile,
     ProjectManifest, ViewportRequest,
 };
-use openhighway_executor::{default_workspace_root, RunManager};
+use openhighway_executor::RunManager;
 use openhighway_hw_probe::{probe_hardware, DevicePreference};
 use openhighway_renderer::{select_render_backend, RenderBackend};
 use openhighway_viz_core::{LayoutInfo, LayoutStore};
+use openhighway_workspace::{ProjectScope, ProjectStore};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{async_runtime::JoinHandle, Emitter, Manager, RunEvent, State, WebviewWindow};
+use tauri::{async_runtime::JoinHandle, App, Emitter, Manager, RunEvent, State, WebviewWindow};
+
+mod launch;
+mod workspace;
+
+use launch::LaunchProject;
 
 /// Tauri event carrying every `AppEvent`, the counterpart of the server's `/api/events`.
 const APP_EVENT: &str = "app-event";
+/// Tells the UI that there is a new project file to fetch with `take_launch_project`.
+#[cfg(target_os = "macos")]
+const LAUNCH_PROJECT_EVENT: &str = "launch-project";
 
 struct DesktopState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
     runs: RunManager,
+    projects: ProjectStore,
     event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -144,28 +155,64 @@ fn render_layout_frame(
     Ok(tauri::ipc::Response::new(frame.rgba))
 }
 
-fn main() {
+/// `OPENHIGHWAY_WORKSPACE`, or the directory the application was started in if somebody chose it,
+/// or a directory of its own among the user's documents. Opening a project may change it.
+fn initial_workspace(app: &App) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(dir) = std::env::var_os("OPENHIGHWAY_WORKSPACE") {
+        return Ok(dir.into());
+    }
+    let home = app.path().home_dir().ok();
+    let executable = std::env::current_exe().ok();
+    let installed_in = executable.as_deref().and_then(|e| e.parent());
+    let chosen = launch::start_dir()
+        .filter(|dir| launch::is_chosen_workspace(dir, home.as_deref(), installed_in));
+    if let Some(dir) = chosen {
+        return Ok(dir);
+    }
+    // Without a desktop environment there may be no directory for documents.
+    let documents = app.path().document_dir().ok().or(home);
+    let dir = documents
+        .ok_or("the home directory is unknown; set OPENHIGHWAY_WORKSPACE")?
+        .join("OpenHIGHWAY");
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
     let hardware = probe_hardware(DevicePreference::Auto);
     let renderer = select_render_backend(&hardware);
+    let workspace = initial_workspace(app)?;
+    let recent_projects = app.path().app_config_dir()?.join("recent.json");
 
-    let workspace = default_workspace_root().expect("current directory is accessible");
-    let state = DesktopState {
+    let start_dir = launch::start_dir();
+    if let Some(file) = launch::project_argument(std::env::args_os().skip(1), start_dir.as_deref())
+    {
+        app.state::<LaunchProject>().set(file);
+    }
+
+    app.manage(DesktopState {
         hardware,
         renderer,
         layouts: LayoutStore::new(workspace.clone()),
         runs: RunManager::new(
-            workspace,
+            workspace.clone(),
             [
                 Arc::new(OrfsBackend::new()) as _,
                 Arc::new(LibreLaneBackend::new()) as _,
                 Arc::new(SpiceBackend::new()) as _,
             ],
         ),
+        projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
         event_forwarder: Mutex::new(None),
-    };
+    });
+    Ok(())
+}
 
+fn main() {
     tauri::Builder::default()
-        .manage(state)
+        // Not part of the other state: macOS may name a file before `setup` is called.
+        .manage(LaunchProject::default())
+        .setup(setup)
         .invoke_handler(tauri::generate_handler![
             probe_hw,
             list_backends,
@@ -177,14 +224,40 @@ fn main() {
             subscribe_events,
             describe_layout,
             render_layout_frame,
+            workspace::open_project,
+            workspace::save_project,
+            workspace::save_project_as,
+            workspace::list_recent_projects,
+            workspace::take_launch_project,
+            workspace::list_runs,
+            workspace::list_checkpoints,
+            workspace::list_workspace_tree,
+            workspace::read_workspace_file,
+            workspace::write_workspace_file,
+            workspace::create_workspace_dir,
+            workspace::rename_workspace_entry,
+            workspace::delete_workspace_entry,
+            workspace::run_doctor,
+            workspace::list_templates,
+            workspace::create_from_template,
+            workspace::open_external_viewer,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenHIGHWAY desktop")
-        .run(|app, event| {
-            if let RunEvent::Exit = event {
+        .run(|app, event| match event {
+            RunEvent::Exit => {
                 // EDA tools run in process groups and containers of their own and would
                 // otherwise outlive the application.
                 tauri::async_runtime::block_on(app.state::<DesktopState>().runs.shutdown());
             }
+            // Double-clicked files arrive this way, also while the application is running.
+            #[cfg(target_os = "macos")]
+            RunEvent::Opened { urls } => {
+                if let Some(file) = urls.iter().find_map(launch::project_of_url) {
+                    app.state::<LaunchProject>().set(file);
+                    let _ = app.emit(LAUNCH_PROJECT_EVENT, ());
+                }
+            }
+            _ => {}
         });
 }

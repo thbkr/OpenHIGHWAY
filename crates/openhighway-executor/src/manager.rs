@@ -1,14 +1,18 @@
 use chrono::Utc;
-use openhighway_core::{CoreError, ProjectManifest, Result};
+use openhighway_core::{
+    AppEvent, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest, Result, RunRecord,
+};
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
+use openhighway_workspace::append_run;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
+use crate::doctor;
 use crate::events::{EventHub, EventStream};
 use crate::run::{Run, plan_waves};
 
@@ -28,7 +32,7 @@ struct ActiveRun {
 
 /// Starts, tracks and cancels flow runs.
 pub struct RunManager {
-    workspace_root: PathBuf,
+    workspace_root: RwLock<PathBuf>,
     backends: BTreeMap<String, Arc<dyn ExecutableBackend>>,
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
@@ -42,12 +46,37 @@ impl RunManager {
         backends: impl IntoIterator<Item = Arc<dyn ExecutableBackend>>,
     ) -> Self {
         Self {
-            workspace_root,
+            workspace_root: RwLock::new(workspace_root),
             backends: backends.into_iter().map(|b| (b.info().id, b)).collect(),
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
             tasks: TaskTracker::new(),
         }
+    }
+
+    fn workspace_root(&self) -> PathBuf {
+        let root = self.workspace_root.read();
+        root.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Changes the project directory for future runs. Active ones keep theirs.
+    pub fn set_workspace_root(&self, workspace_root: PathBuf) {
+        let root = self.workspace_root.write();
+        *root.unwrap_or_else(PoisonError::into_inner) = workspace_root;
+    }
+
+    /// Checks whether an execution target is ready for a backend, or for any if none is given.
+    /// Problems are part of the report. Takes as long as the target needs to answer.
+    pub async fn run_doctor(
+        &self,
+        target: &ExecutionTargetConfig,
+        backend_id: Option<&str>,
+    ) -> Result<DoctorReport> {
+        let backends: Vec<&dyn ExecutableBackend> = match backend_id {
+            Some(id) => vec![&**self.backend(id)?],
+            None => self.backends().collect(),
+        };
+        Ok(doctor::examine(target, self.workspace_root(), &backends).await)
     }
 
     /// All backends, ordered by id.
@@ -104,9 +133,10 @@ impl RunManager {
             );
         }
 
+        let workspace_root = self.workspace_root();
         let runtime: Arc<dyn ExecutionRuntime> = Arc::from(build_runtime(
             &project.target,
-            self.workspace_root.clone(),
+            workspace_root.clone(),
             backend.docker_images(),
         ));
         let run = Run {
@@ -114,7 +144,7 @@ impl RunManager {
             project: Arc::new(project),
             backend: Arc::clone(backend),
             runtime,
-            workspace_root: self.workspace_root.clone(),
+            workspace_root: workspace_root.clone(),
             hub: Arc::clone(&self.hub),
             cancel,
             graph,
@@ -126,10 +156,16 @@ impl RunManager {
         let hub = Arc::clone(&self.hub);
         self.tasks.spawn(async move {
             let run_id = run.run_id.clone();
-            let finished = run.execute().await;
-            // Release the project first, so a client may start the next run on `RunFinished`.
+            let record = run.execute().await;
+            // Save and release the project first, so a client may open it or start the next run on
+            // `RunFinished`.
+            if let Err(e) = save_record(workspace_root, record.clone()).await {
+                hub.publish(AppEvent::Error {
+                    message: format!("run '{run_id}' could not be added to the run history: {e}"),
+                });
+            }
             lock(&active).remove(&run_id);
-            hub.publish(finished);
+            hub.publish(AppEvent::RunFinished { record });
         });
         Ok(run_id)
     }
@@ -158,6 +194,12 @@ impl RunManager {
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+async fn save_record(workspace_root: PathBuf, record: RunRecord) -> Result<()> {
+    tokio::task::spawn_blocking(move || append_run(&workspace_root, &record))
+        .await
+        .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
 }
 
 fn new_run_id() -> String {
