@@ -453,6 +453,7 @@ export interface RtlSimRequest {
   top_module?: string | null;
   simulator: RtlSimulator;
   extra_sources: string[];
+  plusargs?: string[];
 }
 
 export interface RtlSimResult {

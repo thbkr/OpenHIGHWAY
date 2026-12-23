@@ -238,6 +238,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                     Simulator::Verilator => RtlSimulator::Verilator,
                 },
                 extra_sources,
+                plusargs: vec![],
             };
             let runs = run_manager(workspace.root()?);
             return sim::simulate(&runs, request).await;

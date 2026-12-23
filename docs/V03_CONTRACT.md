@@ -119,3 +119,29 @@ What the types do not say. Nothing here changes them.
 - `node_id` is that of the log line, or `failed_node_id`. For metrics of a successful run it is `null`.
 - Send `metrics` if there are any: they decide about timing, DRC and LVS, and logs are used only without them. Of logs, the last megabyte is read.
 - `SetConfig` values are numbers. `RunCommandHint` with the id `relax_solver` is a line for a SPICE netlist, all others are for a terminal.
+
+---
+
+## 7. v0.3.1 Addendum — Real-World Multi-File SystemVerilog Support
+
+Added to support real modular `.sv` designs (packages, `typedef enum`, high pin-count floorplans, and Xcelium/Verilator testbenches with plusargs):
+
+1. **RTL Simulation `plusargs` & `$dumpfile` directories (`RtlSimRequest.plusargs`)**:
+   - `RtlSimRequest.plusargs: string[]` (optional, defaults to `[]`). Each item must start with `+` and contain only safe plain characters (no whitespace or shell metacharacters; invalid entries return `400`).
+   - Backend forwards `plusargs` to both `vvp` (`iverilog`) and `./simv` (`verilator`).
+   - Backend extracts any relative `$dumpfile("...")` path (including multi-line `$dumpfile(\n "..." \n)`) from the testbench and creates its parent directory (`mkdir -p`) before launching the simulator.
+   - When `simulator: "auto"` and any source file is `.sv`/`.svh` (or uses SV constructs like `package`/`import`/`assert property`), backend prefers `verilator` if installed, falling back to `iverilog`.
+2. **ORFS SystemVerilog (`slang`) & Explicit `DIE_AREA` / `CORE_AREA`**:
+   - New `ConfigSchema` fields on `orfs`:
+     - `hdl_frontend` (`enum`: `"auto"` [default — emits `export SYNTH_HDL_FRONTEND = slang` when any source is `.sv`/`.svh`], `"default"`, `"slang"`).
+     - `die_area` (optional `string`, `"x0 y0 x1 y1"` in µm, e.g. `"0 0 800 800"`). When set, emits `export DIE_AREA` (and `export CORE_AREA`, either from `core_area` or auto-inset cleanly when omitted) and **omits** `CORE_UTILIZATION`.
+     - `core_area` (optional `string`, `"x0 y0 x1 y1"` in µm; rejected with `400` if set without `die_area`).
+3. **LibreLane SystemVerilog (`USE_SLANG`) & Explicit `DIE_AREA` / `CORE_AREA`**:
+   - New `ConfigSchema` fields on `librelane`:
+     - `USE_SLANG` (`enum`: `"auto"` [default — emits `"USE_SLANG": true` when any source is `.sv`/`.svh`], `"true"`, `"false"`; backend also accepts legacy boolean `true`/`false`).
+     - `DIE_AREA` (optional `string`, `"x0 y0 x1 y1"` in µm). When set, emits `"FP_SIZING": "absolute"`, `"DIE_AREA": [x0, y0, x1, y1]`, optional `"CORE_AREA": [cx0, cy0, cx1, cy1]`, and omits `FP_CORE_UTIL`.
+     - `CORE_AREA` (optional `string`, `"x0 y0 x1 y1"` in µm; rejected with `400` if set without `DIE_AREA`).
+4. **UI Ownership (`apps/desktop/ui/**`, GPT)**:
+   - Editable **`Top Module`** input in `Flow Config` (updates `project.top_module` with live preview).
+   - Ordered **Project Sources (Compile Order)** list in `Sources` with Up/Down/Remove controls and a 1-click **"Packages First"** button (moves `*_pkg.sv` / `*.svh` to the top).
+   - Enhanced **`Run RTL Sim`** modal in `Waveforms` with **Plusargs** input (space-separated, e.g. `+DUMP_VCD +N_CYCLES=1000`), optional **Top module** override, and **Extra simulation files (`extra_sources`)** multi-checkbox picker.

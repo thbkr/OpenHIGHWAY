@@ -100,6 +100,7 @@ fn request(simulator: RtlSimulator) -> RtlSimRequest {
         top_module: None,
         simulator,
         extra_sources: vec![],
+        plusargs: vec![],
     }
 }
 

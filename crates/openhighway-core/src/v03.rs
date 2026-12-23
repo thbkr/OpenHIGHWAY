@@ -172,6 +172,9 @@ pub struct RtlSimRequest {
     /// Additional RTL/header files beyond `project.source_files`.
     #[serde(default)]
     pub extra_sources: Vec<String>,
+    /// Runtime simulator plusargs (e.g. "+DUMP_VCD", "+N_CYCLES=1000").
+    #[serde(default)]
+    pub plusargs: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
