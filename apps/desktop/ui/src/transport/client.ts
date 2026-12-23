@@ -9,6 +9,7 @@ import type {
   FlowGraph,
   GeneratedConfigBundle,
   HardwareProfile,
+  LayoutInfo,
   ProjectManifest,
   ViewportRequest,
 } from "../contracts/protocol";
@@ -27,6 +28,7 @@ export interface OpenHighwayClient {
   cancelRun(runId: string): Promise<void>;
   // Returns cleanup immediately, even while the event stream is connecting.
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler): () => void;
+  describeLayout(documentId: string): Promise<LayoutInfo>;
   renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray>;
 }
 
@@ -74,6 +76,9 @@ class TauriTransport implements OpenHighwayClient {
       unlisten?.();
     };
   }
+  describeLayout(documentId: string) {
+    return invoke<LayoutInfo>("describe_layout", { documentId });
+  }
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const buf = await invoke<ArrayBuffer>("render_layout_frame", { req });
     return new Uint8ClampedArray(buf);
@@ -87,7 +92,10 @@ class HttpTransport implements OpenHighwayClient {
 
   private async getJson<T>(path: string): Promise<T> {
     const res = await fetch(`${this.baseUrl}${path}`);
-    if (!res.ok) throw new Error(`HTTP ${res.status} on ${path}`);
+    if (!res.ok) {
+      const body = await res.json().catch(() => null);
+      throw new Error(body?.error ?? `HTTP ${res.status} on ${path}`);
+    }
     return res.json() as Promise<T>;
   }
 
@@ -163,6 +171,9 @@ class HttpTransport implements OpenHighwayClient {
       socket.onopen = socket.onmessage = socket.onclose = null;
       socket.close();
     };
+  }
+  describeLayout(documentId: string) {
+    return this.getJson<LayoutInfo>(`/api/viz/document?id=${encodeURIComponent(documentId)}`);
   }
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const res = await fetch(`${this.baseUrl}/api/viz/frame`, {
@@ -403,6 +414,22 @@ export PLACE_DENSITY = ${config.place_density}`,
     if (this.simulation?.runId === runId) this.simulation.cancel();
   }
 
+  async describeLayout(documentId: string): Promise<LayoutInfo> {
+    if (documentId !== "demo_soc") throw new Error("Mock mode only supports demo_soc");
+    return {
+      document_id: documentId,
+      top_cell: "picorv32_demo",
+      bounds_um: [0, 0, 200, 200],
+      layers: [
+        { gds_layer: 235, gds_datatype: 4, color_hex: "#A0AAB9" },
+        { gds_layer: 68, gds_datatype: 20, color_hex: "#4895EF" },
+        { gds_layer: 69, gds_datatype: 20, color_hex: "#E6618E" },
+        { gds_layer: 70, gds_datatype: 20, color_hex: "#52D69E" },
+      ],
+      overlay_markers: 0,
+    };
+  }
+
   async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
     const {
       width_px: w,
@@ -410,12 +437,12 @@ export PLACE_DENSITY = ${config.place_density}`,
       world_bounds_um: [x0, y0, x1, y1],
     } = req;
     const buf = new Uint8ClampedArray(w * h * 4);
-    const enabled = (id: number) =>
-      !req.visible_layers.length || req.visible_layers.some(([layer]) => layer === id);
-    const cells = enabled(68),
-      vertical = enabled(69),
-      horizontal = enabled(70),
-      die = enabled(235);
+    const enabled = (id: number, type: number) =>
+      !req.visible_layers.length || req.visible_layers.some(([l, d]) => l === id && d === type);
+    const cells = enabled(68, 20),
+      vertical = enabled(69, 20),
+      horizontal = enabled(70, 20),
+      die = enabled(235, 4);
     const colors = [
       [11, 16, 32, 255],
       [52, 61, 82, 255],

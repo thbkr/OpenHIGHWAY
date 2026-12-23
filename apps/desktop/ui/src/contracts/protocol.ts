@@ -198,6 +198,21 @@ export interface RunRecord {
   metrics: RunMetrics;
 }
 
+// crates/openhighway-viz-core/src/document.rs
+export interface LayoutInfo {
+  document_id: string;
+  top_cell: string;
+  bounds_um: [number, number, number, number];
+  layers: LayerInfo[];
+  overlay_markers: number;
+}
+
+export interface LayerInfo {
+  gds_layer: number;
+  gds_datatype: number;
+  color_hex: string;
+}
+
 export interface ViewportRequest {
   document_id: string;
   width_px: number;
