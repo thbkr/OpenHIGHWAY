@@ -104,6 +104,14 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     );
   }, [client, graph, project]);
 
+  function restoreRuns(projectId: string, records: RunRecord[]) {
+    selectRun(undefined);
+    setHistory((prev) => [
+      ...prev.filter((r) => r.project_id !== projectId),
+      ...records.filter((r) => r.project_id === projectId),
+    ]);
+  }
+
   const running = starting || !!session.active;
   async function start(manifest: ProjectManifest, targetNodeId?: string) {
     if (!connected || running) return;
@@ -135,6 +143,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   return {
     ...session,
     runs,
+    restoreRuns,
     selected,
     selectRun,
     metrics: selected?.metrics ?? session.metrics,

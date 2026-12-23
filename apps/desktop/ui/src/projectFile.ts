@@ -49,7 +49,6 @@ export function parseProject(text: string, backends: BackendInfo[]): ProjectMani
     !project ||
     !strings([project.id, project.name, project.top_module, project.pdk, project.backend_id]) ||
     !strings(project.source_files) ||
-    !project.source_files.length ||
     !project.config ||
     typeof project.config !== "object" ||
     Array.isArray(project.config) ||

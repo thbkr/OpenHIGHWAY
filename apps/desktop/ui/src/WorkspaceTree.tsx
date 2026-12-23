@@ -1,0 +1,78 @@
+import { useEffect, useState } from "react";
+import { ChevronDown, ChevronRight, File, FileCode2, Folder, FolderOpen } from "lucide-react";
+import type { WorkspaceEntry } from "./contracts/protocol";
+import { parentDir, type WorkspaceClient } from "./transport/workspace";
+
+type TreeProps = {
+  client: WorkspaceClient;
+  dir: string;
+  tree?: Map<string, WorkspaceEntry[]>;
+  revision: number;
+  expanded: Set<string>;
+  selected?: string;
+  select: (entry: WorkspaceEntry) => void;
+  sources: string[];
+  disabled: boolean;
+};
+
+export function WorkspaceTree(props: TreeProps) {
+  const { client, dir, revision, expanded, selected, sources, select, disabled } = props;
+  // The server returns descendants in one flat list. Only request a subdirectory
+  // separately when it wasn't traversed (e.g. .openhighway-work or a symlink).
+  const inherited = props.tree?.has(dir) ? props.tree : undefined;
+  const [loaded, setLoaded] = useState<Map<string, WorkspaceEntry[]>>();
+  const tree = inherited ?? loaded;
+  const entries = tree?.get(dir);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (inherited) return;
+    let active = true;
+    setError("");
+    client.listWorkspaceTree(dir).then(
+      (result) => {
+        if (!active) return;
+        const groups = new Map<string, WorkspaceEntry[]>([[dir, []]]);
+        for (const item of result) {
+          const parent = parentDir(item.path);
+          const children = groups.get(parent) ?? [];
+          children.push(item);
+          groups.set(parent, children);
+        }
+        setLoaded(groups);
+      },
+      (e) => { if (active) setError(String(e)); },
+    );
+    return () => { active = false; };
+  }, [client, dir, revision, inherited]);
+
+  if (!inherited && error) return <p role="alert" className="red">{error}</p>;
+  if (!entries) return <small>Loading…</small>;
+  if (!entries.length) return <small>Empty folder</small>;
+  return (
+    <ul>
+      {entries.map((entry) => {
+        const { is_dir, path, name } = entry;
+        const open = expanded.has(path);
+        const included = sources.includes(path);
+        return (
+          <li key={path}>
+            <button
+              title={path}
+              aria-pressed={selected === path}
+              aria-expanded={is_dir ? open : undefined}
+              disabled={disabled}
+              onClick={() => select(entry)}
+            >
+              {is_dir ? (
+                open ? <><ChevronDown /><FolderOpen className="blue" /></> : <><ChevronRight /><Folder className="blue" /></>
+              ) : included ? <FileCode2 className="purple" /> : <File />}
+              <span>{name}</span>
+              {included && <small title="Project source" className="purple">●</small>}
+            </button>
+            {is_dir && open && <WorkspaceTree {...props} dir={path} tree={tree} />}
+          </li>
+        );
+      })}
+    </ul>
+  );
+}

@@ -19,9 +19,11 @@ import { searchKeymap } from "@codemirror/search";
 import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
-import { ChevronDown, Download, FileCode2, FolderOpen, RotateCcw } from "lucide-react";
-import type { ProjectManifest } from "./contracts/protocol";
-import { examples } from "./demo";
+import { FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2 } from "lucide-react";
+import type { WorkspaceEntry } from "./contracts/protocol";
+import { inside, parentDir, workspacePath, type WorkspaceClient } from "./transport/workspace";
+import { WorkspaceTree } from "./WorkspaceTree";
+import { Modal, saveShortcut } from "./Modal";
 
 const theme = EditorView.theme(
   {
@@ -44,21 +46,17 @@ const colors = syntaxHighlighting(
   ]),
 );
 
-function Editor({ path, project }: { path: string; project: string }) {
+type Buffer = { path: string; saved: string; text: string };
+type Action = "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
+
+function Editor({ path, text, edit }: { path: string; text: string; edit: (text: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
-  const editor = useRef<EditorView | null>(null);
-  const [status, setStatus] = useState("Local draft");
+  const onEdit = useRef(edit);
+  onEdit.current = edit;
   useEffect(() => {
-    const key = "openhighway:" + project + ":" + path;
-    let doc = Object.hasOwn(examples, path) ? examples[path] : "";
-    try {
-      doc = localStorage.getItem(key) ?? doc;
-    } catch {
-      setStatus("Session only");
-    }
     const view = new EditorView({
       parent: ref.current!,
-      doc,
+      doc: text,
       extensions: [
         EditorState.tabSize.of(4),
         lineNumbers(),
@@ -72,84 +70,249 @@ function Editor({ path, project }: { path: string; project: string }) {
         theme,
         colors,
         EditorView.updateListener.of((update) => {
-          if (!update.docChanged) return;
-          try {
-            localStorage.setItem(key, update.state.doc.toString());
-            setStatus("Saved locally");
-          } catch {
-            setStatus("Session only");
-          }
+          if (update.docChanged) onEdit.current(update.state.doc.toString());
         }),
       ],
     });
-    editor.current = view;
     return () => view.destroy();
-  }, [path, project]);
-  return (
-    <div className="editor">
-      <div className="strip">
-        <FileCode2 className="purple" />
-        {path}
-        <small className="push">{status}</small>
-        <button
-          title="Restore example"
-          disabled={!Object.hasOwn(examples, path)}
-          onClick={() => {
-            const view = editor.current!;
-            if (window.confirm("Replace this local draft with the example?"))
-              view.dispatch({ changes: { from: 0, to: view.state.doc.length, insert: examples[path] } });
-          }}
-        >
-          <RotateCcw />
-        </button>
-        <button
-          title="Download source"
-          onClick={() => {
-            const a = document.createElement("a");
-            a.href = URL.createObjectURL(
-              new Blob([editor.current!.state.doc.toString()], { type: "text/plain" }),
-            );
-            a.download = path.split("/").pop()!;
-            a.click();
-            setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-          }}
-        >
-          <Download />
-        </button>
-      </div>
-      <div ref={ref} className="cm-host" />
-    </div>
-  );
+  }, [path]);
+  return <div ref={ref} className="cm-host" />;
 }
 
-export default function Sources({ project }: { project: ProjectManifest }) {
-  const [path, select] = useState(project.source_files[0]);
-  const files = [...new Set(project.source_files)];
-  const directory = (file: string) => file.slice(0, file.lastIndexOf("/") + 1);
+function parents(path: string) {
+  const dirs = [];
+  for (let dir = parentDir(path); dir; dir = parentDir(dir)) dirs.push(dir);
+  return dirs;
+}
+
+export default function Sources({ client, active, sources, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
+  client: WorkspaceClient;
+  active: boolean;
+  sources: string[];
+  projectPath: string;
+  locked: boolean;
+  update: (files: string[]) => void;
+  relocate: (path: string) => void;
+  dirtyChanged: (dirty: boolean) => void;
+  busyChanged: (busy: boolean) => void;
+  openProject: (path: string) => Promise<void>;
+}) {
+  const [entry, select] = useState<WorkspaceEntry>();
+  const [buffer, setBuffer] = useState<Buffer>();
+  const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
+  const [revision, refresh] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [action, setAction] = useState<Action>();
+  const [error, setError] = useState("");
+  const dirty = !!buffer && buffer.text !== buffer.saved;
+  const dir = entry?.is_dir ? entry.path : parentDir(entry?.path ?? "");
+  const included = !!entry && sources.includes(entry.path);
+  const disabled = locked || busy;
+
+  useEffect(() => { dirtyChanged(dirty); }, [dirty, dirtyChanged]);
+
+  useEffect(() => {
+    busyChanged(busy);
+    return () => busyChanged(false);
+  }, [busy, busyChanged]);
+
+  useEffect(() => { refresh((n) => n + 1); }, [projectPath]);
+
+  async function perform(fn: () => Promise<void>) {
+    if (disabled) return;
+    setBusy(true);
+    setError("");
+    try {
+      await fn();
+      setAction(undefined);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function reveal(item: WorkspaceEntry) {
+    select(item);
+    expand((prev) => new Set([...prev, ...parents(item.path)]));
+  }
+
+  async function read(item: WorkspaceEntry) {
+    const file = await client.readWorkspaceFile(item.path);
+    select(item);
+    setBuffer({ path: file.path, saved: file.content, text: file.content });
+  }
+
+  useEffect(() => {
+    const path = sources[0];
+    if (!path) return;
+    let active = true;
+    select({ path, name: path.split("/").pop()!, is_dir: false });
+    setBusy(true);
+    client.readWorkspaceFile(path).then((file) => {
+      if (active) setBuffer({ path: file.path, saved: file.content, text: file.content });
+    }, (e) => { if (active) setError(String(e)); })
+      .finally(() => { if (active) setBusy(false); });
+    return () => { active = false; };
+  }, []);
+
+  function discard() {
+    return !dirty || window.confirm("Discard unsaved changes to " + buffer!.path + "?");
+  }
+
+  function choose(item: WorkspaceEntry) {
+    if (item.is_dir) {
+      select(item);
+      const next = new Set(expanded);
+      if (next.has(item.path)) next.delete(item.path);
+      else next.add(item.path);
+      expand(next);
+    } else if (item.path === buffer?.path) {
+      select(item);
+    } else if (/\.ohw$/i.test(item.path)) {
+      select(item);
+    } else if (discard()) {
+      void perform(() => read(item));
+    }
+  }
+
+  function show(next?: Action) {
+    setAction(next);
+    setError("");
+  }
+
+  async function write(path: string, text: string, create: boolean) {
+    if (path === projectPath || /\.ohw$/i.test(path)) throw new Error("Use File → Save As for project files.");
+    const file = await client.writeWorkspaceFile(path, text, create);
+    setBuffer((prev) => ({ path: file.path, saved: text, text: prev && !create ? prev.text : text }));
+    reveal({ path: file.path, name: file.path.split("/").pop()!, is_dir: false });
+    refresh((n) => n + 1);
+  }
+
+  function save(as: boolean) {
+    if (!buffer || disabled) return;
+    if (as) show("Save File As");
+    else void perform(() => write(buffer.path, buffer.text, false));
+  }
+
+  useEffect(() => {
+    function shortcut(e: KeyboardEvent) {
+      if (!active || !buffer || !saveShortcut(e) || document.querySelector("dialog[open]")) return;
+      e.preventDefault();
+      if (!e.repeat) save(e.shiftKey);
+    }
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  });
+
+  async function submit(input: string) {
+    const path = action === "Delete" ? "" : workspacePath(input.trim());
+    if (action === "New File" || action === "Save File As") {
+      if (path === buffer?.path) throw new Error("Choose a new path or use Save.");
+      if (action === "New File" && !discard()) return;
+      // Check the destination even in trees that omit large subdirectories.
+      for (const part of [...parents(path).reverse(), path]) {
+        const files = await client.listWorkspaceTree(parentDir(part));
+        const existing = files.find((item) => item.path === part);
+        if (!existing) {
+          if (files.length >= 20000) throw new Error("Too many files to check for a name conflict.");
+          break;
+        }
+        if (!existing.is_dir || part === path) throw new Error("Path already exists: " + part);
+      }
+      await write(path, action === "New File" ? "" : buffer!.text, true);
+      return;
+    }
+    if (action === "New Folder") {
+      reveal(await client.createWorkspaceDir(path));
+    } else if (entry) {
+      const old = entry.path;
+      if (action === "Delete") {
+        const result = await client.deleteWorkspaceEntry(old, entry.is_dir);
+        if (!result.deleted) throw new Error("Delete failed.");
+        if (buffer && inside(buffer.path, old)) setBuffer(undefined);
+        if (projectPath && inside(projectPath, old)) relocate("");
+        select(undefined);
+        if (sources.some((p) => inside(p, old))) update(sources.filter((p) => !inside(p, old)));
+      } else {
+        const moved = await client.renameWorkspaceEntry(old, path);
+        const move = (p: string) => inside(p, old) ? moved.path + p.slice(old.length) : p;
+        if (buffer) setBuffer((prev) => prev && { ...prev, path: move(prev.path) });
+        if (projectPath && inside(projectPath, old)) relocate(move(projectPath));
+        if (sources.some((p) => inside(p, old))) update([...new Set(sources.map(move))]);
+        reveal(moved);
+      }
+    }
+    refresh((n) => n + 1);
+  }
+
+  const initial = action === "Rename / Move" ? entry?.path :
+    action === "Save File As" ? buffer?.path : dir ? dir + "/" : "";
   return (
     <div className="sources">
       <aside>
-        <h3>Project files</h3>
-        {[...new Set(files.map(directory))].map((dir) => (
-          <details open key={dir}>
-            <summary title={dir}>
-              <ChevronDown />
-              <FolderOpen className="blue" />
-              {dir.slice(0, -1).split("/").pop() || "Project root"}
-            </summary>
-            {files
-              .filter((f) => directory(f) === dir)
-              .map((file) => (
-                <button key={file} title={file} aria-pressed={file === path} onClick={() => select(file)}>
-                  <FileCode2 />
-                  {file.slice(dir.length)}
-                </button>
-              ))}
-          </details>
-        ))}
-        <p>Edits stay in this browser. Runs read files from the workspace.</p>
+        <h3>Workspace
+          <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
+        </h3>
+        <div className="tree-tools">
+          <button title="New File" disabled={disabled} onClick={() => show("New File")}><FilePlus2 /></button>
+          <button title="New Folder" disabled={disabled} onClick={() => show("New Folder")}><FolderPlus /></button>
+          <button title="Rename / Move" disabled={disabled || !entry} onClick={() => show("Rename / Move")}><Pencil /></button>
+          <button title="Delete" disabled={disabled || !entry} onClick={() => show("Delete")}><Trash2 /></button>
+        </div>
+        <div className="file-tree">
+          <WorkspaceTree client={client} dir="" revision={revision} expanded={expanded} selected={entry?.path}
+            select={choose} sources={sources} disabled={disabled} />
+        </div>
+        {entry && (
+          <div className="tree-selection">
+            <code>{entry.path}</code>
+            {!entry.is_dir && /\.(json|ohw)$/i.test(entry.path) && (
+              <button disabled={disabled} onClick={() => void perform(() => openProject(entry.path))}>Open Project</button>
+            )}
+            {!entry.is_dir && !/\.ohw$/i.test(entry.path) && (
+              <button disabled={disabled} onClick={() => update(included ? sources.filter((p) => p !== entry.path) : [...sources, entry.path])}>
+                {included ? "Remove from" : "Add to"} Project Sources
+              </button>
+            )}
+          </div>
+        )}
       </aside>
-      <Editor path={path} project={project.id} key={path} />
+      <div className="editor">
+        <div className="strip">
+          <FileCode2 className="purple" />
+          <code title={buffer?.path}>{buffer?.path ?? "No file open"}</code>
+          {dirty && <span aria-label="Unsaved file" className="dirty">●</span>}
+          <button className="push" disabled={disabled || !buffer} onClick={() => save(false)} title="Save file (Ctrl+S)"><Save />Save</button>
+          <button disabled={disabled || !buffer} onClick={() => save(true)} title="Save file as (Ctrl+Shift+S)"><SaveAll />Save As…</button>
+        </div>
+        {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
+        {buffer ? <Editor path={buffer.path} text={buffer.text} edit={(text) => setBuffer((b) => b && { ...b, text })} />
+          : <p className="empty">{busy ? "Loading…" : "Select a text file or create one in the workspace."}</p>}
+      </div>
+      {action && (
+        <Modal title={action} close={() => show()} busy={busy}>
+          <form onSubmit={(e) => {
+            e.preventDefault();
+            const input = String(new FormData(e.currentTarget).get("path") ?? "");
+            void perform(() => submit(input));
+          }}>
+            {action === "Delete" ? (
+              <p>Permanently delete <strong>{entry?.path}</strong>{entry?.is_dir && " and all its contents"}?
+                {buffer && dirty && inside(buffer.path, entry!.path) && " Unsaved changes will be lost."}</p>
+            ) : (
+              <label>Workspace path<input name="path" required autoFocus defaultValue={initial} spellCheck={false} /></label>
+            )}
+            {error && <div className="error" role="alert">{error}</div>}
+            <div className="actions">
+              <button type="button" className="cancel" disabled={busy} onClick={() => show()}>Cancel</button>
+              <button className={action === "Delete" ? "danger" : "primary"} disabled={disabled}>
+                {action === "Save File As" ? "Save As" : action === "New Folder" || action === "New File" ? "Create" : action}
+              </button>
+            </div>
+          </form>
+        </Modal>
+      )}
     </div>
   );
 }

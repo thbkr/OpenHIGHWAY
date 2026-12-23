@@ -1,9 +1,10 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, Expand, Layers, Minus, Plus, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Scan, SquareArrowOutUpRight } from "lucide-react";
+import type { ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 const demo = "demo_soc";
+const defLayers = ["Core area", "Fill / tap", "Cells", "Macros", "Pins"];
 type Camera = { x: number; y: number; zoom: number };
 type Bounds = LayoutInfo["bounds_um"];
 
@@ -249,59 +250,108 @@ export function LayoutPreview({ client, documentId, open }: DocumentProps & { op
   );
 }
 
-export function Layout({ client, documentId: result, metrics }: DocumentProps) {
-  const [{ documentId, revision }, select] = useState({ documentId: result, revision: 0 });
-  const [path, setPath] = useState(result === demo ? "" : result);
+const viewers = [
+  ["open_road_gui", "OpenROAD GUI"],
+  ["k_layout", "KLayout"],
+  ["xschem", "Xschem"],
+  ["surfer", "Surfer"],
+] as const;
+
+export function Layout({
+  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, sources,
+}: DocumentProps & {
+  checkpoints: StageCheckpoint[];
+  checkpointError: string;
+  artifact?: string;
+  refresh: () => void;
+  sources: string[];
+}) {
+  const initial = artifact ?? result;
+  const [documentId, select] = useState(initial);
+  const [path, setPath] = useState(initial === demo ? "" : initial);
+  const [revision, setRevision] = useState(0);
+  const [message, setMessage] = useState("");
+  const [error, setError] = useState("");
+  const [launching, setLaunching] = useState(false);
+  const files = checkpoints.flatMap((cp) =>
+    [cp.def_path, cp.odb_path, cp.gds_path].flatMap((file) => file ? [{ label: cp.label, file }] : []),
+  );
+
   function open(id: string) {
-    select({ documentId: id, revision: revision + 1 });
-    if (id !== demo) setPath(id);
+    select(id);
+    setPath(id === demo ? "" : id);
+    setRevision((n) => n + 1);
+    setMessage("");
+    setError("");
+  }
+
+  async function launch(viewer: ExternalViewerKind) {
+    setError("");
+    setMessage("");
+    let file = path.trim();
+    const stage = checkpoints.find((cp) => file && [cp.def_path, cp.odb_path, cp.gds_path].includes(file));
+    if (viewer === "open_road_gui" && stage?.odb_path) file = stage.odb_path;
+    if (viewer === "k_layout" && stage?.odb_path === file) file = stage.gds_path ?? stage.def_path ?? file;
+    if (viewer === "xschem" && !/\.(sch|sym)$/i.test(file))
+      file = sources.find((p) => /\.(sch|sym)$/i.test(p)) ?? file;
+    if (viewer === "surfer" && !/\.(vcd|fst|ghw)$/i.test(file))
+      file = sources.find((p) => /\.(vcd|fst|ghw)$/i.test(p)) ?? file;
+    if (!file) return setError("Select a checkpoint or enter a workspace artifact path.");
+    setLaunching(true);
+    try {
+      const response = await client.openExternalViewer(viewer, file);
+      if (!response.launched) throw new Error("The viewer did not launch.");
+      setMessage((client.mode === "mock" ? "Simulated · " : "Launched · ") + response.command);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setLaunching(false);
+    }
   }
 
   return (
     <div className="layout-tab">
-      <form
-        className="strip document-picker"
-        onSubmit={(e) => {
-          e.preventDefault();
-          open(path.trim());
-        }}
-      >
-        <Scan />
-        <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>
-          demo_soc
-        </button>
-        {result !== demo && (
-          <button
-            type="button"
-            title={result}
-            aria-pressed={documentId === result}
-            onClick={() => open(result)}
-          >
-            Run result
-          </button>
-        )}
-        {client.mode === "mock" ? (
-          <small>Connect to a server to open GDSII files.</small>
-        ) : (
-          <>
-            <input
-              aria-label="Workspace-relative GDSII path"
-              placeholder="Workspace path · results/design.gds"
-              value={path}
-              onChange={(e) => setPath(e.target.value)}
-              required
-              spellCheck={false}
-            />
-            <button disabled={!path.trim()}>Open</button>
-          </>
-        )}
-      </form>
-      <DocumentView
-        key={revision}
-        client={client}
-        documentId={documentId}
-        metrics={documentId === result ? metrics : undefined}
-      />
+      <div>
+        <form className="strip document-picker" onSubmit={(e) => { e.preventDefault(); open(path.trim()); }}>
+          <Scan />
+          <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>demo_soc</button>
+          {result !== demo && (
+            <button type="button" title={result} aria-pressed={documentId === result} onClick={() => open(result)}>
+              Run result
+            </button>
+          )}
+          <select aria-label="Stage checkpoint" value={files.some((f) => f.file === documentId) ? documentId : ""}
+            onChange={(e) => open(e.target.value)}>
+            <option value="" disabled>Stage checkpoints</option>
+            {files.map(({ label, file }) => (
+              <option key={file} value={file}>{label} · {file.split("/").pop()}</option>
+            ))}
+          </select>
+          <button type="button" aria-label="Refresh checkpoints" title="Refresh checkpoints" onClick={refresh}><RefreshCw /></button>
+          <input aria-label="Workspace artifact path" placeholder="Workspace path · .def, .gds or viewer artifact"
+            value={path} onChange={(e) => setPath(e.target.value)} required spellCheck={false} />
+          <button disabled={!path.trim()}>Open</button>
+        </form>
+        <div className="strip viewer-actions">
+          {viewers.map(([viewer, name]) => (
+            <button disabled={launching} key={viewer} onClick={() => launch(viewer)}>
+              <SquareArrowOutUpRight />{name}
+            </button>
+          ))}
+          {checkpointError && <small className="amber" title={checkpointError}>Checkpoints unavailable</small>}
+        </div>
+        {error && <div className="error" role="alert">{error}</div>}
+        {message && <div className="strip green" role="status">{message}</div>}
+      </div>
+      {documentId === demo || /\.(def|gds|gdsii)$/i.test(documentId) ? (
+        <DocumentView key={revision} client={client} documentId={documentId}
+          metrics={documentId === result ? metrics : undefined} />
+      ) : (
+        <div className="layout-message">
+          <code>{documentId}</code>
+          <p>{/\.odb$/i.test(documentId) ? "Open this database with OpenROAD GUI." : "Choose an external viewer above."}</p>
+        </div>
+      )}
     </div>
   );
 }
@@ -394,7 +444,7 @@ function Viewer({
               <label key={key} title={`GDS layer / datatype · ${key} · ${layer.color_hex}`}>
                 <input type="checkbox" checked={!hidden.has(key)} onChange={() => toggle(key)} />
                 <i style={{ background: layer.color_hex }} />
-                <code>{key}</code>
+                <code>{layer.gds_layer === 10000 ? defLayers[layer.gds_datatype] ?? key : key}</code>
               </label>
             );
           })}
@@ -452,14 +502,6 @@ function Viewer({
           ))}
           <button>Go</button>
         </form>
-        <h3>External viewers</h3>
-        <small>Launch unavailable in this transport</small>
-        {["OpenROAD GUI", "KLayout", "Surfer", "Xschem"].map((name) => (
-          <button disabled key={name}>
-            <SquareArrowOutUpRight />
-            {name}
-          </button>
-        ))}
       </div>
     </div>
   );
