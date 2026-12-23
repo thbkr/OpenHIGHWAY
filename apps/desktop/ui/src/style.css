@@ -118,9 +118,10 @@ nav button[aria-pressed=true] { color: #c2b3ff; background: #242235; box-shadow:
 
 .dashboard { --gap: 14px; padding: 17px 20px 19px; display: grid; gap: var(--gap); grid-template-rows: 32px auto minmax(205px, 1.22fr) minmax(154px, 1fr); height: 100% }
 .dash-head { gap: 14px }
+.empty { text-align: center; margin: auto; padding: 18px }
 .selector { position: relative; background: #20232e; border: 1px solid #343947; border-radius: 5px; font-size: 12px }
 .selector svg { position: absolute; left: 9px; color: var(--accent); pointer-events: none; width: 14px }
-.selector select { padding: 6px 28px 6px 31px }
+.selector select { max-width: 230px; text-overflow: ellipsis; padding: 6px 28px 6px 31px }
 .selector svg:last-child { left: auto; right: 7px }
 .checks { margin-left: auto; gap: 15px; font-size: 12px; font-weight: 500 }
 .checks span { gap: 4px }
@@ -215,6 +216,10 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
 .layers label { padding: 7px 0; cursor: pointer }
 .layers i { width: 11px; height: 11px; border-radius: 2px }
 .layers code { color: var(--muted) }
+.diagnostics { display: grid; gap: 6px; max-height: 220px; overflow: auto }
+.diagnostics button { display: block; white-space: normal; overflow-wrap: anywhere; text-align: left }
+.diagnostics span { margin-right: 6px }
+.diagnostics code { display: block; margin-top: 4px; font-size: 11px }
 .layers form { display: flex; gap: 5px }
 .layers form input { width: 70px }
 .layers > button { width: 100%; margin-top: 7px; justify-content: flex-start }

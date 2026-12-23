@@ -113,6 +113,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     graph: FlowGraph;
     bundle: GeneratedConfigBundle;
     project: ProjectManifest;
+    manifest: ProjectManifest;
   }>();
   const [tab, setTab] = useState("PPA & Timing");
   const [stage, setStage] = useState<string>();
@@ -121,8 +122,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [retry, refresh] = useState(0);
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const current = plan?.project === project;
-  const flow = useFlow(plan?.graph ?? null, plan?.project === projects[0]);
-  const disabled = !current || flow.running || !plan?.graph.nodes.length || !!error;
+  const flow = useFlow(client, project, current ? plan.graph : undefined);
+  const disabled = !current || !flow.connected || flow.running || !plan?.graph.nodes.length || !!error;
   const selected = flow.nodes.find((n) => n.id === stage);
 
   useEffect(() => {
@@ -156,7 +157,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         if (new Set(graph.nodes.map((n) => n.id)).size !== graph.nodes.length)
           throw new Error("Duplicate flow stages. Check corner names.");
         if (active) {
-          setPlan({ graph, bundle, project });
+          setPlan({ graph, bundle, project, manifest });
           fail("");
         }
       } catch (e) {
@@ -195,7 +196,15 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   function run(id?: string) {
     select(id);
     collapse(false);
-    flow.start(id);
+    if (current) flow.start(plan.manifest, id);
+  }
+  function status() {
+    if (error) return "Plan error";
+    if (!current) return "Planning…";
+    if (!flow.connected) return "Connecting to events…";
+    if (flow.cancelling) return "Cancelling…";
+    if (flow.running) return client.mode === "mock" ? "Simulating" : "Running";
+    return "Ready";
   }
   const selection = { nodes: flow.nodes, selected, select };
   return (
@@ -244,16 +253,16 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         <div className="actions">
           <button
             className="primary"
-            title="Simulate the planned stages locally"
+            title={client.mode === "mock" ? "Simulate locally" : "Run using workspace source files"}
             disabled={disabled}
             onClick={() => run()}
           >
             <Play fill="currentColor" />
             {project.backend_id === "spice" ? "Run PVT" : "Run to GDSII"}
           </button>
-          <button className="cancel" disabled={!flow.running} onClick={flow.cancel}>
+          <button className="cancel" disabled={!flow.active || flow.cancelling} onClick={flow.cancel}>
             <Square />
-            Cancel
+            {flow.cancelling ? "Cancelling…" : "Cancel"}
           </button>
         </div>
         <div className="hardware" title={hw.adapter_name + " · " + hw.graphics_backend}>
@@ -284,16 +293,28 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             </button>
           </div>
         )}
+        {flow.error && (
+          <div className="error" role="alert">
+            {flow.error}
+            <button onClick={flow.dismiss}>Dismiss</button>
+          </div>
+        )}
         <div className="workspace">
           {tab === "PPA & Timing" && (
             <Dashboard
-              key={project.backend_id}
+              key={project.id + project.backend_id}
+              projectName={project.name}
+              runs={flow.runs}
+              metrics={flow.metrics}
+              selected={flow.selected}
+              selectRun={flow.selectRun}
+              live={!!flow.active}
               client={client}
               open={() => setTab("Layout")}
               analog={project.backend_id === "spice"}
             />
           )}
-          {tab === "Layout" && <Layout client={client} />}
+          {tab === "Layout" && <Layout client={client} metrics={flow.metrics} />}
           {tab === "Sources" && (
             <Suspense fallback="Loading editor…">
               <Sources key={project.id} project={project} />
@@ -325,22 +346,21 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
       />
       <footer>
         <span>
-          <i className={client.mode === "mock" || error ? "amber" : "green"} />
-          {client.mode === "mock" ? "Mock transport" : client.mode === "http" ? "Server · HTTP" : "Tauri IPC"}
+          <i className={client.mode === "mock" || error || !flow.connected ? "amber" : "green"} />
+          {client.mode === "mock"
+            ? "Mock transport"
+            : client.mode === "http"
+              ? "Server · HTTP / WS"
+              : "Tauri IPC"}
         </span>
         <span>
           <Activity />
-          {flow.running ? "Simulating" : error ? "Plan error" : current ? "Ready" : "Planning…"}
+          {status()}
         </span>
-        {project.target.kind !== "local" && (
-          <span>{project.target.kind === "docker" ? "Docker" : "SSH"} · Not connected</span>
-        )}
         <span className="push">
           {project.top_module} · {project.pdk}
         </span>
-        <span title="Run and Cancel simulate the flow locally. No tools or remote systems are started.">
-          Execution · Simulation
-        </span>
+        <span>Execution · {client.mode === "mock" ? "Simulation" : project.target.kind}</span>
       </footer>
     </div>
   );

@@ -73,7 +73,7 @@ export function Navigator({
   return (
     <aside className="navigator">
       <h3>
-        <Workflow /> Flow Navigator <small className="push">Demo</small>
+        <Workflow /> Flow Navigator
       </h3>
       <div className="stages">
         {groups.map((group) => (
