@@ -87,15 +87,22 @@ cargo run -p openhighway-cli -- run project.ohw --json        # one AppEvent per
 ```
 If something went wrong, `run` also explains it with the rules of `openhighway-diagnostics`. `config` and `plan` print the generated tool configuration and the flow graph without running anything.
 
+### SystemVerilog and Chip Size
+Projects with `.sv` or `.svh` files are read by [slang](https://github.com/povik/yosys-slang) for synthesis, because Yosys itself does not support e.g. `import` in a module header. `hdl_frontend` (ORFS) and `USE_SLANG` (LibreLane) switch it on or off.
+
+- List headers (`.svh`, `.vh`) among the sources as well: their directories become include directories. With slang, all files are then read as one compilation unit, so their order matters for macros.
+- `die_area` / `DIE_AREA`, e.g. `0 0 800 800`, sets the size in µm instead of the utilization. Without `core_area`, ORFS gets a margin of 5 % of the shorter side, but at most 10 µm, and 17.5 µm for `ihp-sg13g2` because of its power ring. LibreLane has a margin of its own.
+
 ### LibreLane
 Runs the Classic flow of LibreLane 2 or 3, found on `PATH`, as a Python module, or at *LibreLane Location*. PDKs: `sky130A`, `gf180mcuD`, `ihp-sg13g2`. An installed PDK is used as it is; without one, LibreLane downloads it.
 
 - The flow has six stages: `synth`, `floorplan`, `place`, `cts`, `route` and `signoff`. Together they execute exactly the steps of an undivided run. Each updates the metrics and leaves a `.def` for `list_checkpoints`, except for `synth`.
-- A stage is not repeated if nothing it depends on has changed: the sources and files they include, the settings that matter up to there, the PDK and the target. `FP_CORE_UTIL` matters from `floorplan` on, `PL_TARGET_DENSITY_PCT` from `place` on, all others from `synth` on. Delete `.openhighway-work/<project id>/runs` to repeat everything, e.g. after an update of LibreLane.
+- A stage is not repeated if nothing it depends on has changed: the sources and files they include, the settings that matter up to there, the PDK and the target. `FP_CORE_UTIL`, `DIE_AREA` and `CORE_AREA` matter from `floorplan` on, `PL_TARGET_DENSITY_PCT` from `place` on, all others from `synth` on. Delete `.openhighway-work/<project id>/runs` to repeat everything, e.g. after an update of LibreLane.
 - A finished layout with timing, DRC or LVS violations is a run with warnings. Without a finished layout, the run fails.
 - `drc_violations` is the highest count of the routing, Magic and KLayout checks, because these overlap. `metrics.extra.signoff` has each of them, and the LVS result.
 - Violations found by KLayout inside of standard cells or macros are counted, but have no marker.
 - `macros` of a project are not passed on to LibreLane yet.
+- LibreLane 2 has no slang and refuses the setting for it. Set `USE_SLANG` to `false` there if a project has `.sv` files.
 
 ### Analog Corner Sweeps (ngspice)
 Each corner such as `tt_25c`, `ff_m40c` or `ss_125c_1v62` is a process, a temperature, and optionally a supply. Without a supply, `ss` corners run 10 % below and `ff` corners 10 % above the nominal one (*Supply Tolerance*). Up to *Parallel Corners* are simulated at the same time.
@@ -152,8 +159,10 @@ cargo run -p openhighway-cli -- sweep project.ohw --axis clock_period_ns=4,5,6 -
 cargo run -p openhighway-cli -- sim project.ohw tb/tb_top.v
 cargo run -p openhighway-cli -- waves .openhighway-work/<project id>/sim/waves.vcd
 ```
-- Uses Icarus Verilog, or Verilator 5 if that is not installed or was chosen. `openroad/orfs` has neither, so `hpretl/iic-osic-tools` is used in its place if it is installed.
+- Uses Icarus Verilog, or Verilator 5 if that is not installed or was chosen. For SystemVerilog, i.e. `.sv` and `.svh` files, or a testbench with `package`, `import` or `assert property`, Verilator comes first. `openroad/orfs` has neither, so `hpretl/iic-osic-tools` is used in its place if it is installed.
 - The simulation runs in the workspace root, like the flows. A testbench without `$dumpvars` gets all of its signals recorded.
+- `--plusarg +N_CYCLES=1000` is passed on to the testbench, and may be repeated. Missing directories of `$dumpfile("results/run/tb.vcd")` are created.
+- A failed assertion ends a simulation with Verilator as a failure.
 - It is stopped after 10 minutes (`OPENHIGHWAY_SIM_TIMEOUT` in seconds), or when it has written 2 GiB.
 - `document_id` of a waveform is the path of a `.vcd`, `.fst`, `.raw` or `.csv` file relative to the workspace, or `demo_waveform`. A changed file is reloaded automatically.
 

@@ -95,6 +95,9 @@ enum Commands {
         /// More source files
         #[arg(long = "source", value_name = "FILE")]
         extra_sources: Vec<String>,
+        /// Argument for the testbench, e.g. `+DUMP_VCD` or `+N_CYCLES=1000`. May be repeated
+        #[arg(long = "plusarg", value_name = "+NAME[=VALUE]")]
+        plusargs: Vec<String>,
         #[command(flatten)]
         workspace: WorkspaceArgs,
     },
@@ -226,6 +229,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             top,
             simulator,
             extra_sources,
+            plusargs,
             workspace,
         } => {
             let request = RtlSimRequest {
@@ -238,7 +242,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                     Simulator::Verilator => RtlSimulator::Verilator,
                 },
                 extra_sources,
-                plusargs: vec![],
+                plusargs,
             };
             let runs = run_manager(workspace.root()?);
             return sim::simulate(&runs, request).await;
@@ -253,4 +257,21 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
         }
     }
     Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plusargs_may_be_repeated() {
+        let line = "openhighway sim p.ohw tb.sv --plusarg +DUMP_VCD --plusarg=+N_CYCLES=1000";
+        let Ok(Cli {
+            command: Commands::Sim { plusargs, .. },
+        }) = Cli::try_parse_from(line.split(' '))
+        else {
+            panic!("not accepted");
+        };
+        assert_eq!(plusargs, ["+DUMP_VCD", "+N_CYCLES=1000"]);
+    }
 }

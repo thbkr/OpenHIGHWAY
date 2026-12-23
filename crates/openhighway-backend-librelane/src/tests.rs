@@ -71,6 +71,64 @@ fn config_has_the_design_and_only_changed_settings() {
 }
 
 #[test]
+fn slang_reads_systemverilog() {
+    let config = |sources: &[&str], choice: Value| {
+        let edit = |p: &mut ProjectManifest| {
+            p.source_files = sources.iter().map(|s| s.to_string()).collect();
+            p.config.insert("USE_SLANG".into(), choice);
+        };
+        generate(edit).unwrap()
+    };
+    let (sv, v) = (&["rtl/a_pkg.sv", "rtl/top.v"][..], &["rtl/top.v"][..]);
+    for (sources, choice, expected) in [
+        (sv, json!(null), true),
+        (sv, json!("auto"), true),
+        (sv, json!("false"), false),
+        (sv, json!(false), false),
+        (v, json!("auto"), false),
+        (v, json!("true"), true),
+        (v, json!(true), true),
+    ] {
+        let config = config(sources, choice.clone());
+        let expected = expected.then_some(&Value::Bool(true));
+        assert_eq!(config.get("USE_SLANG"), expected, "{sources:?} {choice}");
+        assert_eq!(config.get("SLANG_ARGUMENTS"), None);
+        assert_eq!(config.get("VERILOG_INCLUDE_DIRS"), None);
+    }
+
+    let sources = ["inc/defs.svh", "rtl/top.sv"];
+    let config = config(&sources, json!("auto"));
+    assert_eq!(config["VERILOG_FILES"], json!(sources));
+    assert_eq!(config["VERILOG_INCLUDE_DIRS"], json!(["inc"]));
+    assert_eq!(config["SLANG_ARGUMENTS"], json!(["--single-unit"]));
+}
+
+#[test]
+fn explicit_areas_replace_the_utilization() {
+    let config = |die: &str, core: &str| {
+        generate(|p| {
+            p.config.insert("FP_CORE_UTIL".into(), json!(35));
+            p.config.insert("DIE_AREA".into(), json!(die));
+            p.config.insert("CORE_AREA".into(), json!(core));
+        })
+    };
+    let relative = config("", "").unwrap();
+    assert_eq!(relative["FP_CORE_UTIL"], 35.0);
+    assert_eq!(relative.get("FP_SIZING"), None);
+    let absolute = config("0 0 800 600.5", "").unwrap();
+    assert_eq!(absolute["FP_SIZING"], "absolute");
+    assert_eq!(absolute["DIE_AREA"], json!([0.0, 0.0, 800.0, 600.5]));
+    assert_eq!(absolute.get("CORE_AREA"), None);
+    assert_eq!(absolute.get("FP_CORE_UTIL"), None);
+    let both = config("0 0 800 600", "10 20 790 580").unwrap();
+    assert_eq!(both["CORE_AREA"], json!([10.0, 20.0, 790.0, 580.0]));
+    for (die, core) in [("", "10 10 90 90"), ("0 0 80 80", "10 10 90 90")] {
+        let refused = config(die, core);
+        assert!(matches!(refused, Err(CoreError::Config(_))), "{refused:?}");
+    }
+}
+
+#[test]
 fn rejects_invalid_or_unsafe_settings() {
     type Edit = fn(&mut ProjectManifest);
     let cases: &[(&str, Edit)] = &[
@@ -88,6 +146,12 @@ fn rejects_invalid_or_unsafe_settings() {
         }),
         ("utilization", |p| {
             p.config.insert("FP_CORE_UTIL".into(), json!(120));
+        }),
+        ("area", |p| {
+            p.config.insert("DIE_AREA".into(), json!("expr::1 0 9 9"));
+        }),
+        ("frontend", |p| {
+            p.config.insert("USE_SLANG".into(), json!("maybe"));
         }),
         ("library", |p| {
             p.config
@@ -402,6 +466,11 @@ mod flow {
         // Written differently, but the same.
         let same = set("FP_CORE_UTIL", json!("30.0"));
         assert_eq!(run(&ws, same.clone()).await.executed(), ALL[2..]);
+        // The size does not matter for the synthesis.
+        let given = set("DIE_AREA", json!("0 0 90 90"));
+        assert_eq!(run(&ws, given.clone()).await.executed(), ALL[1..]);
+        let given = set("CORE_AREA", json!("9 9 81 81"));
+        assert_eq!(run(&ws, given).await.executed(), ALL[1..]);
         let faster = set("CLOCK_PERIOD", json!(5));
         assert_eq!(run(&ws, faster.clone()).await.executed(), ALL);
         std::fs::write(ws.0.join("src/width.vh"), "`define WIDTH 9").unwrap();

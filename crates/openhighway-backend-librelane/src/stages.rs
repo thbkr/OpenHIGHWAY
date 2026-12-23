@@ -46,7 +46,7 @@ pub(crate) const STAGES: [Stage; 6] = [
         from: Some("OpenROAD.Floorplan"),
         to: Some("Odb.AddRoutingObstructions"),
         outputs: &[ArtifactKind::Def, ArtifactKind::Odb],
-        settings: &["FP_CORE_UTIL"],
+        settings: &["FP_CORE_UTIL", "FP_SIZING", "DIE_AREA", "CORE_AREA"],
     },
     Stage {
         id: "place",

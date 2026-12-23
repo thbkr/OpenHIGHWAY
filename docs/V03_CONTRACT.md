@@ -145,3 +145,12 @@ Added to support real modular `.sv` designs (packages, `typedef enum`, high pin-
    - Editable **`Top Module`** input in `Flow Config` (updates `project.top_module` with live preview).
    - Ordered **Project Sources (Compile Order)** list in `Sources` with Up/Down/Remove controls and a 1-click **"Packages First"** button (moves `*_pkg.sv` / `*.svh` to the top).
    - Enhanced **`Run RTL Sim`** modal in `Waveforms` with **Plusargs** input (space-separated, e.g. `+DUMP_VCD +N_CYCLES=1000`), optional **Top module** override, and **Extra simulation files (`extra_sources`)** multi-checkbox picker.
+5. **Implementation Notes (Backend)**:
+   - Areas are refused with `400` unless they are four finite numbers separated by spaces with `0 <= x0 < x1` and `0 <= y0 < y1`, and `core_area` is inside of `die_area`.
+   - Without `core_area`, ORFS gets a margin of 5 % of the shorter side, at most 10 µm, and 17.5 µm for `ihp-sg13g2`. If that leaves no core, the answer is `400`.
+   - If there are headers among the sources, their directories are passed on (`VERILOG_INCLUDE_DIRS`), and slang reads all files as one unit (`--single-unit`). Otherwise a `.svh` that is both listed and included would define its package twice.
+   - A Verilator before version 5 is not preferred for SystemVerilog, because it cannot run testbenches.
+   - Verilator runs with `--assert`. Without it, versions before 5.038 ignore assertions, and a failing testbench would pass.
+   - `$dumpfile` paths that are absolute, contain `..` or are not a plain string are left alone.
+   - `lower_utilization` is not offered as a quick fix if a die area is set.
+   - LibreLane 2 does not know `USE_SLANG` and stops with an error. Projects with `.sv` files need LibreLane 3 or `USE_SLANG: "false"`.

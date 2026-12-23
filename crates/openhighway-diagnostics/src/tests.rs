@@ -124,6 +124,13 @@ fn congestion_asks_for_more_space() {
             ("PL_TARGET_DENSITY_PCT", &json!(68.0), "floorplan"),
         ]
     );
+    // The utilization has no effect on a chip of a given size.
+    let config = &mut request.project.config;
+    config.insert("DIE_AREA".into(), json!("0 0 100 100"));
+    assert_eq!(
+        settings(&only(&request)),
+        [("PL_TARGET_DENSITY_PCT", &json!(68.0), "floorplan")]
+    );
     // It cannot get any lower.
     request.project.config = BTreeMap::from([("FP_CORE_UTIL".into(), json!(1))]);
     assert!(only(&request).quick_fixes.is_empty());

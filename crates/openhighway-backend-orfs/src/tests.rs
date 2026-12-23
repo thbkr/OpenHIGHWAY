@@ -75,6 +75,89 @@ fn accepts_form_strings_and_defaults() {
 }
 
 #[test]
+fn slang_reads_systemverilog() {
+    let mk = |sources: &[&str], frontend: Option<&str>| {
+        let files = generate(|p| {
+            p.source_files = sources.iter().map(|s| s.to_string()).collect();
+            if let Some(frontend) = frontend {
+                p.config.insert("hdl_frontend".into(), json!(frontend));
+            }
+        });
+        files.unwrap().remove("config.mk").unwrap()
+    };
+    const SLANG: &str = "\nexport SYNTH_HDL_FRONTEND = slang\n";
+    let mixed = ["rtl/a_pkg.sv", "rtl/top.v"];
+    for (sources, frontend, expected) in [
+        (&mixed[..], None, true),
+        (&mixed, Some("auto"), true),
+        (&mixed, Some(" "), true),
+        (&mixed, Some("default"), false),
+        (&["rtl/top.v"], None, false),
+        (&["rtl/top.v"], Some("slang"), true),
+        (&["rtl/TOP.SV"], None, true),
+        (&["rtl/defs.svh", "rtl/top.v"], None, true),
+        (&["rtl.sv/top.v"], None, false),
+    ] {
+        let mk = mk(sources, frontend);
+        assert_eq!(mk.contains(SLANG), expected, "{sources:?} {frontend:?}");
+        assert_eq!(mk.contains("SYNTH_HDL_FRONTEND"), expected);
+    }
+
+    // The order is that of the project.
+    let with_headers = mk(&["inc/b.svh", "c.vh", "inc/a.svh", "rtl/top.sv"], None);
+    assert!(with_headers.contains("\\\n    inc/b.svh \\\n    c.vh \\\n    inc/a.svh \\\n"));
+    assert!(with_headers.contains("\nexport VERILOG_INCLUDE_DIRS = inc .\n"));
+    assert!(with_headers.contains("\nexport SYNTH_SLANG_ARGS = --single-unit\n"));
+    let without_headers = mk(&mixed, None);
+    assert!(!without_headers.contains("INCLUDE_DIRS") && !without_headers.contains("SLANG_ARGS"));
+    let verilog = mk(&["inc/defs.vh", "rtl/top.v"], None);
+    assert!(verilog.contains("INCLUDE_DIRS = inc\n") && !verilog.contains("SLANG"));
+}
+
+#[test]
+fn explicit_areas_replace_the_utilization() {
+    let areas = |pdk: &str, die: &str, core: &str| {
+        let files = generate(|p| {
+            p.pdk = pdk.into();
+            p.config.insert("die_area".into(), json!(die));
+            p.config.insert("core_area".into(), json!(core));
+        })?;
+        let mk = &files["config.mk"];
+        assert_eq!(mk.contains("CORE_UTILIZATION"), !mk.contains("DIE_AREA"));
+        let value = |name: &str| {
+            let line = mk
+                .lines()
+                .find(|l| l.starts_with(&format!("export {name} ")));
+            line.map(|l| l.split_once("= ").unwrap().1.to_string())
+        };
+        Ok::<_, CoreError>((value("DIE_AREA"), value("CORE_AREA")))
+    };
+    let some = |die: &str, core: &str| (Some(die.to_string()), Some(core.to_string()));
+    assert_eq!(areas("sky130hd", "", " ").unwrap(), (None, None));
+    assert_eq!(
+        areas("sky130hd", " 0 0  800.5 1e3 ", "20 20.25 700 900").unwrap(),
+        some("0 0 800.5 1000", "20 20.25 700 900")
+    );
+    // The margin that is chosen depends on the size, and on the power ring.
+    for (pdk, die, core) in [
+        ("sky130hd", "0 0 800 600", "10 10 790 590"),
+        ("sky130hd", "5 5 105 205", "10 10 100 200"),
+        ("asap7", "0 0 16.2 16.2", "0.81 0.81 15.39 15.39"),
+        ("ihp-sg13g2", "0 0 100 100", "17.5 17.5 82.5 82.5"),
+    ] {
+        assert_eq!(areas(pdk, die, "").unwrap(), some(die, core));
+    }
+    for (pdk, die, core) in [
+        ("sky130hd", "", "10 10 90 90"),
+        ("sky130hd", "0 0 100 100", "10 10 101 90"),
+        ("ihp-sg13g2", "0 0 35 100", ""),
+    ] {
+        let refused = areas(pdk, die, core);
+        assert!(matches!(refused, Err(CoreError::Config(_))), "{refused:?}");
+    }
+}
+
+#[test]
 fn asap7_constraints_are_in_picoseconds() {
     let files = generate(|p| {
         p.pdk = "asap7".into();
@@ -106,6 +189,13 @@ fn rejects_invalid_or_unsafe_settings() {
         }),
         ("out of range", |p| {
             p.config.insert("clock_period_ns".into(), json!(0));
+        }),
+        ("make function in an area", |p| {
+            p.config
+                .insert("die_area".into(), json!("0 0 $(shell id) 9"));
+        }),
+        ("unknown frontend", |p| {
+            p.config.insert("hdl_frontend".into(), json!("verific"));
         }),
         ("unknown option", |p| {
             p.config.insert("abc_area".into(), json!("both"));

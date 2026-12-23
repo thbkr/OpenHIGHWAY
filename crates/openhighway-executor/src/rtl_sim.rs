@@ -8,7 +8,9 @@ use openhighway_core::{
     CoreError, ExecutionTargetConfig, LogLine, Result, RtlSimRequest, RtlSimResult, RtlSimulator,
 };
 use openhighway_runtime::{DockerImageFamily, ExecRequest, ExecutionRuntime, build_runtime};
-use openhighway_workspace::{Workspace, is_plain_path, work_dir};
+use openhighway_workspace::{
+    Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
+};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -44,28 +46,33 @@ const INSPECT: &str = r#"
 testbench=$1; shift
 for file in "$@"; do [ -f "$file" ] || echo "openhighway-sim:missing:$file"; done
 if command -v iverilog >/dev/null 2>&1 && command -v vvp >/dev/null 2>&1; then echo openhighway-sim:iverilog:; fi
-if command -v verilator >/dev/null 2>&1; then echo openhighway-sim:verilator:; fi
+if command -v verilator >/dev/null 2>&1; then echo "openhighway-sim:verilator:$(verilator --version 2>/dev/null | head -n 1)"; fi
 if sed 's|//.*||' "$@" 2>/dev/null | grep -q '[$]dumpvars'; then echo openhighway-sim:dumps:; fi
 sed 's/^/openhighway-sim:text:/' "$testbench"
 "#;
 
 /// Arguments: directory for the results, simulator, format of the waveform, limit for files, top
-/// module, and the options and files for the compiler.
+/// module, plusargs separated by spaces, number of directories to create, those directories, and
+/// the options and files for the compiler.
+///
+/// Verilator before 5.038 ignores assertions unless told otherwise, so that a testbench would pass
+/// whatever they say.
 const RUN: &str = r#"
-dir=$1; simulator=$2; format=$3; limit=$4; top=$5; shift 5
+dir=$1; simulator=$2; format=$3; limit=$4; top=$5; plusargs=$6; dirs=$7; shift 7
 rm -rf -- "${dir:?}/obj" "$dir/simv"
 : > "$dir/started"
 ulimit -f "$limit" 2>/dev/null
 exec >"$dir/stdout.log" 2>"$dir/stderr.log"
+while [ "$dirs" -gt 0 ]; do mkdir -p -- "$1"; shift; dirs=$((dirs - 1)); done
 case $simulator in
   iverilog)
     iverilog -g2012 -o "$dir/simv" -s "$top" "$@" || exit 90
     if [ "$format" = fst ]; then set -- -fst; else set --; fi
-    vvp -n "$dir/simv" "$@" ;;
+    vvp -n "$dir/simv" "$@" $plusargs ;;
   verilator)
     if [ "$format" = fst ]; then trace=--trace-fst; else trace=--trace; fi
-    verilator --binary --timing "$trace" -Wno-fatal -j 0 --top-module "$top" --Mdir "$dir/obj" -o simv "$@" || exit 90
-    "$dir/obj/simv" ;;
+    verilator --binary --timing --assert "$trace" -Wno-fatal -j 0 --top-module "$top" --Mdir "$dir/obj" -o simv "$@" || exit 90
+    "$dir/obj/simv" $plusargs ;;
 esac
 "#;
 
@@ -116,19 +123,6 @@ pub(crate) struct Simulation {
     files: Vec<String>,
 }
 
-fn extension(path: &str) -> String {
-    let extension = path.rsplit('/').next().and_then(|n| n.rsplit_once('.'));
-    extension.map_or(String::new(), |(_, e)| e.to_ascii_lowercase())
-}
-
-fn is_verilog(path: &str) -> bool {
-    ["v", "sv", "vl", "verilog"].contains(&extension(path).as_str())
-}
-
-fn is_header(path: &str) -> bool {
-    ["vh", "svh", "h", "inc"].contains(&extension(path).as_str())
-}
-
 fn is_identifier(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name.chars().all(is_identifier_char)
@@ -136,6 +130,15 @@ fn is_identifier(name: &str) -> bool {
 
 fn is_identifier_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || c == '$'
+}
+
+/// Nothing that separates arguments or that a shell replaces.
+fn is_plusarg(argument: &str) -> bool {
+    argument.len() > 1
+        && argument.starts_with('+')
+        && !argument
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || "$;\\'\"`*?[](){}|&<>!#~^".contains(c))
 }
 
 impl Simulation {
@@ -152,10 +155,15 @@ impl Simulation {
         {
             return Err(CoreError::Config(format!("invalid top module '{top}'")));
         }
+        if let Some(wrong) = request.plusargs.iter().find(|arg| !is_plusarg(arg)) {
+            return Err(CoreError::Config(format!(
+                "invalid plusarg '{wrong}': it must start with '+', and have no spaces and special characters"
+            )));
+        }
         let given = || std::iter::once(testbench).chain(&request.extra_sources);
         // Constraints and other files of the flow are of no use here.
         let design = request.project.source_files.iter();
-        let design = design.filter(|f| is_verilog(f) || is_header(f));
+        let design = design.filter(|f| is_verilog(f) || is_verilog_header(f));
         let mut files: Vec<String> = Vec::new();
         for file in design.chain(&request.extra_sources) {
             if !is_plain_path(file) || file.is_empty() {
@@ -287,7 +295,7 @@ impl Simulation {
         for file in &self.files {
             let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
             let option = format!("-I{parent}");
-            if (is_header(file) || is_verilog(file)) && !options.contains(&option) {
+            if (is_verilog_header(file) || is_verilog(file)) && !options.contains(&option) {
                 options.push(option);
             }
         }
@@ -310,7 +318,19 @@ impl Simulation {
         };
 
         let limit = MAX_FILE_BLOCKS.to_string();
-        let mut args = vec![dir.as_str(), simulator, format, &limit, &top];
+        let plusargs = self.request.plusargs.join(" ");
+        let dump_dirs = dump_dirs(&code);
+        let count = dump_dirs.len().to_string();
+        let mut args = vec![
+            dir.as_str(),
+            simulator,
+            format,
+            &limit,
+            &top,
+            &plusargs,
+            &count,
+        ];
+        args.extend(dump_dirs);
         args.extend(options.iter().map(String::as_str));
         let stop = cancel.child_token();
         let run = self.script(&*runtime, RUN, &args, &stop);
@@ -369,6 +389,10 @@ impl Simulation {
 
     fn choose(&self, inspected: &Inspected) -> Option<&'static str> {
         let wanted = match self.request.simulator {
+            // Icarus Verilog knows only a part of SystemVerilog.
+            RtlSimulator::Auto if self.needs_systemverilog(inspected) => {
+                &["verilator", "iverilog"][..]
+            }
             // Compiles in an instant, unlike Verilator.
             RtlSimulator::Auto => &["iverilog", "verilator"][..],
             RtlSimulator::Iverilog => &["iverilog"],
@@ -376,6 +400,13 @@ impl Simulation {
         };
         let mut wanted = wanted.iter().copied();
         wanted.find(|s| inspected.simulators.iter().any(|found| found == s))
+    }
+
+    /// Whether Verilator is the better choice. Versions before 5 cannot run testbenches.
+    fn needs_systemverilog(&self, inspected: &Inspected) -> bool {
+        !inspected.old_verilator
+            && (self.files.iter().any(|f| is_systemverilog(f))
+                || uses_systemverilog(&without_comments(&inspected.testbench)))
     }
 
     async fn inspect(
@@ -398,6 +429,7 @@ impl Simulation {
                 .into_iter()
                 .filter(|s| found(s))
                 .collect(),
+            old_verilator: marked(&lines, "verilator").any(is_old_verilator),
             dumps: found("dumps"),
             testbench: stream(&lines, "text"),
         })
@@ -446,6 +478,7 @@ impl Simulation {
 struct Inspected {
     missing: Vec<String>,
     simulators: Vec<&'static str>,
+    old_verilator: bool,
     /// Whether the sources record waveforms.
     dumps: bool,
     testbench: String,
@@ -492,14 +525,7 @@ fn without_comments(code: &str) -> String {
         } else if rest.starts_with("/*") {
             rest.find("*/").map_or(rest.len(), |end| end + 2)
         } else if c == '"' {
-            // The end of a string is a quotation mark that is not escaped.
-            let mut escaped = false;
-            let end = rest[1..].find(|c| {
-                let ends = (c == '"' || c == '\n') && !escaped;
-                escaped = c == '\\' && !escaped;
-                ends
-            });
-            let end = end.map_or(rest.len(), |end| end + 2);
+            let end = string_end(rest);
             clean.push_str(&rest[..end]);
             rest = &rest[end..];
             continue;
@@ -521,15 +547,52 @@ fn writes_fst(code: &str) -> bool {
     names.into_iter().any(|name| name.ends_with(".fst"))
 }
 
-/// The module of a testbench that no other one in the file uses. Among several, one without ports
-/// is preferred, then one that is named like a testbench, then the last one.
-fn find_top(code: &str) -> Option<String> {
-    // Strings do not matter: they can only make a module look as if it were used.
+/// Directories of the files given to `$dumpfile`. The simulators do not create them. Paths outside
+/// of the workspace are left alone, and so are those that are put together at run time.
+fn dump_dirs(code: &str) -> Vec<&str> {
+    let mut dirs = Vec::new();
+    for call in code.split("$dumpfile").skip(1) {
+        let path = call.trim_start().strip_prefix('(').map(str::trim_start);
+        let path = path.and_then(|call| call.strip_prefix('"')?.split_once('"'));
+        let Some((path, rest)) = path else { continue };
+        let Some((dir, _)) = path.rsplit_once('/') else {
+            continue;
+        };
+        if rest.trim_start().starts_with(')')
+            && !path.starts_with('/')
+            && !path.contains(['\\', ':', '\n'])
+            && !dir.split('/').any(|part| part == "..")
+            && !dirs.contains(&dir)
+        {
+            dirs.push(dir);
+        }
+    }
+    dirs
+}
+
+/// From e.g. `Verilator 5.020 2024-01-01 rev (Debian 5.020-1)`.
+fn is_old_verilator(version: &str) -> bool {
+    let number = version.split_whitespace().nth(1);
+    let major = number.and_then(|n| n.split('.').next()?.parse().ok());
+    major.is_some_and(|major: u32| major < 5)
+}
+
+/// Whether a testbench has packages or concurrent assertions, whatever its file is called.
+fn uses_systemverilog(code: &str) -> bool {
+    let tokens = tokens(code);
+    let is_assertion = |pair: &[&str]| pair == ["assert", "property"];
+    tokens.iter().any(|t| ["package", "import"].contains(t)) || tokens.windows(2).any(is_assertion)
+}
+
+/// Words, strings and other characters of code without comments.
+fn tokens(code: &str) -> Vec<&str> {
     let mut tokens: Vec<&str> = Vec::new();
     let mut rest = code;
     while let Some(c) = rest.chars().next() {
         let end = if is_identifier_char(c) {
             rest.find(|c| !is_identifier_char(c)).unwrap_or(rest.len())
+        } else if c == '"' {
+            string_end(rest)
         } else {
             c.len_utf8()
         };
@@ -538,7 +601,24 @@ fn find_top(code: &str) -> Option<String> {
         }
         rest = &rest[end..];
     }
+    tokens
+}
 
+/// Length of the string that the code begins with. Its end is a quotation mark that is not escaped.
+fn string_end(code: &str) -> usize {
+    let mut escaped = false;
+    let end = code[1..].find(|c| {
+        let ends = (c == '"' || c == '\n') && !escaped;
+        escaped = c == '\\' && !escaped;
+        ends
+    });
+    end.map_or(code.len(), |end| end + 2)
+}
+
+/// The module of a testbench that no other one in the file uses. Among several, one without ports
+/// is preferred, then one that is named like a testbench, then the last one.
+fn find_top(code: &str) -> Option<String> {
+    let tokens = tokens(code);
     let mut modules: Vec<(&str, usize)> = Vec::new();
     for (i, token) in tokens.iter().enumerate() {
         if *token == "module" {
@@ -595,6 +675,53 @@ mod tests {
         );
         assert_eq!(top("package p; endpackage"), None);
         assert_eq!(top("module"), None);
+    }
+
+    #[test]
+    fn plusargs_are_plain() {
+        for valid in ["+DUMP_VCD", "+N_CYCLES=1000", "+f=a/b-1.hex", "+t=1:2,3%"] {
+            assert!(is_plusarg(valid), "{valid}");
+        }
+        for wrong in [
+            "", "+", "DUMP", "-v", " +A", "+A B", "+A\n", "+A;id", "+A=$(id)", "+A=`id`", "+A|id",
+            "+A&", "+A>x", "+A=*", "+A='x'", "+A=\"x\"", "+A\\", "+[a]", "+A\0",
+        ] {
+            assert!(!is_plusarg(wrong), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn finds_directories_of_dumps() {
+        let code = without_comments(
+            "// $dumpfile(\"no/a.vcd\");\n\
+             initial $dumpfile(\"results/xcelium/a.vcd\");\n\
+             initial $dumpfile (\n  // where it goes\n  \"my waves/b.vcd\"\n);\n\
+             initial $dumpfile(\"results/xcelium/c.fst\");\n\
+             initial $dumpfile(\"plain.vcd\");\n\
+             initial $dumpfile(\"/tmp/x/d.vcd\");\n\
+             initial $dumpfile(\"../x/e.vcd\");\n\
+             initial $dumpfile(\"a/../../x/f.vcd\");\n\
+             initial $dumpfile({\"x/\", name});\n\
+             initial $dumpfile(name); initial $dumpfile(\"unfinished/",
+        );
+        assert_eq!(dump_dirs(&code), ["results/xcelium", "my waves"]);
+    }
+
+    #[test]
+    fn recognizes_systemverilog() {
+        let uses = |code: &str| uses_systemverilog(&without_comments(code));
+        assert!(uses("package p; endpackage"));
+        assert!(uses("module tb; import p::*; endmodule"));
+        assert!(uses("a: assert\n property (@(posedge clk) a |-> b);"));
+        assert!(!uses("module tb; /* import p::*; */ // package\nendmodule"));
+        assert!(!uses(
+            "initial $display(\"import \\\" package\"); reg imported, property;"
+        ));
+        assert!(!uses("initial assert (property);"));
+
+        assert!(is_old_verilator("Verilator 4.038 2020-07-11 rev v4.036"));
+        assert!(!is_old_verilator("Verilator 5.020 2024-01-01 rev"));
+        assert!(!is_old_verilator(""));
     }
 
     #[test]

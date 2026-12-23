@@ -30,6 +30,27 @@ pub fn is_plain_path(s: &str) -> bool {
             .any(|c| c.is_whitespace() || c.is_control() || "$#%:;\\'\"`*?[](){}|&<>!=".contains(c))
 }
 
+/// Whether the name of a file ends with one of the extensions, which are in lower case.
+fn has_extension(path: &str, extensions: &[&str]) -> bool {
+    let extension = path.rsplit('/').next().and_then(|n| n.rsplit_once('.'));
+    extension.is_some_and(|(_, e)| extensions.contains(&e.to_ascii_lowercase().as_str()))
+}
+
+/// Files that are compiled, as opposed to headers.
+pub fn is_verilog(path: &str) -> bool {
+    has_extension(path, &["v", "sv", "vl", "verilog"])
+}
+
+/// Files that others include.
+pub fn is_verilog_header(path: &str) -> bool {
+    has_extension(path, &["vh", "svh", "h", "inc"])
+}
+
+/// Files that are named as SystemVerilog, including headers.
+pub fn is_systemverilog(path: &str) -> bool {
+    has_extension(path, &["sv", "svh"])
+}
+
 /// Path with `/` on every platform, as used in all responses. The workspace itself is `""`.
 pub fn portable(path: &Path) -> String {
     let parts: Vec<_> = path

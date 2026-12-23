@@ -21,7 +21,10 @@ mod viewer;
 pub use checkpoints::stage_checkpoints;
 pub use files::Workspace;
 pub use history::{append_run, load_runs};
-pub use paths::{is_plain_path, portable as portable_path, work_dir};
+pub use paths::{
+    is_plain_path, is_systemverilog, is_verilog, is_verilog_header, portable as portable_path,
+    work_dir,
+};
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
