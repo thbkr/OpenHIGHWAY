@@ -1,13 +1,16 @@
 //! `openhighway run`: starts a flow and prints its events until it has finished.
 
-use openhighway_core::{AppEvent, LogSeverity, NodeStatus, ProjectManifest, RunMetrics, RunRecord};
+use openhighway_core::{
+    AnalyzeDiagnosticsRequest, AppEvent, LogSeverity, NodeStatus, ProjectManifest, QuickFixAction,
+    RunMetrics, RunRecord,
+};
 use openhighway_executor::RunManager;
 use std::process::ExitCode;
 
 use crate::Error;
 
 /// Exit code of programs stopped with Ctrl-C.
-const INTERRUPTED: u8 = 130;
+pub(crate) const INTERRUPTED: u8 = 130;
 
 pub(crate) async fn run(
     runs: &RunManager,
@@ -16,7 +19,14 @@ pub(crate) async fn run(
     json: bool,
 ) -> Result<ExitCode, Error> {
     let mut events = runs.subscribe();
-    let run_id = runs.start_run(project, target_node_id)?;
+    let run_id = runs.start_run(project.clone(), target_node_id)?;
+    // To explain problems at the end.
+    let mut analysis = AnalyzeDiagnosticsRequest {
+        project,
+        logs: Vec::new(),
+        metrics: None,
+        failed_node_id: None,
+    };
     let mut interrupted = false;
     loop {
         let event = tokio::select! {
@@ -37,7 +47,22 @@ pub(crate) async fn run(
         } else {
             print_event(&event);
         }
+        match &event {
+            AppEvent::LogBatch { lines, .. } => analysis.logs.extend_from_slice(lines),
+            AppEvent::NodeStatusChanged {
+                node_id,
+                status: NodeStatus::Failed,
+                ..
+            } => {
+                analysis.failed_node_id.get_or_insert(node_id.clone());
+            }
+            _ => {}
+        }
         if let AppEvent::RunFinished { record } = event {
+            if !json && !interrupted {
+                analysis.metrics = Some(record.metrics.clone());
+                print_diagnostics(&analysis);
+            }
             return Ok(match record.succeeded {
                 true => ExitCode::SUCCESS,
                 false if interrupted => ExitCode::from(INTERRUPTED),
@@ -49,7 +74,7 @@ pub(crate) async fn run(
 
 /// Ctrl-C, or `kill` by a script or job scheduler. The tools run in process groups and
 /// containers of their own, so they have to be stopped explicitly in both cases.
-async fn stop_requested() {
+pub(crate) async fn stop_requested() {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -90,6 +115,23 @@ fn print_event(event: &AppEvent) {
     }
 }
 
+fn print_diagnostics(analysis: &AnalyzeDiagnosticsRequest) {
+    for diagnostic in openhighway_diagnostics::analyze(analysis).diagnostics {
+        println!("\n{}: {}", diagnostic.title, diagnostic.summary);
+        if let Some(evidence) = &diagnostic.evidence {
+            println!("  > {evidence}");
+        }
+        for fix in &diagnostic.quick_fixes {
+            let detail = match &fix.action {
+                QuickFixAction::SetConfig { key, value, .. } => format!(" ({key} = {value})"),
+                QuickFixAction::RunCommandHint { command } => format!(": {command}"),
+                _ => String::new(),
+            };
+            println!("  - {}{detail}", fix.label);
+        }
+    }
+}
+
 fn status_text(status: NodeStatus) -> &'static str {
     match status {
         NodeStatus::Pending => "pending",
@@ -118,7 +160,7 @@ fn print_record(record: &RunRecord) {
     }
 }
 
-fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
+pub(crate) fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
     let mut lines = Vec::new();
     if let Some(m) = &metrics.digital {
         let count = |n: Option<u64>| n.map(|n| n as f64);

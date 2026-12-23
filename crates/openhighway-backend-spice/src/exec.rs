@@ -309,6 +309,14 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
         let text = format!("Corner {} misses its specifications", corner.name);
         ctx.log(LogSeverity::Warning, text).await;
     }
+    if let Err(e) = fetch_waveforms(ctx, &dir).await {
+        if matches!(e, CoreError::Cancelled) {
+            return Err(e);
+        }
+        // The metrics are complete without them.
+        let text = format!("The waveforms cannot be displayed: {e}");
+        ctx.log(LogSeverity::Warning, text).await;
+    }
     Ok(NodeOutcome {
         warnings: !metrics.passed,
         metrics: Some(RunMetrics {
@@ -316,6 +324,21 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
             ..RunMetrics::default()
         }),
     })
+}
+
+/// Makes the `.raw` files of a corner available to the waveform viewer.
+async fn fetch_waveforms(ctx: &ExecContext, dir: &str) -> Result<()> {
+    if !matches!(ctx.project.target, ExecutionTargetConfig::SshRemote { .. }) {
+        return Ok(()); // They are in the workspace already.
+    }
+    let args = [dir, "-maxdepth", "1", "-name", "*.raw", "-size", "+0"];
+    let args = args.map(String::from).to_vec();
+    let (_, lines) = ctx.exec_capture("find", args).await?;
+    // Login scripts may print messages of their own.
+    for path in lines.iter().filter(|line| line.starts_with(dir)) {
+        ctx.fetch_artifact(path).await?;
+    }
+    Ok(())
 }
 
 /// Reads the results that a corner left behind.

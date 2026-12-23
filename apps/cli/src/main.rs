@@ -1,15 +1,19 @@
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
+use openhighway_core::{RtlSimRequest, RtlSimulator, SweepAxis, SweepRequest};
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
+use openhighway_waveform::WaveformStore;
 use openhighway_workspace::read_project;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
 mod run;
+mod sim;
+mod sweep;
 
 #[derive(Parser)]
 #[command(
@@ -52,14 +56,83 @@ enum Commands {
         /// Only run this node and the ones it depends on
         #[arg(long, value_name = "NODE")]
         to: Option<String>,
-        /// Project directory that source paths refer to [default: $OPENHIGHWAY_WORKSPACE, or the
-        /// current directory]
-        #[arg(long, value_name = "DIR")]
-        workspace: Option<PathBuf>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
         /// Print every event as a line of JSON, as sent by the server
         #[arg(long)]
         json: bool,
     },
+    /// Run the flow of a project for every combination of config values. Ctrl-C cancels it
+    Sweep {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Setting and its values, e.g. `clock_period_ns=5,6,7`. May be repeated
+        #[arg(long = "axis", value_name = "KEY=VALUES", required = true, value_parser = sweep::parse_axis)]
+        axes: Vec<SweepAxis>,
+        /// Runs at the same time [default: 2]
+        #[arg(long, value_name = "N")]
+        parallel: Option<usize>,
+        /// Only run this node and the ones it depends on
+        #[arg(long, value_name = "NODE")]
+        to: Option<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        /// Print every event as a line of JSON, as sent by the server
+        #[arg(long)]
+        json: bool,
+    },
+    /// Simulate a Verilog testbench with the sources of a project
+    Sim {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Testbench, relative to the project directory
+        testbench: String,
+        /// Module to simulate. Found automatically if it is not given
+        #[arg(long, value_name = "MODULE")]
+        top: Option<String>,
+        #[arg(long, value_enum, default_value_t = Simulator::Auto)]
+        simulator: Simulator,
+        /// More source files
+        #[arg(long = "source", value_name = "FILE")]
+        extra_sources: Vec<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+    },
+    /// List the signals of a .vcd, .fst, .raw or .csv file
+    Waves {
+        /// Path relative to the project directory, or `demo_waveform`
+        waveform: String,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Args)]
+struct WorkspaceArgs {
+    /// Project directory that source paths refer to [default: $OPENHIGHWAY_WORKSPACE, or the
+    /// current directory]
+    #[arg(long = "workspace", value_name = "DIR")]
+    dir: Option<PathBuf>,
+}
+
+impl WorkspaceArgs {
+    fn root(self) -> std::io::Result<PathBuf> {
+        let dir = match self.dir {
+            Some(dir) => dir,
+            None => default_workspace_root()?,
+        };
+        // Absolute, because tools are started in other directories.
+        std::path::absolute(dir)
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Simulator {
+    Auto,
+    Iverilog,
+    Verilator,
 }
 
 type Error = Box<dyn std::error::Error>;
@@ -126,13 +199,56 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             json,
         } => {
             let project = read_project(&project)?;
-            let workspace = match workspace {
-                Some(dir) => dir,
-                None => default_workspace_root()?,
-            };
-            // Absolute, because tools are started in other directories.
-            let runs = run_manager(std::path::absolute(workspace)?);
+            let runs = run_manager(workspace.root()?);
             return run::run(&runs, project, to, json).await;
+        }
+        Commands::Sweep {
+            project,
+            axes,
+            parallel,
+            to,
+            workspace,
+            json,
+        } => {
+            let request = SweepRequest {
+                project: read_project(&project)?,
+                name: String::new(),
+                axes,
+                max_parallel: parallel,
+                target_node_id: to,
+            };
+            let runs = run_manager(workspace.root()?);
+            return sweep::run(&runs, request, json).await;
+        }
+        Commands::Sim {
+            project,
+            testbench,
+            top,
+            simulator,
+            extra_sources,
+            workspace,
+        } => {
+            let request = RtlSimRequest {
+                project: read_project(&project)?,
+                testbench_file: testbench,
+                top_module: top,
+                simulator: match simulator {
+                    Simulator::Auto => RtlSimulator::Auto,
+                    Simulator::Iverilog => RtlSimulator::Iverilog,
+                    Simulator::Verilator => RtlSimulator::Verilator,
+                },
+                extra_sources,
+            };
+            let runs = run_manager(workspace.root()?);
+            return sim::simulate(&runs, request).await;
+        }
+        Commands::Waves {
+            waveform,
+            workspace,
+            json,
+        } => {
+            let waveforms = WaveformStore::new(workspace.root()?);
+            return sim::describe(&waveforms, &waveform, json);
         }
     }
     Ok(ExitCode::SUCCESS)

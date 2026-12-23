@@ -113,7 +113,7 @@ async fn every_backend_is_served_the_same_way() {
 
     for (id, last_node) in [
         ("orfs", "finish"),
-        ("librelane", "classic_flow"),
+        ("librelane", "signoff"),
         ("spice", "summarize"),
     ] {
         let schema = get(format!("/api/schema/{id}")).await;
@@ -475,4 +475,162 @@ async fn the_doctor_reports_instead_of_failing() {
     assert_eq!(report["target_kind"], "docker");
     assert_eq!(report["ready"], false);
     assert_eq!(report["checks"][0]["id"], "docker_daemon");
+}
+
+/// Same shapes as in `protocol.ts`.
+#[tokio::test]
+async fn waveforms_are_listed_described_and_queried() {
+    let root = new_workspace("server-waveforms");
+    let app = app_in(root.clone(), flow_backends());
+    let work = root.join(".openhighway-work/p1/sim");
+    std::fs::create_dir_all(&work).unwrap();
+    std::fs::write(
+        work.join("waves.vcd"),
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n$upscope $end\n\
+         $enddefinitions $end\n#0\n0!\n#5\n1!\n#10\n0!\n",
+    )
+    .unwrap();
+
+    let (status, listed) = call(&app, "GET", "/api/waveforms/p1", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    assert_eq!(listed.as_array().unwrap().len(), 1);
+    assert_eq!(listed[0]["format"], "vcd");
+    let id = listed[0]["path"].as_str().unwrap();
+    assert_eq!(id, ".openhighway-work/p1/sim/waves.vcd");
+
+    for (id, signals) in [(id, 1), ("demo_waveform", 6)] {
+        let uri = format!("/api/waveform/info?id={id}");
+        let (status, info) = call(&app, "GET", &uri, None).await;
+        assert_eq!(status, StatusCode::OK, "{info}");
+        assert_eq!(info["document_id"], id);
+        assert_eq!(info["signals"].as_array().unwrap().len(), signals);
+    }
+    let query = json!({
+        "document_id": id, "signal_ids": ["tb.clk"], "x_range": [0.0, 10.0],
+        "max_buckets": 100,
+    });
+    let (status, reply) = post_json(&app, "/api/waveform/query", query).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let series = &reply["series"][0];
+    assert_eq!(series["signal_id"], "tb.clk");
+    assert_eq!(series["transitions"].as_array().unwrap().len(), 3);
+
+    for (id, expected) in [
+        ("none.vcd", 404),
+        ("../secret.vcd", 400),
+        ("notes.txt", 400),
+    ] {
+        let uri = format!("/api/waveform/info?id={id}");
+        let (status, reply) = call(&app, "GET", &uri, None).await;
+        assert_eq!(status.as_u16(), expected, "{id}: {reply}");
+        assert!(reply["error"].is_string());
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("/etc", root.join("outside")).unwrap();
+        let uri = "/api/waveform/info?id=outside/passwd.vcd";
+        let (status, reply) = call(&app, "GET", uri, None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{reply}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn sweeps_are_streamed_and_listed() {
+    let root = new_workspace("server-sweeps");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    let addr = serve(app.clone()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/events"))
+        .await
+        .unwrap();
+    let mut request = json!({
+        "project": project(), "name": "Clock",
+        "axes": [{ "key": "clock_period_ns", "label": "Clock", "values": [5, 6, 7] }],
+        "max_parallel": 1, "target_node_id": "synth",
+    });
+    let (status, started) = post_json(&app, "/api/sweep/run", request.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{started}");
+    let cancel = json!({ "sweep_id": started["sweep_id"] });
+    let (status, _) = post_json(&app, "/api/sweep/run", request.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let sweep = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next());
+        let message = message.await.expect("timed out").unwrap().unwrap();
+        let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(event["event"], "sweep_updated");
+        let sweep = event["sweep"].clone();
+        if sweep["completed"] == true {
+            break sweep;
+        }
+        if sweep["points"][0]["status"] == "running" {
+            let (status, reply) = post_json(&app, "/api/sweep/cancel", cancel.clone()).await;
+            assert_eq!(status, StatusCode::ACCEPTED);
+            assert_eq!(reply, json!({ "cancelled": true }));
+        }
+    };
+    assert_eq!(sweep["cancelled"], true);
+    assert_eq!(sweep["points"][2]["status"], "cancelled");
+    let (_, listed) = call(&app, "GET", "/api/sweeps/p1", None).await;
+    assert_eq!(listed, json!([sweep]));
+
+    let (status, _) = post_json(&app, "/api/sweep/cancel", cancel).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    request["axes"] = json!([]);
+    let (status, reply) = post_json(&app, "/api/sweep/run", request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn simulations_and_diagnostics_answer_in_the_agreed_form() {
+    let root = new_workspace("server-analysis");
+    let app = app_in(root.clone(), flow_backends());
+    std::fs::write(root.join("counter.v"), "module counter; endmodule").unwrap();
+    let mut sim = json!({
+        "project": project(), "testbench_file": "tb.v", "top_module": null,
+        "simulator": "iverilog",
+    });
+    let (status, _) = post_json(&app, "/api/sim/rtl", sim.clone()).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    std::fs::write(
+        root.join("tb.v"),
+        "module tb; reg a = 0; initial #1 a = 1; endmodule",
+    )
+    .unwrap();
+    // Succeeds only where Icarus Verilog is installed. The answer has the same form anyway.
+    sim["testbench_file"] = json!("tb.v");
+    let (status, reply) = post_json(&app, "/api/sim/rtl", sim).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["simulator_used"], "iverilog");
+    if reply["succeeded"] == true {
+        let uri = format!(
+            "/api/waveform/info?id={}",
+            reply["waveform_path"].as_str().unwrap()
+        );
+        let (_, info) = call(&app, "GET", &uri, None).await;
+        assert_eq!(info["signals"][0]["id"], "tb.a", "{info}");
+    } else {
+        assert!(reply["error"].is_string());
+    }
+
+    let request = json!({
+        "project": project(), "metrics": null, "failed_node_id": "synth",
+        "logs": [{
+            "seq": 1, "timestamp": "2026-01-01T00:00:00Z", "node_id": "synth",
+            "severity": "stderr", "text": "counter.v:3: ERROR: syntax error",
+        }],
+    });
+    let (status, reply) = post_json(&app, "/api/diagnostics/analyze", request).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let diagnostic = &reply["diagnostics"][0];
+    assert_eq!(diagnostic["rule_id"], "rtl.syntax_or_port_error");
+    assert_eq!(
+        diagnostic["quick_fixes"][0]["action"],
+        json!({ "kind": "open_file", "path": "counter.v", "line": 3 })
+    );
+    std::fs::remove_dir_all(root).unwrap();
 }

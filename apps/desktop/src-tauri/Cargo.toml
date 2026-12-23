@@ -12,10 +12,12 @@ openhighway-backend-librelane = { path = "../../../crates/openhighway-backend-li
 openhighway-backend-orfs = { path = "../../../crates/openhighway-backend-orfs" }
 openhighway-backend-spice = { path = "../../../crates/openhighway-backend-spice" }
 openhighway-core = { path = "../../../crates/openhighway-core" }
+openhighway-diagnostics = { path = "../../../crates/openhighway-diagnostics" }
 openhighway-executor = { path = "../../../crates/openhighway-executor" }
 openhighway-hw-probe = { path = "../../../crates/openhighway-hw-probe", features = ["gpu"] }
 openhighway-renderer = { path = "../../../crates/openhighway-renderer", features = ["gpu"] }
 openhighway-viz-core = { path = "../../../crates/openhighway-viz-core" }
+openhighway-waveform = { path = "../../../crates/openhighway-waveform" }
 openhighway-workspace = { path = "../../../crates/openhighway-workspace" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
