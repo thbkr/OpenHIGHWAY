@@ -6,6 +6,8 @@ members = [
     "crates/openhighway-runtime",
     "crates/openhighway-workspace",
     "crates/openhighway-executor",
+    "crates/openhighway-waveform",
+    "crates/openhighway-diagnostics",
     "crates/openhighway-viz-core",
     "crates/openhighway-renderer",
     "crates/openhighway-backend-common",
@@ -28,6 +30,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+aho-corasick = "1"
 async-trait = "0.1"
 axum = { version = "0.8", features = ["ws"] }
 bytemuck = { version = "1", features = ["derive"] }
@@ -46,14 +49,17 @@ tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+wellen = "0.25"
 
 # Internal workspace crates
 openhighway-core = { path = "crates/openhighway-core" }
+openhighway-diagnostics = { path = "crates/openhighway-diagnostics" }
 openhighway-executor = { path = "crates/openhighway-executor" }
 openhighway-hw-probe = { path = "crates/openhighway-hw-probe" }
 openhighway-runtime = { path = "crates/openhighway-runtime" }
 openhighway-workspace = { path = "crates/openhighway-workspace" }
 openhighway-viz-core = { path = "crates/openhighway-viz-core" }
+openhighway-waveform = { path = "crates/openhighway-waveform" }
 openhighway-renderer = { path = "crates/openhighway-renderer" }
 openhighway-backend-common = { path = "crates/openhighway-backend-common" }
 openhighway-backend-orfs = { path = "crates/openhighway-backend-orfs" }

@@ -1,10 +1,11 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest, Result, RunRecord,
+    AppEvent, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest, Result,
+    RtlSimRequest, RtlSimResult, RunRecord, SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
 use openhighway_workspace::append_run;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
@@ -14,7 +15,9 @@ use tokio_util::task::TaskTracker;
 use crate::ExecutableBackend;
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
+use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, plan_waves};
+use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
 /// otherwise the current directory.
@@ -36,7 +39,24 @@ pub struct RunManager {
     backends: BTreeMap<String, Arc<dyn ExecutableBackend>>,
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
+    sweeps: ActiveSweeps,
+    /// Projects with a running RTL simulation.
+    simulating: Mutex<HashSet<String>>,
+    /// Cancelled on shutdown.
+    stopping: CancellationToken,
     tasks: TaskTracker,
+}
+
+/// Releases a project when its simulation ends, even if nobody waits for it any more.
+struct Simulating<'a> {
+    projects: &'a Mutex<HashSet<String>>,
+    project_id: String,
+}
+
+impl Drop for Simulating<'_> {
+    fn drop(&mut self) {
+        lock(self.projects).remove(&self.project_id);
+    }
 }
 
 impl RunManager {
@@ -50,6 +70,9 @@ impl RunManager {
             backends: backends.into_iter().map(|b| (b.info().id, b)).collect(),
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
+            sweeps: ActiveSweeps::default(),
+            simulating: Mutex::default(),
+            stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
         }
     }
@@ -110,7 +133,7 @@ impl RunManager {
         let graph = backend.build_flow_graph(&project)?;
         let waves = plan_waves(&graph, target_node_id.as_deref())?;
 
-        let run_id = new_run_id();
+        let run_id = new_id("run");
         let cancel = CancellationToken::new();
         {
             let mut active = lock(&self.active);
@@ -181,18 +204,106 @@ impl RunManager {
         }
     }
 
-    /// Cancels all runs, refuses new ones, and waits until every process has been stopped.
+    /// Validates the request, then runs one flow per combination of values in the background and
+    /// returns the id of the sweep. `SweepUpdated` events tell about its progress.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn run_sweep(&self, request: SweepRequest) -> Result<String> {
+        let backend = self.backend(&request.project.backend_id)?;
+        let workspace_root = self.workspace_root();
+        let runtime: Arc<dyn ExecutionRuntime> = Arc::from(build_runtime(
+            &request.project.target,
+            workspace_root.clone(),
+            backend.docker_images(),
+        ));
+        let sweep = Sweep::new(request, Arc::clone(backend), workspace_root)?;
+        let sweep_id = sweep.record.sweep_id.clone();
+        {
+            let mut active = lock(&self.sweeps);
+            let project_id = &sweep.record.project_id;
+            if let Some((id, _)) = active
+                .iter()
+                .find(|(_, s)| s.record.project_id == *project_id)
+            {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' already has an active sweep ('{id}')"
+                )));
+            }
+            if self.tasks.is_closed() {
+                return Err(CoreError::Runtime("shutting down".into()));
+            }
+            active.insert(
+                sweep_id.clone(),
+                ActiveSweep {
+                    record: sweep.record.clone(),
+                    cancel: sweep.cancel.clone(),
+                },
+            );
+        }
+        let (active, hub) = (Arc::clone(&self.sweeps), Arc::clone(&self.hub));
+        self.tasks.spawn(sweep.execute(runtime, active, hub));
+        Ok(sweep_id)
+    }
+
+    /// Requests cancellation. The last `SweepUpdated` follows once all processes are stopped.
+    pub fn cancel_sweep(&self, sweep_id: &str) -> Result<()> {
+        match lock(&self.sweeps).get(sweep_id) {
+            Some(sweep) => {
+                sweep.cancel.cancel();
+                Ok(())
+            }
+            None => Err(CoreError::NotFound(format!("active sweep '{sweep_id}'"))),
+        }
+    }
+
+    /// Sweeps of a project including active ones, the latest one last.
+    pub async fn list_sweeps(&self, project_id: String) -> Result<Vec<SweepRecord>> {
+        let root = self.workspace_root();
+        // Before reading the file: a sweep is saved before it is removed here.
+        let active: Vec<SweepRecord> = {
+            let active = lock(&self.sweeps);
+            let records = active.values().map(|sweep| &sweep.record);
+            let own = records.filter(|record| record.project_id == project_id);
+            own.cloned().collect()
+        };
+        tokio::task::spawn_blocking(move || saved_sweeps(&root, &project_id, active))
+            .await
+            .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
+    }
+
+    /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
+    /// the tools are part of it. Dropping the future stops the simulation.
+    pub async fn run_rtl_sim(&self, request: RtlSimRequest) -> Result<RtlSimResult> {
+        let project_id = request.project.id.clone();
+        let simulation = Simulation::new(request, self.workspace_root())?;
+        // Simulations of one project share a directory.
+        if !lock(&self.simulating).insert(project_id.clone()) {
+            return Err(CoreError::Conflict(format!(
+                "project '{project_id}' already has a running simulation"
+            )));
+        }
+        let _simulating = Simulating {
+            projects: &self.simulating,
+            project_id,
+        };
+        simulation.run(&self.stopping, rtl_sim::timeout()).await
+    }
+
+    /// Cancels all runs, sweeps and simulations, refuses new ones, and waits until every process has been stopped.
     pub async fn shutdown(&self) {
         {
             let active = lock(&self.active);
+            let sweeps = lock(&self.sweeps);
             self.tasks.close();
+            self.stopping.cancel();
             active.values().for_each(|run| run.cancel.cancel());
+            sweeps.values().for_each(|sweep| sweep.cancel.cancel());
         }
         self.tasks.wait().await;
     }
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
 }
 
@@ -202,10 +313,11 @@ async fn save_record(workspace_root: PathBuf, record: RunRecord) -> Result<()> {
         .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
 }
 
-fn new_run_id() -> String {
+/// An id that is unique among all applications that were started at different times.
+pub(crate) fn new_id(prefix: &str) -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(1);
     format!(
-        "run-{}-{}",
+        "{prefix}-{}-{}",
         Utc::now().format("%Y%m%dT%H%M%S%3f"),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     )

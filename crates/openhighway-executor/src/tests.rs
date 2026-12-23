@@ -46,12 +46,31 @@ impl FlowBackend for FakeBackend {
         ConfigSchema {
             backend_id: "fake".into(),
             version: "1".into(),
-            sections: vec![],
+            sections: vec![ConfigSection {
+                id: "nodes".into(),
+                title: String::new(),
+                description: None,
+                fields: ["netlist", "prepare", "tt", "ss", "ff", "gain", "power"]
+                    .map(|key| ConfigField {
+                        key: key.into(),
+                        label: key.into(),
+                        description: String::new(),
+                        field_type: ConfigFieldType::String,
+                        required: false,
+                        default_value: None,
+                        unit: None,
+                        advanced: false,
+                    })
+                    .into(),
+            }],
         }
     }
     fn generate_config(&self, project: &ProjectManifest) -> Result<GeneratedConfigBundle> {
         if project.top_module.is_empty() {
             return Err(CoreError::Config("top_module is required".into()));
+        }
+        if project.config.get("gain").is_some_and(|v| !v.is_number()) {
+            return Err(CoreError::Config("gain must be a number".into()));
         }
         Ok(GeneratedConfigBundle {
             files: BTreeMap::new(),
@@ -141,14 +160,18 @@ impl ExecutableBackend for FakeBackend {
             }
             _ => {}
         }
+        let number = |key| ctx.project.config.get(key).and_then(|v| v.as_f64());
         let corner = AnalogCornerMetrics {
             corner_name: node.id.clone(),
+            dc_gain_db: number("gain"),
+            power_mw: number("power"),
             ..Default::default()
         };
         Ok(NodeOutcome {
             warnings: action == Some("warn"),
             metrics: is_corner.then(|| RunMetrics {
                 analog_corners: vec![corner],
+                extra: [("overlay_markers".into(), serde_json::json!([]))].into(),
                 ..Default::default()
             }),
         })
@@ -559,4 +582,232 @@ async fn the_doctor_looks_for_the_tools_of_a_backend() {
     assert!(report.ready, "{report:?}");
 
     assert!(m.run_doctor(&target, Some("unknown")).await.is_err());
+}
+
+fn axis(key: &str, values: serde_json::Value) -> SweepAxis {
+    SweepAxis {
+        key: key.into(),
+        label: String::new(),
+        values: values.as_array().unwrap().clone(),
+    }
+}
+
+fn sweep(axes: Vec<SweepAxis>) -> SweepRequest {
+    SweepRequest {
+        project: project(&[]),
+        name: "Test".into(),
+        axes,
+        max_parallel: None,
+        target_node_id: None,
+    }
+}
+
+/// Follows a sweep until it has completed. No other events may appear.
+async fn collect_sweep(stream: &mut EventStream) -> Vec<SweepRecord> {
+    let mut updates = Vec::new();
+    loop {
+        match next(stream).await {
+            AppEvent::SweepUpdated { sweep } => updates.push(sweep),
+            other => panic!("expected SweepUpdated, got {other:?}"),
+        }
+        if updates.last().unwrap().completed {
+            return updates;
+        }
+    }
+}
+
+fn point_statuses(sweep: &SweepRecord) -> Vec<SweepPointStatus> {
+    sweep.points.iter().map(|p| p.status).collect()
+}
+
+#[tokio::test]
+async fn sweeps_run_every_combination() {
+    use serde_json::json;
+    let m = manager(&Arc::default());
+    let mut stream = m.subscribe();
+    let mut request = sweep(vec![
+        axis("gain", json!([40, 60])),
+        axis("power", json!([1.0, 2.0, 0.5])),
+    ]);
+    request.axes[0].label = "Gain".into();
+    request.max_parallel = Some(2);
+    let id = m.run_sweep(request).unwrap();
+    let updates = collect_sweep(&mut stream).await;
+
+    let running = |s: &SweepRecord| {
+        let statuses = point_statuses(s);
+        let running = statuses.iter().filter(|s| **s == SweepPointStatus::Running);
+        running.count()
+    };
+    assert_eq!(updates.iter().map(running).max(), Some(2));
+    assert_eq!(point_statuses(&updates[0]), [SweepPointStatus::Pending; 6]);
+
+    let last = updates.last().unwrap();
+    assert_eq!((&last.sweep_id, &*last.project_id), (&id, "p"));
+    assert!(last.finished_at.is_some() && !last.cancelled);
+    assert_eq!(point_statuses(last), [SweepPointStatus::Succeeded; 6]);
+    let labels: Vec<_> = last.points.iter().map(|p| p.label.as_str()).collect();
+    assert_eq!(labels[..2], ["Gain=40, power=1.0", "Gain=40, power=2.0"]);
+    assert_eq!(last.points[5].overrides["power"], json!(0.5));
+    let pareto: Vec<_> = last.points.iter().filter(|p| p.is_pareto).collect();
+    assert_eq!(pareto.len(), 1);
+    assert_eq!(pareto[0].index, 5);
+    for point in &last.points {
+        let metrics = point.metrics.as_ref().unwrap();
+        assert_eq!(metrics.analog_corners.len(), 3);
+        assert!(metrics.extra.is_empty());
+        assert!(point.run_id.is_some() && point.duration_ms.is_some());
+        let dir = openhighway_workspace::work_dir(&format!("p-{id}-{}", point.index));
+        let log = std::fs::read_to_string(m.workspace.join(dir).join("run.log")).unwrap();
+        assert!(log.contains("hello from summary"), "{log}");
+    }
+
+    let saved = m.list_sweeps("p".into()).await.unwrap();
+    assert_eq!(json!(saved), json!([last]));
+    // Points are not part of the run history.
+    let runs = openhighway_workspace::load_runs(&m.workspace, "p").unwrap();
+    assert!(runs.is_empty());
+}
+
+#[tokio::test]
+async fn sweeps_go_on_after_failures() {
+    use serde_json::json;
+    let m = manager(&Arc::default());
+    let mut stream = m.subscribe();
+    let mut request = sweep(vec![axis("ss", json!(["fail", "panic", "ok"]))]);
+    request.target_node_id = Some("ss".into());
+    m.run_sweep(request.clone()).unwrap();
+    let last = collect_sweep(&mut stream).await.pop().unwrap();
+    use SweepPointStatus::*;
+    assert_eq!(point_statuses(&last), [Failed, Failed, Succeeded]);
+    let error = |i: usize| last.points[i].error.clone().unwrap();
+    assert_eq!(error(0), "ss: runtime execution error: tool exited with 1");
+    assert!(error(1).starts_with("ss: "), "{}", error(1));
+    assert_eq!(last.points[2].error, None);
+    let metrics = last.points[2].metrics.as_ref().unwrap();
+    assert_eq!(metrics.analog_corners.len(), 1);
+
+    request.axes = vec![axis("prepare", json!(["fail"]))];
+    m.run_sweep(request).unwrap();
+    let last = collect_sweep(&mut stream).await.pop().unwrap();
+    let error = last.points[0].error.clone().unwrap();
+    assert!(error.contains("no tools"), "{error}");
+    let sweeps = m.list_sweeps("p".into()).await.unwrap();
+    assert_eq!(sweeps.len(), 2);
+    assert_eq!(sweeps[1].sweep_id, last.sweep_id);
+}
+
+#[tokio::test]
+async fn sweeps_can_be_cancelled_and_followed_late() {
+    use serde_json::json;
+    let backend = Arc::new(FakeBackend::default());
+    let m = manager(&backend);
+    let mut request = sweep(vec![axis("ss", json!(["ok", "block", "ok"]))]);
+    request.max_parallel = Some(1);
+    let id = m.run_sweep(request.clone()).unwrap();
+    backend.blocked.notified().await;
+
+    let conflict = m.run_sweep(request.clone());
+    assert!(matches!(conflict, Err(CoreError::Conflict(_))));
+    let mut late = m.subscribe();
+    let AppEvent::SweepUpdated { sweep } = next(&mut late).await else {
+        panic!("expected a snapshot")
+    };
+    use SweepPointStatus::*;
+    assert_eq!(point_statuses(&sweep), [Succeeded, Running, Pending]);
+    let listed = m.list_sweeps("p".into()).await.unwrap();
+    assert_eq!(point_statuses(&listed[0]), [Succeeded, Running, Pending]);
+
+    m.cancel_sweep(&id).unwrap();
+    let last = collect_sweep(&mut late).await.pop().unwrap();
+    assert!(last.cancelled && last.completed);
+    assert_eq!(point_statuses(&last), [Succeeded, Cancelled, Cancelled]);
+    let gone = m.cancel_sweep(&id);
+    assert!(matches!(gone, Err(CoreError::NotFound(_))));
+
+    // The project is free again, and closing the application ends the next one.
+    m.run_sweep(request.clone()).unwrap();
+    backend.blocked.notified().await;
+    m.shutdown().await;
+    assert!(collect_sweep(&mut late).await.pop().unwrap().cancelled);
+    assert!(m.run_sweep(request).is_err());
+}
+
+#[tokio::test]
+async fn invalid_sweeps_are_refused() {
+    use serde_json::json;
+    let m = manager(&Arc::default());
+    let nine: Vec<u32> = (0..9).collect();
+    for axes in [
+        vec![],
+        vec![axis("gain", json!([]))],
+        vec![axis("gain", json!([1])), axis("gain", json!([2]))],
+        vec![axis("typo", json!([1]))],
+        vec![axis("gain", json!([1, "much"]))],
+        vec![axis("gain", json!(nine)), axis("power", json!(nine))],
+    ] {
+        let refused = m.run_sweep(sweep(axes));
+        assert!(matches!(refused, Err(CoreError::Config(_))), "{refused:?}");
+    }
+    let mut request = sweep(vec![axis("gain", json!([1]))]);
+    request.target_node_id = Some("nope".into());
+    let refused = m.run_sweep(request.clone());
+    assert!(matches!(refused, Err(CoreError::NotFound(_))));
+    request.project.backend_id = "nope".into();
+    let refused = m.run_sweep(request);
+    assert!(matches!(refused, Err(CoreError::NotFound(_))));
+    assert!(m.list_sweeps("p".into()).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn interrupted_sweeps_are_not_shown_as_active() {
+    use serde_json::json;
+    let m = manager(&Arc::default());
+    let mut stream = m.subscribe();
+    m.run_sweep(sweep(vec![axis("gain", json!([1, 2]))]))
+        .unwrap();
+    let mut record = collect_sweep(&mut stream).await.pop().unwrap();
+    record.completed = false;
+    record.finished_at = None;
+    record.points[1].status = SweepPointStatus::Running;
+    openhighway_workspace::save_sweep(&m.workspace, &record).unwrap();
+
+    let sweeps = m.list_sweeps("p".into()).await.unwrap();
+    assert!(sweeps[0].completed && sweeps[0].cancelled);
+    use SweepPointStatus::*;
+    assert_eq!(point_statuses(&sweeps[0]), [Succeeded, Cancelled]);
+}
+
+#[tokio::test]
+async fn lagging_subscriber_learns_that_a_sweep_has_ended() {
+    let hub = Arc::new(EventHub::with_capacity(2));
+    let update = |id: &str, completed| AppEvent::SweepUpdated {
+        sweep: SweepRecord {
+            sweep_id: id.into(),
+            project_id: String::new(),
+            name: String::new(),
+            backend_id: String::new(),
+            pdk: String::new(),
+            axes: vec![],
+            started_at: Utc::now(),
+            finished_at: None,
+            completed,
+            cancelled: false,
+            points: vec![],
+        },
+    };
+    let mut stream = hub.subscribe();
+    hub.publish(update("ends", false));
+    next(&mut stream).await;
+    hub.publish(update("ends", true));
+    for _ in 0..4 {
+        hub.publish(update("live", false));
+    }
+    assert!(matches!(next(&mut stream).await, AppEvent::Error { .. }));
+    for expected in [("ends", true), ("live", false)] {
+        let AppEvent::SweepUpdated { sweep } = next(&mut stream).await else {
+            panic!("expected a sweep")
+        };
+        assert_eq!((&*sweep.sweep_id, sweep.completed), expected);
+    }
 }

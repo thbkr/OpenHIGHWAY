@@ -8,7 +8,10 @@ mod backend;
 mod doctor;
 mod events;
 mod manager;
+mod pareto;
+mod rtl_sim;
 mod run;
+mod sweep;
 
 pub use backend::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
 pub use events::EventStream;

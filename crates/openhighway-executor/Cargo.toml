@@ -10,8 +10,6 @@ chrono.workspace = true
 openhighway-core.workspace = true
 openhighway-runtime.workspace = true
 openhighway-workspace.workspace = true
+serde_json.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
-
-[dev-dependencies]
-serde_json.workspace = true

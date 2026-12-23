@@ -31,7 +31,7 @@ pub fn is_plain_path(s: &str) -> bool {
 }
 
 /// Path with `/` on every platform, as used in all responses. The workspace itself is `""`.
-pub(crate) fn portable(path: &Path) -> String {
+pub fn portable(path: &Path) -> String {
     let parts: Vec<_> = path
         .components()
         .filter(|c| matches!(c, std::path::Component::Normal(_)))

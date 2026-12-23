@@ -1,0 +1,656 @@
+use super::*;
+use openhighway_core::*;
+use openhighway_workspace::work_dir;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Written by Icarus Verilog 12 and ngspice 42: a counter, an RC filter (operating point and
+/// transient analysis in one file, AC analysis as text), and a nested DC sweep.
+const FIXTURES: [&str; 5] = [
+    "counter.vcd",
+    "counter.fst",
+    "mixed.raw",
+    "ac.raw",
+    "nested.raw",
+];
+
+struct TestWorkspace(PathBuf);
+
+impl TestWorkspace {
+    fn new(name: &str) -> Self {
+        let dir =
+            std::env::temp_dir().join(format!("openhighway-wave-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
+        for name in FIXTURES {
+            std::fs::copy(fixtures.join(name), dir.join(name)).unwrap();
+        }
+        Self(dir)
+    }
+
+    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+        let path = self.0.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    fn store(&self) -> WaveformStore {
+        WaveformStore::new(self.0.clone())
+    }
+}
+
+impl Drop for TestWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn query(
+    store: &WaveformStore,
+    id: &str,
+    signal: &str,
+    x_range: [f64; 2],
+    max_buckets: u32,
+) -> WaveformSeries {
+    let request = WaveformQueryRequest {
+        document_id: id.into(),
+        signal_ids: vec![signal.into()],
+        x_range,
+        max_buckets,
+    };
+    let mut response = store.query(&request).unwrap();
+    assert_eq!(response.series.len(), 1);
+    response.series.remove(0)
+}
+
+/// Initial value and `(x, value, is_multi)`.
+type Digital = (Option<String>, Vec<(f64, String, bool)>);
+
+fn digital(series: WaveformSeries) -> Digital {
+    match series {
+        WaveformSeries::Digital {
+            initial_value,
+            transitions,
+            ..
+        } => {
+            let transitions = transitions.into_iter();
+            let transitions = transitions.map(|t| (t.x, t.value, t.is_multi));
+            (initial_value, transitions.collect())
+        }
+        other => panic!("not digital: {other:?}"),
+    }
+}
+
+fn analog(series: WaveformSeries) -> ([f64; 2], Vec<AnalogBucket>) {
+    match series {
+        WaveformSeries::Analog {
+            y_bounds, buckets, ..
+        } => (y_bounds, buckets),
+        other => panic!("not analog: {other:?}"),
+    }
+}
+
+fn signal<'a>(info: &'a WaveformInfo, id: &str) -> &'a WaveformSignalInfo {
+    let found = info.signals.iter().find(|s| s.id == id);
+    found.unwrap_or_else(|| panic!("no '{id}' in {:#?}", info.signals))
+}
+
+fn close(a: f64, b: f64) -> bool {
+    (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
+}
+
+#[test]
+fn vcd_and_fst_of_a_simulation_are_the_same() {
+    let ws = TestWorkspace::new("same");
+    let store = ws.store();
+    for (file, format) in [
+        ("counter.vcd", WaveformFormat::Vcd),
+        ("counter.fst", WaveformFormat::Fst),
+    ] {
+        let info = store.describe(file).unwrap();
+        assert_eq!((info.document_id.as_str(), info.format), (file, format));
+        assert_eq!((info.x_axis_label.as_str(), info.x_is_log), ("Time", false));
+        // The simulator counts in picoseconds.
+        assert_eq!((info.x_unit.as_str(), info.x_bounds), ("ns", [0.0, 222.0]));
+
+        let count = signal(&info, "tb.dut.count");
+        assert_eq!(count.scope, "tb.dut");
+        assert_eq!((count.name.as_str(), count.bit_width), ("count", 8));
+        assert_eq!(count.kind, SignalKind::Reg);
+        assert_eq!(count.domain, WaveformDomain::Digital);
+        assert_eq!(signal(&info, "tb.dut.valid").kind, SignalKind::Wire);
+        assert_eq!(signal(&info, "tb.level").domain, WaveformDomain::Analog);
+
+        let (initial, changes) = digital(query(&store, file, "tb.dut.count", [0.0, 50.0], 1000));
+        let expected = [
+            (0.0, "xxxxxxxx"),
+            (12.0, "00000000"),
+            (25.0, "00000001"),
+            (35.0, "00000010"),
+            (45.0, "00000011"),
+        ];
+        let expected = expected.map(|(x, value)| (x, value.to_string(), false));
+        assert_eq!(initial, None, "{file}");
+        assert_eq!(changes, expected, "{file}");
+
+        // The value before the visible range, and a change right at its start.
+        let (initial, changes) = digital(query(&store, file, "tb.dut.count", [35.0, 44.0], 64));
+        assert_eq!(initial.as_deref(), Some("00000001"));
+        assert_eq!(changes, [(35.0, "00000010".into(), false)]);
+        let (initial, changes) = digital(query(&store, file, "tb.dut.count", [36.0, 44.0], 64));
+        assert_eq!((initial.as_deref(), changes.len()), (Some("00000010"), 0));
+    }
+}
+
+#[test]
+fn real_signals_keep_their_value_between_changes() {
+    let ws = TestWorkspace::new("real");
+    let store = ws.store();
+    let (bounds, buckets) = analog(query(&store, "counter.vcd", "tb.level", [6.0, 24.0], 1000));
+    // 0.75 until 15 ns, then 1.0.
+    assert_eq!(bounds, [0.75, 1.0]);
+    let points: Vec<_> = buckets.iter().map(|b| (b.x, b.first, b.last)).collect();
+    assert_eq!(
+        points,
+        [(6.0, 0.75, 0.75), (15.0, 0.75, 1.0), (24.0, 1.0, 1.0)]
+    );
+}
+
+#[test]
+fn busy_digital_signals_are_merged_within_the_limit() {
+    let ws = TestWorkspace::new("busy");
+    // A clock for the first half, then a single pulse that is much shorter than a pixel.
+    let mut vcd = String::from(
+        "$timescale 1ps $end $scope module t $end $var wire 1 ! c $end $upscope $end $enddefinitions $end\n",
+    );
+    for i in 0..100_000 {
+        vcd += &format!("#{}\n{}!\n", i * 5, i % 2);
+    }
+    vcd += "#800000\n0!\n#800001\n1!\n#1000000\n";
+    ws.write("busy.vcd", &vcd);
+    let store = ws.store();
+    let info = store.describe("busy.vcd").unwrap();
+    assert_eq!((info.x_unit.as_str(), info.x_bounds), ("ns", [0.0, 1000.0]));
+
+    for buckets in [64, 100, 1000, 4096] {
+        let (_, changes) = digital(query(&store, "busy.vcd", "t.c", info.x_bounds, buckets));
+        assert!(changes.len() <= buckets as usize, "{}", changes.len());
+        assert!(changes.windows(2).all(|w| w[0].0 < w[1].0));
+        let busy: Vec<_> = changes.iter().filter(|c| c.2).collect();
+        assert!(busy.len() >= buckets as usize / 2);
+        // The clock has stopped, and that is where the busy stretch ends.
+        let stopped = changes.iter().find(|c| !c.2).unwrap();
+        let pixel = 1000.0 / f64::from(buckets);
+        assert!((500.0..=500.0 + pixel).contains(&stopped.0), "{stopped:?}");
+        assert_eq!(stopped.1, "1");
+        // The pulse is visible, however short.
+        assert_eq!(busy.last().unwrap().0, 800.0);
+        let last = changes.last().unwrap();
+        assert!(!last.2 && last.1 == "1" && last.0 <= 800.0 + pixel + 1e-9);
+    }
+    // Zoomed in, every change is there.
+    let (initial, changes) = digital(query(&store, "busy.vcd", "t.c", [100.0, 100.02], 64));
+    assert_eq!(initial.as_deref(), Some("1"));
+    let expected = [
+        (100.0, "0"),
+        (100.005, "1"),
+        (100.01, "0"),
+        (100.015, "1"),
+        (100.02, "0"),
+    ];
+    assert_eq!(changes, expected.map(|(x, v)| (x, v.to_string(), false)));
+}
+
+#[test]
+fn limits_of_buckets_are_enforced() {
+    let ws = TestWorkspace::new("limits");
+    let store = ws.store();
+    let count = |max_buckets| {
+        let range = [0.0, 4000.0];
+        let (_, buckets) = analog(query(
+            &store,
+            DEMO_WAVEFORM_ID,
+            "tran1.v(in)",
+            range,
+            max_buckets,
+        ));
+        buckets.len()
+    };
+    assert_eq!(count(1), 64);
+    assert_eq!(count(500), 500);
+    assert_eq!(count(1_000_000), 4096);
+}
+
+#[test]
+fn analog_envelopes_lose_no_extreme() {
+    let ws = TestWorkspace::new("envelope");
+    let store = ws.store();
+    // Pseudo-random samples with a spike of a single one.
+    let mut state = 1u32;
+    let mut samples: Vec<f64> = (0..200_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            f64::from(state >> 8) / f64::from(1 << 24)
+        })
+        .collect();
+    samples[123_456] = 50.0;
+    let rows = samples.iter().enumerate();
+    let rows: Vec<String> = rows.map(|(i, y)| format!("{i},{y}")).collect();
+    ws.write("noise.csv", format!("time,v(x)\n{}\n", rows.join("\n")));
+
+    for (range, max_buckets) in [
+        ([0.0, 199_999.0], 777),
+        ([100.0, 150_000.0], 64),
+        ([123_000.0, 124_000.0], 300),
+    ] {
+        let (bounds, buckets) = analog(query(&store, "noise.csv", "v(x)", range, max_buckets));
+        assert!(buckets.len() <= max_buckets as usize);
+        let mut next = range[0] as usize;
+        for (i, b) in buckets.iter().enumerate() {
+            let start = b.x as usize;
+            let end = buckets
+                .get(i + 1)
+                .map_or(range[1] as usize + 1, |n| n.x as usize);
+            assert_eq!(start, next);
+            next = end;
+            let part = &samples[start..end];
+            assert_eq!(b.min, part.iter().copied().fold(f64::MAX, f64::min));
+            assert_eq!(b.max, part.iter().copied().fold(f64::MIN, f64::max));
+            assert_eq!((b.first, b.last), (part[0], part[part.len() - 1]));
+        }
+        assert_eq!(next, range[1] as usize + 1);
+        assert_eq!(bounds[1], 50.0);
+    }
+    // Between two samples, a line is left.
+    let (bounds, buckets) = analog(query(
+        &store,
+        "noise.csv",
+        "v(x)",
+        [123_455.25, 123_455.75],
+        64,
+    ));
+    let xs: Vec<f64> = buckets.iter().map(|b| b.x).collect();
+    assert_eq!(xs, [123_455.25, 123_455.75]);
+    assert!(12.0 < bounds[0] && bounds[1] < 38.0);
+}
+
+#[test]
+fn transient_analysis_and_operating_point_share_a_document() {
+    let ws = TestWorkspace::new("mixed");
+    let store = ws.store();
+    let info = store.describe("mixed.raw").unwrap();
+    assert_eq!(info.format, WaveformFormat::SpiceRaw);
+    assert_eq!(
+        (info.x_axis_label.as_str(), info.x_unit.as_str()),
+        ("Time", "ns")
+    );
+    assert!(close(info.x_bounds[0], 0.0) && close(info.x_bounds[1], 20.0));
+    let ids: Vec<&str> = info.signals.iter().map(|s| s.id.as_str()).collect();
+    let expected = [
+        "tran1.v(in)",
+        "tran1.v(out)",
+        "tran1.i(v1)",
+        "op1.v(in)",
+        "op1.v(out)",
+        "op1.i(v1)",
+    ];
+    assert_eq!(ids, expected);
+    let out = signal(&info, "tran1.v(out)");
+    assert_eq!((out.scope.as_str(), out.name.as_str()), ("tran1", "v(out)"));
+    assert_eq!(
+        (out.kind, out.unit.as_deref()),
+        (SignalKind::Voltage, Some("V"))
+    );
+    assert_eq!(signal(&info, "tran1.i(v1)").kind, SignalKind::Current);
+
+    let (bounds, _) = analog(query(
+        &store,
+        "mixed.raw",
+        "tran1.v(in)",
+        info.x_bounds,
+        500,
+    ));
+    assert!(close(bounds[0], 0.0) && close(bounds[1], 1.8), "{bounds:?}");
+    // Between 6.1 ns and 11 ns, the capacitor discharges with a time constant of 1 ns.
+    let at = |x: f64| {
+        let (_, b) = analog(query(
+            &store,
+            "mixed.raw",
+            "tran1.v(out)",
+            [x, x + 1e-3],
+            64,
+        ));
+        b[0].first
+    };
+    let ratio = at(9.0) / at(8.0);
+    assert!((ratio - (-1f64).exp()).abs() < 0.03, "{ratio}");
+    let (_, constant) = analog(query(&store, "mixed.raw", "op1.v(in)", [5.0, 6.0], 64));
+    assert!(constant.len() == 2 && constant.iter().all(|b| close(b.min, 1.0)));
+}
+
+#[test]
+fn ac_analysis_has_magnitude_decibels_and_phase() {
+    let ws = TestWorkspace::new("ac");
+    let store = ws.store();
+    let info = store.describe("ac.raw").unwrap();
+    assert_eq!(
+        (info.x_axis_label.as_str(), info.x_unit.as_str()),
+        ("Frequency", "Hz")
+    );
+    assert!(info.x_is_log);
+    assert!(close(info.x_bounds[0], 1e6) && close(info.x_bounds[1], 1e10));
+    let units: Vec<_> = info
+        .signals
+        .iter()
+        .map(|s| (s.id.as_str(), s.unit.as_deref().unwrap()))
+        .collect();
+    let expected = [
+        ("ac1.v(out)", "V"),
+        ("ac1.db(v(out))", "dB"),
+        ("ac1.phase(v(out))", "deg"),
+    ];
+    assert_eq!(units, expected);
+    let last = |id: &str| {
+        let (_, buckets) = analog(query(&store, "ac.raw", id, info.x_bounds, 256));
+        // Five samples in each of four decades, far apart enough for a pixel of their own.
+        assert_eq!(buckets.len(), 21);
+        buckets[20].last
+    };
+    // First-order low-pass filter with a corner at 159 MHz.
+    let gain = 1.0 / (1e10 * 2.0 * std::f64::consts::PI * 1e-9);
+    assert!((last("ac1.v(out)") / gain - 1.0).abs() < 1e-3);
+    assert!((last("ac1.db(v(out))") - 20.0 * gain.log10()).abs() < 0.01);
+    assert!((last("ac1.phase(v(out))") + 89.09).abs() < 0.01);
+}
+
+#[test]
+fn nested_sweeps_become_one_curve_each() {
+    let ws = TestWorkspace::new("nested");
+    let store = ws.store();
+    let info = store.describe("nested.raw").unwrap();
+    assert_eq!(
+        (info.x_axis_label.as_str(), info.x_unit.as_str()),
+        ("v(v-sweep)", "V")
+    );
+    assert_eq!(info.x_bounds, [0.0, 1.0]);
+    for (id, start) in [
+        ("dc1.v(c) [1]", 0.0),
+        ("dc1.v(c) [2]", 0.5),
+        ("dc1.v(c) [3]", 1.0),
+    ] {
+        signal(&info, id);
+        let (_, buckets) = analog(query(&store, "nested.raw", id, info.x_bounds, 64));
+        let values: Vec<f64> = buckets.iter().map(|b| b.first).collect();
+        assert_eq!(values.len(), 3);
+        assert!(
+            close(values[0], start) && close(values[2], start + 0.5),
+            "{values:?}"
+        );
+    }
+}
+
+#[test]
+fn unfinished_raw_files_show_what_is_there() {
+    let ws = TestWorkspace::new("unfinished");
+    let complete = std::fs::read(ws.0.join("mixed.raw")).unwrap();
+    ws.write("cut.raw", &complete[..complete.len() - 100]);
+    // While ngspice is running, the header says that there are no points.
+    let nested = std::fs::read(ws.0.join("nested.raw")).unwrap();
+    let position = nested.windows(10).position(|w| w == b"No. Points").unwrap();
+    let mut running = nested.clone();
+    running[position + 12] = b'0';
+    ws.write("running.raw", &running[..running.len() - 5]);
+    let ac = std::fs::read(ws.0.join("ac.raw")).unwrap();
+    ws.write("cut_ac.raw", &ac[..ac.len() / 2]);
+
+    let store = ws.store();
+    let end = store.describe("cut.raw").unwrap().x_bounds[1];
+    assert!(15.0 < end && end < 20.0, "{end}");
+    assert_eq!(store.describe("running.raw").unwrap().signals.len(), 15);
+    assert!(store.describe("cut_ac.raw").unwrap().x_is_log);
+
+    ws.write("text.raw", "just some text\n");
+    ws.write("photo.raw", [0xffu8, 0xd8, 0, 1, 2, 3, b'\n', 9]);
+    ws.write("huge.raw", "Title: x\nPlotname: y\nFlags: real\nNo. Variables: 2\nNo. Points: 99999999999\nVariables:\n 0 time time\n 1 v v\nValues:\n0 1\n 2\n");
+    for file in ["text.raw", "photo.raw"] {
+        assert!(
+            matches!(store.describe(file), Err(CoreError::Config(_))),
+            "{file}"
+        );
+    }
+    assert_eq!(store.describe("huge.raw").unwrap().signals.len(), 2);
+}
+
+#[test]
+fn csv_files_of_different_origin_are_understood() {
+    let ws = TestWorkspace::new("csv");
+    ws.write("a.csv", "\u{feff}# exported\r\nTime (us),\"Vout [mV]\",v(a,b),i(C)\r\n0,1,2,3\r\n1,4,,6\r\n2,7,8,9\r\n");
+    // `wrdata` of ngspice: no names, separated by spaces.
+    ws.write(
+        "b.csv",
+        " 1.0e+03  5.0e-01 \n 1.0e+04  2.5e-01 \n 1.0e+05  1.0e-01 \n",
+    );
+    ws.write("c.csv", "freq;gain (dB)\n1;0\n10;-3\n100;-20\n1000;-40\n");
+    let store = ws.store();
+
+    let info = store.describe("a.csv").unwrap();
+    assert_eq!((info.x_unit.as_str(), info.x_bounds), ("us", [0.0, 2.0]));
+    let signals: Vec<_> = info
+        .signals
+        .iter()
+        .map(|s| (s.id.as_str(), s.unit.as_deref(), s.kind))
+        .collect();
+    let expected = [
+        ("Vout", Some("mV"), SignalKind::Voltage),
+        ("v(a,b)", Some("V"), SignalKind::Voltage),
+        ("i(C)", Some("A"), SignalKind::Current),
+    ];
+    assert_eq!(signals, expected);
+    // A missing value is a gap, which the line crosses.
+    let (_, buckets) = analog(query(&store, "a.csv", "v(a,b)", [0.0, 2.0], 64));
+    assert_eq!(buckets.iter().map(|b| b.x).collect::<Vec<_>>(), [0.0, 2.0]);
+
+    let info = store.describe("b.csv").unwrap();
+    assert_eq!(
+        (info.x_unit.as_str(), info.signals[0].id.as_str()),
+        ("s", "column 2")
+    );
+    let info = store.describe("c.csv").unwrap();
+    assert!(info.x_is_log);
+    assert_eq!(info.signals[0].unit.as_deref(), Some("dB"));
+    ws.write("d.csv", "name,value\nfoo,1\n");
+    assert!(matches!(store.describe("d.csv"), Err(CoreError::Config(_))));
+}
+
+#[test]
+fn demo_has_the_signals_of_the_contract() {
+    // Available without a workspace.
+    let store = WaveformStore::new("/does/not/exist".into());
+    let info = store.describe(DEMO_WAVEFORM_ID).unwrap();
+    assert_eq!((info.x_unit.as_str(), info.x_bounds), ("ns", [0.0, 4000.0]));
+    let signals: Vec<_> = info
+        .signals
+        .iter()
+        .map(|s| (s.id.as_str(), s.bit_width, s.domain, s.unit.as_deref()))
+        .collect();
+    use WaveformDomain::*;
+    let expected = [
+        ("tb.clk", 1, Digital, None),
+        ("tb.rst_n", 1, Digital, None),
+        ("tb.dut.count", 8, Digital, None),
+        ("tb.dut.valid", 1, Digital, None),
+        ("tran1.v(in)", 1, Analog, Some("V")),
+        ("tran1.v(out)", 1, Analog, Some("V")),
+    ];
+    assert_eq!(signals, expected);
+
+    let request = WaveformQueryRequest {
+        document_id: DEMO_WAVEFORM_ID.into(),
+        signal_ids: signals.iter().map(|s| s.0.to_string()).collect(),
+        x_range: info.x_bounds,
+        max_buckets: 800,
+    };
+    let response = store.query(&request).unwrap();
+    assert_eq!(response.series.len(), 6);
+    // Everything can be sent as JSON and read again.
+    let json = serde_json::to_string(&response).unwrap();
+    assert!(json.len() < 800 * 6 * 200);
+    serde_json::from_str::<WaveformQueryResponse>(&json).unwrap();
+    let (_, count) = digital(query(
+        &store,
+        DEMO_WAVEFORM_ID,
+        "tb.dut.count",
+        [100.0, 130.0],
+        100,
+    ));
+    assert_eq!(count[0], (105.0, "00000111".into(), false));
+}
+
+#[test]
+fn files_are_reloaded_when_they_change() {
+    let ws = TestWorkspace::new("reload");
+    let store = ws.store();
+    ws.write("a.csv", "time,y\n0,0\n1,1\n");
+    assert_eq!(store.describe("a.csv").unwrap().x_bounds, [0.0, 1.0]);
+    ws.write("a.csv", "time,y\n0,0\n2,1\n");
+    // Same size, so only the time tells.
+    let file = std::fs::File::options()
+        .write(true)
+        .open(ws.0.join("a.csv"));
+    let later = SystemTime::now() + Duration::from_secs(5);
+    file.unwrap().set_modified(later).unwrap();
+    assert_eq!(store.describe("a.csv").unwrap().x_bounds, [0.0, 2.0]);
+}
+
+#[test]
+fn invalid_requests_are_told_apart() {
+    let ws = TestWorkspace::new("invalid");
+    let store = ws.store();
+    for id in ["../counter.vcd", "/etc/passwd.vcd", "counter.txt", ""] {
+        assert!(
+            matches!(store.describe(id), Err(CoreError::Config(_))),
+            "{id}"
+        );
+    }
+    assert!(matches!(
+        store.describe("no.vcd"),
+        Err(CoreError::NotFound(_))
+    ));
+    let mut request = WaveformQueryRequest {
+        document_id: "counter.vcd".into(),
+        signal_ids: vec!["tb.nope".into()],
+        x_range: [0.0, 1.0],
+        max_buckets: 100,
+    };
+    assert!(matches!(store.query(&request), Err(CoreError::NotFound(_))));
+    for range in [[1.0, 1.0], [2.0, 1.0], [f64::NAN, 1.0]] {
+        request.x_range = range;
+        assert!(matches!(store.query(&request), Err(CoreError::Config(_))));
+    }
+
+    // Damaged files are an error, not a crash.
+    for name in ["counter.vcd", "counter.fst"] {
+        let bytes = std::fs::read(ws.0.join(name)).unwrap();
+        for cut in [1, 20, bytes.len() / 3, bytes.len() * 2 / 3] {
+            ws.write(&format!("cut-{cut}-{name}"), &bytes[..cut]);
+            let id = format!("cut-{cut}-{name}");
+            if let Ok(info) = store.describe(&id) {
+                for signal in &info.signals {
+                    let _ = store.query(&WaveformQueryRequest {
+                        document_id: id.clone(),
+                        signal_ids: vec![signal.id.clone()],
+                        x_range: [0.0, 100.0],
+                        max_buckets: 100,
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn links_out_of_the_workspace_are_refused() {
+    let ws = TestWorkspace::new("links");
+    let outside = TestWorkspace::new("links-outside");
+    std::os::unix::fs::symlink(outside.0.join("ac.raw"), ws.0.join("link.raw")).unwrap();
+    match ws.store().describe("link.raw") {
+        Err(CoreError::Io(e)) => assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn discovers_waveforms_of_the_project_and_the_workspace() {
+    let ws = TestWorkspace::new("discover");
+    let work = work_dir("p1");
+    ws.write(
+        &format!("{work}/sim_tt/tran.raw"),
+        std::fs::read(ws.0.join("mixed.raw")).unwrap(),
+    );
+    ws.write(&format!("{}/other.vcd", work_dir("p2")), "$end");
+    ws.write("node_modules/x.vcd", "$end");
+    ws.write("sub/samples.csv", "time,y\n0,1\n1,1\n");
+    ws.write("sub/pins.csv", "pin,x,y\nA,1,2\n");
+    ws.write("sub/sizes.csv", "7,1\n3,1\n5,2\n");
+    ws.write("sub/photo.raw", [0u8, 1, 2]);
+    ws.write("sub/empty.vcd", "");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&ws.0, ws.0.join("sub/loop")).unwrap();
+    let latest = std::fs::File::options()
+        .write(true)
+        .open(ws.0.join("sub/samples.csv"));
+    let later = SystemTime::now() + Duration::from_secs(5);
+    latest.unwrap().set_modified(later).unwrap();
+
+    let found = ws.store().list("p1").unwrap();
+    assert_eq!(found[0].path, "sub/samples.csv");
+    assert_eq!(
+        (found[0].format, found[0].size_bytes),
+        (WaveformFormat::Csv, 15)
+    );
+    let mut paths: Vec<&str> = found.iter().map(|f| f.path.as_str()).collect();
+    paths.sort_unstable();
+    let run = format!("{work}/sim_tt/tran.raw");
+    let expected = [
+        &run,
+        "ac.raw",
+        "counter.fst",
+        "counter.vcd",
+        "mixed.raw",
+        "nested.raw",
+        "sub/samples.csv",
+    ];
+    assert_eq!(paths, expected);
+    let labelled = found.iter().find(|f| f.path == run).unwrap();
+    assert_eq!(labelled.label, "sim_tt/tran.raw");
+}
+
+#[test]
+fn large_waveforms_are_answered_quickly() {
+    let ws = TestWorkspace::new("large");
+    let mut vcd = String::from(
+        "$timescale 1ps $end $scope module t $end $var wire 1 ! c $end $var wire 16 # b [15:0] $end $upscope $end $enddefinitions $end\n",
+    );
+    for i in 0..400_000 {
+        vcd += &format!("#{}\n{}!\nb{:b} #\n", i * 500, i % 2, i % 65_536);
+    }
+    ws.write("large.vcd", &vcd);
+    let store = ws.store();
+    let bounds = store.describe("large.vcd").unwrap().x_bounds;
+    for signal in ["t.c", "t.b"] {
+        query(&store, "large.vcd", signal, bounds, 4096);
+        let start = Instant::now();
+        for i in 0..20 {
+            let range = [bounds[0], bounds[1] / f64::from(i + 1)];
+            query(&store, "large.vcd", signal, range, 4096);
+        }
+        // Takes about 5 ms each without optimization, however long the waveform is.
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+}

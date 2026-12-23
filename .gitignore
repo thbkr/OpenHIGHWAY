@@ -26,3 +26,6 @@ apps/desktop/src-tauri/gen/
 *.vcd
 *.fst
 *.raw
+
+# Samples used by tests
+!crates/*/src/fixtures/**
