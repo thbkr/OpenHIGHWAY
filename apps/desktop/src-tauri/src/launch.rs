@@ -63,7 +63,7 @@ pub fn is_chosen_workspace(dir: &Path, home: Option<&Path>, installed_in: Option
     let system = std::env::var_os("SystemRoot").map(PathBuf::from);
     dir.parent().is_some()
         && Some(dir) != home
-        && !installed_in.is_some_and(|i| dir.starts_with(i))
+        && Some(dir) != installed_in
         && !system.is_some_and(|s| dir.starts_with(s))
 }
 
@@ -117,6 +117,7 @@ mod tests {
             )
         };
         assert!(chosen("/home/me/chips"));
+        assert!(chosen("/opt/app/chips"));
         assert!(!chosen("/home/me"));
         assert!(!chosen("/"));
         assert!(!chosen("/opt/app"));
