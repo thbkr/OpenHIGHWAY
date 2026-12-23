@@ -47,11 +47,28 @@ function focusMarker(marker: OverlayMarker, [left, bottom, right, top]: Bounds):
   return { ...fit(marker.bounds_um), zoom: Math.max(0.25, Math.min(128, zoom || 1)) };
 }
 
-function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, markers: OverlayMarker[]) {
-  const [left, bottom, right, top] = req.world_bounds_um;
-  const sx = req.width_px / (right - left);
-  const sy = req.height_px / (top - bottom);
-  const pixel = req.width_px / ctx.canvas.clientWidth;
+const BACKGROUND = "#0b1020";
+const INTERACTIVE_MAX_DIM = 1100;
+const INTERACTIVE_SCALE = 0.65;
+const WHEEL_SETTLE_MS = 120;
+const HUD_SYNC_MS = 50;
+
+function worldBounds(bounds: Bounds, camera: Camera, width: number, height: number): Bounds {
+  const s = scale(bounds, camera, width, height);
+  const dx = width / (2 * s);
+  const dy = height / (2 * s);
+  return [camera.x - dx, camera.y - dy, camera.x + dx, camera.y + dy];
+}
+
+function visibleLayersKey(visible?: ViewportRequest["visible_layers"]): string {
+  return visible?.length ? visible.map(([l, d]) => `${l}/${d}`).join(",") : "*";
+}
+
+function drawMarkers(ctx: CanvasRenderingContext2D, width: number, height: number, bounds: Bounds, markers: OverlayMarker[]) {
+  const [left, bottom, right, top] = bounds;
+  const sx = width / (right - left);
+  const sy = height / (top - bottom);
+  const pixel = width / (ctx.canvas.clientWidth || width);
   ctx.lineWidth = 2 * pixel;
   for (const marker of markers) {
     const [x0, y0, x1, y1] = marker.bounds_um;
@@ -68,6 +85,12 @@ function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, marker
     ctx.strokeRect(px, py, w, h);
   }
 }
+
+type FrameSnapshot = {
+  canvas: HTMLCanvasElement;
+  bounds: Bounds;
+  styleKey: string;
+};
 
 function Frame({
   client,
@@ -87,11 +110,170 @@ function Frame({
   move?: (c: Camera) => void;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
-  const drag = useRef<{ x: number; y: number; start: Camera } | null>(null);
+  const drag = useRef<{ x: number; y: number; start: Camera; moved: boolean } | null>(null);
   const [error, setError] = useState("");
   const [size, setSize] = useState({ width: 0, height: 0 });
-  const pending = useRef<() => void>(undefined);
-  const busy = useRef(false);
+
+  // Live refs keep pan/zoom independent of React re-renders and prevent dropping in-flight frames.
+  const liveCamera = useRef(camera);
+  const lastReported = useRef<Camera | undefined>(undefined);
+  const lastHudSync = useRef(0);
+  const sizeRef = useRef(size);
+  sizeRef.current = size;
+  const visibleRef = useRef(visible);
+  visibleRef.current = visible;
+  const overlaysRef = useRef(overlays);
+  overlaysRef.current = overlays;
+  const markersRef = useRef(markers);
+  markersRef.current = markers;
+  const moveRef = useRef(move);
+  moveRef.current = move;
+
+  const mounted = useRef(true);
+  const inFlight = useRef(false);
+  const dirty = useRef(false);
+  const interactive = useRef(false);
+  const presentRaf = useRef(0);
+  const syncCamera = useRef(false);
+  const settleTimer = useRef<number | undefined>(undefined);
+  const snapshot = useRef<FrameSnapshot | null>(null);
+  const offscreen = useRef<HTMLCanvasElement | null>(null);
+
+  const currentStyleKey = () =>
+    `${info.document_id}|${overlaysRef.current ? 1 : 0}|${visibleLayersKey(visibleRef.current)}`;
+
+  function flushCameraToReact() {
+    const cam = liveCamera.current;
+    if (cam === lastReported.current) return;
+    lastReported.current = cam;
+    lastHudSync.current = performance.now();
+    moveRef.current?.(cam);
+  }
+
+  // Reprojects the latest rendered bitmap into the current camera immediately (0ms pan/zoom latency).
+  function present() {
+    const canvas = ref.current;
+    const { width, height } = sizeRef.current;
+    if (!canvas || !width || !height) return;
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+
+    const target = worldBounds(info.bounds_um, liveCamera.current, width, height);
+    ctx.fillStyle = BACKGROUND;
+    ctx.fillRect(0, 0, width, height);
+
+    const snap = snapshot.current;
+    if (snap) {
+      const [sx0, sy0, sx1, sy1] = snap.bounds;
+      const [tx0, ty0, tx1, ty1] = target;
+      const tw = tx1 - tx0;
+      const th = ty1 - ty0;
+      if (tw > 0 && th > 0) {
+        const dstX = ((sx0 - tx0) / tw) * width;
+        const dstY = ((ty1 - sy1) / th) * height;
+        const dstW = ((sx1 - sx0) / tw) * width;
+        const dstH = ((sy1 - sy0) / th) * height;
+        ctx.imageSmoothingEnabled = true;
+        ctx.drawImage(snap.canvas, dstX, dstY, dstW, dstH);
+      }
+    }
+    if (overlaysRef.current && markersRef.current) {
+      drawMarkers(ctx, width, height, target, markersRef.current);
+    }
+  }
+
+  function schedulePresent(reportToReact = false) {
+    if (reportToReact) syncCamera.current = true;
+    if (presentRaf.current) return;
+    presentRaf.current = requestAnimationFrame((now) => {
+      presentRaf.current = 0;
+      present();
+      if (syncCamera.current && now - lastHudSync.current >= HUD_SYNC_MS) {
+        syncCamera.current = false;
+        flushCameraToReact();
+      }
+    });
+  }
+
+  async function pump() {
+    if (inFlight.current || !mounted.current) return;
+    inFlight.current = true;
+    try {
+      while (dirty.current && mounted.current) {
+        dirty.current = false;
+        const { width, height } = sizeRef.current;
+        if (!width || !height) break;
+
+        const isInteractive = interactive.current && !!moveRef.current;
+        const factor = isInteractive
+          ? Math.min(INTERACTIVE_SCALE, INTERACTIVE_MAX_DIM / Math.max(width, height))
+          : 1;
+        const reqW = Math.max(1, Math.round(width * factor));
+        const reqH = Math.max(1, Math.round(height * factor));
+        const reqCamera = liveCamera.current;
+        const reqBounds = worldBounds(info.bounds_um, reqCamera, reqW, reqH);
+        const reqStyleKey = currentStyleKey();
+        const req: ViewportRequest = {
+          document_id: info.document_id,
+          width_px: reqW,
+          height_px: reqH,
+          world_bounds_um: reqBounds,
+          visible_layers: visibleRef.current ?? [],
+          show_overlays: overlaysRef.current,
+        };
+
+        try {
+          const pixels = await client.renderLayoutFrame(req);
+          if (!mounted.current) break;
+          if (pixels.length !== reqW * reqH * 4) throw new Error("Invalid RGBA8 frame length");
+
+          // Ignore frames rendered for an outdated layer/overlay selection, but always keep pan/zoom frames.
+          if (reqStyleKey === currentStyleKey()) {
+            const backing = offscreen.current ?? (offscreen.current = document.createElement("canvas"));
+            if (backing.width !== reqW) backing.width = reqW;
+            if (backing.height !== reqH) backing.height = reqH;
+            const offCtx = backing.getContext("2d")!;
+            const rgba =
+              pixels.buffer instanceof ArrayBuffer
+                ? new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.length)
+                : new Uint8ClampedArray(pixels);
+            offCtx.putImageData(new ImageData(rgba, reqW, reqH), 0, 0);
+            snapshot.current = { canvas: backing, bounds: reqBounds, styleKey: reqStyleKey };
+            // Present against the *current* liveCamera so fast drags never jump backwards.
+            present();
+          }
+          setError("");
+        } catch (e) {
+          if (mounted.current) setError(String(e));
+        }
+      }
+    } finally {
+      inFlight.current = false;
+      if (dirty.current && mounted.current) void pump();
+    }
+  }
+
+  function requestBackendRender(isInteractive: boolean) {
+    interactive.current = isInteractive;
+    dirty.current = true;
+    void pump();
+  }
+
+  useEffect(() => {
+    mounted.current = true;
+    return () => {
+      mounted.current = false;
+      if (presentRaf.current) cancelAnimationFrame(presentRaf.current);
+      if (settleTimer.current !== undefined) window.clearTimeout(settleTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    snapshot.current = null;
+  }, [client, info.document_id]);
+
   useEffect(() => {
     const canvas = ref.current!;
     const observer = new ResizeObserver(() => {
@@ -105,79 +287,66 @@ function Frame({
     return () => observer.disconnect();
   }, []);
 
+  // Respond to external camera changes (Fit, Zoom +/- buttons, DRC marker jump, coordinate jump).
   useEffect(() => {
-    const canvas = ref.current!;
-    const { width, height } = size;
-    if (!width || !height) return;
-    let disposed = false;
-    const ctx = canvas.getContext("2d")!;
-    const s = scale(info.bounds_um, camera, width, height);
-    const dx = width / (2 * s),
-      dy = height / (2 * s);
-    const req: ViewportRequest = {
-      document_id: info.document_id,
-      width_px: width,
-      height_px: height,
-      world_bounds_um: [camera.x - dx, camera.y - dy, camera.x + dx, camera.y + dy],
-      visible_layers: visible ?? [],
-      show_overlays: overlays,
-    };
-    // Limit the binary stream to one request in flight and coalesce input.
-    async function draw() {
-      if (disposed) return;
-      if (busy.current) {
-        pending.current = draw;
-        return;
-      }
-      busy.current = true;
-      try {
-        const pixels = await client.renderLayoutFrame(req);
-        if (disposed && !pending.current) return;
-        if (pixels.length !== width * height * 4) throw new Error("Invalid RGBA8 frame length");
-        const rgba =
-          pixels.buffer instanceof ArrayBuffer
-            ? new Uint8ClampedArray(pixels.buffer, pixels.byteOffset, pixels.length)
-            : new Uint8ClampedArray(pixels);
-        const image = new ImageData(rgba, width, height);
-        if (canvas.width !== width) canvas.width = width;
-        if (canvas.height !== height) canvas.height = height;
-        ctx.putImageData(image, 0, 0);
-        if (overlays && markers) drawMarkers(ctx, req, markers);
-        setError("");
-      } catch (e) {
-        if (!disposed) setError(String(e));
-      } finally {
-        busy.current = false;
-        const next = pending.current;
-        pending.current = undefined;
-        next?.();
-      }
+    if (camera === lastReported.current) return;
+    liveCamera.current = camera;
+    if (settleTimer.current !== undefined) {
+      window.clearTimeout(settleTimer.current);
+      settleTimer.current = undefined;
     }
-    const handle = requestAnimationFrame(draw);
-    return () => {
-      disposed = true;
-      pending.current = undefined;
-      cancelAnimationFrame(handle);
-    };
-  }, [client, info, camera, visible, overlays, markers, size]);
+    present();
+    requestBackendRender(false);
+  }, [camera]);
 
+  // Respond to size, layer visibility, overlay toggle, or document/client changes.
+  useEffect(() => {
+    if (!size.width || !size.height) return;
+    present();
+    requestBackendRender(false);
+  }, [client, info, visible, overlays, markers, size]);
+
+  // Attach wheel listener once per document instead of tearing it down on every camera change.
   useEffect(() => {
     if (!move) return;
     const canvas = ref.current!;
     function zoomAt(e: WheelEvent) {
       e.preventDefault();
       const box = canvas.getBoundingClientRect();
-      const zoom = Math.min(128, Math.max(0.25, camera.zoom * Math.exp(-e.deltaY * 0.002)));
-      const factor = (1 - camera.zoom / zoom) / scale(info.bounds_um, camera, box.width, box.height);
-      move!({
+      const cam = liveCamera.current;
+      const zoom = Math.min(128, Math.max(0.25, cam.zoom * Math.exp(-e.deltaY * 0.002)));
+      const factor = (1 - cam.zoom / zoom) / scale(info.bounds_um, cam, box.width, box.height);
+      liveCamera.current = {
         zoom,
-        x: camera.x + (e.clientX - box.left - box.width / 2) * factor,
-        y: camera.y - (e.clientY - box.top - box.height / 2) * factor,
-      });
+        x: cam.x + (e.clientX - box.left - box.width / 2) * factor,
+        y: cam.y - (e.clientY - box.top - box.height / 2) * factor,
+      };
+      schedulePresent(true);
+      requestBackendRender(true);
+      if (settleTimer.current !== undefined) window.clearTimeout(settleTimer.current);
+      settleTimer.current = window.setTimeout(() => {
+        settleTimer.current = undefined;
+        flushCameraToReact();
+        if (!drag.current) requestBackendRender(false);
+      }, WHEEL_SETTLE_MS);
     }
     canvas.addEventListener("wheel", zoomAt, { passive: false });
     return () => canvas.removeEventListener("wheel", zoomAt);
-  }, [camera, move, info]);
+  }, [info, move]);
+
+  function finishDrag() {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    if (!d.moved) return;
+    syncCamera.current = false;
+    flushCameraToReact();
+    if (settleTimer.current !== undefined) {
+      window.clearTimeout(settleTimer.current);
+      settleTimer.current = undefined;
+    }
+    requestBackendRender(false);
+  }
 
   return (
     <div className="frame">
@@ -188,14 +357,26 @@ function Frame({
         onPointerDown={(e) => {
           if (!move || e.button !== 0) return;
           e.currentTarget.setPointerCapture(e.pointerId);
-          drag.current = { x: e.clientX, y: e.clientY, start: camera };
+          if (settleTimer.current !== undefined) {
+            window.clearTimeout(settleTimer.current);
+            settleTimer.current = undefined;
+          }
+          drag.current = { x: e.clientX, y: e.clientY, start: liveCamera.current, moved: false };
         }}
-        onLostPointerCapture={() => (drag.current = null)}
+        onPointerUp={finishDrag}
+        onLostPointerCapture={finishDrag}
         onPointerMove={(e) => {
           const d = drag.current;
           if (!move || !d) return;
+          d.moved = true;
           const s = scale(info.bounds_um, d.start, e.currentTarget.clientWidth, e.currentTarget.clientHeight);
-          move({ ...d.start, x: d.start.x - (e.clientX - d.x) / s, y: d.start.y + (e.clientY - d.y) / s });
+          liveCamera.current = {
+            ...d.start,
+            x: d.start.x - (e.clientX - d.x) / s,
+            y: d.start.y + (e.clientY - d.y) / s,
+          };
+          schedulePresent(true);
+          requestBackendRender(true);
         }}
       />
       {error && <span className="frame-note">{error}</span>}
