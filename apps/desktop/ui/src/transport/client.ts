@@ -3,6 +3,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import { topModuleError } from "../hdl";
+import { proControls } from "./mockProConfig";
 import { mockDigitalConfig } from "./mockDigitalConfig";
 import { MockAnalysis } from "./mockAnalysis";
 import { simulate } from "./simulate";
@@ -23,6 +24,8 @@ import type {
   WaveformArtifact, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
   RtlSimRequest, RtlSimResult, SweepRecord, SweepRequest,
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse,
+  DesignReport, RtlScanRequest, RtlScanReport, ImportFilelistRequest, ImportFilelistResponse,
+  ImportFilesRequest, ImportFilesResponse, PreflightRequest, PreflightResponse, CleanWorkResponse, RevealPathResponse,
 } from "../contracts/protocol";
 
 type EventHandler = (event: AppEvent) => void;
@@ -32,6 +35,7 @@ export interface OpenHighwayClient extends WorkspaceClient {
   mode: "tauri" | "http" | "mock";
   takeLaunchProject?(): Promise<string | null>;
   onLaunchProject?(notify: () => void): Promise<() => void>;
+  pickImportPaths?(directory: boolean): Promise<string[]>;
   pickProjectFile?(): Promise<string | null>;
   pickSaveProjectPath?(defaultPath?: string): Promise<string | null>;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
@@ -44,6 +48,13 @@ export interface OpenHighwayClient extends WorkspaceClient {
   cancelRun(runId: string): Promise<void>;
   // Returns cleanup immediately, even while the event stream is connecting.
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler): () => void;
+  getDesignReport(projectId: string): Promise<DesignReport>;
+  scanRtlProject(req: RtlScanRequest): Promise<RtlScanReport>;
+  importFilelist(req: ImportFilelistRequest): Promise<ImportFilelistResponse>;
+  importFilesToWorkspace(req: ImportFilesRequest): Promise<ImportFilesResponse>;
+  preflightProject(req: PreflightRequest): Promise<PreflightResponse>;
+  cleanProjectWork(projectId: string, keepHistory?: boolean): Promise<CleanWorkResponse>;
+  revealInFileManager(path: string): Promise<RevealPathResponse>;
   listWaveforms(projectId: string): Promise<WaveformArtifact[]>;
   describeWaveform(documentId: string): Promise<WaveformInfo>;
   queryWaveform(req: WaveformQueryRequest): Promise<WaveformQueryResponse>;
@@ -64,6 +75,10 @@ class TauriTransport implements OpenHighwayClient {
   }
   onLaunchProject(notify: () => void) {
     return listen("launch-project", notify);
+  }
+  async pickImportPaths(directory: boolean) {
+    const selected = await openDialog({ title: directory ? "Import Folder" : "Import Files", directory, multiple: true });
+    return selected ?? [];
   }
   async pickProjectFile() {
     const selected = await openDialog({
@@ -183,6 +198,27 @@ class TauriTransport implements OpenHighwayClient {
       disposed = true;
       unlisten?.();
     };
+  }
+  getDesignReport(projectId: string) {
+    return invoke<DesignReport>("get_design_report", { projectId });
+  }
+  scanRtlProject(req: RtlScanRequest) {
+    return invoke<RtlScanReport>("scan_rtl_project", { req });
+  }
+  importFilelist(req: ImportFilelistRequest) {
+    return invoke<ImportFilelistResponse>("import_filelist", { req });
+  }
+  importFilesToWorkspace(req: ImportFilesRequest) {
+    return invoke<ImportFilesResponse>("import_files_to_workspace", { req });
+  }
+  preflightProject(req: PreflightRequest) {
+    return invoke<PreflightResponse>("preflight_project", { req });
+  }
+  cleanProjectWork(projectId: string, keepHistory = true) {
+    return invoke<CleanWorkResponse>("clean_project_work", { projectId, keepHistory });
+  }
+  revealInFileManager(path: string) {
+    return invoke<RevealPathResponse>("reveal_in_file_manager", { path });
   }
   listWaveforms(projectId: string) {
     return invoke<WaveformArtifact[]>("list_waveforms", { projectId });
@@ -350,6 +386,27 @@ class HttpTransport implements OpenHighwayClient {
       socket.onopen = socket.onmessage = socket.onclose = null;
       socket.close();
     };
+  }
+  getDesignReport(projectId: string) {
+    return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report");
+  }
+  scanRtlProject(req: RtlScanRequest) {
+    return this.json<RtlScanReport>("/api/rtl/scan", "POST", req);
+  }
+  importFilelist(req: ImportFilelistRequest) {
+    return this.json<ImportFilelistResponse>("/api/rtl/import-filelist", "POST", req);
+  }
+  importFilesToWorkspace(req: ImportFilesRequest) {
+    return this.json<ImportFilesResponse>("/api/files/import", "POST", req);
+  }
+  preflightProject(req: PreflightRequest) {
+    return this.json<PreflightResponse>("/api/project/preflight", "POST", req);
+  }
+  cleanProjectWork(projectId: string, keepHistory = true) {
+    return this.json<CleanWorkResponse>("/api/project/" + encodeURIComponent(projectId) + "/clean?keep_history=" + keepHistory, "POST");
+  }
+  revealInFileManager(path: string) {
+    return this.json<RevealPathResponse>("/api/files/reveal", "POST", { path });
   }
   listWaveforms(projectId: string) {
     return this.json<WaveformArtifact[]>("/api/waveforms/" + encodeURIComponent(projectId));
@@ -540,6 +597,7 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
         { ...field(orfs ? "core_area" : "CORE_AREA", "Core Area", "", { type: "string" }, "µm"), required: false },
       ],
     });
+    schema.sections.push(proControls(orfs));
     return schema;
   }
 
@@ -637,6 +695,11 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
     if (this.simulation?.runId === runId) this.simulation.cancel();
   }
 
+  async cleanProjectWork(projectId: string, keepHistory = true) {
+    if (this.simulation?.projectId === projectId) throw new Error("Wait for the active flow to finish before cleaning.");
+    return this.cleanSweepWork(projectId, keepHistory);
+  }
+
   async describeLayout(documentId: string): Promise<LayoutInfo> {
     if (documentId !== "demo_soc") await this.readWorkspaceFile(documentId);
     return {
@@ -644,10 +707,11 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
       top_cell: documentId === "demo_soc" ? "picorv32_demo" : documentId.split("/").pop()!,
       bounds_um: [0, 0, 200, 200],
       layers: [
-        { gds_layer: 235, gds_datatype: 4, color_hex: "#A0AAB9" },
-        { gds_layer: 68, gds_datatype: 20, color_hex: "#4895EF" },
-        { gds_layer: 69, gds_datatype: 20, color_hex: "#E6618E" },
-        { gds_layer: 70, gds_datatype: 20, color_hex: "#52D69E" },
+        { name: "prBoundary", category: "boundary", gds_layer: 235, gds_datatype: 4, color_hex: "#A0AAB9" },
+        { name: "diff", category: "device", gds_layer: 65, gds_datatype: 20, color_hex: "#7F76CB" },
+        { name: "met1", category: "routing", gds_layer: 68, gds_datatype: 20, color_hex: "#4895EF" },
+        { name: "met2", category: "routing", gds_layer: 69, gds_datatype: 20, color_hex: "#E6618E" },
+        { name: "met3", category: "routing", gds_layer: 70, gds_datatype: 20, color_hex: "#52D69E" },
       ],
       overlay_markers: 0,
     };
@@ -662,7 +726,8 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
     const buf = new Uint8ClampedArray(w * h * 4);
     const enabled = (id: number, type: number) =>
       !req.visible_layers.length || req.visible_layers.some(([l, d]) => l === id && d === type);
-    const cells = enabled(68, 20),
+    const cells = enabled(65, 20),
+      local = enabled(68, 20),
       vertical = enabled(69, 20),
       horizontal = enabled(70, 20),
       die = enabled(235, 4);
@@ -672,6 +737,7 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
       [61, 132, 215, 255],
       [201, 87, 163, 255],
       [70, 190, 154, 255],
+      [127, 118, 203, 255],
     ];
     for (let y = 0; y < h; y++) {
       const v = y1 - (y * (y1 - y0)) / h;
@@ -688,7 +754,8 @@ class MockTransport extends MockAnalysis implements OpenHighwayClient {
             v < 190 &&
             (v < 110 ? u % 7 < 5 && v % 6 < 4 : v > 120 && Math.abs(u - 100) > 15)
           )
-            color = 2;
+            color = 5;
+          if (local && u % 7 < 5 && v % 6 < 1.5) color = 2;
           if (vertical && u % 10 < 1.2) color = 3;
           if (horizontal && v % 13 < 1.6) color = 4;
         }

@@ -20,8 +20,10 @@ import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
 import { ArrowDown, ArrowUp, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
-import type { WorkspaceEntry } from "./contracts/protocol";
-import { inside, parentDir, workspacePath, type WorkspaceClient } from "./transport/workspace";
+import type { ProjectManifest, WorkspaceEntry } from "./contracts/protocol";
+import { inside, parentDir, workspacePath } from "./transport/workspace";
+import { SourceTools } from "./SourceTools";
+import type { OpenHighwayClient } from "./transport/client";
 import { packagesFirst } from "./hdl";
 import { WorkspaceTree } from "./WorkspaceTree";
 import { Modal, saveShortcut } from "./Modal";
@@ -96,11 +98,13 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ location, client, active, sources, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
+export default function Sources({ location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
   location?: SourceLocation;
-  client: WorkspaceClient;
+  client: OpenHighwayClient;
   active: boolean;
-  sources: string[];
+  project: ProjectManifest;
+  cleanRevision: number;
+  apply: (next: ProjectManifest, modules?: string[]) => void;
   projectPath: string;
   locked: boolean;
   update: (files: string[]) => void;
@@ -109,6 +113,7 @@ export default function Sources({ location, client, active, sources, projectPath
   busyChanged: (busy: boolean) => void;
   openProject: (path: string) => Promise<void>;
 }) {
+  const sources = project.source_files;
   const [entry, select] = useState<WorkspaceEntry>();
   const [buffer, setBuffer] = useState<Buffer>();
   const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
@@ -128,7 +133,7 @@ export default function Sources({ location, client, active, sources, projectPath
     return () => busyChanged(false);
   }, [busy, busyChanged]);
 
-  useEffect(() => { refresh((n) => n + 1); }, [projectPath]);
+  useEffect(() => { refresh((n) => n + 1); }, [projectPath, cleanRevision]);
 
   async function perform(fn: () => Promise<void>) {
     if (disabled) return;
@@ -276,6 +281,7 @@ export default function Sources({ location, client, active, sources, projectPath
     action === "Save File As" ? buffer?.path : dir ? dir + "/" : "";
   return (
     <div className="sources">
+      <SourceTools {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
       <aside>
         <h3>Workspace
           <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>

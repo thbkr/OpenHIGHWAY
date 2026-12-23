@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
-import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Scan, SquareArrowOutUpRight } from "lucide-react";
+import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
 import type { ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import { attachRuler, matchesPreset, presets } from "./layoutTools";
 import type { OpenHighwayClient } from "./transport/client";
 
 const demo = "demo_soc";
@@ -99,6 +100,7 @@ function Frame({
   visible,
   overlays,
   markers,
+  ruler = 0,
   move,
 }: {
   client: OpenHighwayClient;
@@ -107,6 +109,7 @@ function Frame({
   visible?: ViewportRequest["visible_layers"];
   overlays: boolean;
   markers?: OverlayMarker[];
+  ruler?: number;
   move?: (c: Camera) => void;
 }) {
   const ref = useRef<HTMLCanvasElement>(null);
@@ -138,6 +141,20 @@ function Frame({
   const settleTimer = useRef<number | undefined>(undefined);
   const snapshot = useRef<FrameSnapshot | null>(null);
   const offscreen = useRef<HTMLCanvasElement | null>(null);
+
+  const overlay = useRef<HTMLCanvasElement>(null);
+  const readout = useRef<HTMLOutputElement>(null);
+  const measurement = useRef<ReturnType<typeof attachRuler> | null>(null);
+  useEffect(() => {
+    if (!ruler) return;
+    const canvas = ref.current!;
+    measurement.current = attachRuler(canvas, overlay.current!, readout.current!, () =>
+      worldBounds(info.bounds_um, liveCamera.current, canvas.width, canvas.height));
+    return () => {
+      measurement.current?.dispose();
+      measurement.current = null;
+    };
+  }, [info, ruler]);
 
   const currentStyleKey = () =>
     `${info.document_id}|${overlaysRef.current ? 1 : 0}|${visibleLayersKey(visibleRef.current)}`;
@@ -182,6 +199,7 @@ function Frame({
     if (overlaysRef.current && markersRef.current) {
       drawMarkers(ctx, width, height, target, markersRef.current);
     }
+    measurement.current?.draw(target);
   }
 
   function schedulePresent(reportToReact = false) {
@@ -353,9 +371,10 @@ function Frame({
       <canvas
         ref={ref}
         aria-label="Binary RGBA8 layout"
-        title={move ? "Scroll to zoom · Drag to pan" : undefined}
+        className={ruler ? "measuring" : undefined}
+        title={ruler ? "Click two points or drag to measure" : move ? "Scroll to zoom · Drag to pan" : undefined}
         onPointerDown={(e) => {
-          if (!move || e.button !== 0) return;
+          if (ruler || !move || e.button !== 0) return;
           e.currentTarget.setPointerCapture(e.pointerId);
           if (settleTimer.current !== undefined) {
             window.clearTimeout(settleTimer.current);
@@ -379,6 +398,10 @@ function Frame({
           requestBackendRender(true);
         }}
       />
+      {!!ruler && <>
+        <canvas ref={overlay} aria-hidden="true" className="ruler-overlay" />
+        <output ref={readout} className="ruler-readout" aria-label="Ruler measurement" />
+      </>}
       {error && <span className="frame-note">{error}</span>}
     </div>
   );
@@ -550,6 +573,17 @@ function Viewer({
   const [left, bottom, right, top] = bounds;
   const markers = useMemo(() => diagnostics(metrics), [metrics]);
   const [camera, move] = useState(() => fit(bounds));
+  const [ruler, setRuler] = useState(0);
+  useEffect(() => {
+    function shortcut(event: KeyboardEvent) {
+      if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]")) return;
+      if (event.key === "Escape") setRuler(0);
+      if (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable]")) return;
+      if (event.key.toLowerCase() === "r") setRuler(n => n ? 0 : 1);
+    }
+    document.addEventListener("keydown", shortcut);
+    return () => document.removeEventListener("keydown", shortcut);
+  }, []);
   const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [overlays, setOverlays] = useState(true);
   const visible = useMemo<ViewportRequest["visible_layers"]>(
@@ -575,6 +609,10 @@ function Viewer({
             {Number((right - left).toPrecision(6))} × {Number((top - bottom).toPrecision(6))} µm
           </small>
           <div className="spacer" />
+          <button aria-pressed={!!ruler} title="Ruler (R)" onClick={() => setRuler(n => n ? 0 : 1)}>
+            <Ruler /> Ruler
+          </button>
+          {!!ruler && <button onClick={() => setRuler(n => n + 1)}>Clear</button>}
           <button
             aria-label="Zoom out"
             onClick={() => move({ ...camera, zoom: Math.max(0.25, camera.zoom / 1.5) })}
@@ -599,6 +637,7 @@ function Viewer({
           visible={visible}
           overlays={overlays}
           markers={info.overlay_markers ? undefined : markers}
+          ruler={ruler}
           move={move}
         />
         <div className="strip">
@@ -618,14 +657,23 @@ function Viewer({
             All
           </button>
         </h3>
+        <div className="layer-presets">
+          {(Object.keys(presets) as (keyof typeof presets)[]).map(name => {
+            const excluded = layers.filter(l => !matchesPreset(l, name)).map(layerKey);
+            return <button key={name} disabled={excluded.length === layers.length}
+              aria-pressed={excluded.length === hidden.size && excluded.every(key => hidden.has(key))}
+              onClick={() => setHidden(new Set(excluded))}>{name}</button>;
+          })}
+        </div>
         <div className="layer-list" role="group" aria-label="GDS layer / datatype">
           {layers.map((layer) => {
             const key = layerKey(layer);
+            const name = layer.name || (layer.gds_layer === 10000 ? defLayers[layer.gds_datatype] : undefined);
             return (
               <label key={key} title={`GDS layer / datatype · ${key} · ${layer.color_hex}`}>
                 <input type="checkbox" checked={!hidden.has(key)} onChange={() => toggle(key)} />
                 <i style={{ background: layer.color_hex }} />
-                <code>{layer.gds_layer === 10000 ? defLayers[layer.gds_datatype] ?? key : key}</code>
+                <code>{name ? name + " (" + key + ")" : key}</code>
               </label>
             );
           })}

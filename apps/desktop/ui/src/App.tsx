@@ -37,6 +37,7 @@ import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
+import { Preflight } from "./Preflight";
 import { ProjectTools } from "./ProjectTools";
 import { parseProject } from "./projectFile";
 import { projects } from "./demo";
@@ -133,6 +134,9 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [sourceDirty, setSourceDirty] = useState(false);
   const [opened, setOpened] = useState(0);
   const [location, goTo] = useState<SourceLocation>();
+  const [modules, setModules] = useState<string[]>([]);
+  const [preflight, check] = useState<{ target?: string; auto: boolean }>();
+  const [cleanRevision, bumpCleanRevision] = useState(0);
   const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
   const [showSources, setShowSources] = useState(false);
   const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
@@ -176,6 +180,16 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   useEffect(() => {
     if (tab === "Sources") setShowSources(true);
   }, [tab]);
+
+  useEffect(() => {
+    if (tab !== "Flow Config" || project.domain === "analog") return;
+    let active = true;
+    client.scanRtlProject({ paths: project.source_files }).then(
+      result => { if (active) setModules(result.detected_modules); },
+      () => { /* Top Module remains editable when scan is unavailable. */ },
+    );
+    return () => { active = false; };
+  }, [client, tab, project.source_files, project.domain]);
 
   useEffect(() => {
     if (!dirty && !sourceDirty) return;
@@ -269,6 +283,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   function change(next: ProjectManifest) {
     fail("");
     setStage(undefined);
+    check(undefined);
+    if (project.source_files !== next.source_files) setModules([]);
     setProject(next);
   }
 
@@ -322,6 +338,10 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     if (id) collapse(false);
   }
   function run(id?: string) {
+    check({ target: id, auto: true });
+  }
+  function launch(id?: string) {
+    check(undefined);
     select(id);
     collapse(false);
     setArtifact(undefined);
@@ -374,6 +394,14 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         </div>
         <ProjectTools
           client={client} project={project} path={projectPath} dirty={dirty} locked={locked}
+          preflight={() => check({ auto: false })}
+          sweepActive={flow.sweeps.some(s => !s.completed && !s.cancelled)}
+          cleaned={() => {
+            setArtifact(undefined);
+            bumpCleanRevision(n => n + 1);
+            reloadCheckpoints(n => n + 1);
+            setLayoutRevision(n => n + 1);
+          }}
           setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
           saved={({ path, updated_at }) => {
             const next = { ...project, updated_at };
@@ -390,7 +418,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             detail={project.top_module || "—"}
             icon={FolderClosed}
             value={project.id}
-            choices={catalog.map(({ project: p }) => [p.id, p.name])}
+            choices={catalog.map(({ project: p }) => [p.id, p.id === project.id ? project.name : p.name])}
             change={(id) => void selectProject(catalog.find((item) => item.project.id === id)!)}
           />
           <Picker
@@ -455,6 +483,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           {hardware[hw.device_class]}
         </div>
       </header>
+      {preflight && <Preflight client={client} project={project} {...preflight} disabled={disabled}
+        close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} />}
       {editing && !flow.running && (
         <TargetSettings
           target={editing}
@@ -510,6 +540,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             <Dashboard
               key={project.id + project.backend_id}
               projectName={project.name}
+              projectId={project.id}
+              reportRevision={cleanRevision}
               runs={flow.runs}
               metrics={flow.metrics}
               selected={flow.selected}
@@ -520,7 +552,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               analog={project.backend_id === "spice"}
             />
           )}
-          {tab === "Waveforms" && <Waveforms key={opened} {...{ client, project, locked }} />}
+          {tab === "Waveforms" && <Waveforms key={opened + ":" + cleanRevision} {...{ client, project, locked }} />}
           {tab === "Sweep" && schema?.backend_id === project.backend_id && (
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
@@ -546,7 +578,12 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             <div className="source-host" hidden={tab !== "Sources"}>
               <Suspense fallback="Loading editor…">
                 <Sources
-                  key={opened} location={location} client={client} active={tab === "Sources"} sources={project.source_files}
+                  key={opened} location={location} client={client} active={tab === "Sources"} project={project}
+                  cleanRevision={cleanRevision}
+                  apply={(next, names) => {
+                    change(next);
+                    if (names) setModules(names);
+                  }}
                   projectPath={projectPath} locked={flow.running || projectBusy} dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
                   update={(source_files) => change({ ...project, source_files })}
                   relocate={(path) => remember(snapshot, path)}
@@ -562,6 +599,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               key={project.id + backend.id}
               schema={schema}
               project={project}
+              modules={modules}
+              rename={name => change({ ...project, name })}
               topError={topError}
               updateTop={(top_module) => change({ ...project, top_module })}
               pending={!current && !error && !topError}
