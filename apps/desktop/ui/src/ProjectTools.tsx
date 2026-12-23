@@ -116,10 +116,61 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
     }
   }
 
+  const pathInput = useRef<HTMLInputElement>(null);
+  const [picking, setPicking] = useState(false);
+
+  function suggestedSavePath() {
+    return (
+      (path || project.top_module).replace(/\.(ohw|json)$/i, "") +
+      (path.endsWith(".ohw") ? "-copy" : "") +
+      ".ohw"
+    );
+  }
+
   function save(as: boolean) {
     if (locked) return;
-    if (as || !/\.ohw$/i.test(path)) setPanel("Save Project As");
-    else void perform(async () => saved(await client.saveProject(path, project)));
+    if (!as && /\.ohw$/i.test(path)) {
+      void perform(async () => saved(await client.saveProject(path, project)));
+      return;
+    }
+    if (client.pickSaveProjectPath) {
+      void perform(async () => {
+        const picked = await client.pickSaveProjectPath!(suggestedSavePath());
+        if (!picked) return;
+        const dest = /\.(ohw|json)$/i.test(picked) ? picked : picked + ".ohw";
+        saved(await client.saveProjectAs(dest, project));
+      });
+    } else {
+      setPanel("Save Project As");
+    }
+  }
+
+  function openWithPicker() {
+    if (locked) return;
+    if (client.pickProjectFile) {
+      if (!confirmSwitch()) return;
+      void perform(async () => {
+        const picked = await client.pickProjectFile!();
+        if (picked) opened(await client.openProject(picked));
+      });
+    } else {
+      setPanel("Open Project");
+    }
+  }
+
+  async function browseDirectory() {
+    if (!client.pickDirectory || locked || saving || picking) return;
+    setPicking(true);
+    setError("");
+    try {
+      const current = pathInput.current?.value.trim() || undefined;
+      const picked = await client.pickDirectory(current);
+      if (picked && pathInput.current) pathInput.current.value = picked;
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setPicking(false);
+    }
   }
 
   useEffect(() => {
@@ -193,7 +244,7 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
         <small>{path || "No project file linked"}</small>
         <fieldset disabled={locked}>
           <button onClick={() => setPanel("New from Template")}><FilePlus2 />New from Template</button>
-          <button onClick={() => setPanel("Open Project")}><FolderOpen />Open…</button>
+          <button onClick={openWithPicker}><FolderOpen />Open…</button>
           <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
           <hr />
           <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
@@ -242,11 +293,18 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
               )}
               <label>
                 {templates ? "Destination directory" : panel === "Open Project" ? "Project path (.ohw or .json)" : "New project path (.ohw)"}
-                <input name="path" required spellCheck={false} autoFocus={!templates}
-                  placeholder={templates ? "designs/counter" : "designs/counter.ohw"}
-                  defaultValue={panel === "Save Project As" ? (path || project.top_module).replace(/\.(ohw|json)$/i, "") + (path.endsWith(".ohw") ? "-copy" : "") + ".ohw" : ""} />
+                <div className="input-row">
+                  <input ref={pathInput} name="path" required spellCheck={false} autoFocus={!templates}
+                    placeholder={templates ? "designs/counter" : "designs/counter.ohw"}
+                    defaultValue={panel === "Save Project As" ? suggestedSavePath() : ""} />
+                  {templates && client.pickDirectory && (
+                    <button type="button" className="browse" disabled={locked || saving || picking} onClick={() => void browseDirectory()}>
+                      Browse…
+                    </button>
+                  )}
+                </div>
               </label>
-              <small>{client.mode === "tauri" ? "Enter an absolute path or a path relative to the workspace." : "Paths are relative to the workspace."}</small>
+              <small>{client.mode === "tauri" ? "Choose a folder or enter an absolute or workspace-relative path." : "Paths are relative to the workspace."}</small>
               <div className="actions">
                 <button type="button" className="cancel" onClick={close} disabled={saving}>Cancel</button>
                 <button className="primary" disabled={locked || templates?.length === 0}>

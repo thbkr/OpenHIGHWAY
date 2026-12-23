@@ -346,26 +346,31 @@ header .actions { order: 2; margin-left: 0 }
 .file-menu button, .recents button { padding: 9px 10px; width: 100%; justify-content: flex-start; border-radius: 5px; gap: 10px }
 .file-menu hr { border: 0; border-top: 1px solid var(--line); margin: 5px }
 .file-menu svg, .recents svg { color: var(--accent) }
-.modal { background: var(--panel); color: var(--text); padding: 20px; border-radius: 10px; width: min(520px, 94vw); max-height: 85dvh; border: 1px solid #424857; overflow-wrap: anywhere }
+.modal { background: var(--panel); color: var(--text); padding: 20px; border-radius: 10px; width: min(520px, 94vw); max-height: 85dvh; border: 1px solid #424857; white-space: normal; overflow-wrap: anywhere; overflow-x: hidden; overflow-y: auto }
 .modal::backdrop { background: #050710b8 }
 .modal h2 { display: flex; align-items: center; margin-bottom: 18px }
-.modal form, .modal label { display: grid; gap: 12px }
+.modal form, .modal label { display: grid; gap: 12px; min-width: 0 }
 .modal label { gap: 6px; color: #c6ccda; font-weight: 500 }
 .modal .actions { justify-content: flex-end; margin-top: 12px }
 .modal .danger { color: #220812; background: var(--red) }
 .modal .error { margin: 8px 0 }
-.modal small, .modal code { display: block; margin-top: 4px }
-.modal .template { display: flex; align-items: center; padding: 12px; gap: 12px; border-radius: 7px; border: 1px solid #373b4a; cursor: pointer }
+.modal small, .modal code { display: block; margin-top: 4px; white-space: normal; overflow-wrap: anywhere }
+.modal .input-row { display: flex; gap: 8px; min-width: 0 }
+.modal .input-row input { flex: 1; min-width: 0 }
+.modal .input-row .browse { border: 1px solid #3c4252; border-radius: 5px; padding: 0 12px; background: #222634; font-size: 12px }
+.modal .template { display: flex; align-items: flex-start; padding: 12px; gap: 12px; border-radius: 7px; border: 1px solid #373b4a; cursor: pointer; min-width: 0 }
+.modal .template input { margin-top: 2px; flex-shrink: 0 }
+.modal .template > span, .recents button > span { flex: 1; min-width: 0 }
 .template:has(:checked) { background: #28243d; border-color: #8170c7 }
 .template code { color: var(--accent); font-size: 11px }
 .recents button { white-space: normal; text-align: left }
-.doctor section { border-top: 1px solid var(--line); padding: 12px 0 }
+.doctor section { border-top: 1px solid var(--line); padding: 12px 0; min-width: 0 }
 .doctor > h3 { margin-bottom: 12px; justify-content: space-between; text-transform: capitalize }
 .doctor section span { text-transform: uppercase; font-size: 11px }
-.doctor p { line-height: 1.5; margin: 6px 0 }
-.doctor section div { background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; gap: 10px; border-radius: 6px }
+.doctor p { line-height: 1.5; margin: 6px 0; white-space: normal; overflow-wrap: anywhere }
+.doctor section div { background: var(--bg); display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; gap: 10px; border-radius: 6px; min-width: 0 }
 .doctor code { margin: 0; min-width: 0; user-select: all }
-.doctor button { color: var(--accent); font-size: 12px }
+.doctor button { color: var(--accent); font-size: 12px; flex-shrink: 0 }
 .stage-files { display: flex; flex-wrap: wrap; gap: 6px; margin: 0 0 6px 43px }
 .stage-files small { width: 100% }
 .stage-files button { font: 11px var(--mono); border-radius: 4px; padding: 2px 6px; color: #b9adff; border: 1px solid #403954 }

@@ -210,6 +210,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 
 fn main() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         // Not part of the other state: macOS may name a file before `setup` is called.
         .manage(LaunchProject::default())
         .setup(setup)

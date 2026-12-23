@@ -57,14 +57,50 @@ fn project_file(file: PathBuf) -> Option<PathBuf> {
     is_project.then_some(file)
 }
 
-/// Whether the application was started in a directory that somebody chose to work in. Menus and
-/// file managers start it in the home directory, in `/`, or where it is installed.
+/// Whether the application was started in a directory that somebody chose to work in. Menus,
+/// archive extractors, and file managers start it in the home directory, in `/`, in a system or
+/// temp directory, or where it is installed.
 pub fn is_chosen_workspace(dir: &Path, home: Option<&Path>, installed_in: Option<&Path>) -> bool {
+    let temp = std::env::temp_dir();
+    is_chosen_workspace_with_temp(dir, home, installed_in, Some(temp.as_path()))
+}
+
+fn is_chosen_workspace_with_temp(
+    dir: &Path,
+    home: Option<&Path>,
+    installed_in: Option<&Path>,
+    temp_dir: Option<&Path>,
+) -> bool {
     let system = std::env::var_os("SystemRoot").map(PathBuf::from);
     dir.parent().is_some()
         && Some(dir) != home
         && Some(dir) != installed_in
-        && !system.is_some_and(|s| dir.starts_with(s))
+        && !system.as_deref().is_some_and(|s| is_inside(dir, s))
+        && !temp_dir.is_some_and(|t| is_inside(dir, t))
+}
+
+fn is_inside(dir: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        let mut dir_parts = dir.components();
+        for root_part in root.components() {
+            let Some(dir_part) = dir_parts.next() else {
+                return false;
+            };
+            if !dir_part
+                .as_os_str()
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&root_part.as_os_str().to_string_lossy())
+            {
+                return false;
+            }
+        }
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        dir.starts_with(root)
+    }
 }
 
 #[cfg(test)]
@@ -108,12 +144,13 @@ mod tests {
     }
 
     #[test]
-    fn does_not_work_where_it_is_installed() {
+    fn does_not_work_where_it_is_installed_or_in_temp() {
         let chosen = |dir: &str| {
-            is_chosen_workspace(
+            is_chosen_workspace_with_temp(
                 Path::new(dir),
                 Some(Path::new("/home/me")),
                 Some(Path::new("/opt/app")),
+                Some(Path::new("/tmp")),
             )
         };
         assert!(chosen("/home/me/chips"));
@@ -121,5 +158,7 @@ mod tests {
         assert!(!chosen("/home/me"));
         assert!(!chosen("/"));
         assert!(!chosen("/opt/app"));
+        assert!(!chosen("/tmp"));
+        assert!(!chosen("/tmp/BNZ.6b2be2262"));
     }
 }

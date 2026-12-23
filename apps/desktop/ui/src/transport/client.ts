@@ -1,5 +1,6 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { MockWorkspace } from "./mockWorkspace";
 import type { WorkspaceClient } from "./workspace";
 import { simulate } from "./simulate";
@@ -26,6 +27,9 @@ export interface OpenHighwayClient extends WorkspaceClient {
   mode: "tauri" | "http" | "mock";
   takeLaunchProject?(): Promise<string | null>;
   onLaunchProject?(notify: () => void): Promise<() => void>;
+  pickProjectFile?(): Promise<string | null>;
+  pickSaveProjectPath?(defaultPath?: string): Promise<string | null>;
+  pickDirectory?(defaultPath?: string): Promise<string | null>;
   probeHardware(): Promise<HardwareProfile>;
   listBackends(): Promise<BackendInfo[]>;
   getConfigSchema(backendId: string): Promise<ConfigSchema>;
@@ -47,6 +51,34 @@ class TauriTransport implements OpenHighwayClient {
   }
   onLaunchProject(notify: () => void) {
     return listen("launch-project", notify);
+  }
+  async pickProjectFile() {
+    const selected = await openDialog({
+      title: "Open OpenHIGHWAY Project",
+      multiple: false,
+      directory: false,
+      filters: [
+        { name: "OpenHIGHWAY Project", extensions: ["ohw", "json"] },
+        { name: "All Files", extensions: ["*"] },
+      ],
+    });
+    return typeof selected === "string" ? selected : null;
+  }
+  async pickSaveProjectPath(defaultPath?: string) {
+    return saveDialog({
+      title: "Save OpenHIGHWAY Project As",
+      defaultPath,
+      filters: [{ name: "OpenHIGHWAY Project", extensions: ["ohw"] }],
+    });
+  }
+  async pickDirectory(defaultPath?: string) {
+    const selected = await openDialog({
+      title: "Select Destination Directory",
+      multiple: false,
+      directory: true,
+      defaultPath,
+    });
+    return typeof selected === "string" ? selected : null;
   }
 
   openProject(path: string) {
