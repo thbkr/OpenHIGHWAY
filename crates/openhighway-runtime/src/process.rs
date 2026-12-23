@@ -1,0 +1,180 @@
+//! Child-process supervision shared by `LocalRuntime` and `DockerRuntime`:
+//! live line streaming, cancellation, and whole-process-tree teardown.
+
+use chrono::Utc;
+use openhighway_core::{CoreError, LogLine, LogSeverity, Result};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::{Child, Command};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::ExecOutput;
+
+/// How long a cancelled process tree gets to exit after SIGTERM before SIGKILL.
+const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+
+/// A running child whose stdout/stderr are forwarded line by line to a log channel.
+///
+/// The child leads its own process group, so stopping it also stops everything it spawned
+/// (`make` -> `yosys`/`openroad`). Dropping an unfinished process kills the whole group.
+pub(crate) struct StreamedProcess {
+    child: Child,
+    readers: JoinSet<()>,
+    pgid: Option<u32>,
+}
+
+impl StreamedProcess {
+    pub(crate) fn spawn(
+        mut cmd: Command,
+        program: &str,
+        node_id: Option<String>,
+        log_tx: mpsc::Sender<LogLine>,
+    ) -> Result<Self> {
+        // stdin must be closed: EDA shells would otherwise wait on the server's terminal.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| CoreError::Runtime(format!("failed to spawn '{program}': {e}")))?;
+
+        let mut readers = JoinSet::new();
+        if let Some(out) = child.stdout.take() {
+            readers.spawn(forward_lines(
+                out,
+                LogSeverity::Stdout,
+                node_id.clone(),
+                log_tx.clone(),
+            ));
+        }
+        if let Some(err) = child.stderr.take() {
+            readers.spawn(forward_lines(err, LogSeverity::Stderr, node_id, log_tx));
+        }
+
+        let pgid = child.id();
+        Ok(Self {
+            child,
+            readers,
+            pgid,
+        })
+    }
+
+    /// Waits for exit and for all output to be forwarded. Cancel-safe.
+    pub(crate) async fn wait(&mut self) -> Result<ExecOutput> {
+        let status = self
+            .child
+            .wait()
+            .await
+            .map_err(|e| CoreError::Runtime(format!("process wait failed: {e}")))?;
+        while self.readers.join_next().await.is_some() {}
+        self.pgid = None;
+        Ok(ExecOutput {
+            exit_code: status.code().unwrap_or(-1),
+        })
+    }
+
+    pub(crate) fn has_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)))
+    }
+
+    /// Stops the whole process group: SIGTERM, a grace period, then SIGKILL.
+    pub(crate) async fn terminate(&mut self) {
+        self.signal_group(false);
+        let _ = tokio::time::timeout(TERMINATE_GRACE, self.child.wait()).await;
+        // Also reaps descendants that outlived the group leader.
+        self.signal_group(true);
+        let _ = self.child.start_kill();
+        let _ = self.child.wait().await;
+        self.pgid = None;
+        // Forward whatever was already buffered, but never hang on an inherited pipe.
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while self.readers.join_next().await.is_some() {}
+        })
+        .await;
+        self.readers.abort_all();
+    }
+
+    #[cfg(unix)]
+    fn signal_group(&self, force: bool) {
+        if let Some(pgid) = self.pgid.and_then(|p| i32::try_from(p).ok()) {
+            let signal = if force { libc::SIGKILL } else { libc::SIGTERM };
+            // SAFETY: plain syscall without memory access; the group was created by us at spawn.
+            unsafe {
+                libc::kill(-pgid, signal);
+            }
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn signal_group(&self, _force: bool) {}
+}
+
+impl Drop for StreamedProcess {
+    fn drop(&mut self) {
+        self.signal_group(true);
+    }
+}
+
+async fn forward_lines<R: AsyncRead + Unpin>(
+    stream: R,
+    fallback: LogSeverity,
+    node_id: Option<String>,
+    log_tx: mpsc::Sender<LogLine>,
+) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::new();
+    let mut seq = 0u64;
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // Tool logs are not guaranteed to be UTF-8. Decode lossily: stopping at a bad byte
+        // would leave the pipe full and block the tool forever.
+        let line = String::from_utf8_lossy(&buf);
+        let text = line.trim_end_matches(['\n', '\r']).to_string();
+        seq += 1;
+        // A closed receiver only means nobody is listening; keep draining the pipe.
+        let _ = log_tx
+            .send(LogLine {
+                seq,
+                timestamp: Utc::now(),
+                node_id: node_id.clone(),
+                severity: classify_severity(&text, fallback),
+                text,
+            })
+            .await;
+    }
+}
+
+fn classify_severity(line: &str, fallback: LogSeverity) -> LogSeverity {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("[ERROR") || upper.starts_with("ERROR:") {
+        LogSeverity::Error
+    } else if upper.contains("[WARNING") || upper.starts_with("WARNING:") {
+        LogSeverity::Warning
+    } else {
+        fallback
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_openroad_and_yosys_prefixes() {
+        let c = |l| classify_severity(l, LogSeverity::Stdout);
+        assert_eq!(c("[ERROR GRT-0119] congestion"), LogSeverity::Error);
+        assert_eq!(c("[WARNING STA-0441] x"), LogSeverity::Warning);
+        assert_eq!(c("Warning: wire unused"), LogSeverity::Warning);
+        assert_eq!(c("0 errors found"), LogSeverity::Stdout);
+    }
+}

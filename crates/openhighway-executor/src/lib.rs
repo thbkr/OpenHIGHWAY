@@ -1,0 +1,17 @@
+//! Asynchronous DAG executor.
+//!
+//! - [`ExecutableBackend`]: what a flow adapter implements on top of `FlowBackend` to be runnable.
+//! - [`RunManager`]: starts, tracks and cancels runs; shared by the Axum server and the Tauri shell.
+//! - [`EventStream`]: a per-client view of `AppEvent`s that stays consistent for late or slow clients.
+
+mod backend;
+mod events;
+mod manager;
+mod run;
+
+pub use backend::{ExecContext, ExecutableBackend, NodeOutcome};
+pub use events::EventStream;
+pub use manager::{RunManager, default_workspace_root};
+
+#[cfg(test)]
+mod tests;

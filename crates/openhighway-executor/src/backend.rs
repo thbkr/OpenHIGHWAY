@@ -1,0 +1,104 @@
+use async_trait::async_trait;
+use chrono::Utc;
+use openhighway_core::{
+    FlowBackend, FlowNode, LogLine, LogSeverity, ProjectManifest, Result, RunMetrics,
+};
+use openhighway_runtime::{ExecOutput, ExecRequest, ExecutionRuntime};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+/// Result of a node that ran to completion. Failures are reported as `Err` instead.
+#[derive(Debug, Default)]
+pub struct NodeOutcome {
+    /// Marks the node `SucceededWithWarnings`, e.g. for remaining DRC or timing violations.
+    pub warnings: bool,
+    /// Metrics known after this node; merged into the metrics of the run.
+    pub metrics: Option<RunMetrics>,
+}
+
+/// A `FlowBackend` whose flow graph can be executed.
+///
+/// Implementations must do all command and file work through [`ExecContext::runtime`] (or the
+/// `exec` helpers), so the same flow runs locally, in Docker, or on a remote server.
+#[async_trait]
+pub trait ExecutableBackend: FlowBackend {
+    /// Runs once before the first node, e.g. to write the generated tool configuration.
+    async fn prepare(&self, ctx: &ExecContext) -> Result<()>;
+
+    /// Runs one node. Called concurrently for independent nodes.
+    async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome>;
+}
+
+/// Everything a backend needs while preparing a run or running one of its nodes.
+pub struct ExecContext {
+    pub run_id: String,
+    pub project: Arc<ProjectManifest>,
+    pub runtime: Arc<dyn ExecutionRuntime>,
+    pub cancel: CancellationToken,
+    pub(crate) node_id: Option<String>,
+    pub(crate) log_tx: mpsc::Sender<LogLine>,
+}
+
+impl ExecContext {
+    /// Adds a line to the live log of the current node.
+    pub async fn log(&self, severity: LogSeverity, text: impl Into<String>) {
+        let line = LogLine {
+            seq: 0, // Assigned when the line is published.
+            timestamp: Utc::now(),
+            node_id: self.node_id.clone(),
+            severity,
+            text: text.into(),
+        };
+        let _ = self.log_tx.send(line).await;
+    }
+
+    /// Runs a command in the workspace root, streaming its output to the live log.
+    pub async fn exec(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    ) -> Result<ExecOutput> {
+        let req = self.request(program, args, env);
+        self.runtime.exec(req, self.log_tx.clone()).await
+    }
+
+    /// Runs a command and returns its stdout lines instead of logging them.
+    pub async fn exec_capture(
+        &self,
+        program: &str,
+        args: Vec<String>,
+    ) -> Result<(ExecOutput, Vec<String>)> {
+        let (tx, mut rx) = mpsc::channel::<LogLine>(1024);
+        let collect = async {
+            let mut lines = Vec::new();
+            while let Some(line) = rx.recv().await {
+                if line.severity != LogSeverity::Stderr {
+                    lines.push(line.text);
+                }
+            }
+            lines
+        };
+        let req = self.request(program, args, BTreeMap::new());
+        let (output, lines) = tokio::join!(self.runtime.exec(req, tx), collect);
+        Ok((output?, lines))
+    }
+
+    fn request(
+        &self,
+        program: &str,
+        args: Vec<String>,
+        env: BTreeMap<String, String>,
+    ) -> ExecRequest {
+        ExecRequest {
+            program: program.into(),
+            args,
+            cwd: ".".into(),
+            env,
+            node_id: self.node_id.clone(),
+            cancel: self.cancel.clone(),
+        }
+    }
+}

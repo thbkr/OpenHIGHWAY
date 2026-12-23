@@ -4,6 +4,7 @@ members = [
     "crates/openhighway-core",
     "crates/openhighway-hw-probe",
     "crates/openhighway-runtime",
+    "crates/openhighway-executor",
     "crates/openhighway-viz-core",
     "crates/openhighway-renderer",
     "crates/openhighway-backend-orfs",
@@ -30,18 +31,22 @@ axum = { version = "0.8", features = ["ws"] }
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
+libc = "0.2"
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["rt"] }
 tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # Internal workspace crates
 openhighway-core = { path = "crates/openhighway-core" }
+openhighway-executor = { path = "crates/openhighway-executor" }
 openhighway-hw-probe = { path = "crates/openhighway-hw-probe" }
+openhighway-runtime = { path = "crates/openhighway-runtime" }
 openhighway-viz-core = { path = "crates/openhighway-viz-core" }
 openhighway-renderer = { path = "crates/openhighway-renderer" }
 openhighway-backend-orfs = { path = "crates/openhighway-backend-orfs" }

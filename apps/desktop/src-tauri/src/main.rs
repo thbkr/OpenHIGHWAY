@@ -12,18 +12,24 @@ use openhighway_core::{
     BackendInfo, ConfigSchema, FlowBackend, FlowGraph, GeneratedConfigBundle, HardwareProfile,
     ProjectManifest, ViewportRequest,
 };
+use openhighway_executor::{default_workspace_root, RunManager};
 use openhighway_hw_probe::{probe_hardware, DevicePreference};
 use openhighway_renderer::{select_render_backend, RenderBackend};
 use openhighway_viz_core::LayoutDocument;
 use std::collections::HashMap;
-use std::sync::Arc;
-use tauri::State;
+use std::sync::{Arc, Mutex};
+use tauri::{async_runtime::JoinHandle, Emitter, Manager, RunEvent, State, WebviewWindow};
+
+/// Tauri event carrying every `AppEvent`, the counterpart of the server's `/api/events`.
+const APP_EVENT: &str = "app-event";
 
 struct DesktopState {
     hardware: HardwareProfile,
     backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
     demo_layout: LayoutDocument,
+    runs: RunManager,
+    event_forwarder: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[tauri::command]
@@ -74,6 +80,49 @@ fn plan_flow(
     backend.build_flow_graph(&project).map_err(|e| e.to_string())
 }
 
+/// Starts a run and returns its id at once. Progress is reported through `app-event`.
+// Async, because starting a run needs the Tokio runtime that async commands are executed on.
+#[tauri::command]
+async fn run_flow(
+    state: State<'_, DesktopState>,
+    project: ProjectManifest,
+    target_node_id: Option<String>,
+) -> Result<String, String> {
+    state
+        .runs
+        .start_run(project, target_node_id)
+        .map_err(|e| e.to_string())
+}
+
+/// Requests cancellation. A `run_finished` event tells when everything has stopped.
+#[tauri::command]
+fn cancel_run(state: State<'_, DesktopState>, run_id: String) -> Result<(), String> {
+    state.runs.cancel_run(&run_id).map_err(|e| e.to_string())
+}
+
+/// Starts sending `app-event`s to the calling window, beginning with the runs in progress.
+///
+/// The UI calls this once its listener is registered, so nothing is emitted before anyone can
+/// hear it. Calling it again, e.g. after a page reload, replaces the previous subscription.
+#[tauri::command]
+fn subscribe_events(state: State<'_, DesktopState>, window: WebviewWindow) {
+    let mut events = state.runs.subscribe();
+    let forwarder = tauri::async_runtime::spawn(async move {
+        while let Some(event) = events.next().await {
+            if window.emit_to(window.label(), APP_EVENT, &event).is_err() {
+                break;
+            }
+        }
+    });
+    let mut current = state
+        .event_forwarder
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if let Some(previous) = current.replace(forwarder) {
+        previous.abort();
+    }
+}
+
 /// Binary RGBA8 layout frame command — zero JSON polygon overhead.
 #[tauri::command]
 fn render_layout_frame(
@@ -107,6 +156,11 @@ fn main() {
         backends,
         renderer,
         demo_layout: LayoutDocument::synthetic_demo(),
+        runs: RunManager::new(
+            default_workspace_root().expect("current directory is accessible"),
+            [Arc::new(OrfsBackend::new()) as _],
+        ),
+        event_forwarder: Mutex::new(None),
     };
 
     tauri::Builder::default()
@@ -117,8 +171,18 @@ fn main() {
             get_config_schema,
             preview_generated_config,
             plan_flow,
+            run_flow,
+            cancel_run,
+            subscribe_events,
             render_layout_frame,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running OpenHIGHWAY desktop");
+        .build(tauri::generate_context!())
+        .expect("error while building OpenHIGHWAY desktop")
+        .run(|app, event| {
+            if let RunEvent::Exit = event {
+                // EDA tools run in process groups and containers of their own and would
+                // otherwise outlive the application.
+                tauri::async_runtime::block_on(app.state::<DesktopState>().runs.shutdown());
+            }
+        });
 }
