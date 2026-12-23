@@ -1,7 +1,7 @@
 //! Streaming GDSII reader. Only the hierarchy and its rectangles are kept in memory.
 
 use openhighway_core::{CoreError, Result};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 
 use crate::geometry::{DbuRect, Point, decompose};
@@ -11,6 +11,8 @@ use crate::geometry::{DbuRect, Point, decompose};
 pub(crate) struct Library {
     pub(crate) um_per_dbu: f64,
     pub(crate) cells: Vec<RawCell>,
+    /// Only a DEF has names.
+    pub(crate) layer_names: BTreeMap<(u16, u16), String>,
 }
 
 #[derive(Debug, Default)]

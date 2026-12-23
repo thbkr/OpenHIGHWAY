@@ -6,6 +6,8 @@ use serde_json::{Value, json};
 /// Names, units and limits of the settings that a backend has for the same thing.
 struct Knobs {
     clock_period: &'static str,
+    /// Constraints written by the user. They define the clocks if this is set.
+    constraints: &'static str,
     utilization: &'static str,
     /// Used if the project does not set it.
     default_utilization: f64,
@@ -22,6 +24,7 @@ struct Knobs {
 
 const ORFS: Knobs = Knobs {
     clock_period: "clock_period_ns",
+    constraints: "custom_sdc_file",
     utilization: "core_utilization",
     default_utilization: 40.0,
     min_utilization: 5.0,
@@ -34,6 +37,7 @@ const ORFS: Knobs = Knobs {
 
 const LIBRELANE: Knobs = Knobs {
     clock_period: "CLOCK_PERIOD",
+    constraints: "PNR_SDC_FILE",
     utilization: "FP_CORE_UTIL",
     // The PDK may have another default.
     default_utilization: 50.0,
@@ -130,9 +134,15 @@ pub(crate) fn relax_layout(project: &ProjectManifest, with_density: bool) -> Vec
     fixes
 }
 
-/// A clock period that the worst path fits in, with a small margin.
+/// A clock period that the worst path fits in, with a small margin. Or the file that has it.
 pub(crate) fn relax_clock(project: &ProjectManifest, slack: Option<f64>) -> Option<QuickFix> {
     let knobs = knobs(project)?;
+    let constraints = project.config.get(knobs.constraints);
+    if let Some(file) = constraints.and_then(|v| v.as_str()).map(str::trim)
+        && !file.is_empty()
+    {
+        return Some(open_file(file, None));
+    }
     let current = number(project, knobs.clock_period).unwrap_or(DEFAULT_CLOCK_PERIOD_NS);
     let needed = match slack {
         Some(slack) => (current - slack) * 1.02,

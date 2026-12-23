@@ -1,0 +1,347 @@
+//! Checks a project for mistakes that would otherwise show up minutes into a flow.
+
+use openhighway_core::{
+    CoreError, DesignDomain, DiagnosticSeverity, ExecutionTargetConfig, PreflightIssue,
+    PreflightRequest, PreflightResponse, ProjectManifest, QuickFix, QuickFixAction, Result,
+};
+use openhighway_workspace::Workspace;
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+use crate::classify::{File, Kind, classify, dependencies};
+use crate::lexer::{tokens, without_comments};
+use crate::top;
+
+/// With this many pins, an area that is calculated from the cells is often too small for them.
+const MANY_PINS: u32 = 250;
+
+/// Names of the settings that matter here. They differ between the backends.
+struct Keys {
+    clock_port: &'static str,
+    die_area: &'static str,
+    constraints: &'static [&'static str],
+    /// Overrides of parameters.
+    parameters: Option<&'static str>,
+    /// Further settings by the names of the tools.
+    extra: &'static str,
+}
+
+fn keys(backend_id: &str) -> Option<Keys> {
+    match backend_id {
+        "orfs" => Some(Keys {
+            clock_port: "clock_port",
+            die_area: "die_area",
+            constraints: &["custom_sdc_file"],
+            parameters: Some("verilog_top_params"),
+            extra: "extra_mk_vars",
+        }),
+        "librelane" => Some(Keys {
+            clock_port: "CLOCK_PORT",
+            die_area: "DIE_AREA",
+            constraints: &["PNR_SDC_FILE"],
+            parameters: None,
+            extra: "extra_json",
+        }),
+        _ => None,
+    }
+}
+
+struct Checks {
+    issues: Vec<PreflightIssue>,
+}
+
+impl Checks {
+    fn add(
+        &mut self,
+        severity: DiagnosticSeverity,
+        code: &str,
+        title: &str,
+        detail: String,
+    ) -> &mut PreflightIssue {
+        self.issues.push(PreflightIssue {
+            severity,
+            code: code.into(),
+            title: title.into(),
+            detail,
+            quick_fix: None,
+        });
+        self.issues.last_mut().expect("was just added")
+    }
+}
+
+/// Text of a setting. Forms send numbers as text as well.
+fn text(project: &ProjectManifest, key: &str) -> String {
+    match project.config.get(key) {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(text)) => text.trim().into(),
+        Some(other) => other.to_string(),
+    }
+}
+
+/// Where a file that a project refers to is.
+enum Located {
+    /// Text without comments, or None if it cannot be read.
+    Here(Option<String>),
+    Missing,
+    /// On the execution target, as far as can be told.
+    Elsewhere,
+}
+
+fn locate(workspace: &Workspace, project: &ProjectManifest, path: &str) -> Result<Located> {
+    let is_ssh = matches!(project.target, ExecutionTargetConfig::SshRemote { .. });
+    let is_local = matches!(project.target, ExecutionTargetConfig::Local { .. });
+    let Ok(inside) = workspace.relative_path(path) else {
+        // Such as a file of a PDK inside of a container.
+        let exists = is_local && std::path::Path::new(path).is_file();
+        return Ok(match is_local && !exists {
+            true => Located::Missing,
+            false => Located::Elsewhere,
+        });
+    };
+    if inside.is_empty() || workspace.is_dir(&inside).unwrap_or(false) {
+        return Ok(Located::Missing);
+    }
+    match workspace.read_lossy(&inside) {
+        Ok(text) => Ok(Located::Here(Some(without_comments(&text)))),
+        Err(CoreError::NotFound(_)) if is_ssh => Ok(Located::Elsewhere),
+        Err(CoreError::NotFound(_)) => Ok(Located::Missing),
+        // Too large, or not readable.
+        Err(CoreError::Config(_) | CoreError::Io(_)) => Ok(Located::Here(None)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Finds missing and misplaced files, and settings that do not fit to them. Reads the sources, but
+/// starts no tools.
+pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<PreflightResponse> {
+    use DiagnosticSeverity::{Error, Info, Warning};
+    let project = &request.project;
+    let is_digital = matches!(project.domain, DesignDomain::Digital);
+    let mut checks = Checks { issues: vec![] };
+
+    let mut paths: Vec<&str> = Vec::new();
+    let mut texts: Vec<String> = Vec::new();
+    // Whether all sources are known, so that what is not in them does not exist.
+    let mut is_complete = true;
+    for path in &project.source_files {
+        match locate(workspace, project, path)? {
+            Located::Here(text) => {
+                is_complete &= text.is_some();
+                paths.push(path);
+                texts.push(text.unwrap_or_default());
+            }
+            Located::Missing => {
+                is_complete = false;
+                let detail = format!("'{path}' does not exist in the workspace.");
+                checks.add(Error, "missing_source", "Source file is missing", detail);
+            }
+            Located::Elsewhere => {
+                is_complete = false;
+                let detail = format!(
+                    "'{path}' is not in the local workspace. It has to exist on the execution target."
+                );
+                checks.add(
+                    Info,
+                    "remote_source",
+                    "Source file cannot be checked",
+                    detail,
+                );
+            }
+        }
+    }
+    if !is_digital {
+        return Ok(finish(checks));
+    }
+    if project.source_files.is_empty() {
+        let detail = "Add the RTL files of the design to the project.".to_string();
+        checks.add(Error, "no_sources", "No source files", detail);
+        return Ok(finish(checks));
+    }
+
+    let files: Vec<File> = paths
+        .iter()
+        .zip(&texts)
+        .map(|(p, t)| File::new(p, t))
+        .collect();
+    let dependencies = dependencies(&files);
+    let kinds = classify(&files, &dependencies);
+    for (file, kind) in files.iter().zip(&kinds) {
+        let (code, title, what) = match kind {
+            Kind::Rtl => continue,
+            Kind::Testbench => (
+                "testbench_in_sources",
+                "Testbench among the sources",
+                "a testbench",
+            ),
+            Kind::Helper => (
+                "simulation_file_in_sources",
+                "Simulation file among the sources",
+                "only for simulation, such as assertions or a scoreboard",
+            ),
+        };
+        let detail = format!(
+            "'{}' looks like it is {what}. Synthesis may fail on it, so remove it from the source files.",
+            file.path
+        );
+        checks.add(Warning, code, title, detail);
+    }
+    check_order(&files, &mut checks);
+
+    let name = project.top_module.trim();
+    let design: Vec<&File> = files.iter().collect();
+    let found = top::find_module(&design, name);
+    // Not found here if only simulation sees it, or if a macro makes up its name.
+    let is_mentioned = || texts.iter().any(|text| tokens(text).contains(&name));
+    if found.is_none() && is_complete && (name.is_empty() || !is_mentioned()) {
+        let rtl = files
+            .iter()
+            .zip(&kinds)
+            .filter(|(_, kind)| **kind == Kind::Rtl);
+        let rtl: Vec<&File> = rtl.map(|(file, _)| file).collect();
+        let hint =
+            top::find_top(&rtl).map(|top| format!(" The sources suggest '{}'.", top.module.name));
+        let detail = match name {
+            "" => "The project has no top module.".to_string(),
+            name => format!("No source file has a module called '{name}'."),
+        };
+        let detail = detail + &hint.unwrap_or_default();
+        checks.add(
+            Error,
+            "top_module_not_found",
+            "Top module not found",
+            detail,
+        );
+    }
+
+    let Some(keys) = keys(&project.backend_id) else {
+        return Ok(finish(checks));
+    };
+    let mut has_constraints = false;
+    for key in keys.constraints {
+        let path = text(project, key);
+        if path.is_empty() {
+            continue;
+        }
+        has_constraints = true;
+        if let Located::Missing = locate(workspace, project, &path)? {
+            let detail = format!("'{path}' ({key}) does not exist in the workspace.");
+            checks.add(
+                Error,
+                "missing_constraints",
+                "Constraint file is missing",
+                detail,
+            );
+        }
+    }
+    if let Some(found) = found {
+        // Constraints of the user name their clocks themselves. LibreLane needs the port anyway.
+        if !(has_constraints && project.backend_id == "orfs") {
+            check_clock(project, keys.clock_port, found.module, &mut checks);
+        }
+        let overrides = overrides(project, keys.parameters);
+        let pins = top::io_pins(found, &design, &overrides);
+        let extra = project
+            .config
+            .get(keys.extra)
+            .and_then(|v| v.get("DIE_AREA"));
+        let has_area = !text(project, keys.die_area).is_empty() || extra.is_some();
+        if pins >= MANY_PINS && !has_area {
+            let detail = format!(
+                "'{name}' has about {pins} pins, but no die area is set ({}). The area that is calculated from the cells may have too little room for them.",
+                keys.die_area
+            );
+            checks.add(
+                Warning,
+                "many_io_pins",
+                "Many pins without a die area",
+                detail,
+            );
+        }
+    }
+    Ok(finish(checks))
+}
+
+fn finish(checks: Checks) -> PreflightResponse {
+    let is_error = |issue: &PreflightIssue| matches!(issue.severity, DiagnosticSeverity::Error);
+    PreflightResponse {
+        ready: !checks.issues.iter().any(is_error),
+        issues: checks.issues,
+    }
+}
+
+/// A package has to be compiled before everything that uses it.
+fn check_order(files: &[File], checks: &mut Checks) {
+    for (i, file) in files.iter().enumerate() {
+        for (package, _) in &file.source.packages {
+            let users = files[..i].iter().filter(|user| {
+                let source = &user.source;
+                let is_own = source.packages.iter().any(|(name, _)| name == package);
+                source.references.contains(package) && !is_own
+            });
+            let users: Vec<String> = users.map(|user| format!("'{}'", user.path)).collect();
+            if users.is_empty() {
+                continue;
+            }
+            let more = users.len().saturating_sub(3);
+            let more = if more > 0 {
+                format!(" and {more} more")
+            } else {
+                String::new()
+            };
+            let detail = format!(
+                "'{}' defines the package '{package}', but comes after {}{more}, which use it. Move it before them.",
+                file.path,
+                users[..users.len().min(3)].join(", ")
+            );
+            let title = "Package comes after its users";
+            checks.add(DiagnosticSeverity::Warning, "package_order", title, detail);
+        }
+    }
+}
+
+fn check_clock(
+    project: &ProjectManifest,
+    key: &str,
+    module: &crate::source::Module,
+    checks: &mut Checks,
+) {
+    let clock = match text(project, key) {
+        // The default of both backends.
+        text if text.is_empty() => "clk".to_string(),
+        text => text,
+    };
+    if module.ports.iter().any(|port| port.name == clock) {
+        return;
+    }
+    let detail = format!(
+        "'{}' has no port called '{clock}', so the design would have no clock.",
+        module.name
+    );
+    let title = "Clock port not found";
+    let issue = checks.add(
+        DiagnosticSeverity::Warning,
+        "clock_port_not_found",
+        title,
+        detail,
+    );
+    issue.quick_fix = top::clock_port(module).map(|port| QuickFix {
+        id: "use-clock-port".into(),
+        label: format!("Use '{port}' as the clock"),
+        description: format!("Sets {key} to '{port}'."),
+        action: QuickFixAction::SetConfig {
+            key: key.into(),
+            value: json!(port),
+            rerun_from_node: None,
+        },
+    });
+}
+
+/// `WIDTH=32 DEPTH=4`
+fn overrides(project: &ProjectManifest, key: Option<&str>) -> HashMap<String, i64> {
+    let text = key.map(|key| text(project, key)).unwrap_or_default();
+    let pairs = text
+        .split_whitespace()
+        .filter_map(|word| word.split_once('='));
+    let numbers = pairs.filter_map(|(name, value)| Some((name.to_string(), value.parse().ok()?)));
+    numbers.collect()
+}

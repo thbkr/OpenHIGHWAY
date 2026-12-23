@@ -7,6 +7,7 @@
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, LogLine, Result, RtlSimRequest, RtlSimResult, RtlSimulator,
 };
+use openhighway_rtl::lexer::{is_identifier, tokens, without_comments};
 use openhighway_runtime::{DockerImageFamily, ExecRequest, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{
     Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
@@ -121,15 +122,6 @@ pub(crate) struct Simulation {
     sources: Vec<String>,
     /// Everything that is needed, including headers and data files.
     files: Vec<String>,
-}
-
-fn is_identifier(name: &str) -> bool {
-    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.chars().all(is_identifier_char)
-}
-
-fn is_identifier_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '$'
 }
 
 /// Nothing that separates arguments or that a shell replaces.
@@ -515,31 +507,6 @@ fn dump_module(simulator: &str, top: &str, path: &str) -> String {
     )
 }
 
-/// Replaces comments by spaces.
-fn without_comments(code: &str) -> String {
-    let mut clean = String::with_capacity(code.len());
-    let mut rest = code;
-    while let Some(c) = rest.chars().next() {
-        let skipped = if rest.starts_with("//") {
-            rest.find('\n').unwrap_or(rest.len())
-        } else if rest.starts_with("/*") {
-            rest.find("*/").map_or(rest.len(), |end| end + 2)
-        } else if c == '"' {
-            let end = string_end(rest);
-            clean.push_str(&rest[..end]);
-            rest = &rest[end..];
-            continue;
-        } else {
-            clean.push(c);
-            rest = &rest[c.len_utf8()..];
-            continue;
-        };
-        clean.push(' ');
-        rest = &rest[skipped..];
-    }
-    clean
-}
-
 /// Whether the file given to `$dumpfile` is an FST file.
 fn writes_fst(code: &str) -> bool {
     let calls = code.split("$dumpfile").skip(1);
@@ -584,37 +551,6 @@ fn uses_systemverilog(code: &str) -> bool {
     tokens.iter().any(|t| ["package", "import"].contains(t)) || tokens.windows(2).any(is_assertion)
 }
 
-/// Words, strings and other characters of code without comments.
-fn tokens(code: &str) -> Vec<&str> {
-    let mut tokens: Vec<&str> = Vec::new();
-    let mut rest = code;
-    while let Some(c) = rest.chars().next() {
-        let end = if is_identifier_char(c) {
-            rest.find(|c| !is_identifier_char(c)).unwrap_or(rest.len())
-        } else if c == '"' {
-            string_end(rest)
-        } else {
-            c.len_utf8()
-        };
-        if !c.is_whitespace() {
-            tokens.push(&rest[..end]);
-        }
-        rest = &rest[end..];
-    }
-    tokens
-}
-
-/// Length of the string that the code begins with. Its end is a quotation mark that is not escaped.
-fn string_end(code: &str) -> usize {
-    let mut escaped = false;
-    let end = code[1..].find(|c| {
-        let ends = (c == '"' || c == '\n') && !escaped;
-        escaped = c == '\\' && !escaped;
-        ends
-    });
-    end.map_or(code.len(), |end| end + 2)
-}
-
 /// The module of a testbench that no other one in the file uses. Among several, one without ports
 /// is preferred, then one that is named like a testbench, then the last one.
 fn find_top(code: &str) -> Option<String> {
@@ -637,7 +573,8 @@ fn find_top(code: &str) -> Option<String> {
             *token == name
                 && i != at
                 && next.is_some_and(|next| *next == "#" || is_identifier(next))
-                && i.checked_sub(1).is_none_or(|before| tokens[before] != ":")
+                && i.checked_sub(1)
+                    .is_none_or(|before| ![":", "::"].contains(&tokens[before]))
         })
     };
     let has_ports = |at: usize| match tokens.get(at + 1..) {
@@ -725,11 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn comments_and_strings_are_told_apart() {
-        assert_eq!(
-            without_comments("a \"// no \\\" comment\" // yes\nb /* c\n */ d /* e"),
-            "a \"// no \\\" comment\"  \nb   d  "
-        );
+    fn recognizes_fst_files() {
         assert!(writes_fst("$dumpfile( \"a/b.fst\" );"));
         assert!(!writes_fst("$dumpfile(\"a.vcd\"); x = \"b.fst\";"));
     }

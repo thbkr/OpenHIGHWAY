@@ -57,18 +57,23 @@ pub fn analyze_diagnostics(req: AnalyzeDiagnosticsRequest) -> AnalyzeDiagnostics
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::DesktopState;
     use openhighway_hw_probe::{DevicePreference, probe_hardware};
     use openhighway_renderer::select_render_backend;
-    use tauri::ipc::{CallbackFn, InvokeBody};
+    use std::path::Path;
+    use tauri::ipc::{CallbackFn, Invoke, InvokeBody};
     use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder};
     use tauri::webview::InvokeRequest;
     use tauri::{WebviewWindow, WebviewWindowBuilder};
 
     /// Calls a command like `invoke` in the UI does.
-    fn invoke(window: &WebviewWindow<MockRuntime>, cmd: &str, args: Value) -> Result<Value, Value> {
+    pub(crate) fn invoke(
+        window: &WebviewWindow<MockRuntime>,
+        cmd: &str,
+        args: Value,
+    ) -> Result<Value, Value> {
         let url = if cfg!(any(windows, target_os = "android")) {
             "http://tauri.localhost"
         } else {
@@ -86,18 +91,33 @@ mod tests {
         get_ipc_response(window, request).map(|body| body.deserialize().unwrap())
     }
 
+    /// A window of an application with these commands.
+    pub(crate) fn window(
+        root: &Path,
+        commands: impl Fn(Invoke<MockRuntime>) -> bool + Send + Sync + 'static,
+    ) -> WebviewWindow<MockRuntime> {
+        let hardware = probe_hardware(DevicePreference::ForceCpu);
+        let renderer = select_render_backend(&hardware);
+        let recent = root.join("recent.json");
+        let app = mock_builder()
+            .manage(DesktopState::new(hardware, renderer, root.into(), recent))
+            .invoke_handler(commands)
+            .build(tauri::test::mock_context(tauri::test::noop_assets()))
+            .unwrap();
+        WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap()
+    }
+
     /// Names and arguments as agreed with the UI.
     #[test]
     fn commands_accept_the_agreed_arguments() {
         let name = format!("openhighway-desktop-{}", std::process::id());
         let root = std::env::temp_dir().join(name);
         std::fs::create_dir_all(&root).unwrap();
-        let hardware = probe_hardware(DevicePreference::ForceCpu);
-        let renderer = select_render_backend(&hardware);
-        let recent = root.join("recent.json");
-        let app = mock_builder()
-            .manage(DesktopState::new(hardware, renderer, root.clone(), recent))
-            .invoke_handler(tauri::generate_handler![
+        let window = window(
+            &root,
+            tauri::generate_handler![
                 list_waveforms,
                 describe_waveform,
                 query_waveform,
@@ -106,12 +126,8 @@ mod tests {
                 cancel_sweep,
                 list_sweeps,
                 analyze_diagnostics,
-            ])
-            .build(tauri::test::mock_context(tauri::test::noop_assets()))
-            .unwrap();
-        let window = WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .unwrap();
+            ],
+        );
         let project = json!({
             "id": "p1", "name": "Demo", "domain": "digital", "pdk": "sky130hd",
             "backend_id": "orfs", "top_module": "counter", "source_files": ["counter.v"],

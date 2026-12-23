@@ -1,0 +1,122 @@
+//! Reads the timing, power and synthesis reports that a flow left in the run directory of a
+//! project, for every front end:
+//!
+//! - [`design_report`]: finds the latest reports of ORFS or LibreLane, and sums them up.
+//! - [`sta`]: parsers for the output of OpenSTA.
+//! - [`yosys`]: a parser for the output of the Yosys command `stat`.
+
+mod librelane;
+mod orfs;
+pub mod sta;
+mod units;
+pub mod yosys;
+
+use openhighway_core::{DesignReport, Result, TimingPath};
+use openhighway_workspace::work_dir;
+use std::cmp::Ordering;
+use std::collections::HashSet;
+use std::fs::Metadata;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+pub use orfs::{TIMING_REPORT as ORFS_TIMING_REPORT, stage_reports as orfs_stage_reports};
+pub use units::{platform_time_unit_ns, time_unit_ns};
+
+pub const MAX_SETUP_PATHS: usize = 10;
+pub const MAX_HOLD_PATHS: usize = 5;
+
+/// Timing, power and area of the latest results of a project. Empty if there are none yet.
+pub fn design_report(workspace_root: &Path, project_id: &str) -> Result<DesignReport> {
+    let work = workspace_root.join(work_dir(project_id));
+    // A project may have been moved from one backend to the other. The latest results count.
+    let found = [orfs::find(&work)?, librelane::find(&work)?];
+    let latest = found.into_iter().flatten().max_by_key(|f| f.modified);
+    let report = latest.map(|f| f.report).unwrap_or_default();
+    Ok(DesignReport {
+        project_id: project_id.into(),
+        ..report
+    })
+}
+
+/// What a backend left.
+struct Found {
+    modified: SystemTime,
+    report: DesignReport,
+}
+
+/// The most critical paths, setup first. Each kind is ranked on its own, the worst slack first.
+fn critical_paths(mut paths: Vec<(sta::Path, f64)>) -> Vec<TimingPath> {
+    let slack = |(path, unit): &(sta::Path, f64)| path.slack * unit;
+    paths.sort_by(|a, b| slack(a).partial_cmp(&slack(b)).unwrap_or(Ordering::Equal));
+    let mut critical = Vec::new();
+    for (kind, name, limit) in [
+        ("max", "setup", MAX_SETUP_PATHS),
+        ("min", "hold", MAX_HOLD_PATHS),
+    ] {
+        // The same path may be listed for several corners. The worst one counts.
+        let mut seen = HashSet::new();
+        let own = paths.iter().filter(|(path, _)| {
+            path.path_type == kind && seen.insert((&path.startpoint, &path.endpoint))
+        });
+        for (rank, (path, unit)) in (1..).zip(own.take(limit)) {
+            let ns = |time: f64| Some(round(time * unit)).filter(|t| t.is_finite());
+            critical.push(TimingPath {
+                rank,
+                path_type: name.into(),
+                startpoint: path.startpoint.clone(),
+                endpoint: path.endpoint.clone(),
+                clock_group: Some(path.group.clone()).filter(|g| !g.is_empty()),
+                slack_ns: round(path.slack * unit),
+                arrival_ns: ns(path.arrival),
+                required_ns: ns(path.required),
+                logic_levels: Some(path.logic_levels()),
+            });
+        }
+    }
+    critical
+}
+
+/// Removes the noise that changing the unit adds to a number, such as 0.30000000000000004.
+fn round(value: f64) -> f64 {
+    (value * 1e6).round() / 1e6
+}
+
+/// Reports are ASCII, except for names that come from a design.
+fn read(path: &Path) -> Option<String> {
+    let bytes = std::fs::read(path).ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn modified(path: &Path) -> Option<SystemTime> {
+    let metadata = path.metadata().ok()?;
+    // Interrupted tools leave empty files.
+    if !metadata.is_file() || metadata.len() == 0 {
+        return None;
+    }
+    metadata.modified().ok()
+}
+
+/// Directories inside a directory, by name. Empty if there is no such directory.
+fn directories(dir: &Path) -> Result<Vec<PathBuf>> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) => {
+            return Ok(vec![]);
+        }
+        Err(e) => return Err(e.into()),
+    };
+    // Entries may disappear while a flow is running.
+    let is_dir = |path: &PathBuf| path.metadata().as_ref().is_ok_and(Metadata::is_dir);
+    let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(is_dir).collect();
+    found.sort();
+    Ok(found)
+}
+
+fn name(path: &Path) -> String {
+    let name = path.file_name().unwrap_or_default();
+    name.to_string_lossy().into_owned()
+}
+
+#[cfg(test)]
+mod tests;

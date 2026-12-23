@@ -23,7 +23,7 @@ pub(crate) fn answer<T>(result: CoreResult<T>) -> Answer<T> {
 }
 
 impl DesktopState {
-    fn workspace(&self) -> CoreResult<Workspace> {
+    pub(crate) fn workspace(&self) -> CoreResult<Workspace> {
         self.projects.workspace()
     }
 

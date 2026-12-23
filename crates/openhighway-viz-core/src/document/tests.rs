@@ -157,6 +157,37 @@ fn filters_and_orders_layers() {
 }
 
 #[test]
+fn layers_have_names_and_categories() {
+    let named = |doc: &LayoutDocument| -> Vec<_> {
+        let layers = doc.info().layers.into_iter();
+        let text = |t: Option<String>| t.unwrap_or_default();
+        let layers = layers.map(|l| format!("{} {}", text(l.name), text(l.category)));
+        layers.collect()
+    };
+    assert_eq!(
+        named(&LayoutDocument::synthetic_demo()),
+        [
+            "prBoundary boundary",
+            "met1 routing",
+            "met2 routing",
+            "met3 routing"
+        ]
+    );
+
+    // A technology without a table, as DEF.
+    let dir = std::env::temp_dir().join(format!("openhighway-names-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let def = dir.join("top.def");
+    let text = "DESIGN top ;\nUNITS DISTANCE MICRONS 1000 ;\nDIEAREA ( 0 0 ) ( 9000 9000 ) ;\n\
+                SPECIALNETS 1 ;\n- VDD ( * VDD )\n + ROUTED MET3 400 + SHAPE STRIPE ( 0 500 ) ( 9000 * )\n ;\n\
+                END SPECIALNETS\nEND DESIGN\n";
+    std::fs::write(&def, text).unwrap();
+    let doc = LayoutDocument::open("top.def", &def).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(named(&doc), ["Die area boundary", "MET3 routing"]);
+}
+
+#[test]
 fn small_movements_reuse_the_scene() {
     let doc = LayoutDocument::synthetic_demo();
     let id = |bounds| {

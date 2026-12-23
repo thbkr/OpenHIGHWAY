@@ -94,3 +94,31 @@ All new knobs live inside each backend's `ConfigSchema` so they render automatic
 ## 5. Ownership Boundaries (`AGENTS.md`)
 - **Claude (`feat/v032-pro-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v032.rs`.
 - **GPT (`feat/v032-pro-ui`):** `apps/desktop/ui/**` only (Editable Project Name + Top Module datalist, Batch Import + `.f` Import + Auto-Detect RTL wizard/bar, Preflight warnings, Clean Work & Open in Explorer buttons, Deep PPA Report panels for Critical Paths / Module Area / 3-Way Power, Layout PDK Layer names + Presets + Ruler tool). Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+### Settings
+- `VERILOG_TOP_PARAMS` is written as `NAME VALUE NAME VALUE`, which is what the ORFS scripts read. The setting itself keeps the form `NAME=VALUE`.
+- `extra_mk_vars` refuses names that this backend sets itself or that would run other programs (`*_EXE`, `*_CMD`, `SHELL`, ...). `extra_json` checks the types of `DESIGN_NAME`, `VERILOG_FILES` and `CLOCK_PERIOD`.
+- With `custom_sdc_file` or `PNR_SDC_FILE`, the clock comes from that file, and changing the clock period setting (also in a sweep) does not change the timing constraints. The quick fix for setup violations then opens the file instead of offering `relax_clock`.
+- LibreLane 3 still flattens the design at the end of synthesis with `SYNTH_NO_FLAT`. Areas per module need `extra_json: {"SYNTH_HIERARCHY_MODE": "keep"}`, which then replaces `SYNTH_NO_FLAT`. ORFS dissolves small modules in spite of `synth_hierarchical`, unless e.g. `extra_mk_vars` has `SYNTH_MINIMUM_KEEP_SIZE = 0`.
+
+### Design report
+- The report is that of the latest stage with results; `stage` tells which one. ORFS itself only reports the worst path of each kind, so the backend runs one more timing report after `finish` (`6_openhighway_timing.rpt`). Before that stage there are fewer than 10 + 5 paths.
+- The numbers of `hierarchy_area` include everything inside of a module, so the top module has 100 %.
+- Endpoints in LibreLane are names of the netlist, e.g. `_1180_`.
+- `RunMetrics.extra["design_report"]` is not filled.
+
+### RTL scan and preflight
+- Code between `` `ifndef SYNTHESIS `` and its end does not count. A file that is named like an assertion or scoreboard, or that has `assert property`, still is RTL if other RTL instantiates or includes it, or if it has a module with outputs. Packages, headers and interfaces that only testbenches use are `sim_helper_files`.
+- `package_files` are sorted by their use of each other and are also at the beginning of `rtl_files`.
+- `estimated_io_pins` evaluates parameters, packages, `$clog2` and types. Types that are parameters or unknown count as one pin, so the number can be too low.
+- Codes of `PreflightIssue`: `missing_source`, `no_sources`, `top_module_not_found`, `missing_constraints` (errors), `testbench_in_sources`, `simulation_file_in_sources`, `package_order`, `clock_port_not_found`, `many_io_pins` (warnings), `remote_source` (info: the file is on the SSH host). `clock_port_not_found` has a `set_config` quick fix if there is a likely clock. Analog and mixed-signal projects are only checked for missing files.
+
+### Files
+- `import_files_to_workspace` keeps the name of a directory below `target_dir`. It never replaces a file: other content of the same name ends up in `skipped` (`"<path>: <reason>"`), the same content counts as imported. Files that already are in `target_dir` stay where they are. Links inside directories are skipped. More than 10,000 files or 4 GiB are refused with `400` before anything is copied.
+- `import_filelist` follows `-f` and `-F`, and skips other options with a warning. Paths are looked up next to the `.f` file first, then in the workspace root.
+- `clean_project_work` also answers `409` during a simulation, and nothing can start until it is done. It only deletes files on this computer, not those on an SSH host, nor the directories of sweep points (`<project id>-<sweep id>-<index>`).
+- `reveal_in_file_manager` opens directories, and selects files where the system can (Windows, macOS). On Linux the directory of the file is opened. With the HTTP server, the window appears on the computer of the server.

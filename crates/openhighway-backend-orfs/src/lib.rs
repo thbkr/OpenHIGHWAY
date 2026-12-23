@@ -53,15 +53,33 @@ impl FlowBackend for OrfsBackend {
     }
 
     fn config_schema(&self) -> ConfigSchema {
-        let area = |key: &str, label: &str, description: &str| ConfigField {
+        let optional = |key: &str,
+                        label: &str,
+                        description: &str,
+                        field_type: ConfigFieldType,
+                        unit: Option<&str>| ConfigField {
             key: key.into(),
             label: label.into(),
             description: description.into(),
-            field_type: ConfigFieldType::String,
+            field_type,
             required: false,
             default_value: None,
-            unit: Some("µm".into()),
+            unit: unit.map(String::from),
             advanced: true,
+        };
+        let text = |key, label, description| {
+            optional(key, label, description, ConfigFieldType::String, None)
+        };
+        let area = |key, label, description| {
+            optional(key, label, description, ConfigFieldType::String, Some("µm"))
+        };
+        let float = |key, label, description, min, max, step, unit| {
+            let range = ConfigFieldType::Float {
+                min: Some(min),
+                max: Some(max),
+                step: Some(step),
+            };
+            optional(key, label, description, range, unit)
         };
         ConfigSchema {
             backend_id: "orfs".into(),
@@ -71,33 +89,56 @@ impl FlowBackend for OrfsBackend {
                     id: "sources".into(),
                     title: "RTL Sources".into(),
                     description: None,
-                    fields: vec![ConfigField {
-                        key: "hdl_frontend".into(),
-                        label: "HDL Frontend".into(),
-                        description: "Reads the sources for synthesis. slang supports packages \
+                    fields: vec![
+                        ConfigField {
+                            key: "hdl_frontend".into(),
+                            label: "HDL Frontend".into(),
+                            description:
+                                "Reads the sources for synthesis. slang supports packages \
                                       and other SystemVerilog that Yosys itself does not"
-                            .into(),
-                        field_type: ConfigFieldType::Enum {
-                            options: vec![
-                                EnumOption {
-                                    value: "auto".into(),
-                                    label: "Automatic (slang for .sv / .svh)".into(),
-                                },
-                                EnumOption {
-                                    value: "default".into(),
-                                    label: "Yosys".into(),
-                                },
-                                EnumOption {
-                                    value: "slang".into(),
-                                    label: "slang (SystemVerilog)".into(),
-                                },
-                            ],
+                                    .into(),
+                            field_type: ConfigFieldType::Enum {
+                                options: vec![
+                                    EnumOption {
+                                        value: "auto".into(),
+                                        label: "Automatic (slang for .sv / .svh)".into(),
+                                    },
+                                    EnumOption {
+                                        value: "default".into(),
+                                        label: "Yosys".into(),
+                                    },
+                                    EnumOption {
+                                        value: "slang".into(),
+                                        label: "slang (SystemVerilog)".into(),
+                                    },
+                                ],
+                            },
+                            required: false,
+                            default_value: Some(json!("auto")),
+                            unit: None,
+                            advanced: false,
                         },
-                        required: false,
-                        default_value: Some(json!("auto")),
-                        unit: None,
-                        advanced: false,
-                    }],
+                        text(
+                            "verilog_top_params",
+                            "Top Parameters",
+                            "Parameters of the top module separated by spaces, e.g. WIDTH=32 DEPTH=8",
+                        ),
+                        text(
+                            "verilog_defines",
+                            "Verilog Defines",
+                            "Macros separated by spaces, e.g. SYNTHESIS DATA_W=32",
+                        ),
+                        ConfigField {
+                            default_value: Some(json!(false)),
+                            ..optional(
+                                "synth_hierarchical",
+                                "Keep Hierarchy",
+                                "Keeps larger modules apart during synthesis, which also gives an area report per module",
+                                ConfigFieldType::Boolean,
+                                None,
+                            )
+                        },
+                    ],
                 },
                 ConfigSection {
                     id: "timing".into(),
@@ -130,6 +171,39 @@ impl FlowBackend for OrfsBackend {
                             unit: Some("ns".into()),
                             advanced: false,
                         },
+                        text(
+                            "custom_sdc_file",
+                            "Custom SDC File",
+                            "Constraints of your own, e.g. constraints/top.sdc. Replaces the generated ones, so clock port and period have no effect",
+                        ),
+                        float(
+                            "setup_slack_margin",
+                            "Setup Slack Margin",
+                            "Timing repair continues until setup slack is at least this large",
+                            0.0,
+                            50.0,
+                            0.01,
+                            Some("ns"),
+                        ),
+                        float(
+                            "hold_slack_margin",
+                            "Hold Slack Margin",
+                            "Timing repair continues until hold slack is at least this large",
+                            0.0,
+                            50.0,
+                            0.01,
+                            Some("ns"),
+                        ),
+                        optional(
+                            "tns_end_percent",
+                            "TNS Repair Effort",
+                            "Share of the violating endpoints that timing repair works on",
+                            ConfigFieldType::Integer {
+                                min: Some(0),
+                                max: Some(100),
+                            },
+                            Some("%"),
+                        ),
                     ],
                 },
                 ConfigSection {
@@ -165,6 +239,24 @@ impl FlowBackend for OrfsBackend {
                             "Core Area",
                             "Area for cells inside of the die area, e.g. 10 10 790 790. Leaves a \
                              small margin if blank",
+                        ),
+                        float(
+                            "core_aspect_ratio",
+                            "Core Aspect Ratio",
+                            "Height divided by width. Not used if a die area is set",
+                            0.2,
+                            5.0,
+                            0.1,
+                            None,
+                        ),
+                        float(
+                            "core_margin",
+                            "Core Margin",
+                            "Space between the core and the edge of the die. Not used if a die area is set",
+                            0.0,
+                            500.0,
+                            0.5,
+                            Some("µm"),
                         ),
                         ConfigField {
                             key: "place_density".into(),
@@ -202,6 +294,46 @@ impl FlowBackend for OrfsBackend {
                             advanced: true,
                         },
                     ],
+                },
+                ConfigSection {
+                    id: "routing".into(),
+                    title: "Routing".into(),
+                    description: Some("Blank fields use the defaults of the PDK.".into()),
+                    fields: vec![
+                        text(
+                            "min_routing_layer",
+                            "Lowest Routing Layer",
+                            "Name of a metal layer of the PDK, e.g. met1",
+                        ),
+                        text(
+                            "max_routing_layer",
+                            "Highest Routing Layer",
+                            "Name of a metal layer of the PDK, e.g. met5",
+                        ),
+                        float(
+                            "routing_layer_adjustment",
+                            "Routing Capacity Reduction",
+                            "Share of the routing tracks that global routing leaves free. Higher values ease detailed routing",
+                            0.0,
+                            0.95,
+                            0.05,
+                            None,
+                        ),
+                    ],
+                },
+                ConfigSection {
+                    id: "extra".into(),
+                    title: "Additional Variables".into(),
+                    description: Some(
+                        "For everything ORFS supports that has no field of its own.".into(),
+                    ),
+                    fields: vec![optional(
+                        "extra_mk_vars",
+                        "Extra config.mk Variables",
+                        "Written to the end of config.mk, e.g. {\"GPL_TIMING_DRIVEN\": 0}. They replace the values of other fields",
+                        ConfigFieldType::KeyValueMap,
+                        None,
+                    )],
                 },
                 ConfigSection {
                     id: "tools".into(),

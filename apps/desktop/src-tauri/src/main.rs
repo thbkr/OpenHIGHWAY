@@ -24,6 +24,7 @@ use tauri::{async_runtime::JoinHandle, App, Emitter, Manager, RunEvent, State, W
 
 mod analysis;
 mod launch;
+mod rtl;
 mod workspace;
 
 use launch::LaunchProject;
@@ -270,6 +271,13 @@ fn main() {
             analysis::cancel_sweep,
             analysis::list_sweeps,
             analysis::analyze_diagnostics,
+            rtl::get_design_report,
+            rtl::scan_rtl_project,
+            rtl::import_filelist,
+            rtl::import_files_to_workspace,
+            rtl::preflight_project,
+            rtl::clean_project_work,
+            rtl::reveal_in_file_manager,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenHIGHWAY desktop")

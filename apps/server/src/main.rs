@@ -33,6 +33,7 @@ use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 mod analysis;
+mod rtl;
 mod workspace;
 
 struct AppState {
@@ -124,6 +125,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/viz/frame", post(render_frame))
         .merge(workspace::routes())
         .merge(analysis::routes())
+        .merge(rtl::routes())
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)

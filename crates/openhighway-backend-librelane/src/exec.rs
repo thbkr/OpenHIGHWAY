@@ -11,7 +11,7 @@ use openhighway_runtime::DockerImageFamily;
 use std::collections::BTreeMap;
 
 use crate::LibreLaneBackend;
-use crate::config::{CONFIG_JSON, tool_settings};
+use crate::config::{CONFIG_JSON, input_files, tool_settings};
 use crate::reports::{self, METRICS};
 use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
@@ -97,13 +97,15 @@ for step in "$run_dir"/[0-9]*-* "$run_dir"/final; do
 done
 "#;
 
-/// Lists the steps after `$2` in the run directory `$1`, and the layouts they left.
+/// Lists the steps after `$2` in the run directory `$1`, and the layouts and reports they left. The
+/// timing steps repeat each other, so only the reports of the last one count. Those of huge designs
+/// would take too long to transfer.
 ///
 /// A DEF does not contain the sizes of cells and the widths of wires, so a minimal LEF with them is
 /// put next to each, where the viewer looks for it. It is not called `.lef`, because KLayout loads
 /// all of those next to a DEF.
 const LIST_RESULTS: &str = r#"
-run_dir=$1; after=$2
+run_dir=$1; after=$2; timing=
 sizes=$run_dir/stages.cells
 if [ ! -s "$sizes" ]; then
   grep -h -o '"[^"]*\.t\{0,1\}lef"' "$run_dir/resolved.json" | tr -d '"' | sort -u | while read -r lef; do
@@ -123,8 +125,16 @@ for step in "$run_dir"/[0-9]*-*; do
     for file in "$step"/*.def "$step"/*.odb; do
       if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
     done
+    for file in "$step"/reports/stat.rpt; do
+      if [ -s "$file" ]; then echo "openhighway-report:$file"; fi
+    done
+    case ${step##*/} in *-openroad-sta*) timing=$step ;; esac
   fi
 done
+if [ -n "$timing" ]; then
+  find "$timing" -type f \( -name max.rpt -o -name min.rpt -o -name power.rpt \) -size -32768k |
+    sed 's/^/openhighway-report:/'
+fi
 for file in "$run_dir"/final/def/*.def "$run_dir"/final/odb/*.odb "$run_dir"/final/gds/*.gds; do
   if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
 done
@@ -180,13 +190,14 @@ impl ExecutableBackend for LibreLaneBackend {
     /// an earlier run are still valid.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
         let project = &ctx.project;
-        let sources = &project.source_files;
-        let uploaded = ctx.runtime.sync_inputs(sources).await?;
+        let files = self.generate_config(project)?.files;
+        let config = serde_json::from_str(&files[CONFIG_JSON])?;
+        let sources = input_files(&config);
+        let uploaded = ctx.runtime.sync_inputs(&sources).await?;
         if uploaded > 0 {
             let text = format!("Uploaded {uploaded} of {} source files", sources.len());
             ctx.log(LogSeverity::Info, text).await;
         }
-        let files = self.generate_config(project)?.files;
         for (name, content) in &files {
             let path = format!("{}/{name}", work_dir(project));
             ctx.runtime.write_text_file(&path, content).await?;
@@ -201,7 +212,7 @@ impl ExecutableBackend for LibreLaneBackend {
         let is_finished = marked(&lines, STEP).any(|step| step == "final");
         let inputs = stages::inputs(
             project,
-            &serde_json::from_str(&files[CONFIG_JSON])?,
+            &config,
             &tool_settings(project, &self.config_schema())?,
             marked(&lines, SOURCE).map(String::from).collect(),
         );
@@ -313,6 +324,19 @@ impl LibreLaneBackend {
                 }
             }
         }
+        // Names the default corner.
+        let config = format!("{run_dir}/resolved.json");
+        for report in marked(&lines, REPORT).chain([config.as_str()]) {
+            match ctx.fetch_artifact(report).await {
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                // The design report shows less. The flow does not need it.
+                Err(e) => {
+                    let text = format!("Cannot fetch {report}: {e}");
+                    ctx.log(LogSeverity::Info, text).await;
+                }
+                Ok(()) => {}
+            }
+        }
         match publish_def(ctx, &run_dir, &checkpoint).await {
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
             // Only a preview is missing. The result is complete.
@@ -383,6 +407,7 @@ impl LibreLaneBackend {
 const STEP: &str = "openhighway-step:";
 const SOURCE: &str = "openhighway-source:";
 const LAYOUT: &str = "openhighway-layout:";
+const REPORT: &str = "openhighway-report:";
 
 fn marked<'a>(lines: &'a [String], marker: &'a str) -> impl Iterator<Item = &'a str> {
     lines

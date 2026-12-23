@@ -331,6 +331,8 @@ async fn one_simulation_per_project_that_stops_with_the_caller() {
     }
     let second = manager.run_rtl_sim(request(RtlSimulator::Iverilog)).await;
     assert!(matches!(second, Err(CoreError::Conflict(_))));
+    let cleaned = manager.clean_project("p".into(), true).await;
+    assert!(matches!(cleaned, Err(CoreError::Conflict(_))));
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
 

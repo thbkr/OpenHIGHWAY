@@ -157,6 +157,157 @@ fn explicit_areas_replace_the_utilization() {
     }
 }
 
+/// Settings as sent by the form.
+fn config_mk(pdk: &str, settings: Value) -> Result<String> {
+    let files = generate(|p| {
+        p.pdk = pdk.into();
+        p.config.extend(settings.as_object().unwrap().clone());
+    })?;
+    Ok(files["config.mk"].clone())
+}
+
+#[test]
+fn advanced_settings_become_makefile_variables() {
+    let default = config_mk("sky130hd", json!({})).unwrap();
+    let advanced = json!({
+        "verilog_top_params": " WIDTH=32  INIT=8'hFF ",
+        "verilog_defines": "SYNTHESIS -DDEPTH=16",
+        "synth_hierarchical": "true",
+        "core_aspect_ratio": 1.5,
+        "core_margin": "2.5",
+        "min_routing_layer": "met1",
+        "max_routing_layer": "met4",
+        "routing_layer_adjustment": 0.3,
+        "tns_end_percent": "50",
+        "setup_slack_margin": 0.15,
+        "hold_slack_margin": 0.05,
+    });
+    let mk = config_mk("sky130hd", advanced.clone()).unwrap();
+    for line in [
+        "VERILOG_TOP_PARAMS = WIDTH 32 INIT 8'hFF",
+        "VERILOG_DEFINES = -DSYNTHESIS -DDEPTH=16",
+        "SYNTH_HIERARCHICAL = 1",
+        "CORE_ASPECT_RATIO = 1.5",
+        "CORE_MARGIN = 2.5",
+        "MIN_ROUTING_LAYER = met1",
+        "MAX_ROUTING_LAYER = met4",
+        "ROUTING_LAYER_ADJUSTMENT = 0.3",
+        "TNS_END_PERCENT = 50",
+        "SETUP_SLACK_MARGIN = 0.15",
+        "HOLD_SLACK_MARGIN = 0.05",
+    ] {
+        assert!(mk.contains(&format!("\nexport {line}\n")), "{line}\n{mk}");
+        // Unset settings are left to ORFS.
+        let name = line.split(' ').next().unwrap();
+        assert!(!default.contains(name), "{name}\n{default}");
+    }
+
+    let mk = config_mk("asap7", advanced.clone()).unwrap();
+    assert!(mk.contains("SETUP_SLACK_MARGIN = 150\n") && mk.contains("HOLD_SLACK_MARGIN = 50\n"));
+
+    // Both only matter for an area that ORFS calculates.
+    let mut fixed = advanced;
+    fixed["die_area"] = json!("0 0 800 800");
+    fixed["core_area"] = json!("20 20 780 780");
+    let mk = config_mk("sky130hd", fixed).unwrap();
+    assert!(!mk.contains("CORE_ASPECT_RATIO") && !mk.contains("CORE_MARGIN"));
+}
+
+#[test]
+fn a_custom_sdc_file_replaces_the_generated_one() {
+    let files = generate(|p| {
+        p.config
+            .insert("custom_sdc_file".into(), json!("constraints/top.sdc"));
+    });
+    let files = files.unwrap();
+    assert!(files["config.mk"].contains("\nexport SDC_FILE = constraints/top.sdc\n"));
+    assert_eq!(files["config.mk"].matches("SDC_FILE").count(), 1);
+    assert_eq!(files.keys().collect::<Vec<_>>(), ["config.mk"]);
+
+    let mut project = sample_project();
+    project
+        .config
+        .insert("custom_sdc_file".into(), json!("constraints/top.sdc"));
+    let inputs = config::input_files(&project, &OrfsBackend::new().config_schema());
+    assert_eq!(inputs.unwrap(), ["src/counter.v", "constraints/top.sdc"]);
+
+    let empty = generate(|p| {
+        p.config.insert("custom_sdc_file".into(), json!(" "));
+    });
+    assert!(empty.unwrap().contains_key("constraint.sdc"));
+}
+
+#[test]
+fn extra_variables_come_last() {
+    let extra = json!({
+        "extra_mk_vars": {
+            "PLACE_DENSITY": "0.7",
+            "GPL_TIMING_DRIVEN": true,
+            "CTS_CLUSTER_SIZE": 30,
+            "FASTROUTE_TCL": "tcl/fastroute.tcl",
+            "SKIP_LAST_GASP": "",
+        }
+    });
+    let mk = config_mk("sky130hd", extra).unwrap();
+    let (_, extra) = mk.split_once("# Additional variables").unwrap();
+    let lines: Vec<_> = extra.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "export CTS_CLUSTER_SIZE = 30",
+            "export FASTROUTE_TCL = tcl/fastroute.tcl",
+            "export GPL_TIMING_DRIVEN = 1",
+            "export PLACE_DENSITY = 0.7",
+            "export SKIP_LAST_GASP =",
+        ]
+    );
+    for unset in [json!(null), json!({})] {
+        let mk = config_mk("sky130hd", json!({ "extra_mk_vars": unset })).unwrap();
+        assert!(!mk.contains("Additional"));
+    }
+}
+
+#[test]
+fn rejects_unsafe_advanced_settings() {
+    let refused = [
+        json!({"verilog_top_params": "WIDTH"}),
+        json!({"verilog_top_params": "WIDTH=$(shell id)"}),
+        json!({"verilog_top_params": "W;id=1"}),
+        json!({"verilog_defines": "A=`id`"}),
+        json!({"verilog_defines": "A=\"x"}),
+        json!({"verilog_defines": "1A"}),
+        json!({"custom_sdc_file": "../secret.sdc"}),
+        json!({"custom_sdc_file": "/etc/top.sdc"}),
+        json!({"custom_sdc_file": "top.tcl"}),
+        json!({"custom_sdc_file": "a b.sdc"}),
+        json!({"core_aspect_ratio": 6}),
+        json!({"core_margin": -1}),
+        json!({"min_routing_layer": "met1 met2"}),
+        json!({"max_routing_layer": "$(X)"}),
+        json!({"routing_layer_adjustment": 0.96}),
+        json!({"tns_end_percent": 101}),
+        json!({"tns_end_percent": 1.5}),
+        json!({"setup_slack_margin": 51}),
+        json!({"extra_mk_vars": "A = 1"}),
+        json!({"extra_mk_vars": {"lower": "1"}}),
+        json!({"extra_mk_vars": {"A B": "1"}}),
+        json!({"extra_mk_vars": {"A": "$(shell id)"}}),
+        json!({"extra_mk_vars": {"A": "`id`"}}),
+        json!({"extra_mk_vars": {"A": "1\nall: ; id"}}),
+        json!({"extra_mk_vars": {"A": "1; id"}}),
+        json!({"extra_mk_vars": {"A": "1 # comment"}}),
+        json!({"extra_mk_vars": {"A": ["1"]}}),
+        json!({"extra_mk_vars": {"DESIGN_NAME": "other"}}),
+        json!({"extra_mk_vars": {"SHELL": "/bin/id"}}),
+        json!({"extra_mk_vars": {"OPENROAD_EXE": "/bin/id"}}),
+        json!({"extra_mk_vars": {"RUN_CMD": "id"}}),
+    ];
+    for settings in refused {
+        let result = config_mk("sky130hd", settings.clone());
+        assert!(matches!(result, Err(CoreError::Config(_))), "{settings}");
+    }
+}
+
 #[test]
 fn asap7_constraints_are_in_picoseconds() {
     let files = generate(|p| {
@@ -317,23 +468,6 @@ fn caps_markers_but_counts_all_violations() {
 }
 
 #[test]
-fn extracts_critical_paths_from_sta_report() {
-    let paths = reports::timing_paths(FINISH_RPT);
-    let setup = paths.iter().find(|p| p.path_type == "max").unwrap();
-    assert_eq!(setup.startpoint, "dpath.b_reg.out[0]$_DFFE_PP_");
-    assert_eq!(setup.endpoint, "dpath.a_reg.out[7]$_DFFE_PP_");
-    assert_eq!(setup.group, "core_clock");
-    assert_eq!(setup.arrival, 3.25);
-    // The clock tree in front of the launching flip-flop is not part of the data path.
-    assert_eq!(setup.instances[0], setup.startpoint);
-    assert_eq!(setup.instances[1], "_429_");
-    assert_eq!(setup.instances.last(), Some(&setup.endpoint));
-    let hold = paths.iter().find(|p| p.path_type == "min").unwrap();
-    assert_eq!((hold.startpoint.as_str(), hold.slack), ("resp_rdy", 0.49));
-    assert_eq!(hold.instances[0], "input35");
-}
-
-#[test]
 fn places_timing_markers_using_the_def() {
     let raw = reports(&[
         ("metadata.json", METADATA),
@@ -476,6 +610,28 @@ mod flow {
         let saved = std::fs::read(ws.0.join(format!("{layout}.markers.json"))).unwrap();
         let saved: Vec<OverlayMarker> = serde_json::from_slice(&saved).unwrap();
         assert_eq!(saved.len(), kinds.len());
+    }
+
+    #[tokio::test]
+    async fn the_design_report_covers_what_ran() {
+        let ws = Workspace::new("report");
+        let report = || openhighway_reports::design_report(&ws.0, "proj-1").unwrap();
+        assert!(report().critical_paths.is_empty());
+        let done = run(&ws, project(), None).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        let reports = ws.0.join(format!(
+            ".openhighway-work/proj-1/reports/sky130hd/{}/base",
+            project().top_module
+        ));
+        assert!(
+            reports
+                .join(openhighway_reports::ORFS_TIMING_REPORT)
+                .is_file()
+        );
+        let report = report();
+        assert_eq!(report.backend_id, "orfs");
+        assert_eq!(report.stage.as_deref(), Some("finish"));
+        assert_eq!(report.critical_paths[0].path_type, "setup");
     }
 
     #[tokio::test]
