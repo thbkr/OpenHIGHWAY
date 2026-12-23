@@ -1,0 +1,15 @@
+[package]
+name = "openhighway-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+gpu = ["dep:wgpu"]
+
+[dependencies]
+openhighway-core.workspace = true
+openhighway-viz-core.workspace = true
+rayon.workspace = true
+wgpu = { version = "24", optional = true }

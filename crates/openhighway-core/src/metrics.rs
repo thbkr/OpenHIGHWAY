@@ -1,0 +1,60 @@
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// Digital PPA & Signoff summary parsed from ORFS / LibreLane reports.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DigitalMetrics {
+    pub die_area_um2: Option<f64>,
+    pub core_area_um2: Option<f64>,
+    pub utilization_pct: Option<f64>,
+    pub instance_count: Option<u64>,
+    pub total_wirelength_um: Option<f64>,
+    /// Worst Negative Slack (ns). Negative indicates setup violation.
+    pub wns_ns: Option<f64>,
+    /// Total Negative Slack (ns).
+    pub tns_ns: Option<f64>,
+    pub hold_wns_ns: Option<f64>,
+    pub fmax_mhz: Option<f64>,
+    pub total_power_mw: Option<f64>,
+    pub drc_violations: Option<u64>,
+    pub lvs_errors: Option<u64>,
+    pub antenna_violations: Option<u64>,
+}
+
+/// Analog PVT corner specification summary parsed from ngspice runs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AnalogCornerMetrics {
+    pub corner_name: String,
+    pub process: String,
+    pub voltage_v: f64,
+    pub temperature_c: f64,
+    pub dc_gain_db: Option<f64>,
+    pub ugbw_hz: Option<f64>,
+    pub phase_margin_deg: Option<f64>,
+    pub power_mw: Option<f64>,
+    pub passed: bool,
+    pub custom_specs: BTreeMap<String, f64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RunMetrics {
+    pub digital: Option<DigitalMetrics>,
+    pub analog_corners: Vec<AnalogCornerMetrics>,
+    pub extra: BTreeMap<String, serde_json::Value>,
+}
+
+/// Persisted snapshot of a single flow run for Run-to-Run comparison in the PPA dashboard.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunRecord {
+    pub run_id: String,
+    pub label: String,
+    pub project_id: String,
+    pub backend_id: String,
+    pub pdk: String,
+    pub started_at: DateTime<Utc>,
+    pub finished_at: Option<DateTime<Utc>>,
+    pub duration_secs: Option<f64>,
+    pub succeeded: bool,
+    pub metrics: RunMetrics,
+}

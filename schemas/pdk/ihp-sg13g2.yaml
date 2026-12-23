@@ -1,0 +1,30 @@
+id: ihp-sg13g2
+display_name: IHP SG13G2 130nm BiCMOS
+foundry: IHP Microelectronics
+node_nm: 130
+manufacturable: true
+license: Apache-2.0
+supported_backends:
+  - orfs
+  - librelane
+  - spice
+layers:
+  - gds_layer: 8
+    gds_datatype: 0
+    name: Metal1
+    color_hex: "#4895EF"
+    opacity: 0.85
+    visible_by_default: true
+  - gds_layer: 10
+    gds_datatype: 0
+    name: Metal2
+    color_hex: "#E6618E"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 30
+    gds_datatype: 0
+    name: Metal3
+    color_hex: "#52D69E"
+    opacity: 0.80
+    visible_by_default: true
+extra: {}

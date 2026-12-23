@@ -1,0 +1,24 @@
+//! Core domain models, invariant traits, and IPC protocol contracts for OpenHIGHWAY.
+//!
+//! Architectural invariants enforced by this crate:
+//! 1. Zero UI dependencies — GUI frameworks (Tauri/React, CLI, Axum server) depend on `core`, never the reverse.
+//! 2. General DAG + Typed Artifact flow model — supports linear digital flows (ORFS, LibreLane),
+//!    parallel analog PVT corner sweeps (ngspice), and mixed-signal hierarchical integration without rewrites.
+//! 3. Backend-agnostic `FlowBackend` trait — tool-specific config generation, DAG planning, and metric parsing
+//!    stay isolated inside backend adapter crates.
+
+pub mod backend;
+pub mod error;
+pub mod flow;
+pub mod metrics;
+pub mod project;
+pub mod protocol;
+pub mod schema;
+
+pub use backend::*;
+pub use error::*;
+pub use flow::*;
+pub use metrics::*;
+pub use project::*;
+pub use protocol::*;
+pub use schema::*;

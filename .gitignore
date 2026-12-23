@@ -1,0 +1,28 @@
+# Rust
+/target
+**/target
+Cargo.lock
+
+# Node / UI
+node_modules/
+apps/desktop/ui/dist/
+apps/desktop/ui/.vite/
+*.tsbuildinfo
+
+# Tauri
+apps/desktop/src-tauri/gen/
+
+# OS & Editors
+.DS_Store
+.vscode/
+.idea/
+*.swp
+
+# EDA run artifacts
+.openhighway-work/
+*.gds
+*.oas
+*.odb
+*.vcd
+*.fst
+*.raw

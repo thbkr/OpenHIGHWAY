@@ -1,0 +1,42 @@
+id: sky130hd
+display_name: SkyWater 130nm HD
+foundry: SkyWater
+node_nm: 130
+manufacturable: true
+license: Apache-2.0
+supported_backends:
+  - orfs
+  - librelane
+  - spice
+layers:
+  - gds_layer: 68
+    gds_datatype: 20
+    name: met1
+    color_hex: "#4895EF"
+    opacity: 0.85
+    visible_by_default: true
+  - gds_layer: 69
+    gds_datatype: 20
+    name: met2
+    color_hex: "#E6618E"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 70
+    gds_datatype: 20
+    name: met3
+    color_hex: "#52D69E"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 71
+    gds_datatype: 20
+    name: met4
+    color_hex: "#F4B942"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 235
+    gds_datatype: 4
+    name: prBoundary
+    color_hex: "#A0AAB9"
+    opacity: 0.35
+    visible_by_default: true
+extra: {}

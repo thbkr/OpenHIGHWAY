@@ -1,0 +1,11 @@
+[package]
+name = "openhighway-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+chrono.workspace = true
+openhighway-core.workspace = true
+tokio.workspace = true

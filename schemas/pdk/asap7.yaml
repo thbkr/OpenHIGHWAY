@@ -1,0 +1,28 @@
+id: asap7
+display_name: ASAP7 7nm Predictive PDK
+foundry: ASU / ARM Research
+node_nm: 7
+manufacturable: false
+license: BSD-3-Clause
+supported_backends:
+  - orfs
+layers:
+  - gds_layer: 19
+    gds_datatype: 0
+    name: M1
+    color_hex: "#4895EF"
+    opacity: 0.85
+    visible_by_default: true
+  - gds_layer: 20
+    gds_datatype: 0
+    name: M2
+    color_hex: "#E6618E"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 30
+    gds_datatype: 0
+    name: M3
+    color_hex: "#52D69E"
+    opacity: 0.80
+    visible_by_default: true
+extra: {}

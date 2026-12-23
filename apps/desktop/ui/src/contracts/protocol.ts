@@ -1,0 +1,216 @@
+/**
+ * 1-to-1 TypeScript mirror of `crates/openhighway-core/src/{flow,schema,project,metrics,protocol}.rs`.
+ *
+ * CONTRACT RULE (Claude <-> GPT):
+ * Never modify field names or enum tags here without updating `openhighway-core` in lockstep.
+ */
+
+export type DesignDomain = "digital" | "analog" | "mixed_signal";
+
+export type NodeStatus =
+  | "pending"
+  | "queued"
+  | "running"
+  | "succeeded"
+  | "succeeded_with_warnings"
+  | "failed"
+  | "skipped"
+  | "cancelled";
+
+export type ComputeDeviceClass =
+  | "discrete_gpu"
+  | "integrated_gpu"
+  | "cpu_fallback";
+
+export interface HardwareProfile {
+  device_class: ComputeDeviceClass;
+  adapter_name: string;
+  graphics_backend: string;
+  unified_memory: boolean;
+  cpu_logical_cores: number;
+  system_memory_mib: number;
+  recommended_tile_cache_mib: number;
+}
+
+export interface BackendInfo {
+  id: string;
+  display_name: string;
+  description: string;
+  supported_domains: DesignDomain[];
+  supported_pdks: string[];
+}
+
+export interface EnumOption {
+  value: string;
+  label: string;
+}
+
+export type ConfigFieldType =
+  | { type: "string" }
+  | { type: "integer"; min?: number | null; max?: number | null }
+  | { type: "float"; min?: number | null; max?: number | null; step?: number | null }
+  | { type: "boolean" }
+  | { type: "enum"; options: EnumOption[] }
+  | { type: "file_path"; extensions: string[] }
+  | { type: "file_list"; extensions: string[] }
+  | { type: "key_value_map" };
+
+export interface ConfigField {
+  key: string;
+  label: string;
+  description: string;
+  field_type: ConfigFieldType;
+  required: boolean;
+  default_value: unknown;
+  unit?: string | null;
+  advanced: boolean;
+}
+
+export interface ConfigSection {
+  id: string;
+  title: string;
+  description?: string | null;
+  fields: ConfigField[];
+}
+
+export interface ConfigSchema {
+  backend_id: string;
+  version: string;
+  sections: ConfigSection[];
+}
+
+export type ExecutionTargetConfig =
+  | { kind: "local"; tool_root?: string | null }
+  | { kind: "docker"; image: string; mounts: string[] }
+  | {
+      kind: "ssh_remote";
+      host: string;
+      port: number;
+      user: string;
+      remote_workdir: string;
+      apptainer_image?: string | null;
+      slurm_partition?: string | null;
+    };
+
+export interface MacroReference {
+  name: string;
+  lef_path: string;
+  gds_path: string;
+  lib_path?: string | null;
+  origin_um?: [number, number] | null;
+  orientation?: string | null;
+}
+
+export interface ProjectManifest {
+  id: string;
+  name: string;
+  domain: DesignDomain;
+  pdk: string;
+  backend_id: string;
+  top_module: string;
+  source_files: string[];
+  target: ExecutionTargetConfig;
+  config: Record<string, unknown>;
+  macros: MacroReference[];
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeneratedConfigBundle {
+  files: Record<string, string>;
+}
+
+export interface ArtifactRef {
+  id: string;
+  kind: string;
+  relative_path: string;
+  size_bytes?: number | null;
+  sha256?: string | null;
+}
+
+export interface FlowNode {
+  id: string;
+  label: string;
+  kind: string | { custom: string };
+  domain: DesignDomain;
+  group: string;
+  depends_on: string[];
+  inputs: string[];
+  outputs: string[];
+  backend_params: Record<string, unknown>;
+  status: NodeStatus;
+  started_at?: string | null;
+  finished_at?: string | null;
+  produced_artifacts: ArtifactRef[];
+}
+
+export interface FlowGraph {
+  id: string;
+  backend_id: string;
+  nodes: FlowNode[];
+}
+
+export interface DigitalMetrics {
+  die_area_um2?: number | null;
+  core_area_um2?: number | null;
+  utilization_pct?: number | null;
+  instance_count?: number | null;
+  total_wirelength_um?: number | null;
+  wns_ns?: number | null;
+  tns_ns?: number | null;
+  hold_wns_ns?: number | null;
+  fmax_mhz?: number | null;
+  total_power_mw?: number | null;
+  drc_violations?: number | null;
+  lvs_errors?: number | null;
+  antenna_violations?: number | null;
+}
+
+export interface AnalogCornerMetrics {
+  corner_name: string;
+  process: string;
+  voltage_v: number;
+  temperature_c: number;
+  dc_gain_db?: number | null;
+  ugbw_hz?: number | null;
+  phase_margin_deg?: number | null;
+  power_mw?: number | null;
+  passed: boolean;
+  custom_specs: Record<string, number>;
+}
+
+export interface RunMetrics {
+  digital?: DigitalMetrics | null;
+  analog_corners: AnalogCornerMetrics[];
+  extra: Record<string, unknown>;
+}
+
+export interface RunRecord {
+  run_id: string;
+  label: string;
+  project_id: string;
+  backend_id: string;
+  pdk: string;
+  started_at: string;
+  finished_at?: string | null;
+  duration_secs?: number | null;
+  succeeded: boolean;
+  metrics: RunMetrics;
+}
+
+export interface ViewportRequest {
+  document_id: string;
+  width_px: number;
+  height_px: number;
+  world_bounds_um: [number, number, number, number];
+  visible_layers: [number, number][];
+  show_overlays: boolean;
+}
+
+export interface LogLine {
+  seq: number;
+  timestamp: string;
+  node_id?: string | null;
+  severity: "info" | "warning" | "error" | "stdout" | "stderr";
+  text: string;
+}
