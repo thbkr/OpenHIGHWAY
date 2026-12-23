@@ -27,6 +27,7 @@ import type {
   StageCheckpoint,
 } from "./contracts/protocol";
 import { createClient } from "./transport/client";
+import { topModuleError } from "./hdl";
 import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
 import type { SourceLocation } from "./Sources";
@@ -66,12 +67,14 @@ const backendNames: Record<string, string> = { orfs: "ORFS", librelane: "LibreLa
 
 function Picker({
   label,
+  detail,
   icon: Icon,
   value,
   choices,
   change,
 }: {
   label: string;
+  detail?: string;
   icon: LucideIcon;
   value: string;
   choices: string[][];
@@ -80,7 +83,7 @@ function Picker({
   return (
     <label className="picker">
       <Icon />
-      <span>{label}</span>
+      <span title={detail}>{label}{detail && " · " + detail}</span>
       <select
         aria-label={label}
         title={choices.find(([id]) => id === value)?.[1]}
@@ -157,6 +160,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [retry, refresh] = useState(0);
   const dirty = JSON.stringify(snapshot) !== JSON.stringify(project);
   const backend = backends.find((b) => b.id === project.backend_id)!;
+  const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
   const flow = useFlow(client, project, current ? plan.graph : undefined);
   const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
@@ -237,7 +241,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   }, [client, project.backend_id, retry]);
 
   useEffect(() => {
-    if (!schema || schema.backend_id !== project.backend_id) return;
+    if (topError || !schema || schema.backend_id !== project.backend_id) return;
     let active = true;
     const timer = setTimeout(async () => {
       try {
@@ -260,7 +264,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
       active = false;
       clearTimeout(timer);
     };
-  }, [client, project, schema, retry]);
+  }, [client, project, schema, retry, topError]);
 
   function change(next: ProjectManifest) {
     fail("");
@@ -350,6 +354,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   }, [rerun, project, error, flow.error, disabled]);
 
   function status() {
+    if (topError) return "Invalid Top Module";
     if (error) return "Plan error";
     if (!current) return "Planning…";
     if (!flow.connected) return "Connecting to events…";
@@ -382,6 +387,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         <fieldset disabled={locked}>
           <Picker
             label="Project"
+            detail={project.top_module || "—"}
             icon={FolderClosed}
             value={project.id}
             choices={catalog.map(({ project: p }) => [p.id, p.name])}
@@ -469,6 +475,11 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             </button>
           ))}
         </nav>
+        {topError && tab !== "Flow Config" && (
+          <div className="error" role="alert">
+            {topError} <button onClick={() => setTab("Flow Config")}>Edit Top Module</button>
+          </div>
+        )}
         {projectError && (
           <div className="error" role="alert">
             {projectError}
@@ -551,9 +562,12 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               key={project.id + backend.id}
               schema={schema}
               project={project}
-              pending={!current && !error}
+              topError={topError}
+              updateTop={(top_module) => change({ ...project, top_module })}
+              pending={!current && !error && !topError}
               bundle={
-                !error && plan?.project.backend_id === project.backend_id && plan.project.id === project.id
+                !error && !topError && plan?.project.backend_id === project.backend_id &&
+                plan.project.id === project.id && plan.project.top_module === project.top_module
                   ? plan.bundle
                   : null
               }
@@ -588,7 +602,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         {projectPath && <code title={projectPath}>{projectPath}</code>}
         {sourceDirty && <span className="amber">● Unsaved source</span>}
         <span className="push">
-          {project.top_module} · {project.pdk}
+          <code title={project.top_module}>{project.top_module || "—"}</code> · {project.pdk}
         </span>
         <span>
           Execution · {client.mode === "mock" ? "Simulation" : target.kind}
