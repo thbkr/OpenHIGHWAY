@@ -257,7 +257,7 @@ impl Simulation {
             let wanted = match self.request.simulator {
                 RtlSimulator::Iverilog => "Icarus Verilog was",
                 RtlSimulator::Verilator => "Verilator was",
-                RtlSimulator::Auto => "Neither Icarus Verilog nor Verilator was",
+                RtlSimulator::Auto => "Icarus Verilog and Verilator were",
             };
             CoreError::Runtime(format!(
                 "{wanted} not found on the execution target. Install it (e.g. `apt install iverilog`), or use the Docker image hpretl/iic-osic-tools."
