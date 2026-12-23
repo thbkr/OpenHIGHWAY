@@ -1,8 +1,8 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
-import { MockWorkspace } from "./mockWorkspace";
 import type { WorkspaceClient } from "./workspace";
+import { MockAnalysis } from "./mockAnalysis";
 import { simulate } from "./simulate";
 import type {
   DoctorReport, ExecutionTargetConfig, ExternalViewerKind, OpenedProject, ProjectTemplateInfo,
@@ -18,6 +18,9 @@ import type {
   LayoutInfo,
   ProjectManifest,
   ViewportRequest,
+  WaveformArtifact, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
+  RtlSimRequest, RtlSimResult, SweepRecord, SweepRequest,
+  AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse,
 } from "../contracts/protocol";
 
 type EventHandler = (event: AppEvent) => void;
@@ -39,6 +42,14 @@ export interface OpenHighwayClient extends WorkspaceClient {
   cancelRun(runId: string): Promise<void>;
   // Returns cleanup immediately, even while the event stream is connecting.
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler): () => void;
+  listWaveforms(projectId: string): Promise<WaveformArtifact[]>;
+  describeWaveform(documentId: string): Promise<WaveformInfo>;
+  queryWaveform(req: WaveformQueryRequest): Promise<WaveformQueryResponse>;
+  runRtlSim(req: RtlSimRequest): Promise<RtlSimResult>;
+  runSweep(req: SweepRequest): Promise<{ sweep_id: string }>;
+  cancelSweep(sweepId: string): Promise<{ cancelled: boolean }>;
+  listSweeps(projectId: string): Promise<SweepRecord[]>;
+  analyzeDiagnostics(req: AnalyzeDiagnosticsRequest): Promise<AnalyzeDiagnosticsResponse>;
   describeLayout(documentId: string): Promise<LayoutInfo>;
   renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray>;
 }
@@ -170,6 +181,30 @@ class TauriTransport implements OpenHighwayClient {
       disposed = true;
       unlisten?.();
     };
+  }
+  listWaveforms(projectId: string) {
+    return invoke<WaveformArtifact[]>("list_waveforms", { projectId });
+  }
+  describeWaveform(documentId: string) {
+    return invoke<WaveformInfo>("describe_waveform", { documentId });
+  }
+  queryWaveform(req: WaveformQueryRequest) {
+    return invoke<WaveformQueryResponse>("query_waveform", { req });
+  }
+  runRtlSim(req: RtlSimRequest) {
+    return invoke<RtlSimResult>("run_rtl_sim", { req });
+  }
+  runSweep(req: SweepRequest) {
+    return invoke<{ sweep_id: string }>("run_sweep", { req });
+  }
+  cancelSweep(sweepId: string) {
+    return invoke<{ cancelled: boolean }>("cancel_sweep", { sweepId });
+  }
+  listSweeps(projectId: string) {
+    return invoke<SweepRecord[]>("list_sweeps", { projectId });
+  }
+  analyzeDiagnostics(req: AnalyzeDiagnosticsRequest) {
+    return invoke<AnalyzeDiagnosticsResponse>("analyze_diagnostics", { req });
   }
   describeLayout(documentId: string) {
     return invoke<LayoutInfo>("describe_layout", { documentId });
@@ -314,6 +349,30 @@ class HttpTransport implements OpenHighwayClient {
       socket.close();
     };
   }
+  listWaveforms(projectId: string) {
+    return this.json<WaveformArtifact[]>("/api/waveforms/" + encodeURIComponent(projectId));
+  }
+  describeWaveform(documentId: string) {
+    return this.json<WaveformInfo>("/api/waveform/info?id=" + encodeURIComponent(documentId));
+  }
+  queryWaveform(req: WaveformQueryRequest) {
+    return this.json<WaveformQueryResponse>("/api/waveform/query", "POST", req);
+  }
+  runRtlSim(req: RtlSimRequest) {
+    return this.json<RtlSimResult>("/api/sim/rtl", "POST", req);
+  }
+  runSweep(req: SweepRequest) {
+    return this.json<{ sweep_id: string }>("/api/sweep/run", "POST", req);
+  }
+  cancelSweep(sweepId: string) {
+    return this.json<{ cancelled: boolean }>("/api/sweep/cancel", "POST", { sweep_id: sweepId });
+  }
+  listSweeps(projectId: string) {
+    return this.json<SweepRecord[]>("/api/sweeps/" + encodeURIComponent(projectId));
+  }
+  analyzeDiagnostics(req: AnalyzeDiagnosticsRequest) {
+    return this.json<AnalyzeDiagnosticsResponse>("/api/diagnostics/analyze", "POST", req);
+  }
   describeLayout(documentId: string) {
     return this.json<LayoutInfo>(`/api/viz/document?id=${encodeURIComponent(documentId)}`);
   }
@@ -332,7 +391,7 @@ class HttpTransport implements OpenHighwayClient {
  * Standalone MockTransport so GPT can develop & iterate on the entire UI
  * without needing Docker, ORFS, or a running Rust backend.
  */
-class MockTransport extends MockWorkspace implements OpenHighwayClient {
+class MockTransport extends MockAnalysis implements OpenHighwayClient {
   mode = "mock" as const;
 
   async probeHardware(): Promise<HardwareProfile> {
@@ -432,6 +491,11 @@ class MockTransport extends MockWorkspace implements OpenHighwayClient {
         },
       ],
     };
+    if (!orfs)
+      schema.sections.push({
+        id: "floorplan", title: "Floorplan",
+        fields: [field("FP_CORE_UTIL", "Core Utilization", 40, { type: "integer", min: 5, max: 95 }, "%")],
+      });
     if (orfs)
       schema.sections.push({
         id: "floorplan",
@@ -509,7 +573,14 @@ export PLACE_DENSITY = ${config.place_density}`,
           ["summarize", "Spec & Corner Summary", "Signoff", corners.map((c) => "sim_" + c)],
         ]
       : project.backend_id === "librelane"
-        ? [["classic_flow", "LibreLane Classic Flow", "LibreLane", []]]
+        ? [
+            ["synth", "Synthesis", "Frontend", []],
+            ["floorplan", "Floorplan", "Physical", ["synth"]],
+            ["place", "Placement", "Physical", ["floorplan"]],
+            ["cts", "Clock Tree Synthesis", "Physical", ["place"]],
+            ["route", "Routing", "Physical", ["cts"]],
+            ["signoff", "Signoff (DRC / LVS / GDSII)", "Signoff", ["route"]],
+          ]
         : [
             ["synth", "Synthesis (Yosys)", "Synthesis", []],
             ["floorplan", "Floorplan & PDN", "Physical Design", ["synth"]],
@@ -538,11 +609,11 @@ export PLACE_DENSITY = ${config.place_density}`,
     };
   }
 
-  private listeners = new Set<EventHandler>();
   private simulation?: ReturnType<typeof simulate>;
 
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
     this.listeners.add(onEvent);
+    this.replaySweeps(onEvent);
     onConnection?.(true);
     return () => {
       this.listeners.delete(onEvent);

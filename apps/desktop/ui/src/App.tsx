@@ -13,6 +13,8 @@ import {
   SlidersHorizontal,
   Square,
   Workflow,
+  AudioLines,
+  ChartScatter,
   type LucideIcon,
 } from "lucide-react";
 import type {
@@ -20,11 +22,16 @@ import type {
   FlowGraph,
   GeneratedConfigBundle,
   ProjectManifest,
+  QuickFixAction,
   OpenedProject,
   StageCheckpoint,
 } from "./contracts/protocol";
 import { createClient } from "./transport/client";
 import { Config } from "./Config";
+import { Diagnostics, useDiagnostics } from "./Diagnostics";
+import type { SourceLocation } from "./Sources";
+import { Waveforms } from "./Waveforms";
+import { Sweep } from "./Sweep";
 import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
@@ -41,6 +48,8 @@ const tabs = [
   ["Flow Config", SlidersHorizontal],
   ["PPA & Timing", ChartNoAxesCombined],
   ["Layout", Layers3],
+  ["Waveforms", AudioLines],
+  ["Sweep", ChartScatter],
 ] as const;
 const hardware = { discrete_gpu: "dGPU", integrated_gpu: "iGPU", cpu_fallback: "CPU Fallback" };
 const defaultTargets: Record<string, ConfigurableTarget> = {
@@ -120,6 +129,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [snapshot, setSnapshot] = useState(projects[0]);
   const [sourceDirty, setSourceDirty] = useState(false);
   const [opened, setOpened] = useState(0);
+  const [location, goTo] = useState<SourceLocation>();
+  const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
   const [showSources, setShowSources] = useState(false);
   const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
@@ -148,6 +159,9 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const current = plan?.project === project;
   const flow = useFlow(client, project, current ? plan.graph : undefined);
+  const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
+    flow.nodes.find(n => n.status === "failed")?.id, flow.running,
+    client.mode === "mock" && !flow.runId && projects.some(p => p.id === project.id));
   const locked = flow.running || projectBusy || sourceBusy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const documentId = layoutDocument(flow.metrics);
@@ -197,6 +211,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     setTargets({});
     remember(next, path);
     setSnapshot(next);
+    goTo(undefined);
     setShowSources(tab === "Sources");
     setSourceDirty(false);
     setProjectError("");
@@ -308,6 +323,32 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     setArtifact(undefined);
     if (current) flow.start(project, id);
   }
+  function fix(action: QuickFixAction, rerun = false) {
+    if (action.kind === "open_file") {
+      goTo({ path: action.path, line: action.line });
+      setTab("Sources");
+    } else if (action.kind === "switch_target") {
+      setTargets({ ...targets, [target.kind]: target });
+      change({ ...project, target: action.target });
+    } else if (action.kind === "set_config") {
+      const manifest = { ...project, config: { ...project.config, [action.key]: action.value } };
+      change(manifest);
+      if (rerun && action.rerun_from_node) queueRun({ manifest, node: action.rerun_from_node });
+      else setTab("Flow Config");
+    }
+  }
+
+  // Applying config invalidates the graph. Wait for the replacement subscription
+  // so that even synchronous run_started events are attributed to the new plan.
+  useEffect(() => {
+    if (!rerun) return;
+    if (rerun.manifest !== project || error || flow.error) queueRun(undefined);
+    else if (!disabled) {
+      queueRun(undefined);
+      run(rerun.node);
+    }
+  }, [rerun, project, error, flow.error, disabled]);
+
   function status() {
     if (error) return "Plan error";
     if (!current) return "Planning…";
@@ -468,6 +509,15 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               analog={project.backend_id === "spice"}
             />
           )}
+          {tab === "Waveforms" && <Waveforms key={opened} {...{ client, project, locked }} />}
+          {tab === "Sweep" && schema?.backend_id === project.backend_id && (
+            <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
+              records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
+              apply={overrides => {
+                change({ ...project, config: { ...project.config, ...overrides } });
+                setTab("Flow Config");
+              }} />
+          )}
           {tab === "Layout" && (
             <Layout
               key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}:${layoutRevision}`}
@@ -485,7 +535,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             <div className="source-host" hidden={tab !== "Sources"}>
               <Suspense fallback="Loading editor…">
                 <Sources
-                  key={opened} client={client} active={tab === "Sources"} sources={project.source_files}
+                  key={opened} location={location} client={client} active={tab === "Sources"} sources={project.source_files}
                   projectPath={projectPath} locked={flow.running || projectBusy} dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
                   update={(source_files) => change({ ...project, source_files })}
                   relocate={(path) => remember(snapshot, path)}
@@ -515,6 +565,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
       </main>
       <Dock
         {...selection}
+        diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
+        count={diagnostics.items.length}
         logs={flow.logs}
         clear={flow.clear}
         collapsed={collapsed}
