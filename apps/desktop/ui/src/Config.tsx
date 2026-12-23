@@ -39,7 +39,7 @@ function Field({
     const limits = { min: t.min ?? undefined, max: t.max ?? undefined };
     return (
       <div className="numeric">
-        {t.min != null && t.max != null && (
+        {value != null && t.min != null && t.max != null && (
           <input
             type="range"
             {...limits}
@@ -60,7 +60,8 @@ function Field({
           value={draft ?? String(value ?? "")}
           onChange={(e) => {
             setDraft(e.target.value);
-            if (e.target.validity.valid && Number.isFinite(e.target.valueAsNumber))
+            if (!f.required && !e.target.value && !e.target.validity.badInput) update(undefined);
+            else if (e.target.validity.valid && Number.isFinite(e.target.valueAsNumber))
               update(e.target.valueAsNumber);
           }}
           onBlur={() => setDraft(undefined)}
@@ -146,6 +147,8 @@ export function Config({
   bundle,
   topError,
   updateTop,
+  rename,
+  modules,
   update,
   disabled,
   pending,
@@ -155,6 +158,8 @@ export function Config({
   bundle: GeneratedConfigBundle | null;
   topError: string;
   updateTop: (name: string) => void;
+  rename: (name: string) => void;
+  modules: string[];
   update: (config: ProjectManifest["config"]) => void;
   disabled: boolean;
   pending: boolean;
@@ -183,15 +188,22 @@ export function Config({
         <fieldset disabled={disabled} key={revision}>
           <section className="top-module">
             <div className="field">
+              <label htmlFor="project-name">Project Name</label>
+              <input id="project-name" value={project.name} onChange={e => rename(e.target.value)} />
+            </div>
+            <div className="field">
               <label htmlFor="design-top">Top Module <b aria-hidden="true">*</b></label>
-              <input id="design-top" required spellCheck={false} autoComplete="off"
+              <input id="design-top" list="detected-modules" required spellCheck={false} autoComplete="off"
                 value={project.top_module} aria-invalid={!!topError}
                 aria-describedby={topError ? "design-top-error" : undefined}
                 onChange={e => updateTop(e.target.value)} />
             </div>
+            <datalist id="detected-modules">
+              {modules.map(name => <option key={name} value={name} />)}
+            </datalist>
             {topError && <small id="design-top-error" className="red" role="alert">{topError}</small>}
           </section>
-          {schema.sections.map((section) => (
+          {schema.sections.filter(s => advanced || s.fields.some(f => !f.advanced)).map((section) => (
             <section key={section.id}>
               <h3>{section.title}</h3>
               <p>{section.description}</p>
@@ -206,7 +218,11 @@ export function Config({
                     <Field
                       field={f}
                       value={project.config[f.key] ?? f.default_value}
-                      update={(v) => update({ ...project.config, [f.key]: v })}
+                      update={(v) => {
+                        const next = { ...project.config, [f.key]: v };
+                        if (v === undefined) delete next[f.key];
+                        update(next);
+                      }}
                     />
                   </div>
                 ))}

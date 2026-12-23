@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
+import { Brush, ClipboardCheck, ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
 import type {
   DoctorReport, OpenedProject, ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, SaveProjectResponse,
 } from "./contracts/protocol";
@@ -8,7 +8,7 @@ import { workspacePath } from "./transport/workspace";
 import { Modal, saveShortcut } from "./Modal";
 import { exportProject } from "./projectFile";
 
-type Panel = "New from Template" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor";
+type Panel = "New from Template" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
 
 function Doctor({ report }: { report: DoctorReport }) {
   const [copied, setCopied] = useState("");
@@ -45,7 +45,10 @@ function Doctor({ report }: { report: DoctorReport }) {
   );
 }
 
-export function ProjectTools({ client, project, path, dirty, locked, setBusy, confirmSwitch, opened, saved, importFile, reportError }: {
+export function ProjectTools({ cleaned, sweepActive, preflight, client, project, path, dirty, locked, setBusy, confirmSwitch, opened, saved, importFile, reportError }: {
+  cleaned: () => void;
+  sweepActive: boolean;
+  preflight: () => void;
   client: OpenHighwayClient;
   project: ProjectManifest;
   path: string;
@@ -67,9 +70,11 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
   const [doctor, setDoctor] = useState<DoctorReport>();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [removed, setRemoved] = useState<number>();
   const [retry, setRetry] = useState(0);
 
   function close() {
+    setRemoved(undefined);
     setPanel(undefined);
     setError("");
   }
@@ -110,6 +115,24 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
     } catch (e) {
       if (panel) setError(String(e));
       else reportError(String(e));
+    } finally {
+      setBusy(false);
+      setSaving(false);
+    }
+  }
+
+  async function clean() {
+    if (locked || sweepActive || saving) return;
+    setBusy(true);
+    setSaving(true);
+    setError("");
+    try {
+      const result = await client.cleanProjectWork(project.id, true);
+      if (!result.cleaned) throw new Error("Build artifacts were not cleaned.");
+      setRemoved(result.removed_bytes);
+      cleaned();
+    } catch (e) {
+      setError(String(e));
     } finally {
       setBusy(false);
       setSaving(false);
@@ -250,6 +273,9 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
           <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
           <button onClick={() => save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
           <hr />
+          <button onClick={preflight}><ClipboardCheck />Preflight</button>
+          <button disabled={sweepActive} onClick={() => setPanel("Clean Build")}><Brush />Clean Build</button>
+          <hr />
           <button onClick={() => upload.current?.click()}><Upload />Import project.json</button>
           <button onClick={() => exportProject(project)}><Download />Export project.json</button>
         </fieldset>
@@ -266,6 +292,16 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
         <Modal title={panel} close={close} busy={saving}>
           {loading && <p role="status">Loading…</p>}
           {error && <div className="error" role="alert">{error}</div>}
+          {panel === "Clean Build" && <>
+            {removed == null ? <>
+              <p>Remove build artifacts for <strong>{project.name}</strong>? Sources, run history and sweep history are preserved.</p>
+              <code>.openhighway-work/{project.id}/</code>
+              <div className="actions">
+                <button disabled={saving} className="cancel" onClick={close}>Cancel</button>
+                <button className="danger" disabled={locked || sweepActive || saving} onClick={clean}>Clean Build</button>
+              </div>
+            </> : <p role="status">Cleaned {removed.toLocaleString()} bytes. Run and sweep history retained.</p>}
+          </>}
           {doctor && <Doctor report={doctor} />}
           {recent && (
             <div className="recents">
@@ -313,7 +349,7 @@ export function ProjectTools({ client, project, path, dirty, locked, setBusy, co
               </div>
             </form>
           )}
-          {!loading && (panel === "Environment Doctor" || (error && !templates && !recent && panel !== "Open Project" && panel !== "Save Project As")) && (
+          {!loading && (panel === "Environment Doctor" || (error && panel !== "Clean Build" && !templates && !recent && panel !== "Open Project" && panel !== "Save Project As")) && (
             <div className="actions"><button className="cancel" onClick={() => setRetry(retry + 1)}>Run again</button></div>
           )}
         </Modal>

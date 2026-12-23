@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   Activity,
   Box,
@@ -9,10 +9,13 @@ import {
   Clock3,
   Cpu,
   Gauge,
+  FileChartColumn,
+  ArrowLeft,
+  RefreshCw,
   TriangleAlert,
   Zap,
 } from "lucide-react";
-import type { AnalogCornerMetrics, DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
+import type { DesignReport, AnalogCornerMetrics, DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { LayoutPreview, layoutDocument } from "./Layout";
 
@@ -309,6 +312,8 @@ export function Dashboard({
   open,
   analog,
   projectName,
+  projectId,
+  reportRevision,
   runs,
   metrics,
   selected,
@@ -319,6 +324,8 @@ export function Dashboard({
   open: () => void;
   analog: boolean;
   projectName: string;
+  projectId: string;
+  reportRevision: number;
   runs: RunRecord[];
   metrics?: RunMetrics;
   selected?: RunRecord;
@@ -326,6 +333,9 @@ export function Dashboard({
   live: boolean;
 }) {
   const [pvt, setPvt] = useState(analog);
+  const [details, showReport] = useState(false);
+  if (details && !analog) return <ReportPanel client={client} projectId={projectId}
+    revision={reportRevision} live={live} back={() => showReport(false)} />;
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const data = metrics?.digital ?? {};
@@ -358,6 +368,9 @@ export function Dashboard({
           </select>
           <ChevronDown />
         </label>
+        {!analog && <button className="report-link" onClick={() => showReport(true)}>
+          <FileChartColumn />Design Report
+        </button>}
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
           <div className="checks">
@@ -474,4 +487,101 @@ export function Dashboard({
       </div>
     </div>
   );
+}
+
+function ReportPanel({ client, projectId, revision, live, back }: {
+  client: OpenHighwayClient;
+  projectId: string;
+  revision: number;
+  live: boolean;
+  back: () => void;
+}) {
+  const [report, setReport] = useState<DesignReport>();
+  const [error, fail] = useState("");
+  const [retry, refresh] = useState(0);
+  const [limit, setLimit] = useState(10);
+  useEffect(() => {
+    let active = true;
+    fail("");
+    setReport(undefined);
+    client.getDesignReport(projectId).then(
+      data => { if (active) setReport(data); },
+      e => { if (active) fail(String(e)); },
+    );
+    return () => { active = false; };
+  }, [client, projectId, revision, live, retry]);
+
+  const power = report?.power;
+  const parts = [
+    ["Internal", power?.internal_mw, "var(--accent)"],
+    ["Switching", power?.switching_mw, "var(--mint)"],
+    ["Leakage", power?.leakage_mw, "var(--amber)"],
+  ] as const;
+  const sum = parts.reduce((total, [, value]) => total + (value ?? 0), 0);
+  const total = power?.total_mw ?? (parts.every(([, value]) => value != null) ? sum : undefined);
+  return <div className="report">
+    <div className="strip">
+      <button onClick={back}><ArrowLeft />Run overview</button>
+      <h2>Design Report</h2>
+      <small>Latest project artifacts{report && " · " + report.backend_id}{report?.stage && " / " + report.stage}</small>
+      {client.mode === "mock" && <small>Sample data</small>}
+      <button className="push" title="Refresh report" onClick={() => refresh(n => n + 1)}><RefreshCw /></button>
+    </div>
+    {error && <div className="error" role="alert">{error}</div>}
+    {!report && !error && <p role="status">Reading reports…</p>}
+    {report && <>
+      <section className="panel power-report">
+        <h3>Power Breakdown <code className="push">{fmt(total, 3)} mW</code></h3>
+        {power ? <>
+          <div className="power-bar">
+            {parts.map(([label, value, color]) => <i key={label} style={{ background: color,
+              width: (sum ? 100 * (value ?? 0) / sum : 0) + "%" }} />)}
+          </div>
+          <div className="power-labels">
+            {parts.map(([label, value, color]) => <span key={label}>
+              <b style={{ color }}>{label}</b> {fmt(value, 3)} mW
+              {value != null && sum > 0 && <small> · {fmt(100 * value / sum, 1)}%</small>}
+            </span>)}
+          </div>
+        </> : <p>No power report available.</p>}
+      </section>
+      <section className="panel">
+        <div className="panel-title">
+          <h3>Critical Timing Paths</h3>
+          <label className="push">Top-N <select value={limit} onChange={e => setLimit(+e.target.value)}>
+            {[5, 10, 20, 50].map(n => <option key={n}>{n}</option>)}
+            <option value={0}>All</option>
+          </select></label>
+        </div>
+        {report.critical_paths.length ? <div className="table-wrap">
+          <table><thead><tr>
+            <th>Rank</th><th>Type</th><th>Startpoint → Endpoint</th><th>Slack (ns)</th>
+            <th>Arrival (ns)</th><th>Required (ns)</th><th>Logic levels</th>
+          </tr></thead>
+          <tbody>{report.critical_paths.slice(0, limit || undefined).map((p, i) =>
+            <tr key={i}>
+              <td>#{p.rank}</td><td className="path-type">{p.path_type}</td>
+              <td className="path-name">{p.startpoint} → {p.endpoint}</td>
+              <td className={p.slack_ns < 0 ? "red" : "green"}>{fmt(p.slack_ns, 3, true)}</td>
+              <td>{fmt(p.arrival_ns, 3)}</td><td>{fmt(p.required_ns, 3)}</td><td>{p.logic_levels ?? "—"}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <p>No timing paths available.</p>}
+      </section>
+      <section className="panel">
+        <h3 className="panel-title">Hierarchy Area Breakdown</h3>
+        {report.hierarchy_area.length ? <div className="table-wrap">
+          <table><thead><tr><th>Module</th><th>Area (µm²)</th><th>Share</th><th>Instances</th><th>FFs</th></tr></thead>
+            <tbody>{report.hierarchy_area.map((entry, i) => <tr key={i}>
+              <td className="path-name">{entry.module_name}</td><td>{fmt(entry.area_um2)}</td>
+              <td>{entry.area_pct == null ? "—" : <span className="area-share">
+                <progress max={100} value={entry.area_pct} />{fmt(entry.area_pct, 1)}%
+              </span>}</td>
+              <td>{fmt(entry.instance_count, 0)}</td><td>{fmt(entry.sequential_count, 0)}</td>
+            </tr>)}</tbody>
+          </table>
+        </div> : <p>No hierarchy report available.</p>}
+      </section>
+    </>}
+  </div>;
 }

@@ -1,3 +1,4 @@
+import { libreSettings, orfsSettings } from "./mockProConfig";
 import type { GeneratedConfigBundle, ProjectManifest } from "../contracts/protocol";
 
 type Rect = [number, number, number, number];
@@ -38,7 +39,7 @@ export function mockDigitalConfig(project: ProjectManifest, config: ProjectManif
       USE_SLANG: slang === "auto" ? sv : slang === "true",
       ...(die ? { FP_SIZING: "absolute", DIE_AREA: die, CORE_AREA: core } : { FP_CORE_UTIL }),
     };
-    return { files: { "config.json": JSON.stringify(output, null, 2) } };
+    return { files: { "config.json": JSON.stringify(libreSettings(output), null, 2) } };
   }
 
   const slang = config.hdl_frontend === "slang" || (config.hdl_frontend === "auto" && sv);
@@ -53,10 +54,9 @@ export function mockDigitalConfig(project: ProjectManifest, config: ProjectManif
     lines.push("export DIE_AREA = " + die.join(" "), "export CORE_AREA = " + (core ?? inset(die)).join(" "));
   } else lines.push("export CORE_UTILIZATION = " + config.core_utilization);
   lines.push("export PLACE_DENSITY = " + config.place_density);
-  return {
-    files: {
-      "config.mk": lines.join("\n"),
-      "constraint.sdc": `create_clock -name core_clock -period ${config.clock_period_ns} [get_ports ${config.clock_port}]\n`,
-    },
-  };
+  lines.push(...orfsSettings(config, project.pdk, !!die));
+  const files: Record<string, string> = { "config.mk": lines.join("\n") };
+  if (!config.custom_sdc_file)
+    files["constraint.sdc"] = `create_clock -name core_clock -period ${config.clock_period_ns} [get_ports ${config.clock_port}]\n`;
+  return { files };
 }

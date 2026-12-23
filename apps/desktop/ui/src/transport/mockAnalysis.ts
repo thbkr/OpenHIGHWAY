@@ -92,6 +92,13 @@ export abstract class MockAnalysis extends MockWorkspace {
     const event: AppEvent = { event: "sweep_updated", sweep: structuredClone(sweep) };
     this.listeners.forEach(listener => listener(event));
   }
+  protected cleanSweepWork(projectId: string, keepHistory: boolean) {
+    if (this.sweeps.some(s => s.project_id === projectId && !s.completed && !s.cancelled))
+      throw new Error("Cancel the active sweep before cleaning.");
+    if (!keepHistory) this.sweeps = this.sweeps.filter(s => s.project_id !== projectId);
+    return this.cleanArtifacts(projectId, keepHistory);
+  }
+
   async listSweeps(projectId: string) {
     return structuredClone(this.sweeps.filter(s => s.project_id === projectId));
   }

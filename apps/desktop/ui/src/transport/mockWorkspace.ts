@@ -1,8 +1,10 @@
 import type {
+  DesignReport, ImportFilesRequest, ImportFilelistRequest, PreflightRequest, RtlScanRequest,
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
   ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, RunRecord, StageCheckpoint, WorkspaceEntry,
 } from "../contracts/protocol";
 import { examples, projects, runs } from "../demo";
+import { ignored, parseFilelist, preflight, scan } from "./mockRtl";
 import { parseProject } from "../projectFile";
 import { inside, parentDir, workspacePath, type WorkspaceClient } from "./workspace";
 
@@ -45,6 +47,7 @@ export abstract class MockWorkspace implements WorkspaceClient {
       this.put(project.top_module + ".ohw", envelope(project));
       this.seedCheckpoints(project.id, project.backend_id);
     }
+    this.put("design.f", "+incdir+rtl\n+define+SIM -DWIDTH=8\nrtl/counter_pkg.sv\napps/desktop/ui/examples/rtl/counter.v\n");
     this.put("project.json", JSON.stringify(projects[0], null, 2));
     this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");
     this.put("sim/assertions_a.sv", "module assertions_a; endmodule\n");
@@ -80,6 +83,85 @@ export abstract class MockWorkspace implements WorkspaceClient {
     };
     this.entries.set(path, { ...entry, content });
     return entry;
+  }
+
+  async scanRtlProject({ paths }: RtlScanRequest) {
+    return scan(this.entries, paths);
+  }
+
+  async preflightProject({ project }: PreflightRequest) {
+    return preflight(this.entries, project);
+  }
+
+  async importFilelist({ path }: ImportFilelistRequest) {
+    const file = await this.readWorkspaceFile(path);
+    return parseFilelist(this.entries, file.path, file.content);
+  }
+
+  async importFilesToWorkspace({ source_paths, target_dir }: ImportFilesRequest) {
+    const target = workspacePath(target_dir);
+    const imported_paths: string[] = [], skipped: string[] = [];
+    const original = [...this.entries.values()];
+    for (const path of source_paths.map(p => workspacePath(p))) {
+      if (!this.entries.has(path) || ignored.test(path)) {
+        skipped.push(path + " · unavailable");
+        continue;
+      }
+      const parent = parentDir(path);
+      for (const file of original) {
+        if (!inside(file.path, path) || ignored.test(file.path) || file.content == null) continue;
+        const dest = target + "/" + file.path.slice(parent ? parent.length + 1 : 0);
+        if (this.entries.has(dest)) skipped.push(dest + " · already exists");
+        else {
+          this.put(dest, file.content);
+          imported_paths.push(dest);
+        }
+      }
+    }
+    return { imported_paths, skipped };
+  }
+
+  async revealInFileManager(path: string) {
+    const normalized = workspacePath(path, true);
+    if (normalized) this.require(normalized);
+    return { revealed: true, path: normalized };
+  }
+
+  protected cleanArtifacts(projectId: string, keepHistory: boolean) {
+    const dir = ".openhighway-work/" + projectId.replace(/[^a-zA-Z0-9_-]/g, "_");
+    let removed_bytes = 0;
+    for (const [path, entry] of this.entries) {
+      if (!path.startsWith(dir + "/")) continue;
+      if (keepHistory && [dir + "/runs.json", dir + "/sweeps.json"].includes(path)) continue;
+      removed_bytes += entry.size_bytes ?? 0;
+      this.entries.delete(path);
+    }
+    this.checkpoints.delete(projectId);
+    if (!keepHistory) this.history = this.history.filter(r => r.project_id !== projectId);
+    return { cleaned: true, removed_bytes };
+  }
+
+  async getDesignReport(project_id: string): Promise<DesignReport> {
+    const backend_id = this.history.filter(r => r.project_id === project_id).at(-1)?.backend_id
+      ?? projects.find(p => p.id === project_id)?.backend_id ?? "orfs";
+    if (!this.checkpoints.has(project_id)) return { project_id, backend_id, critical_paths: [], hierarchy_area: [], power: null };
+    return {
+      project_id, backend_id, stage: backend_id === "librelane" ? "signoff" : "finish",
+      power: { internal_mw: 6.2, switching_mw: 5.9, leakage_mw: 0.7, total_mw: 12.8 },
+      critical_paths: [
+        { rank: 1, path_type: "setup", startpoint: "u_decode/rd_q", endpoint: "u_alu/sum_d",
+          slack_ns: -0.15, arrival_ns: 8.15, required_ns: 8, logic_levels: 12 },
+        { rank: 2, path_type: "hold", startpoint: "u_fifo/ptr_q", endpoint: "u_fifo/valid_d",
+          slack_ns: 0.034, arrival_ns: 0.084, required_ns: 0.05, logic_levels: 2 },
+        { rank: 3, path_type: "setup", startpoint: "u_alu/sum_q", endpoint: "u_regs/data_d",
+          slack_ns: 0.22, arrival_ns: 7.78, required_ns: 8, logic_levels: 9 },
+      ],
+      hierarchy_area: [
+        { module_name: "u_regs", area_um2: 20240, area_pct: 50, instance_count: 820, sequential_count: 512 },
+        { module_name: "u_alu", area_um2: 14168, area_pct: 35, instance_count: 720, sequential_count: 64 },
+        { module_name: "u_decode", area_um2: 6072, area_pct: 15, instance_count: 271, sequential_count: 32 },
+      ],
+    };
   }
 
   async listWorkspaceTree(dir = "") {

@@ -151,6 +151,7 @@ export function simulate(
   log("Simulation started · no EDA tools will run.");
   next();
   return {
+    projectId: project.id,
     runId: run_id,
     cancel() {
       window.clearTimeout(timer);

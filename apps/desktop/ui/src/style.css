@@ -498,3 +498,66 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .modal .sim-extras label { grid-template-columns: auto minmax(0, 1fr); align-items: center; padding: 6px; cursor: pointer; gap: 9px; font: 12px var(--mono) }
 .sim-extras label:hover { background: #ffffff09 }
 .sim-extras label:has(:checked) { color: #c7baff; background: #29253d }
+
+/* RTL project setup */
+.sources { grid-template-rows: auto minmax(0, 1fr) }
+.sources aside { min-width: 0; overflow-wrap: anywhere }
+.source-tools { grid-column: 1 / -1; flex-wrap: wrap; gap: 6px }
+.sources .file-tree ul { min-width: 0 }
+.sources .file-tree button { min-height: 29px; height: auto; text-align: left; white-space: normal; overflow-wrap: anywhere }
+.file-tree button span { min-width: 0 }
+.file-tree button small { flex-shrink: 0 }
+.file-tree ul ul { margin-left: 0; padding-left: clamp(0px, 100% - 155px, 12px); border: 0; box-shadow: inset 1px 0 var(--line) }
+.sources .tree-selection button { height: auto; min-height: 32px; white-space: normal }
+.top-module .field + .field { margin-top: 10px }
+.config .field > span, .config h3, .config p { overflow-wrap: anywhere }
+.config textarea { resize: vertical; min-height: 70px; font: 12px var(--mono) }
+.modal form, .modal label { grid-template-columns: minmax(0,1fr) }
+.modal textarea { resize: vertical; font: 12px var(--mono) }
+.modal .inline-check { grid-template-columns: auto minmax(0,1fr); align-items: center; margin: 10px 0 }
+.scan-summary { display: grid; grid-template-columns: 1fr 1fr 1fr; padding: 12px; gap: 10px; border-radius: 6px; background: var(--bg) }
+.scan-summary code { color: var(--mint) }
+.import-paths { padding: 12px 0; border-bottom: 1px solid var(--line) }
+.import-paths h3 { justify-content: space-between }
+.import-paths ol { max-height: 20vh; overflow: auto; margin: 6px 0 0; padding-left: 26px; color: #c1c8dc }
+.preflight-issue { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 5px }
+.preflight-issue small { text-transform: uppercase; font-weight: 600 }
+.preflight-issue p { margin: 5px 0; line-height: 1.5 }
+
+/* Detailed project artifacts */
+.report-link { border: 1px solid #4b4566; background: #272339; color: #c7baff; font-size: 12px; border-radius: 5px; padding: 6px 9px }
+.report { padding: 14px 18px; display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px }
+.report .strip { padding: 0; flex-wrap: wrap; background: none; border: 0 }
+.report .panel-title { display: flex; align-items: center; font-size: 12px }
+.report select { padding: 3px 6px }
+.report .table-wrap { max-height: 36vh }
+.report table { white-space: normal }
+.report td, .report th { padding-block: 6px; font-variant-numeric: tabular-nums }
+.report .path-type { text-transform: capitalize }
+.report .path-name { text-align: left; min-width: 120px; overflow-wrap: anywhere; font: 12px var(--mono) }
+.report .area-share { gap: 12px }
+.area-share progress { width: clamp(60px, 10vw, 165px); height: 10px }
+.report .panel p { margin: 10px 16px 16px }
+.power-report { padding: 13px 16px }
+.power-bar { display: flex; height: 10px; margin: 14px 0 10px; border-radius: 4px; overflow: hidden; background: var(--bg) }
+.power-labels { display: flex; gap: 12px; flex-wrap: wrap; font-size: 12px }
+.power-labels span { flex: 1; white-space: nowrap }
+.power-labels b { font-weight: 550; margin-right: 6px }
+.comparison .panel-title small { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+
+/* Layer controls and the independent measurement overlay */
+.layer-list label, .layers, .viewer-actions, .layout-tab .green { white-space: normal; overflow-wrap: anywhere }
+.layer-list input, .layer-list i { flex-shrink: 0 }
+.layer-presets { display: flex; gap: 5px; margin-bottom: 7px }
+.layer-presets button { flex: 1; padding-inline: 4px; font-size: 11px }
+.layer-presets [aria-pressed=true], .viewport .strip [aria-pressed=true] { background: #302c43; border-color: var(--accent); color: #c7baff }
+.viewport > .strip:first-child { flex-wrap: wrap; flex-shrink: 0 }
+.viewport canvas.measuring { cursor: crosshair }
+.ruler-overlay, .ruler-readout { pointer-events: none }
+.ruler-readout { position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); border: 1px solid #69614c; border-radius: 4px; color: #ffdc80; background: #111621ed; padding: 6px 9px; font: 12px var(--mono); overflow-wrap: anywhere }
+@media (max-width: 1230px) {
+  .dashboard:not(.analog) .dash-head > small { display: none }
+  .dashboard:not(.analog) .dash-head { gap: 7px }
+  .report-link svg { display: none }
+  .source-tools .lucide { display: none }
+}

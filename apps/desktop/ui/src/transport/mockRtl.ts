@@ -1,0 +1,138 @@
+import type {
+  ImportFilelistResponse, PreflightIssue, ProjectManifest, RtlScanReport, WorkspaceEntry,
+} from "../contracts/protocol";
+import { inside, parentDir, workspacePath } from "./workspace";
+
+type Files = ReadonlyMap<string, WorkspaceEntry & { content?: string }>;
+export const ignored = /(^|\/)(\.[^/]+|node_modules|target)(\/|$)/;
+const uncomment = (text: string) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
+const isClock = (name: string) => /^(clk|clock|.+_clk)$/i.test(name);
+
+// Lightweight ANSI port parsing for the in-memory demo, including grouped bus declarations.
+function moduleInfo(name: string, body: string) {
+  const params = Array.from(body.matchAll(/\bparameter\s+[^,;=]*?\b(\w+)\s*=\s*([^,;)]+)/g),
+    m => ({ name: m[1], default_value: m[2].trim() }));
+  const inputs: string[] = [];
+  let pins = 0;
+  for (const m of body.matchAll(/\b(input|output|inout)\b([^;)]*?)(?=\b(?:input|output|inout)\b|[;)])/g)) {
+    const width = m[2].match(/\[\s*(\w+)\s*(?:-\s*(\d+))?\s*:\s*(\d+)\s*\]/);
+    const high = width && Number(params.find(p => p.name === width[1])?.default_value ?? width[1]) - Number(width[2] ?? 0);
+    const bits = width && high != null && Number.isFinite(high) ? Math.abs(high - Number(width[3])) + 1 : 1;
+    for (const part of m[2].split(",")) {
+      const port = part.trim().match(/(\w+)$/)?.[1];
+      if (!port) continue;
+      if (m[1] === "input") inputs.push(port);
+      pins += bits;
+    }
+  }
+  return { name, body, params, inputs, pins };
+}
+
+function analyze(files: Files, paths: string[]) {
+  const report: RtlScanReport = {
+    rtl_files: [], package_files: [], testbench_files: [], sim_helper_files: [],
+    detected_modules: [], top_parameters: [],
+  };
+  const modules: ReturnType<typeof moduleInfo>[] = [];
+  const roots = paths.map(path => workspacePath(path, true));
+  for (const [path, file] of files) {
+    if (file.is_dir || ignored.test(path) || !/\.s?vh?$/i.test(path)) continue;
+    if (roots.length && !roots.some(root => !root || inside(path, root))) continue;
+    const name = file.name;
+    const text = uncomment(file.content ?? "");
+    if (/^(tb[._]|testbench)|_tb\.|testbench/i.test(name) ||
+        (!/\b(input|output|inout)\b/.test(text) && /\binitial\b/.test(text) && /\$(finish|dumpvars)\b/.test(text))) {
+      report.testbench_files.push(path);
+    } else if (/assertion|scoreboard/i.test(name) || /\bassert\s+property\b/.test(text)) {
+      report.sim_helper_files.push(path);
+    } else {
+      if (/pkg.*\.sv$|\.s?vh$/i.test(name) || /\bpackage\s+\w+\s*;/.test(text)) report.package_files.push(path);
+      else report.rtl_files.push(path);
+      for (const m of text.matchAll(/\bmodule\s+(\w+)\b([\s\S]*?)(?:\bendmodule\b|$)/g)) modules.push(moduleInfo(m[1], m[2]));
+    }
+  }
+  report.rtl_files.unshift(...report.package_files);
+  report.detected_modules = [...new Set(modules.map(m => m.name))];
+  const instantiated = new Set(modules.flatMap(m =>
+    Array.from(m.body.matchAll(/\b(\w+)(?=(?:\s*#\s*\([^;]*?\)\s*|\s+)\w+\s*\()/g), match => match[1])));
+  const top = modules.find(m => !instantiated.has(m.name));
+  if (top) {
+    report.suggested_top_module = top.name;
+    report.suggested_clock_port = top.inputs.find(isClock);
+    report.estimated_io_pins = top.pins;
+    report.top_parameters = top.params;
+  }
+  return { report, modules };
+}
+
+export function scan(files: Files, paths: string[] = []) {
+  return analyze(files, paths).report;
+}
+
+export function preflight(files: Files, project: ProjectManifest) {
+  const issues: PreflightIssue[] = [];
+  const { source_files: sources, config, top_module } = project;
+  for (const path of sources) {
+    if (files.get(path)?.content == null) issues.push({
+      code: "missing_source", severity: "error", title: "Missing source", detail: path,
+    });
+  }
+  if (project.domain !== "analog") {
+    const { report, modules } = analyze(sources.length ? files : new Map(), sources);
+    for (const path of [...report.testbench_files, ...report.sim_helper_files]) issues.push({
+      code: "simulation_source", severity: "warning", title: "Simulation file in synthesis",
+      detail: path + " · Remove it from Project Sources and select it in Run RTL Sim.",
+    });
+    const firstDesign = sources.findIndex(path => !report.package_files.includes(path));
+    if (firstDesign >= 0 && report.package_files.some(path => sources.indexOf(path) > firstDesign)) issues.push({
+      code: "package_order", severity: "warning", title: "Package follows design RTL",
+      detail: "Use Packages First in Sources to move packages and headers before dependent modules.",
+    });
+    const top = modules.find(m => m.name === top_module);
+    if (!top) issues.push({ code: "missing_top", severity: "error", title: "Top module not found", detail: top_module });
+    else {
+      const key = project.backend_id === "librelane" ? "CLOCK_PORT" : "clock_port";
+      const clock = String(config[key] ?? "clk");
+      const suggestion = top.inputs.find(isClock);
+      if (!top.inputs.includes(clock)) issues.push({
+        code: "clock_port", severity: "warning", title: "Clock port not found", detail: top_module + " · " + clock,
+        quick_fix: suggestion ? { id: "clock", label: "Use " + suggestion, description: "Set the detected clock port",
+          action: { kind: "set_config", key, value: suggestion } } : null,
+      });
+      if (top.pins >= 250 && !(config.die_area || config.DIE_AREA)) issues.push({
+        code: "high_io", severity: "warning", title: "High IO count",
+        detail: top.pins + " estimated pins. Consider setting an explicit die area in Flow Config.",
+      });
+    }
+  }
+  return { issues, ready: !issues.some(issue => issue.severity === "error") };
+}
+
+export function parseFilelist(files: Files, path: string, text: string): ImportFilelistResponse {
+  const result: ImportFilelistResponse = { source_files: [], include_dirs: [], defines: [], warnings: [] };
+  function resolve(token: string) {
+    const stack = parentDir(path).split("/").filter(Boolean);
+    if (/^([\\/]|[a-z]:)/i.test(token)) throw new Error("Use workspace-relative paths.");
+    for (const part of token.replaceAll("\\", "/").split("/")) {
+      if (part === "..") {
+        if (!stack.pop()) throw new Error("Filelist path escapes the workspace.");
+      } else if (part && part !== ".") stack.push(part);
+    }
+    const relative = workspacePath(stack.join("/"), true);
+    if (files.has(relative) || token.includes("..")) return relative;
+    return files.has(token) ? token : relative;
+  }
+  const tokens = text.replace(/(\/\/|#).*$/gm, "").trim().split(/\s+/).filter(Boolean);
+  for (const token of tokens) {
+    if (token.startsWith("+incdir+")) result.include_dirs.push(...token.slice(8).split("+").map(resolve));
+    else if (token.startsWith("+define+")) result.defines.push(...token.slice(8).split("+"));
+    else if (token.startsWith("-D")) result.defines.push(token.slice(2));
+    else if (/^[-+]/.test(token)) result.warnings.push("Unsupported option " + token);
+    else {
+      const file = resolve(token);
+      if (!files.has(file)) result.warnings.push("File not found: " + file);
+      result.source_files.push(file);
+    }
+  }
+  return result;
+}
