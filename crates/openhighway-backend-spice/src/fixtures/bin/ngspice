@@ -1,0 +1,31 @@
+#!/bin/sh
+# Minimal stand-in for ngspice: evaluates nothing, but logs like the generated testbench does.
+# Comments in the netlist choose what happens.
+[ "$1" = -b ] || exit 1
+corner=$(sed -n '1s/.*corner //p' "$2")
+vdd=$(sed -n 's/^\.param VDD=//p' "$2")
+has() { grep -qs "$1" ../../../spice/*.spice; }
+
+echo "Circuit: * corner $corner"
+if has together; then
+  # Only succeeds if all three corners run at the same time.
+  : > started
+  tries=0
+  while [ "$(ls -d ../sim_*/started | wc -l)" -lt 3 ]; do
+    tries=$((tries + 1))
+    if [ $tries -gt 100 ]; then echo "alone"; exit 1; fi
+    sleep 0.1
+  done
+fi
+if has hang; then echo waiting; sleep 60; fi
+if has "abort $corner"; then
+  # ngspice also exits with 0 after such an error if the netlist ends with `quit`.
+  echo "run simulation(s) aborted"
+  exit 0
+fi
+if has silent; then exit 0; fi
+gain=60
+if [ "$corner" = ss_125c ]; then gain=52.5; fi
+echo "dc_gain_db          =  $gain"
+echo "supply              =  $vdd from=  0.0e+00 to=  1.0e-07"
+echo "tb_internal         =  1"

@@ -9,14 +9,13 @@ use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{
-    BackendInfo, ConfigSchema, FlowBackend, FlowGraph, GeneratedConfigBundle, HardwareProfile,
+    BackendInfo, ConfigSchema, FlowGraph, GeneratedConfigBundle, HardwareProfile,
     ProjectManifest, ViewportRequest,
 };
 use openhighway_executor::{default_workspace_root, RunManager};
 use openhighway_hw_probe::{probe_hardware, DevicePreference};
 use openhighway_renderer::{select_render_backend, RenderBackend};
 use openhighway_viz_core::{LayoutInfo, LayoutStore};
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tauri::{async_runtime::JoinHandle, Emitter, Manager, RunEvent, State, WebviewWindow};
 
@@ -25,7 +24,6 @@ const APP_EVENT: &str = "app-event";
 
 struct DesktopState {
     hardware: HardwareProfile,
-    backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
     runs: RunManager,
@@ -39,9 +37,7 @@ fn probe_hw(state: State<'_, DesktopState>) -> HardwareProfile {
 
 #[tauri::command]
 fn list_backends(state: State<'_, DesktopState>) -> Vec<BackendInfo> {
-    let mut infos: Vec<_> = state.backends.values().map(|b| b.info()).collect();
-    infos.sort_by(|a, b| a.id.cmp(&b.id));
-    infos
+    state.runs.backends().map(|b| b.info()).collect()
 }
 
 #[tauri::command]
@@ -50,10 +46,10 @@ fn get_config_schema(
     backend_id: String,
 ) -> Result<ConfigSchema, String> {
     state
-        .backends
-        .get(&backend_id)
+        .runs
+        .backend(&backend_id)
         .map(|b| b.config_schema())
-        .ok_or_else(|| format!("unknown backend '{}'", backend_id))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -61,11 +57,11 @@ fn preview_generated_config(
     state: State<'_, DesktopState>,
     project: ProjectManifest,
 ) -> Result<GeneratedConfigBundle, String> {
-    let backend = state
-        .backends
-        .get(&project.backend_id)
-        .ok_or_else(|| format!("unknown backend '{}'", project.backend_id))?;
-    backend.generate_config(&project).map_err(|e| e.to_string())
+    state
+        .runs
+        .backend(&project.backend_id)
+        .and_then(|b| b.generate_config(&project))
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -73,11 +69,11 @@ fn plan_flow(
     state: State<'_, DesktopState>,
     project: ProjectManifest,
 ) -> Result<FlowGraph, String> {
-    let backend = state
-        .backends
-        .get(&project.backend_id)
-        .ok_or_else(|| format!("unknown backend '{}'", project.backend_id))?;
-    backend.build_flow_graph(&project).map_err(|e| e.to_string())
+    state
+        .runs
+        .backend(&project.backend_id)
+        .and_then(|b| b.build_flow_graph(&project))
+        .map_err(|e| e.to_string())
 }
 
 /// Starts a run and returns its id at once. Progress is reported through `app-event`.
@@ -152,23 +148,19 @@ fn main() {
     let hardware = probe_hardware(DevicePreference::Auto);
     let renderer = select_render_backend(&hardware);
 
-    let mut backends: HashMap<String, Arc<dyn FlowBackend>> = HashMap::new();
-    let registered: Vec<Arc<dyn FlowBackend>> = vec![
-        Arc::new(OrfsBackend::new()),
-        Arc::new(LibreLaneBackend::new()),
-        Arc::new(SpiceBackend::new()),
-    ];
-    for b in registered {
-        backends.insert(b.info().id, b);
-    }
-
     let workspace = default_workspace_root().expect("current directory is accessible");
     let state = DesktopState {
         hardware,
-        backends,
         renderer,
         layouts: LayoutStore::new(workspace.clone()),
-        runs: RunManager::new(workspace, [Arc::new(OrfsBackend::new()) as _]),
+        runs: RunManager::new(
+            workspace,
+            [
+                Arc::new(OrfsBackend::new()) as _,
+                Arc::new(LibreLaneBackend::new()) as _,
+                Arc::new(SpiceBackend::new()) as _,
+            ],
+        ),
         event_forwarder: Mutex::new(None),
     };
 

@@ -1,0 +1,281 @@
+//! Validated project settings, PVT corners, and the ngspice deck generated for each of them.
+
+use openhighway_backend_common::{Settings, check, is_identifier, is_name_char, is_plain_path};
+use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
+
+pub(crate) const DECK: &str = "deck.spice";
+/// Written by the netlist node: the design and its testbench, shared by all corners.
+pub(crate) const TESTBENCH: &str = "testbench.spice";
+/// Link to the PDK in the run directory. The PDK is somewhere else on every machine.
+pub(crate) const PDK_LINK: &str = "pdk";
+
+/// One operating condition, e.g. `ss_125c`: slow devices, low supply, 125 °C.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Corner {
+    pub(crate) name: String,
+    /// `tt`, `ss`, `ff`, `sf` or `fs`.
+    pub(crate) process: String,
+    pub(crate) voltage_v: f64,
+    pub(crate) temperature_c: f64,
+}
+
+impl Corner {
+    /// Parses `<process>_<temperature>c[_<supply>]`, e.g. `ff_m40c` or `ss_125c_1v62`. Without a
+    /// supply, slow corners get a low one and fast corners a high one.
+    pub(crate) fn parse(name: &str, vdd_v: f64, tolerance_pct: f64) -> Result<Self> {
+        let invalid = || {
+            CoreError::Config(format!(
+                "invalid corner '{name}': expected a process (tt, ss, ff, sf, fs) and a temperature, optionally a supply, e.g. 'tt_25c', 'ff_m40c' or 'ss_125c_1v62'"
+            ))
+        };
+        let lower = name.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('_').collect();
+        let (process, temperature, supply) = match parts[..] {
+            [process, temperature] => (process, temperature, None),
+            [process, temperature, supply] => (process, temperature, Some(supply)),
+            _ => return Err(invalid()),
+        };
+        if !["tt", "ss", "ff", "sf", "fs"].contains(&process) {
+            return Err(invalid());
+        }
+        let degrees = temperature.strip_suffix('c').ok_or_else(invalid)?;
+        let temperature_c = match degrees.strip_prefix(['m', 'n']) {
+            Some(below_zero) => unsigned(below_zero).map(|t| -t),
+            None => unsigned(degrees),
+        }
+        .ok_or_else(invalid)?;
+        let voltage_v = match supply {
+            Some(text) => unsigned(&text.replacen('v', ".", 1)).ok_or_else(invalid)?,
+            None => {
+                let deviation = match process {
+                    "ss" => -tolerance_pct,
+                    "ff" => tolerance_pct,
+                    _ => 0.0,
+                };
+                // Whole microvolts, without the noise of the calculation.
+                (vdd_v * (100.0 + deviation) * 1e4).round() / 1e6
+            }
+        };
+        Ok(Self {
+            name: name.into(),
+            process: process.into(),
+            voltage_v,
+            temperature_c,
+        })
+    }
+}
+
+/// Digits and a decimal point only. `f64::from_str` also accepts signs, exponents and `inf`.
+fn unsigned(text: &str) -> Option<f64> {
+    let plain = text.starts_with(|c: char| c.is_ascii_digit())
+        && text.chars().all(|c| c.is_ascii_digit() || c == '.');
+    plain.then(|| text.parse().ok()).flatten()
+}
+
+/// A specification such as `phase_margin_deg >= 60`.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Limit {
+    pub(crate) name: String,
+    pub(crate) is_minimum: bool,
+    pub(crate) value: f64,
+}
+
+impl Limit {
+    fn parse(text: &str) -> Result<Self> {
+        let sides = match (text.split_once(">="), text.split_once("<=")) {
+            (Some(sides), None) => Some((sides, true)),
+            (None, Some(sides)) => Some((sides, false)),
+            _ => None,
+        };
+        sides
+            .and_then(|((name, value), is_minimum)| {
+                let name = name.trim().to_ascii_lowercase();
+                let value: f64 = value.trim().parse().ok()?;
+                (is_identifier(&name) && value.is_finite()).then_some(Self {
+                    name,
+                    is_minimum,
+                    value,
+                })
+            })
+            .ok_or_else(|| {
+                CoreError::Config(format!(
+                    "invalid specification '{text}': expected e.g. 'dc_gain_db >= 60' or 'power_mw <= 1.5'"
+                ))
+            })
+    }
+
+    pub(crate) fn is_met(&self, measured: f64) -> bool {
+        if self.is_minimum {
+            measured >= self.value
+        } else {
+            measured <= self.value
+        }
+    }
+}
+
+/// Everything configured for a sweep, checked.
+#[derive(Debug)]
+pub(crate) struct Sweep {
+    pub(crate) corners: Vec<Corner>,
+    pub(crate) limits: Vec<Limit>,
+    pub(crate) load_models: bool,
+    pub(crate) output_node: String,
+    pub(crate) load_cap_pf: f64,
+    pub(crate) max_parallel: usize,
+    pub(crate) ngspice_home: Option<String>,
+    pub(crate) pdk_root: Option<String>,
+}
+
+impl Sweep {
+    pub(crate) fn of(project: &ProjectManifest, schema: &ConfigSchema) -> Result<Self> {
+        let settings = Settings::new(project, schema);
+        check(&project.pdk, "PDK", |s| s.chars().all(is_name_char))?;
+        check(&project.top_module, "top cell", is_identifier)?;
+        if project.source_files.is_empty() {
+            return Err(CoreError::Config(
+                "at least one SPICE netlist or Xschem schematic is required".into(),
+            ));
+        }
+        for file in &project.source_files {
+            check(file, "source file path", is_plain_path)?;
+        }
+
+        let vdd_v = settings.number("vdd_v")?;
+        let tolerance = settings.number("supply_tolerance_pct")?;
+        let mut corners: Vec<Corner> = Vec::new();
+        for name in list(&settings.text("corners")?) {
+            let corner = Corner::parse(name, vdd_v, tolerance)?;
+            // Also for file systems that ignore case.
+            if corners.iter().any(|c| c.name.eq_ignore_ascii_case(name)) {
+                return Err(CoreError::Config(format!(
+                    "corner '{name}' is listed twice"
+                )));
+            }
+            corners.push(corner);
+        }
+        if corners.is_empty() {
+            return Err(CoreError::Config("at least one corner is required".into()));
+        }
+        let output_node = settings.text("output_node")?.to_ascii_lowercase();
+        check(&output_node, "output node", |s| {
+            s.chars().all(|c| is_name_char(c) || c == '.')
+        })?;
+
+        let load_models = settings.flag("load_pdk_models")?;
+        if load_models && model_cards(&project.pdk, "tt").is_none() {
+            return Err(CoreError::Config(format!(
+                "no ngspice models are known for PDK '{}'; turn off 'Load PDK Models' if the netlist includes its own",
+                project.pdk
+            )));
+        }
+        Ok(Self {
+            corners,
+            limits: list(&settings.optional_text("specs")?.unwrap_or_default())
+                .map(Limit::parse)
+                .collect::<Result<_>>()?,
+            load_models,
+            output_node,
+            load_cap_pf: settings.number("load_cap_pf")?,
+            max_parallel: settings.number("max_parallel")? as usize,
+            ngspice_home: settings.optional_text("ngspice_home")?,
+            pdk_root: settings.optional_text("pdk_root")?,
+        })
+    }
+}
+
+fn list(text: &str) -> impl Iterator<Item = &str> {
+    text.split([',', ';', '\n'])
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+}
+
+/// Name of the graph node, and of the directory for the files of the corner.
+pub(crate) fn node_id(corner: &Corner) -> String {
+    format!("sim_{}", corner.name)
+}
+
+/// Model files below `libs.tech/ngspice` of the PDK, with the section to load for a process.
+/// Files without a section are included as a whole.
+fn model_cards(pdk: &str, process: &str) -> Option<Vec<(&'static str, Option<String>)>> {
+    // Passive and bipolar devices only have slow and fast corners as a whole.
+    let pick = |typical: &str, slow: &str, fast: &str| match process {
+        "ss" => slow.to_string(),
+        "ff" => fast.to_string(),
+        _ => typical.to_string(),
+    };
+    if pdk.starts_with("sky130") {
+        Some(vec![("sky130.lib.spice", Some(process.into()))])
+    } else if pdk.starts_with("gf180mcu") {
+        const FILE: &str = "sm141064.ngspice";
+        let mos = if process == "tt" { "typical" } else { process };
+        let mut cards = vec![("design.ngspice", None), (FILE, Some(mos.into()))];
+        for device in ["bjt", "diode", "res", "mimcap", "moscap"] {
+            let section = format!("{device}_{}", pick("typical", "ss", "ff"));
+            cards.push((FILE, Some(section)));
+        }
+        Some(cards)
+    } else if pdk == "ihp-sg13g2" {
+        let speed = pick("typ", "wcs", "bcs");
+        Some(vec![
+            ("models/cornerMOSlv.lib", Some(format!("mos_{process}"))),
+            ("models/cornerMOShv.lib", Some(format!("mos_{process}"))),
+            ("models/cornerHBT.lib", Some(format!("hbt_{speed}"))),
+            ("models/cornerRES.lib", Some(format!("res_{speed}"))),
+            ("models/cornerCAP.lib", Some(format!("cap_{speed}"))),
+        ])
+    } else {
+        None
+    }
+}
+
+/// Whether a file is one of those that the decks load for the PDK.
+pub(crate) fn is_model_file(pdk: &str, path: &str) -> bool {
+    fn name(path: &str) -> &str {
+        path.rsplit('/').next().unwrap_or(path)
+    }
+    model_cards(pdk, "tt")
+        .into_iter()
+        .flatten()
+        .any(|(file, _)| name(file).eq_ignore_ascii_case(name(path)))
+}
+
+/// One deck per corner. They differ in the operating condition only.
+pub(crate) fn generate(
+    project: &ProjectManifest,
+    schema: &ConfigSchema,
+) -> Result<GeneratedConfigBundle> {
+    let sweep = Sweep::of(project, schema)?;
+    let files = sweep.corners.iter().map(|corner| {
+        let mut deck = format!(
+            "* {top}, corner {name}\n\
+             * Generated by OpenHIGHWAY (SPICE Adapter) — change it through the project settings\n",
+            top = project.top_module,
+            name = corner.name,
+        );
+        if sweep.load_models {
+            let cards = model_cards(&project.pdk, &corner.process).expect("checked above");
+            for (file, section) in cards {
+                let path = format!("../{PDK_LINK}/libs.tech/ngspice/{file}");
+                deck += &match section {
+                    Some(section) => format!(".lib \"{path}\" {section}\n"),
+                    None => format!(".include \"{path}\"\n"),
+                };
+            }
+        }
+        deck += &format!(
+            "* Design and testbench, prepared by the netlist step\n\
+             .include \"../{TESTBENCH}\"\n\
+             * Last, because the last definition wins\n\
+             .param VDD={voltage}\n\
+             .temp {temperature}\n\
+             .options temp={temperature}\n\
+             .end\n",
+            voltage = corner.voltage_v,
+            temperature = corner.temperature_c,
+        );
+        (format!("{}/{DECK}", node_id(corner)), deck)
+    });
+    Ok(GeneratedConfigBundle {
+        files: files.collect(),
+    })
+}

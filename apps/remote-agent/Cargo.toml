@@ -13,6 +13,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 
 [dev-dependencies]
+openhighway-backend-common.workspace = true
 openhighway-backend-orfs.workspace = true
 openhighway-executor.workspace = true
 chrono.workspace = true

@@ -1,6 +1,7 @@
 //! Parsers for what an ORFS run leaves behind: `metadata.json`, the OpenSTA `6_finish.rpt`,
 //! the TritonRoute `5_route_drc.rpt`, and component placements from `6_final.def`.
 
+use openhighway_backend_common::{OVERLAY_MARKERS_KEY, drc_markers};
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
@@ -16,13 +17,7 @@ pub(crate) const ROUTE_DRC_RPT: &str = "5_route_drc.rpt";
 /// `6_final.def`, or only the component lines of interest from it.
 pub(crate) const FINAL_DEF: &str = "6_final.def";
 
-/// `RunMetrics::extra` key holding the `OverlayMarker` list.
-pub const OVERLAY_MARKERS_KEY: &str = "overlay_markers";
-/// `RunMetrics::extra` key holding the `document_id` of the final layout.
-pub const LAYOUT_DOCUMENT_KEY: &str = "layout_document";
 pub(crate) const FINAL_GDS: &str = "6_final.gds";
-/// Broken routing can produce a million violations. `drc_violations` still has the full count.
-const MAX_DRC_MARKERS: usize = 2000;
 
 /// Metric prefixes in flow order, with the graph node that produces them.
 const METRIC_STAGES: &[(&str, &str)] = &[
@@ -149,42 +144,6 @@ fn time_unit_ns(metadata: &Value) -> f64 {
         }
     }
     sdc_time_unit_ns(text("run__flow__platform").unwrap_or_default())
-}
-
-/// Parses TritonRoute violations. Returns capped markers and the total violation count.
-fn drc_markers(report: &str) -> (Vec<OverlayMarker>, u64) {
-    let mut markers = Vec::new();
-    let mut total = 0u64;
-    let (mut rule, mut sources) = ("", "");
-    for line in report.lines().map(str::trim) {
-        if let Some(value) = line.strip_prefix("violation type:") {
-            (rule, sources) = (value.trim(), "");
-        } else if let Some(value) = line.strip_prefix("srcs:") {
-            sources = value.trim();
-        } else if let Some(value) = line.strip_prefix("bbox =") {
-            total += 1;
-            if markers.len() == MAX_DRC_MARKERS {
-                continue;
-            }
-            let (coords, layer) = value.split_once(" on Layer ").unwrap_or((value, "?"));
-            if let [x1, y1, x2, y2] = numbers(coords)[..] {
-                markers.push(OverlayMarker {
-                    id: format!("drc-{total}"),
-                    kind: OverlayKind::DrcViolation,
-                    label: format!("{rule} ({})", layer.trim()),
-                    bounds_um: [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)],
-                    details: Some(sources.replace('\\', "")).filter(|s| !s.is_empty()),
-                });
-            }
-        }
-    }
-    (markers, total)
-}
-
-fn numbers(text: &str) -> Vec<f64> {
-    text.split(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
-        .filter_map(|t| t.parse().ok())
-        .collect()
 }
 
 /// One path of an OpenSTA `report_checks` listing, in the time unit of the report.

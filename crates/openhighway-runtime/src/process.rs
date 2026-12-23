@@ -139,7 +139,8 @@ async fn forward_lines<R: AsyncRead + Unpin>(
         // Tool logs are not guaranteed to be UTF-8. Decode lossily: stopping at a bad byte
         // would leave the pipe full and block the tool forever.
         let line = String::from_utf8_lossy(&buf);
-        let text = line.trim_end_matches(['\n', '\r']).to_string();
+        // Tools such as LibreLane pad their lines to the width of the terminal.
+        let text = line.trim_end().to_string();
         seq += 1;
         // A closed receiver only means nobody is listening; keep draining the pipe.
         let _ = log_tx
@@ -156,12 +157,25 @@ async fn forward_lines<R: AsyncRead + Unpin>(
 
 fn classify_severity(line: &str, fallback: LogSeverity) -> LogSeverity {
     let upper = line.to_ascii_uppercase();
-    if upper.contains("[ERROR") || upper.starts_with("ERROR:") {
+    let upper = without_time(&upper);
+    if upper.contains("[ERROR") || upper.starts_with("ERROR:") || upper.starts_with("ERROR  ") {
         LogSeverity::Error
-    } else if upper.contains("[WARNING") || upper.starts_with("WARNING:") {
+    } else if upper.contains("[WARNING")
+        || upper.starts_with("WARNING:")
+        || upper.starts_with("WARNING  ")
+    {
         LogSeverity::Warning
     } else {
         fallback
+    }
+}
+
+/// Drops the time in front of LibreLane messages: `[13:05:59] WARNING  3 lint warnings`.
+fn without_time(line: &str) -> &str {
+    let time = |t: &str| t.len() == 8 && t.chars().all(|c| c.is_ascii_digit() || c == ':');
+    match line.strip_prefix('[').and_then(|l| l.split_once(']')) {
+        Some((prefix, message)) if time(prefix) => message.trim_start(),
+        _ => line,
     }
 }
 
@@ -176,5 +190,17 @@ mod tests {
         assert_eq!(c("[WARNING STA-0441] x"), LogSeverity::Warning);
         assert_eq!(c("Warning: wire unused"), LogSeverity::Warning);
         assert_eq!(c("0 errors found"), LogSeverity::Stdout);
+    }
+
+    #[test]
+    fn classifies_librelane_messages() {
+        let c = |l| classify_severity(l, LogSeverity::Stdout);
+        assert_eq!(c("[13:05:59] ERROR    DRC failed"), LogSeverity::Error);
+        assert_eq!(
+            c("[13:05:59] WARNING  3 lint warnings"),
+            LogSeverity::Warning
+        );
+        assert_eq!(c("[13:05:59] INFO     no error"), LogSeverity::Stdout);
+        assert_eq!(c("[13:05:59] VERBOSE  Running"), LogSeverity::Stdout);
     }
 }

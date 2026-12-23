@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+openhighway-backend-common.workspace = true
 openhighway-core.workspace = true
 openhighway-executor.workspace = true
 openhighway-runtime.workspace = true

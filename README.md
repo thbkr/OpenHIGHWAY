@@ -17,10 +17,11 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - `crates/openhighway-executor` — Async DAG executor: parallel waves, partial runs, cancellation, and `AppEvent` streaming (`RunManager`, `EventStream`).
 - `crates/openhighway-viz-core` — Streaming GDSII reader, R-tree per cell of the hierarchy, culling and LOD, and marker projection.
 - `crates/openhighway-renderer` — `RenderBackend` trait (`wgpu` GPU + `rayon` CPU fallback) emitting raw RGBA8 binary frames.
+- `crates/openhighway-backend-common` — What the flow backends share: settings validation, DRC markers, and publishing layouts.
 - `crates/openhighway-backend-orfs` — Official OpenROAD-flow-scripts adapter (`config.mk` + `constraint.sdc` generator, 6-stage DAG, metrics parser).
-- `crates/openhighway-backend-librelane` — LibreLane adapter skeleton.
-- `crates/openhighway-backend-spice` — Analog `ngspice` PVT corner-sweep DAG adapter skeleton.
-- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`).
+- `crates/openhighway-backend-librelane` — LibreLane adapter (`config.json` generator, Classic flow, metrics, DRC and LVS report parsers).
+- `crates/openhighway-backend-spice` — Analog `ngspice` adapter (deck per PVT corner, parallel sweep, testbench generator, Xschem export, measurement parser).
+- `apps/cli` — Headless `openhighway` CLI (`hw`, `backends`, `schema`, `config`, `plan`, `run`).
 - `apps/server` — Axum HTTP/WebSocket + binary `/api/viz/frame` server (browser & remote server mode).
 - `apps/remote-agent` — Rootless single-binary SSH agent for lab Linux servers.
 - `apps/desktop/src-tauri` — Thin Tauri v2 desktop wrapper.
@@ -58,6 +59,36 @@ Relative source paths refer to the workspace: `OPENHIGHWAY_WORKSPACE`, or the di
 - A project can have one active run at a time (`409` otherwise).
 - The server only accepts browser requests from pages served on `localhost`.
 
+All three backends (`orfs`, `librelane`, `spice`) run this way, on every target. The CLI runs a project file, which is a `ProjectManifest` as JSON:
+```bash
+cargo run -p openhighway-cli -- run project.json              # Ctrl-C cancels; exit code 0 only if the run succeeded
+cargo run -p openhighway-cli -- run project.json --to synth   # only this node and what it depends on
+cargo run -p openhighway-cli -- run project.json --json       # one AppEvent per line
+```
+`config` and `plan` print the generated tool configuration and the flow graph without running anything.
+
+### LibreLane
+Runs the Classic flow of LibreLane 2 or 3, found on `PATH`, as a Python module, or at *LibreLane Location*. PDKs: `sky130A`, `gf180mcuD`, `ihp-sg13g2`. An installed PDK is used as it is; without one, LibreLane downloads it.
+
+- The flow is a single node, so metrics arrive once, at its end. The log is live.
+- A finished layout with timing, DRC or LVS violations is a run with warnings. Without a finished layout, the run fails.
+- `drc_violations` is the highest count of the routing, Magic and KLayout checks, because these overlap. `metrics.extra.signoff` has each of them, and the LVS result.
+- Violations found by KLayout inside of standard cells or macros are counted, but have no marker.
+- `macros` of a project are not passed on to LibreLane yet.
+
+### Analog Corner Sweeps (ngspice)
+Each corner such as `tt_25c`, `ff_m40c` or `ss_125c_1v62` is a process, a temperature, and optionally a supply. Without a supply, `ss` corners run 10 % below and `ff` corners 10 % above the nominal one (*Supply Tolerance*). Up to *Parallel Corners* are simulated at the same time.
+
+The sources are SPICE netlists or Xschem schematics (`.sch`, exported with `xschem` where the flow runs), in one of these forms:
+- **A testbench** with a `.control` section, or with analyses (`.ac`, `.tran`, ...) and `.meas` cards. Use `{VDD}` for the supply of the corner.
+- **A bare amplifier**, a subcircuit named like the top cell with ports such as `inp inn out vdd vss`. It gets an open-loop testbench measuring gain, unity-gain bandwidth, phase margin and power.
+
+The models of the PDK are loaded for the process of each corner, so netlists must not load them themselves. Turn off *Load PDK Models* for netlists that bring their own.
+
+- Measurements named `dc_gain_db`, `ugbw_hz`, `phase_margin_deg` and `power_mw` (or `power`, in W) fill the fields of `AnalogCornerMetrics`; all others go to `custom_specs`.
+- *Specifications* such as `dc_gain_db >= 60, slew >= 2e6` decide whether a corner passes. A failed or missing measurement does not pass.
+- `metrics.extra.corner_summary` and `summary.json` in the run directory have the worst cases over all corners.
+
 ### Lab Servers (SSH)
 The `ssh_remote` target runs flows on a Linux server without root access or a daemon there. It uses the system's `ssh`, so aliases, keys and jump hosts from `~/.ssh/config` work. There is no prompt for passwords or new host keys: `ssh <host>` has to work without questions first.
 
@@ -78,12 +109,13 @@ OPENHIGHWAY_TEST_SSH_HOST=myserver OPENHIGHWAY_AGENT_BIN=<binary> cargo test -p 
 ```
 
 ### Docker
-The Docker target never pulls images by itself; run `docker pull openroad/orfs` first. A blank image name selects an installed `openroad/orfs` or `hpretl/iic-osic-tools` image. The latter ships the tools but not the ORFS makefile: mount an ORFS checkout and set *ORFS Location* to its path inside the container.
+The Docker target never pulls images by itself; run `docker pull openroad/orfs` first, or `docker pull hpretl/iic-osic-tools` for LibreLane, ngspice, Xschem and their PDKs. A blank image name selects an installed image that has the tools of the backend. For ORFS, `hpretl/iic-osic-tools` ships the tools but not the makefile: mount an ORFS checkout and set *ORFS Location* to its path inside the container.
 
 The Docker runtime also has a test against a real daemon:
 ```bash
 docker pull busybox && cargo test -p openhighway-runtime -- --ignored
 ```
+So does the SPICE backend, against an installed ngspice: `cargo test -p openhighway-backend-spice -- --ignored`.
 
 ## Viewing Layouts
 | | HTTP server | Tauri command |
@@ -92,7 +124,7 @@ docker pull busybox && cargo test -p openhighway-runtime -- --ignored
 | RGBA frame of a region | `POST /api/viz/frame` `ViewportRequest` | `render_layout_frame {req}` |
 
 - `document_id` is the path of a `.gds` file relative to the workspace, or `demo_soc` for the built-in demo. After a finished run it is in `metrics.extra.layout_document`.
-- Markers are read from `<layout>.gds.markers.json`, which the ORFS backend writes. A changed file is reloaded automatically.
+- Markers are read from `<layout>.gds.markers.json`, which the ORFS and LibreLane backends write. A changed file is reloaded automatically.
 - An empty `visible_layers` shows all layers.
 - Edges that are not horizontal or vertical are drawn as fine stairs, and round path ends as squares.
 

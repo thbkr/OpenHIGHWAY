@@ -6,7 +6,8 @@
 //! ```
 #![cfg(target_os = "linux")]
 
-use openhighway_backend_orfs::{LAYOUT_DOCUMENT_KEY, OrfsBackend};
+use openhighway_backend_common::LAYOUT_DOCUMENT_KEY;
+use openhighway_backend_orfs::OrfsBackend;
 use openhighway_core::{
     AppEvent, CoreError, DesignDomain, ExecutionTargetConfig, LogLine, ProjectManifest, Result,
     RunRecord,
@@ -381,7 +382,7 @@ async fn orfs_flow_on_a_real_server() {
         apptainer_image: None,
         slurm_partition: None,
     };
-    let runtime = openhighway_runtime::build_runtime(&target, lab.0.join("local"));
+    let runtime = openhighway_runtime::build_runtime(&target, lab.0.join("local"), &[]);
     assert_eq!(runtime.sync_inputs(&files).await.unwrap(), files.len());
 
     // More sessions than sshd accepts on one shared connection by default.

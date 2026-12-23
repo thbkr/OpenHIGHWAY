@@ -3,9 +3,8 @@
 //! Values end up in a makefile and a Tcl script, both of which can run commands. Everything is
 //! therefore checked here before it is written.
 
-use openhighway_core::{
-    ConfigFieldType, ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result,
-};
+use openhighway_backend_common::{Settings, check, is_identifier, is_name_char, is_plain_path};
+use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -16,7 +15,7 @@ pub(crate) fn generate(
     project: &ProjectManifest,
     schema: &ConfigSchema,
 ) -> Result<GeneratedConfigBundle> {
-    let settings = Settings { project, schema };
+    let settings = Settings::new(project, schema);
 
     let design = &project.top_module;
     check(design, "top module", is_identifier)?;
@@ -32,7 +31,7 @@ pub(crate) fn generate(
         ));
     }
     for file in &project.source_files {
-        check(file, "source file path", is_make_safe_path)?;
+        check(file, "source file path", is_plain_path)?;
     }
 
     let period_ns = settings.number("clock_period_ns")?;
@@ -91,112 +90,4 @@ pub(crate) fn flow_home(project: &ProjectManifest) -> Option<&str> {
 /// Time unit of SDC values and reports. ASAP7 libraries use picoseconds, the others nanoseconds.
 pub(crate) fn sdc_time_unit_ns(pdk: &str) -> f64 {
     if pdk == "asap7" { 1e-3 } else { 1.0 }
-}
-
-/// Run directory of a project, relative to the workspace root.
-pub(crate) fn work_dir(project: &ProjectManifest) -> String {
-    let id = &project.id;
-    let mut slug: String = id
-        .chars()
-        .map(|c| if is_name_char(c) { c } else { '_' })
-        .collect();
-    if slug.is_empty() || slug != *id {
-        // Keep ids apart that only differ in replaced characters (FNV-1a, stable across builds).
-        let hash = id.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
-            (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
-        });
-        slug = format!("{slug}-{hash:016x}");
-    }
-    format!(".openhighway-work/{slug}")
-}
-
-struct Settings<'a> {
-    project: &'a ProjectManifest,
-    schema: &'a ConfigSchema,
-}
-
-impl Settings<'_> {
-    /// The configured value, or the schema default if it is unset, together with the field type.
-    fn value(&self, key: &str) -> (Value, &ConfigFieldType) {
-        let field = self
-            .schema
-            .sections
-            .iter()
-            .flat_map(|s| &s.fields)
-            .find(|f| f.key == key)
-            .expect("setting is declared in the ORFS schema");
-        let configured = self.project.config.get(key).filter(|v| match v {
-            Value::Null => false,
-            Value::String(s) => !s.trim().is_empty(),
-            _ => true,
-        });
-        let value = configured.or(field.default_value.as_ref());
-        (value.cloned().unwrap_or(Value::Null), &field.field_type)
-    }
-
-    fn text(&self, key: &str) -> Result<String> {
-        let (value, field_type) = self.value(key);
-        let text = value
-            .as_str()
-            .map(|s| s.trim().to_string())
-            .ok_or_else(|| CoreError::Config(format!("'{key}' must be text, got {value}")))?;
-        if let ConfigFieldType::Enum { options } = field_type
-            && !options.iter().any(|o| o.value == text)
-        {
-            return Err(CoreError::Config(format!(
-                "'{text}' is not a valid '{key}'"
-            )));
-        }
-        Ok(text)
-    }
-
-    /// Accepts JSON numbers and numeric strings, as sent by HTML form fields.
-    fn number(&self, key: &str) -> Result<f64> {
-        let (value, field_type) = self.value(key);
-        let number = match &value {
-            Value::String(s) => s.trim().parse().ok(),
-            other => other.as_f64(),
-        }
-        .filter(|n: &f64| n.is_finite())
-        .ok_or_else(|| CoreError::Config(format!("'{key}' must be a number, got {value}")))?;
-
-        let (min, max) = match field_type {
-            ConfigFieldType::Integer { min, max } => (min.map(|m| m as f64), max.map(|m| m as f64)),
-            ConfigFieldType::Float { min, max, .. } => (*min, *max),
-            _ => (None, None),
-        };
-        if min.is_some_and(|m| number < m) || max.is_some_and(|m| number > m) {
-            return Err(CoreError::Config(format!(
-                "'{key}' = {number} is outside the allowed range {}..{}",
-                min.unwrap_or(f64::NEG_INFINITY),
-                max.unwrap_or(f64::INFINITY)
-            )));
-        }
-        Ok(number)
-    }
-}
-
-fn check(value: &str, what: &str, valid: impl Fn(&str) -> bool) -> Result<()> {
-    if !value.is_empty() && valid(value) {
-        Ok(())
-    } else {
-        Err(CoreError::Config(format!("invalid {what} '{value}'")))
-    }
-}
-
-fn is_name_char(c: char) -> bool {
-    c.is_ascii_alphanumeric() || c == '_' || c == '-'
-}
-
-fn is_identifier(s: &str) -> bool {
-    s.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-/// Rejects characters that are special to make or the shell. Make cannot quote spaces in lists.
-fn is_make_safe_path(s: &str) -> bool {
-    !s.starts_with('-')
-        && !s
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || "$#%:;\\'\"`*?[](){}|&<>!=".contains(c))
 }

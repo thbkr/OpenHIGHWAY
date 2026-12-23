@@ -1,6 +1,6 @@
 use super::*;
-use crate::config::work_dir;
 use chrono::Utc;
+use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY, work_dir};
 use openhighway_core::{CoreError, ExecutionTargetConfig, OverlayKind, OverlayMarker};
 use serde_json::Value;
 
