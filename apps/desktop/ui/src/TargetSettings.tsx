@@ -107,9 +107,13 @@ export function TargetSettings({
             </h2>
             <label>
               Image
-              <input name="image" defaultValue={target.image} placeholder="Auto-select installed image" />
+              <input
+                name="image"
+                defaultValue={target.image}
+                placeholder="Auto-detect (openroad/orfs or hpretl/iic-osic-tools)"
+              />
             </label>
-            <small>Leave blank to use an installed ORFS or IIC-OSIC-TOOLS image.</small>
+            <small>Leave blank to use an installed image for the selected backend.</small>
             <label>
               Mounts
               <textarea

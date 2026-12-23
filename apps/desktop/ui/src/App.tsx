@@ -1,10 +1,11 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
   ChevronDown,
   CircuitBoard,
   Cpu,
+  Download,
   FolderClosed,
   Layers3,
   Monitor,
@@ -12,6 +13,7 @@ import {
   Settings,
   SlidersHorizontal,
   Square,
+  Upload,
   Workflow,
   type LucideIcon,
 } from "lucide-react";
@@ -27,6 +29,7 @@ import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
+import { exportProject, parseProject } from "./projectFile";
 import { projects } from "./demo";
 import { useFlow } from "./useFlow";
 import "./style.css";
@@ -40,7 +43,7 @@ const tabs = [
 ] as const;
 const hardware = { discrete_gpu: "dGPU", integrated_gpu: "iGPU", cpu_fallback: "CPU Fallback" };
 const defaultTargets: Record<string, ConfigurableTarget> = {
-  docker: { kind: "docker", image: "openroad/orfs", mounts: [] },
+  docker: { kind: "docker", image: "", mounts: [] },
   ssh_remote: {
     kind: "ssh_remote",
     host: "",
@@ -68,7 +71,12 @@ function Picker({
     <label className="picker">
       <Icon />
       <span>{label}</span>
-      <select aria-label={label} value={value} onChange={(e) => change(e.target.value)}>
+      <select
+        aria-label={label}
+        title={choices.find(([id]) => id === value)?.[1]}
+        value={value}
+        onChange={(e) => change(e.target.value)}
+      >
         {choices.map(([id, name]) => (
           <option key={id} value={id}>
             {name}
@@ -107,15 +115,18 @@ export function App() {
 }
 
 function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServices>>) {
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [catalog, setCatalog] = useState(projects);
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState("");
   const [project, setProject] = useState(projects[0]);
-  const [targets, setTargets] = useState<Record<string, ConfigurableTarget | undefined>>({});
+  const [targets, setTargets] = useState<Record<string, ProjectManifest["target"] | undefined>>({});
   const [editing, edit] = useState<ConfigurableTarget>();
   const [schema, setSchema] = useState<ConfigSchema>();
   const [plan, setPlan] = useState<{
     graph: FlowGraph;
     bundle: GeneratedConfigBundle;
     project: ProjectManifest;
-    manifest: ProjectManifest;
   }>();
   const [tab, setTab] = useState("PPA & Timing");
   const [stage, setStage] = useState<string>();
@@ -125,7 +136,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const current = plan?.project === project;
   const flow = useFlow(client, project, current ? plan.graph : undefined);
-  const disabled = !current || !flow.connected || flow.running || !plan?.graph.nodes.length || !!error;
+  const locked = flow.running || importing;
+  const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const documentId = layoutDocument(flow.metrics);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
@@ -151,18 +163,15 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     let active = true;
     const timer = setTimeout(async () => {
       try {
-        const defaults = Object.fromEntries(
-          schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
-        );
-        const manifest = { ...project, config: { ...defaults, ...project.config } };
+        // Rust applies schema defaults to omitted keys, just as it does for the CLI.
         const [graph, bundle] = await Promise.all([
-          client.planFlow(manifest),
-          client.previewConfig(manifest),
+          client.planFlow(project),
+          client.previewConfig(project),
         ]);
         if (new Set(graph.nodes.map((n) => n.id)).size !== graph.nodes.length)
           throw new Error("Duplicate flow stages. Check corner names.");
         if (active) {
-          setPlan({ graph, bundle, project, manifest });
+          setPlan({ graph, bundle, project });
           fail("");
         }
       } catch (e) {
@@ -181,16 +190,34 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     setProject(next);
   }
 
+  async function importProject(file: File) {
+    setImporting(true);
+    setImportError("");
+    try {
+      const next = parseProject(await file.text(), backends);
+      // Check backend-specific settings before replacing the current project.
+      await client.previewConfig(next);
+      setTargets({});
+      setCatalog((prev) => [...prev.filter((p) => p.id !== next.id), next]);
+      change(next);
+    } catch (e) {
+      setImportError("Could not import project.json. " + String(e));
+    } finally {
+      setImporting(false);
+    }
+  }
+
   function switchBackend(id: string) {
     const next = backends.find((b) => b.id === id)!;
-    const analog = id === "spice";
-    const base = analog === (project.domain === "analog") ? project : projects[analog ? 2 : 0];
+    const sameDomain = (id === "spice") === (project.backend_id === "spice");
+    const example = projects.find((p) => p.backend_id === id);
+    const base = sameDomain || !example ? project : example;
     change({
       ...base,
       target: project.target,
       backend_id: id,
-      config: {},
-      pdk: next.supported_pdks.includes(project.pdk) ? project.pdk : next.supported_pdks[0],
+      config: base === project ? {} : base.config,
+      pdk: next.supported_pdks[0],
     });
   }
 
@@ -201,7 +228,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   function run(id?: string) {
     select(id);
     collapse(false);
-    if (current) flow.start(plan.manifest, id);
+    if (current) flow.start(project, id);
   }
   function status() {
     if (error) return "Plan error";
@@ -221,19 +248,19 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           </svg>
           Open<span>HIGHWAY</span>
         </div>
-        <fieldset disabled={flow.running}>
+        <fieldset disabled={locked}>
           <Picker
             label="Project"
             icon={FolderClosed}
             value={project.id}
-            choices={projects.map((p) => [p.id, p.name])}
-            change={(id) => change(projects.find((p) => p.id === id)!)}
+            choices={catalog.map((p) => [p.id, p.name])}
+            change={(id) => change(catalog.find((p) => p.id === id)!)}
           />
           <Picker
             label="PDK"
             icon={CircuitBoard}
             value={project.pdk}
-            choices={backend.supported_pdks.map((p) => [p, p])}
+            choices={[...new Set([...backend.supported_pdks, project.pdk])].map((p) => [p, p])}
             change={(pdk) => change({ ...project, pdk })}
           />
           <Picker
@@ -254,8 +281,9 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             ]}
             change={(id) => {
               const saved = targets[id];
-              if (id === "local") change({ ...project, target: { kind: "local" } });
-              else if (saved) change({ ...project, target: saved });
+              setTargets({ ...targets, [target.kind]: target });
+              if (saved) change({ ...project, target: saved });
+              else if (id === "local") change({ ...project, target: { kind: "local" } });
               else edit(defaultTargets[id]);
             }}
           />
@@ -271,6 +299,37 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           )}
         </fieldset>
         <div className="actions">
+          <input
+            ref={fileInput}
+            type="file"
+            accept=".json,application/json"
+            hidden
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              e.target.value = "";
+              if (file) void importProject(file);
+            }}
+          />
+          <button
+            className="project-file"
+            title="Import project.json"
+            aria-label="Import project.json"
+            disabled={locked}
+            onClick={() => fileInput.current?.click()}
+          >
+            <Upload />
+            <span>Import</span>
+          </button>
+          <button
+            className="project-file"
+            title="Export project.json"
+            aria-label="Export project.json"
+            disabled={!current || !!error || importing}
+            onClick={() => exportProject(project)}
+          >
+            <Download />
+            <span>Export</span>
+          </button>
           <button
             className="primary"
             title={client.mode === "mock" ? "Simulate locally" : "Run using workspace source files"}
@@ -295,7 +354,6 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           target={editing}
           close={() => edit(undefined)}
           apply={(target) => {
-            setTargets({ ...targets, [target.kind]: target });
             change({ ...project, target });
             edit(undefined);
           }}
@@ -307,10 +365,16 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           {tabs.map(([name, Icon]) => (
             <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>
               <Icon />
-              {name}
+              {name === "PPA & Timing" && project.backend_id === "spice" ? "PVT Corners" : name}
             </button>
           ))}
         </nav>
+        {importError && (
+          <div className="error" role="alert">
+            {importError}
+            <button onClick={() => setImportError("")}>Dismiss</button>
+          </div>
+        )}
         {error && (
           <div className="error" role="alert">
             {error}
@@ -355,7 +419,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           )}
           {tab === "Sources" && (
             <Suspense fallback="Loading editor…">
-              <Sources key={project.id} project={project} />
+              <Sources key={JSON.stringify([project.id, project.source_files])} project={project} />
             </Suspense>
           )}
           {tab === "Flow Config" && schema?.backend_id === project.backend_id && (
@@ -370,7 +434,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
                   : null
               }
               update={(config) => change({ ...project, config })}
-              disabled={flow.running}
+              disabled={locked}
             />
           )}
         </div>

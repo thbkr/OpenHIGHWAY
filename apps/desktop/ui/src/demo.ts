@@ -1,17 +1,19 @@
 import type { AnalogCornerMetrics, ProjectManifest, RunRecord } from "./contracts/protocol";
 
+const exampleRoot = "apps/desktop/ui/examples/";
 const created = "2026-01-01T00:00:00Z";
-function project(top: string, name: string, files: string[], analog = false): ProjectManifest {
+function project(top: string, name: string, files: string[], backend: string): ProjectManifest {
+  const analog = backend === "spice";
   return {
     id: "demo-" + top,
     name,
     domain: analog ? "analog" : "digital",
-    pdk: analog ? "sky130A" : "sky130hd",
-    backend_id: analog ? "spice" : "orfs",
+    pdk: backend === "orfs" ? "sky130hd" : "sky130A",
+    backend_id: backend,
     top_module: top,
-    source_files: files,
+    source_files: files.map((file) => exampleRoot + file),
     target: { kind: "local" },
-    config: {},
+    config: analog ? { load_pdk_models: false } : {},
     macros: [],
     created_at: created,
     updated_at: created,
@@ -19,67 +21,20 @@ function project(top: string, name: string, files: string[], analog = false): Pr
 }
 
 export const projects = [
-  project("picorv32", "PicoRV32", ["rtl/picorv32.v", "rtl/registers.sv"]),
-  project("counter", "Counter", ["rtl/counter.v"]),
-  project("opamp_top", "Two-stage OpAmp", ["spice/opamp_top.spice"], true),
+  project("picorv32", "PicoRV32", ["rtl/picorv32.v", "rtl/registers.sv"], "orfs"),
+  project("counter", "Counter", ["rtl/counter.v"], "librelane"),
+  project("opamp_top", "Two-stage OpAmp", ["spice/opamp_top.spice"], "spice"),
 ];
 
-export const examples: Record<string, string> = {
-  "rtl/picorv32.v": `// PicoRV32 demo • example instruction fetch interface
-module picorv32 #(
-    parameter [31:0] RESET_ADDR = 32'h0000_0000
-) (
-    input  wire        clk,
-    input  wire        resetn,
-    input  wire        mem_ready,
-    output reg         mem_valid,
-    output reg  [31:0] mem_addr
+// The server and CLI resolve these paths from the repository root.
+const files = import.meta.glob<string>("../examples/**/*.{v,sv,spice}", {
+  eager: true,
+  query: "?raw",
+  import: "default",
+});
+export const examples = Object.fromEntries(
+  Object.entries(files).map(([path, content]) => [path.replace("../examples/", exampleRoot), content]),
 );
-
-    always @(posedge clk) begin
-        if (!resetn) begin
-            mem_addr  <= RESET_ADDR;
-            mem_valid <= 1'b0;
-        end else begin
-            mem_valid <= 1'b1;
-            if (mem_valid && mem_ready)
-                mem_addr <= mem_addr + 32'd4;
-        end
-    end
-
-endmodule
-`,
-  "rtl/registers.sv": `module registers (
-    input  logic clk, we,
-    input  logic [4:0] rd, rs,
-    input  logic [31:0] data,
-    output logic [31:0] value
-);
-    logic [31:0] regs [1:31];
-    always_ff @(posedge clk)
-        if (we && rd != 0) regs[rd] <= data;
-    assign value = (rs == 0) ? 32'b0 : regs[rs];
-endmodule
-`,
-  "rtl/counter.v": `module counter(input clk, input reset, output reg [7:0] count);
-    always @(posedge clk)
-        count <= reset ? 8'b0 : count + 1'b1;
-endmodule
-`,
-  "constraints/constraint.sdc": `# Example timing constraints
-create_clock -name core_clock -period 10.0 [get_ports clk]
-set_input_delay 2.0 -clock core_clock [all_inputs]
-set_output_delay 2.0 -clock core_clock [all_outputs]
-`,
-  "spice/opamp_top.spice": `* Example two-stage amplifier
-.subckt opamp_top inp inn out
-E1 mid 0 inp inn 100
-R1 mid n1 10k
-C1 n1 0 1p
-E2 out 0 n1 0 10
-.ends opamp_top
-`,
-};
 
 // The client has no run-history API. Keep example measurements separate from live plans.
 const corners: AnalogCornerMetrics[] = [

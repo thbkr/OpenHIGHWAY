@@ -212,7 +212,7 @@ class MockTransport implements OpenHighwayClient {
         display_name: "OpenROAD-flow-scripts (ORFS)",
         description: "Yosys + OpenROAD/OpenSTA + KLayout unified digital RTL-to-GDSII flow.",
         supported_domains: ["digital", "mixed_signal"],
-        supported_pdks: ["sky130hd", "asap7", "nangate45", "ihp-sg13g2"],
+        supported_pdks: ["sky130hd", "asap7", "nangate45", "ihp-sg13g2", "gf180"],
       },
       {
         id: "librelane",
@@ -226,7 +226,7 @@ class MockTransport implements OpenHighwayClient {
         display_name: "Analog SPICE Cockpit (ngspice)",
         description: "Headless ngspice simulation with parallel PVT corner sweeps.",
         supported_domains: ["analog", "mixed_signal"],
-        supported_pdks: ["sky130A", "ihp-sg13g2"],
+        supported_pdks: ["sky130A", "ihp-sg13g2", "gf180mcuD"],
       },
     ];
   }
@@ -318,7 +318,12 @@ class MockTransport implements OpenHighwayClient {
   }
 
   async previewConfig(project: ProjectManifest): Promise<GeneratedConfigBundle> {
-    const { config, top_module, source_files, backend_id } = project;
+    const { top_module, source_files, backend_id } = project;
+    const schema = await this.getConfigSchema(backend_id);
+    const defaults = Object.fromEntries(
+      schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
+    );
+    const config = { ...defaults, ...project.config };
     if (backend_id === "spice")
       return {
         files: {
@@ -350,7 +355,7 @@ export PLACE_DENSITY = ${config.place_density}`,
 
   async planFlow(project: ProjectManifest): Promise<FlowGraph> {
     const analog = project.backend_id === "spice";
-    const corners = String(project.config.corners ?? "")
+    const corners = String(project.config.corners ?? "tt_25c,ss_125c,ff_m40c")
       .split(",")
       .map((c) => c.trim())
       .filter(Boolean);

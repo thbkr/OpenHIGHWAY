@@ -1,0 +1,76 @@
+import type { BackendInfo, ExecutionTargetConfig, MacroReference, ProjectManifest } from "./contracts/protocol";
+
+function strings(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((v) => typeof v === "string");
+}
+
+function optionalText(value: unknown) {
+  return value == null || typeof value === "string";
+}
+
+function validTarget(target: ExecutionTargetConfig) {
+  switch (target?.kind) {
+    case "local":
+      return optionalText(target.tool_root);
+    case "docker":
+      return typeof target.image === "string" && strings(target.mounts);
+    case "ssh_remote":
+      return (
+        strings([target.host, target.user, target.remote_workdir]) &&
+        Number.isInteger(target.port) &&
+        target.port > 0 &&
+        target.port <= 65535 &&
+        optionalText(target.apptainer_image) &&
+        optionalText(target.slurm_partition)
+      );
+    default:
+      return false;
+  }
+}
+
+function validMacro(macro: MacroReference) {
+  const origin = macro?.origin_um;
+  return (
+    macro &&
+    strings([macro.name, macro.lef_path, macro.gds_path]) &&
+    optionalText(macro.lib_path) &&
+    optionalText(macro.orientation) &&
+    (origin == null || (Array.isArray(origin) && origin.length === 2 && origin.every(Number.isFinite)))
+  );
+}
+
+function timestamp(value: unknown) {
+  return typeof value === "string" && /T.+(Z|[+-]\d\d:\d\d)$/i.test(value) && Number.isFinite(Date.parse(value));
+}
+
+export function parseProject(text: string, backends: BackendInfo[]): ProjectManifest {
+  const project = JSON.parse(text);
+  if (
+    !project ||
+    !strings([project.id, project.name, project.top_module, project.pdk, project.backend_id]) ||
+    !strings(project.source_files) ||
+    !project.source_files.length ||
+    !project.config ||
+    typeof project.config !== "object" ||
+    Array.isArray(project.config) ||
+    !Array.isArray(project.macros) ||
+    !project.macros.every(validMacro) ||
+    !timestamp(project.created_at) ||
+    !timestamp(project.updated_at)
+  )
+    throw new Error("Expected an OpenHIGHWAY ProjectManifest with sources, config, macros and timestamps.");
+  if (!validTarget(project.target)) throw new Error("Invalid execution target.");
+  const backend = backends.find((b) => b.id === project.backend_id);
+  if (!backend || !backend.supported_domains.includes(project.domain))
+    throw new Error("Unsupported backend or design domain.");
+  return project;
+}
+
+export function exportProject(project: ProjectManifest) {
+  const link = document.createElement("a");
+  const file = new Blob([JSON.stringify(project, null, 2) + "\n"], { type: "application/json" });
+  link.href = URL.createObjectURL(file);
+  link.download = "project.json";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
