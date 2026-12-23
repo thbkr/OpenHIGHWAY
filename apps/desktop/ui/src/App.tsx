@@ -9,6 +9,7 @@ import {
   Layers3,
   Monitor,
   Play,
+  Settings,
   SlidersHorizontal,
   Square,
   Workflow,
@@ -16,7 +17,6 @@ import {
 } from "lucide-react";
 import type {
   ConfigSchema,
-  ExecutionTargetConfig,
   FlowGraph,
   GeneratedConfigBundle,
   ProjectManifest,
@@ -25,7 +25,8 @@ import { createClient } from "./transport/client";
 import { Config } from "./Config";
 import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
-import { Layout } from "./Layout";
+import { Layout, layoutDocument } from "./Layout";
+import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { projects } from "./demo";
 import { useFlow } from "./useFlow";
 import "./style.css";
@@ -38,13 +39,12 @@ const tabs = [
   ["Layout", Layers3],
 ] as const;
 const hardware = { discrete_gpu: "dGPU", integrated_gpu: "iGPU", cpu_fallback: "CPU Fallback" };
-const targets: Record<string, ExecutionTargetConfig> = {
-  local: { kind: "local" },
+const defaultTargets: Record<string, ConfigurableTarget> = {
   docker: { kind: "docker", image: "openroad/orfs", mounts: [] },
   ssh_remote: {
     kind: "ssh_remote",
-    host: "lab.example.org",
-    user: "demo",
+    host: "",
+    user: "",
     remote_workdir: "~/openhighway",
     port: 22,
   },
@@ -108,6 +108,8 @@ export function App() {
 
 function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServices>>) {
   const [project, setProject] = useState(projects[0]);
+  const [targets, setTargets] = useState<Record<string, ConfigurableTarget | undefined>>({});
+  const [editing, edit] = useState<ConfigurableTarget>();
   const [schema, setSchema] = useState<ConfigSchema>();
   const [plan, setPlan] = useState<{
     graph: FlowGraph;
@@ -124,6 +126,9 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const current = plan?.project === project;
   const flow = useFlow(client, project, current ? plan.graph : undefined);
   const disabled = !current || !flow.connected || flow.running || !plan?.graph.nodes.length || !!error;
+  const documentId = layoutDocument(flow.metrics);
+  const target = project.target;
+  const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
   const selected = flow.nodes.find((n) => n.id === stage);
 
   useEffect(() => {
@@ -241,14 +246,29 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           <Picker
             label="Target"
             icon={Monitor}
-            value={project.target.kind}
+            value={target.kind}
             choices={[
               ["local", "Local"],
               ["docker", "Docker"],
               ["ssh_remote", "Lab SSH Server"],
             ]}
-            change={(id) => change({ ...project, target: targets[id] })}
+            change={(id) => {
+              const saved = targets[id];
+              if (id === "local") change({ ...project, target: { kind: "local" } });
+              else if (saved) change({ ...project, target: saved });
+              else edit(defaultTargets[id]);
+            }}
           />
+          {target.kind !== "local" && (
+            <button
+              className="edit-target"
+              aria-label="Edit execution target"
+              title="Edit execution target"
+              onClick={() => edit(target)}
+            >
+              <Settings />
+            </button>
+          )}
         </fieldset>
         <div className="actions">
           <button
@@ -270,6 +290,17 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           {hardware[hw.device_class]}
         </div>
       </header>
+      {editing && !flow.running && (
+        <TargetSettings
+          target={editing}
+          close={() => edit(undefined)}
+          apply={(target) => {
+            setTargets({ ...targets, [target.kind]: target });
+            change({ ...project, target });
+            edit(undefined);
+          }}
+        />
+      )}
       <Navigator {...selection} start={run} disabled={disabled} />
       <main>
         <nav>
@@ -314,7 +345,14 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               analog={project.backend_id === "spice"}
             />
           )}
-          {tab === "Layout" && <Layout client={client} metrics={flow.metrics} />}
+          {tab === "Layout" && (
+            <Layout
+              key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}`}
+              client={client}
+              documentId={documentId}
+              metrics={flow.metrics}
+            />
+          )}
           {tab === "Sources" && (
             <Suspense fallback="Loading editor…">
               <Sources key={project.id} project={project} />
@@ -360,7 +398,10 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         <span className="push">
           {project.top_module} · {project.pdk}
         </span>
-        <span>Execution · {client.mode === "mock" ? "Simulation" : project.target.kind}</span>
+        <span>
+          Execution · {client.mode === "mock" ? "Simulation" : target.kind}
+          {client.mode !== "mock" && destination && <code title={destination}>{destination}</code>}
+        </span>
       </footer>
     </div>
   );

@@ -1,23 +1,28 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import type { LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
-// The sole document served by both transports is demo_soc (200 × 200 µm).
-// Its layer IDs are fixed, independent of the project being configured.
-const layers = [
-  [68, 20, "met1", "#4895ef"],
-  [69, 20, "met2", "#e6618e"],
-  [70, 20, "met3", "#52d69e"],
-  [71, 20, "met4", "#f4b942"],
-  [235, 4, "prBoundary", "#a0aab9"],
-] as const;
-const fit = { x: 100, y: 100, zoom: 1 };
-const all = layers.map(([id]) => id);
-type Camera = typeof fit;
+const demo = "demo_soc";
+type Camera = { x: number; y: number; zoom: number };
+type Bounds = LayoutInfo["bounds_um"];
 
-function scale(camera: Camera, width: number, height: number) {
-  return (Math.min(width, height) * camera.zoom) / 220;
+function fit([x0, y0, x1, y1]: Bounds): Camera {
+  return { x: (x0 + x1) / 2, y: (y0 + y1) / 2, zoom: 1 };
+}
+
+function scale([x0, y0, x1, y1]: Bounds, camera: Camera, width: number, height: number) {
+  // Keep a margin around the die and a valid viewport even for an empty cell.
+  return (camera.zoom / 1.1) * Math.min(width / (x1 - x0 || 1), height / (y1 - y0 || 1));
+}
+
+function layerKey(layer: LayerInfo) {
+  return `${layer.gds_layer}/${layer.gds_datatype}`;
+}
+
+export function layoutDocument(metrics?: RunMetrics) {
+  const id = metrics?.extra.layout_document;
+  return typeof id === "string" && id.trim() ? id : demo;
 }
 
 function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
@@ -35,12 +40,10 @@ function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
   );
 }
 
-function focusMarker({ bounds_um: [x0, y0, x1, y1] }: OverlayMarker): Camera {
-  return {
-    x: (x0 + x1) / 2,
-    y: (y0 + y1) / 2,
-    zoom: Math.max(0.25, Math.min(128, 140 / Math.max(x1 - x0, y1 - y0))),
-  };
+function focusMarker(marker: OverlayMarker, [left, bottom, right, top]: Bounds): Camera {
+  const [x0, y0, x1, y1] = marker.bounds_um;
+  const zoom = 0.7 * Math.min((right - left) / (x1 - x0), (top - bottom) / (y1 - y0));
+  return { ...fit(marker.bounds_um), zoom: Math.max(0.25, Math.min(128, zoom || 1)) };
 }
 
 function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, markers: OverlayMarker[]) {
@@ -51,7 +54,7 @@ function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, marker
   ctx.lineWidth = 2 * pixel;
   for (const marker of markers) {
     const [x0, y0, x1, y1] = marker.bounds_um;
-    const { x, y } = focusMarker(marker);
+    const { x, y } = fit(marker.bounds_um);
     // Match the renderer's upward Y axis and keep subpixel violations visible.
     const w = Math.max(6 * pixel, (x1 - x0) * sx);
     const h = Math.max(6 * pixel, (y1 - y0) * sy);
@@ -67,6 +70,7 @@ function drawMarkers(ctx: CanvasRenderingContext2D, req: ViewportRequest, marker
 
 function Frame({
   client,
+  info,
   camera,
   visible,
   overlays,
@@ -74,8 +78,9 @@ function Frame({
   move,
 }: {
   client: OpenHighwayClient;
+  info: LayoutInfo;
   camera: Camera;
-  visible: number[];
+  visible?: ViewportRequest["visible_layers"];
   overlays: boolean;
   markers?: OverlayMarker[];
   move?: (c: Camera) => void;
@@ -105,23 +110,17 @@ function Frame({
     if (!width || !height) return;
     let disposed = false;
     const ctx = canvas.getContext("2d")!;
-    const s = scale(camera, width, height);
+    const s = scale(info.bounds_um, camera, width, height);
     const dx = width / (2 * s),
       dy = height / (2 * s);
     const req: ViewportRequest = {
-      document_id: "demo_soc",
+      document_id: info.document_id,
       width_px: width,
       height_px: height,
       world_bounds_um: [camera.x - dx, camera.y - dy, camera.x + dx, camera.y + dy],
-      visible_layers: layers.filter(([id]) => visible.includes(id)).map(([id, type]) => [id, type]),
+      visible_layers: visible ?? [],
       show_overlays: overlays,
     };
-    // Empty visible_layers means *all* on the server.
-    if (!visible.length) {
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
-      setError("");
-      return;
-    }
     // Limit the binary stream to one request in flight and coalesce input.
     async function draw() {
       if (disposed) return;
@@ -159,7 +158,7 @@ function Frame({
       pending.current = undefined;
       cancelAnimationFrame(handle);
     };
-  }, [client, camera, visible, overlays, markers, size]);
+  }, [client, info, camera, visible, overlays, markers, size]);
 
   useEffect(() => {
     if (!move) return;
@@ -168,7 +167,7 @@ function Frame({
       e.preventDefault();
       const box = canvas.getBoundingClientRect();
       const zoom = Math.min(128, Math.max(0.25, camera.zoom * Math.exp(-e.deltaY * 0.002)));
-      const factor = (1 - camera.zoom / zoom) / scale(camera, box.width, box.height);
+      const factor = (1 - camera.zoom / zoom) / scale(info.bounds_um, camera, box.width, box.height);
       move!({
         zoom,
         x: camera.x + (e.clientX - box.left - box.width / 2) * factor,
@@ -177,13 +176,14 @@ function Frame({
     }
     canvas.addEventListener("wheel", zoomAt, { passive: false });
     return () => canvas.removeEventListener("wheel", zoomAt);
-  }, [camera, move]);
+  }, [camera, move, info]);
 
   return (
     <div className="frame">
       <canvas
         ref={ref}
         aria-label="Binary RGBA8 layout"
+        title={move ? "Scroll to zoom · Drag to pan" : undefined}
         onPointerDown={(e) => {
           if (!move || e.button !== 0) return;
           e.currentTarget.setPointerCapture(e.pointerId);
@@ -193,36 +193,156 @@ function Frame({
         onPointerMove={(e) => {
           const d = drag.current;
           if (!move || !d) return;
-          const s = scale(d.start, e.currentTarget.clientWidth, e.currentTarget.clientHeight);
+          const s = scale(info.bounds_um, d.start, e.currentTarget.clientWidth, e.currentTarget.clientHeight);
           move({ ...d.start, x: d.start.x - (e.clientX - d.x) / s, y: d.start.y + (e.clientY - d.y) / s });
         }}
       />
-      {(error || !visible.length) && <span className="frame-note">{error || "All layers hidden"}</span>}
+      {error && <span className="frame-note">{error}</span>}
     </div>
   );
 }
 
-export function LayoutPreview({ client, open }: { client: OpenHighwayClient; open: () => void }) {
+type DocumentProps = { client: OpenHighwayClient; documentId: string; metrics?: RunMetrics };
+
+// A new key on each open isolates pending metadata, frames and camera state.
+const DocumentView = memo(function DocumentView({
+  client,
+  documentId,
+  metrics,
+  preview,
+}: DocumentProps & { preview?: boolean }) {
+  const [info, setInfo] = useState<LayoutInfo>();
+  const [error, setError] = useState("");
+  useEffect(() => {
+    let active = true;
+    client.describeLayout(documentId).then(
+      (value) => {
+        if (active) setInfo(value);
+      },
+      (e) => {
+        if (active) setError(String(e));
+      },
+    );
+    return () => {
+      active = false;
+    };
+  }, [client, documentId]);
+
+  if (!info)
+    return (
+      <span className="layout-message" role={error ? "alert" : "status"}>
+        {error || "Loading layout…"}
+      </span>
+    );
+  if (preview) return <Frame client={client} info={info} camera={fit(info.bounds_um)} overlays={false} />;
+  return <Viewer client={client} info={info} metrics={metrics} />;
+});
+
+export function LayoutPreview({ client, documentId, open }: DocumentProps & { open: () => void }) {
   return (
-    <button className="panel thumbnail" onClick={open} title="Open Layout">
+    <button className="panel thumbnail" onClick={open} title={`Open ${documentId}`}>
       <span className="panel-title">
         Layout preview <Expand size={15} />
       </span>
-      <Frame client={client} camera={fit} visible={all} overlays={false} />
+      <DocumentView key={documentId} client={client} documentId={documentId} preview />
     </button>
   );
 }
 
-export function Layout({ client, metrics }: { client: OpenHighwayClient; metrics?: RunMetrics }) {
+export function Layout({ client, documentId: result, metrics }: DocumentProps) {
+  const [{ documentId, revision }, select] = useState({ documentId: result, revision: 0 });
+  const [path, setPath] = useState(result === demo ? "" : result);
+  function open(id: string) {
+    select({ documentId: id, revision: revision + 1 });
+    if (id !== demo) setPath(id);
+  }
+
+  return (
+    <div className="layout-tab">
+      <form
+        className="strip document-picker"
+        onSubmit={(e) => {
+          e.preventDefault();
+          open(path.trim());
+        }}
+      >
+        <Scan />
+        <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>
+          demo_soc
+        </button>
+        {result !== demo && (
+          <button
+            type="button"
+            title={result}
+            aria-pressed={documentId === result}
+            onClick={() => open(result)}
+          >
+            Run result
+          </button>
+        )}
+        {client.mode === "mock" ? (
+          <small>Connect to a server to open GDSII files.</small>
+        ) : (
+          <>
+            <input
+              aria-label="Workspace-relative GDSII path"
+              placeholder="Workspace path · results/design.gds"
+              value={path}
+              onChange={(e) => setPath(e.target.value)}
+              required
+              spellCheck={false}
+            />
+            <button disabled={!path.trim()}>Open</button>
+          </>
+        )}
+      </form>
+      <DocumentView
+        key={revision}
+        client={client}
+        documentId={documentId}
+        metrics={documentId === result ? metrics : undefined}
+      />
+    </div>
+  );
+}
+
+function Viewer({
+  client,
+  info,
+  metrics,
+}: {
+  client: OpenHighwayClient;
+  info: LayoutInfo;
+  metrics?: RunMetrics;
+}) {
+  const { layers, bounds_um: bounds } = info;
+  const [left, bottom, right, top] = bounds;
   const markers = useMemo(() => diagnostics(metrics), [metrics]);
-  const [camera, move] = useState(fit);
-  const [visible, setVisible] = useState<number[]>(all);
+  const [camera, move] = useState(() => fit(bounds));
+  const [hidden, setHidden] = useState<Set<string>>(new Set());
   const [overlays, setOverlays] = useState(true);
+  const visible = useMemo<ViewportRequest["visible_layers"]>(
+    () =>
+      hidden.size
+        ? layers.filter((l) => !hidden.has(layerKey(l))).map((l) => [l.gds_layer, l.gds_datatype])
+        : [],
+    [hidden, layers],
+  );
+  function toggle(key: string) {
+    const next = new Set(hidden);
+    if (next.has(key)) next.delete(key);
+    else next.add(key);
+    // The wire format treats an empty selection as all layers.
+    setHidden(next.size === layers.length ? new Set() : next);
+  }
   return (
     <div className="layout">
       <div className="viewport">
         <div className="strip">
-          <Scan /> demo_soc <small>200 × 200 µm</small>
+          <strong title={info.document_id}>{info.top_cell}</strong>
+          <small title={`Bounds (µm) · ${bounds.join(", ")}`}>
+            {Number((right - left).toPrecision(6))} × {Number((top - bottom).toPrecision(6))} µm
+          </small>
           <div className="spacer" />
           <button
             aria-label="Zoom out"
@@ -237,16 +357,17 @@ export function Layout({ client, metrics }: { client: OpenHighwayClient; metrics
           >
             <Plus />
           </button>
-          <button onClick={() => move(fit)}>
+          <button onClick={() => move(fit(bounds))}>
             <Expand /> Fit
           </button>
         </div>
         <Frame
           client={client}
+          info={info}
           camera={camera}
           visible={visible}
           overlays={overlays}
-          markers={markers}
+          markers={info.overlay_markers ? undefined : markers}
           move={move}
         />
         <div className="strip">
@@ -254,39 +375,43 @@ export function Layout({ client, metrics }: { client: OpenHighwayClient; metrics
           <code>
             {camera.x.toFixed(2)}, {camera.y.toFixed(2)} µm
           </code>
-          <small className="push">Scroll to zoom · Drag to pan</small>
+          <code className="push document-id" title={info.document_id}>
+            {info.document_id}
+          </code>
         </div>
       </div>
       <div className="layers">
         <h3>
-          <Layers /> Layers <small className="push">sky130hd</small>
+          <Layers /> Layers <small>{layers.length - hidden.size}/{layers.length}</small>
+          <button className="push" disabled={!hidden.size} onClick={() => setHidden(new Set())}>
+            All
+          </button>
         </h3>
-        {layers.map(([id, type, name, color]) => (
-          <label key={id}>
-            <input
-              type="checkbox"
-              checked={visible.includes(id)}
-              onChange={(e) =>
-                setVisible(e.target.checked ? [...visible, id] : visible.filter((l) => l !== id))
-              }
-            />
-            <i style={{ background: color }} />
-            {name}
-            <code className="push">
-              {id}/{type}
-            </code>
-          </label>
-        ))}
+        <div className="layer-list" role="group" aria-label="GDS layer / datatype">
+          {layers.map((layer) => {
+            const key = layerKey(layer);
+            return (
+              <label key={key} title={`GDS layer / datatype · ${key} · ${layer.color_hex}`}>
+                <input type="checkbox" checked={!hidden.has(key)} onChange={() => toggle(key)} />
+                <i style={{ background: layer.color_hex }} />
+                <code>{key}</code>
+              </label>
+            );
+          })}
+        </div>
         <label>
           <input type="checkbox" checked={overlays} onChange={() => setOverlays(!overlays)} /> Show overlays
+          <small className="push">{info.overlay_markers || markers.length}</small>
         </label>
         <h3>
           Diagnostics <small className="push">{markers.length}</small>
         </h3>
         <div className="diagnostics">
-          {!markers.length && <small>No DRC or timing markers.</small>}
+          {!markers.length && (
+            <small>{info.overlay_markers ? "Marker details unavailable." : "No DRC or timing markers."}</small>
+          )}
           {markers.map((marker) => {
-            const camera = focusMarker(marker);
+            const camera = focusMarker(marker, bounds);
             const drc = marker.kind === "drc_violation";
             return (
               <button
