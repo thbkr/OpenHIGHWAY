@@ -3,7 +3,7 @@ use chrono::Utc;
 use openhighway_core::{
     CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, ProjectManifest, Result, RunMetrics,
 };
-use openhighway_runtime::{ExecOutput, ExecRequest, ExecutionRuntime};
+use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -30,6 +30,17 @@ pub trait ExecutableBackend: FlowBackend {
 
     /// Runs one node. Called concurrently for independent nodes.
     async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome>;
+
+    /// Most nodes of this project to run at the same time. Unlimited by default.
+    fn max_parallel_nodes(&self, _project: &ProjectManifest) -> Option<usize> {
+        None
+    }
+
+    /// Docker images that have the tools of this backend, preferred first. Selected
+    /// automatically if a project does not name an image.
+    fn docker_images(&self) -> &'static [DockerImageFamily] {
+        DockerImageFamily::EDA
+    }
 }
 
 /// Everything a backend needs while preparing a run or running one of its nodes.

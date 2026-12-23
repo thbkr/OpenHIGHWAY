@@ -3,7 +3,7 @@ use async_trait::async_trait;
 use axum::body::Body;
 use futures_util::StreamExt;
 use openhighway_core::*;
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome};
+use openhighway_executor::{ExecContext, NodeOutcome};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -44,16 +44,16 @@ impl ExecutableBackend for WaitingBackend {
 }
 
 fn app() -> Router {
+    app_with([Arc::new(WaitingBackend(OrfsBackend::new())) as _])
+}
+
+fn app_with(backends: impl IntoIterator<Item = Arc<dyn ExecutableBackend>>) -> Router {
     let hardware = probe_hardware(DevicePreference::ForceCpu);
     router(Arc::new(AppState {
         renderer: select_render_backend(&hardware),
         hardware,
-        backends: HashMap::new(),
         layouts: LayoutStore::new(std::env::temp_dir()),
-        runs: RunManager::new(
-            std::env::temp_dir(),
-            [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
-        ),
+        runs: RunManager::new(std::env::temp_dir(), backends),
     }))
 }
 
@@ -86,6 +86,53 @@ async fn serve(app: Router) -> SocketAddr {
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
+}
+
+#[tokio::test]
+async fn every_backend_is_served_the_same_way() {
+    let app = app_with(flow_backends());
+    let get = |path: String| {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request);
+        async move {
+            let body = response.await.unwrap().into_body();
+            let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+            serde_json::from_slice::<Value>(&bytes).unwrap()
+        }
+    };
+    let listed = get("/api/backends".into()).await;
+    let ids: Vec<&str> = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|b| b["id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["librelane", "orfs", "spice"]);
+
+    for (id, last_node) in [
+        ("orfs", "finish"),
+        ("librelane", "classic_flow"),
+        ("spice", "summarize"),
+    ] {
+        let schema = get(format!("/api/schema/{id}")).await;
+        assert_eq!(schema["backend_id"], id);
+
+        // Defaults are enough for everything that is not required.
+        let mut project = project();
+        project["backend_id"] = json!(id);
+        project["pdk"] = json!("sky130A");
+        project["config"] = json!({});
+        let (status, bundle) = post_json(&app, "/api/config/preview", project.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {bundle}");
+        let (status, graph) = post_json(&app, "/api/flow/plan", project.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{id}: {graph}");
+        let nodes = graph["nodes"].as_array().unwrap();
+        assert_eq!(nodes.last().unwrap()["id"], last_node);
+
+        project["source_files"] = json!([]);
+        let (status, _) = post_json(&app, "/api/flow/run", json!({ "project": project })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{id}");
+    }
 }
 
 #[tokio::test]
@@ -145,7 +192,7 @@ async fn invalid_requests_get_matching_status_codes() {
     };
     let cases = [
         ("/api/flow/run", with("top_module", json!("a b")), 400),
-        ("/api/flow/run", with("backend_id", json!("spice")), 400),
+        ("/api/flow/run", with("backend_id", json!("nope")), 404),
         (
             "/api/flow/run",
             json!({ "project": project(), "target_node_id": "nope" }),

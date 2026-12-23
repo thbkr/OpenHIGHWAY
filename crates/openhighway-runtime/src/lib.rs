@@ -72,14 +72,14 @@ pub trait ExecutionRuntime: Send + Sync {
 pub fn build_runtime(
     target: &ExecutionTargetConfig,
     local_workspace: PathBuf,
+    auto_images: &'static [DockerImageFamily],
 ) -> Box<dyn ExecutionRuntime> {
     match target {
         ExecutionTargetConfig::Local { .. } => Box::new(LocalRuntime::new(local_workspace)),
-        ExecutionTargetConfig::Docker { image, mounts } => Box::new(DockerRuntime::new(
-            image.clone(),
-            mounts.clone(),
-            local_workspace,
-        )),
+        ExecutionTargetConfig::Docker { image, mounts } => Box::new(
+            DockerRuntime::new(image.clone(), mounts.clone(), local_workspace)
+                .with_auto_images(auto_images),
+        ),
         ExecutionTargetConfig::SshRemote {
             host,
             port,

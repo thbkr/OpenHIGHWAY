@@ -1,7 +1,7 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CoreError, FlowGraph, LogLine, LogSeverity, NodeStatus, ProjectManifest, Result,
-    RunMetrics, RunRecord,
+    AnalogCornerMetrics, AppEvent, CoreError, FlowGraph, LogLine, LogSeverity, NodeStatus,
+    ProjectManifest, Result, RunMetrics, RunRecord,
 };
 use openhighway_runtime::ExecutionRuntime;
 use std::collections::{HashMap, HashSet};
@@ -123,8 +123,13 @@ impl Run {
         statuses: &mut HashMap<String, NodeStatus>,
         metrics: &mut RunMetrics,
     ) {
+        let limit = self.backend.max_parallel_nodes(&self.project);
         let mut running = JoinSet::new();
         for node in self.graph.nodes.iter().filter(|n| wave.contains(&n.id)) {
+            // The others stay `Queued` until one of the running nodes has finished.
+            while limit.is_some_and(|limit| running.len() >= limit.max(1)) {
+                self.finish_next(&mut running, statuses, metrics).await;
+            }
             // A failed node only blocks its dependents; unrelated branches keep going.
             let unblocked = node
                 .depends_on
@@ -158,33 +163,45 @@ impl Run {
             });
         }
 
-        while let Some(joined) = running.join_next().await {
-            // Panics inside a backend are already turned into errors by `supervise`.
-            let Ok((id, result)) = joined else { continue };
-            let status = match result {
-                Ok(NodeOutcome {
-                    warnings,
-                    metrics: update,
-                }) => {
-                    if let Some(update) = update {
-                        merge_metrics(metrics, update);
-                        self.hub.publish(AppEvent::RunMetricsUpdated {
-                            run_id: self.run_id.clone(),
-                            metrics: metrics.clone(),
-                        });
-                    }
-                    if warnings {
-                        NodeStatus::SucceededWithWarnings
-                    } else {
-                        NodeStatus::Succeeded
-                    }
-                }
-                Err(CoreError::Cancelled) => NodeStatus::Cancelled,
-                Err(_) => NodeStatus::Failed,
-            };
-            self.set_status(&id, status);
-            statuses.insert(id, status);
+        while !running.is_empty() {
+            self.finish_next(&mut running, statuses, metrics).await;
         }
+    }
+
+    /// Waits for one of the running nodes and publishes its results.
+    async fn finish_next(
+        &self,
+        running: &mut JoinSet<(String, Result<NodeOutcome>)>,
+        statuses: &mut HashMap<String, NodeStatus>,
+        metrics: &mut RunMetrics,
+    ) {
+        // Panics inside a backend are already turned into errors by `supervise`.
+        let Some(Ok((id, result))) = running.join_next().await else {
+            return;
+        };
+        let status = match result {
+            Ok(NodeOutcome {
+                warnings,
+                metrics: update,
+            }) => {
+                if let Some(update) = update {
+                    merge_metrics(metrics, update);
+                    self.hub.publish(AppEvent::RunMetricsUpdated {
+                        run_id: self.run_id.clone(),
+                        metrics: metrics.clone(),
+                    });
+                }
+                if warnings {
+                    NodeStatus::SucceededWithWarnings
+                } else {
+                    NodeStatus::Succeeded
+                }
+            }
+            Err(CoreError::Cancelled) => NodeStatus::Cancelled,
+            Err(_) => NodeStatus::Failed,
+        };
+        self.set_status(&id, status);
+        statuses.insert(id, status);
     }
 
     fn set_status(&self, node_id: &str, status: NodeStatus) {
@@ -285,19 +302,25 @@ fn is_success(status: NodeStatus) -> bool {
 }
 
 /// Folds the metrics of one node into those of the run. Parallel corner nodes each contribute
-/// their own entry; a corner or key reported again replaces the earlier value.
+/// their own entry; a corner or key reported again replaces the earlier value. A node reporting
+/// all corners, such as a summary, also defines their order.
 fn merge_metrics(total: &mut RunMetrics, update: RunMetrics) {
     if update.digital.is_some() {
         total.digital = update.digital;
     }
-    for corner in update.analog_corners {
-        match total
-            .analog_corners
-            .iter_mut()
-            .find(|c| c.corner_name == corner.corner_name)
-        {
-            Some(existing) => *existing = corner,
-            None => total.analog_corners.push(corner),
+    let (corners, new) = (&mut total.analog_corners, update.analog_corners);
+    let reported = |c: &AnalogCornerMetrics| new.iter().any(|n| n.corner_name == c.corner_name);
+    if corners.iter().all(reported) {
+        *corners = new;
+    } else {
+        for corner in new {
+            match corners
+                .iter_mut()
+                .find(|c| c.corner_name == corner.corner_name)
+            {
+                Some(existing) => *existing = corner,
+                None => corners.push(corner),
+            }
         }
     }
     total.extra.extend(update.extra);

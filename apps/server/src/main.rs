@@ -19,20 +19,18 @@ use bytes::Bytes;
 use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
-use openhighway_core::{CoreError, FlowBackend, HardwareProfile, ProjectManifest, ViewportRequest};
-use openhighway_executor::{EventStream, RunManager, default_workspace_root};
+use openhighway_core::{CoreError, HardwareProfile, ProjectManifest, ViewportRequest};
+use openhighway_executor::{EventStream, ExecutableBackend, RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::LayoutStore;
-use serde::Deserialize;
-use std::collections::HashMap;
+use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use tower_http::cors::{AllowOrigin, Any, CorsLayer};
 
 struct AppState {
     hardware: HardwareProfile,
-    backends: HashMap<String, Arc<dyn FlowBackend>>,
     renderer: Box<dyn RenderBackend>,
     layouts: LayoutStore,
     runs: RunManager,
@@ -45,24 +43,13 @@ async fn main() {
     let hardware = probe_hardware(DevicePreference::Auto);
     let renderer = select_render_backend(&hardware);
 
-    let mut backends: HashMap<String, Arc<dyn FlowBackend>> = HashMap::new();
-    let registered: Vec<Arc<dyn FlowBackend>> = vec![
-        Arc::new(OrfsBackend::new()),
-        Arc::new(LibreLaneBackend::new()),
-        Arc::new(SpiceBackend::new()),
-    ];
-    for b in registered {
-        backends.insert(b.info().id, b);
-    }
-
     let workspace = default_workspace_root().expect("current directory is accessible");
     tracing::info!("workspace: {}", workspace.display());
     let state = Arc::new(AppState {
         hardware,
-        backends,
         renderer,
         layouts: LayoutStore::new(workspace.clone()),
-        runs: RunManager::new(workspace, [Arc::new(OrfsBackend::new()) as _]),
+        runs: RunManager::new(workspace, flow_backends()),
     });
 
     let app = router(Arc::clone(&state));
@@ -241,68 +228,47 @@ async fn get_hw(State(state): State<Arc<AppState>>) -> Json<HardwareProfile> {
     Json(state.hardware.clone())
 }
 
-async fn list_backends(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut infos: Vec<_> = state.backends.values().map(|b| b.info()).collect();
-    infos.sort_by(|a, b| a.id.cmp(&b.id));
-    Json(infos)
+fn flow_backends() -> [Arc<dyn ExecutableBackend>; 3] {
+    [
+        Arc::new(OrfsBackend::new()),
+        Arc::new(LibreLaneBackend::new()),
+        Arc::new(SpiceBackend::new()),
+    ]
+}
+
+async fn list_backends(State(state): State<Arc<AppState>>) -> Response {
+    let infos: Vec<_> = state.runs.backends().map(|b| b.info()).collect();
+    Json(infos).into_response()
+}
+
+fn json_response(result: Result<impl Serialize, CoreError>) -> Response {
+    match result {
+        Ok(body) => Json(body).into_response(),
+        Err(e) => core_error_response(e),
+    }
 }
 
 async fn get_schema(
     State(state): State<Arc<AppState>>,
     Path(backend_id): Path<String>,
-) -> impl IntoResponse {
-    match state.backends.get(&backend_id) {
-        Some(b) => (
-            StatusCode::OK,
-            Json(serde_json::to_value(b.config_schema()).unwrap()),
-        ),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(serde_json::json!({ "error": format!("unknown backend '{}'", backend_id) })),
-        ),
-    }
+) -> Response {
+    json_response(state.runs.backend(&backend_id).map(|b| b.config_schema()))
 }
 
 async fn preview_config(
     State(state): State<Arc<AppState>>,
     Json(project): Json<ProjectManifest>,
-) -> impl IntoResponse {
-    match state.backends.get(&project.backend_id) {
-        Some(b) => match b.generate_config(&project) {
-            Ok(bundle) => (StatusCode::OK, Json(serde_json::to_value(bundle).unwrap())),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            ),
-        },
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(
-                serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) }),
-            ),
-        ),
-    }
+) -> Response {
+    let backend = state.runs.backend(&project.backend_id);
+    json_response(backend.and_then(|b| b.generate_config(&project)))
 }
 
 async fn plan_flow(
     State(state): State<Arc<AppState>>,
     Json(project): Json<ProjectManifest>,
-) -> impl IntoResponse {
-    match state.backends.get(&project.backend_id) {
-        Some(b) => match b.build_flow_graph(&project) {
-            Ok(graph) => (StatusCode::OK, Json(serde_json::to_value(graph).unwrap())),
-            Err(e) => (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({ "error": e.to_string() })),
-            ),
-        },
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(
-                serde_json::json!({ "error": format!("unknown backend '{}'", project.backend_id) }),
-            ),
-        ),
-    }
+) -> Response {
+    let backend = state.runs.backend(&project.backend_id);
+    json_response(backend.and_then(|b| b.build_flow_graph(&project)))
 }
 
 /// Binary RGBA8 layout frame endpoint — zero JSON polygon overhead.
@@ -353,10 +319,7 @@ async fn describe_document(
     State(state): State<Arc<AppState>>,
     Query(query): Query<DocumentQuery>,
 ) -> Response {
-    match blocking(move || Ok(state.layouts.open(&query.id)?.info())).await {
-        Ok(info) => Json(info).into_response(),
-        Err(e) => core_error_response(e),
-    }
+    json_response(blocking(move || Ok(state.layouts.open(&query.id)?.info())).await)
 }
 
 /// Loading and rendering layouts takes long enough to hold up other requests.

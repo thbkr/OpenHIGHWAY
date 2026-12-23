@@ -1,7 +1,7 @@
 use chrono::Utc;
 use openhighway_core::{CoreError, ProjectManifest, Result};
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -29,7 +29,7 @@ struct ActiveRun {
 /// Starts, tracks and cancels flow runs.
 pub struct RunManager {
     workspace_root: PathBuf,
-    backends: HashMap<String, Arc<dyn ExecutableBackend>>,
+    backends: BTreeMap<String, Arc<dyn ExecutableBackend>>,
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     tasks: TaskTracker,
@@ -50,6 +50,17 @@ impl RunManager {
         }
     }
 
+    /// All backends, ordered by id.
+    pub fn backends(&self) -> impl Iterator<Item = &dyn ExecutableBackend> {
+        self.backends.values().map(|b| &**b)
+    }
+
+    pub fn backend(&self, id: &str) -> Result<&Arc<dyn ExecutableBackend>> {
+        self.backends
+            .get(id)
+            .ok_or_else(|| CoreError::NotFound(format!("backend '{id}'")))
+    }
+
     /// Opens an event stream covering all runs, including those already in progress.
     pub fn subscribe(&self) -> EventStream {
         self.hub.subscribe()
@@ -64,12 +75,7 @@ impl RunManager {
         project: ProjectManifest,
         target_node_id: Option<String>,
     ) -> Result<String> {
-        let backend = self.backends.get(&project.backend_id).ok_or_else(|| {
-            CoreError::Config(format!(
-                "backend '{}' cannot execute flows yet",
-                project.backend_id
-            ))
-        })?;
+        let backend = self.backend(&project.backend_id)?;
         // Surface configuration mistakes to the caller instead of a run that fails at once.
         backend.generate_config(&project)?;
         let graph = backend.build_flow_graph(&project)?;
@@ -98,8 +104,11 @@ impl RunManager {
             );
         }
 
-        let runtime: Arc<dyn ExecutionRuntime> =
-            Arc::from(build_runtime(&project.target, self.workspace_root.clone()));
+        let runtime: Arc<dyn ExecutionRuntime> = Arc::from(build_runtime(
+            &project.target,
+            self.workspace_root.clone(),
+            backend.docker_images(),
+        ));
         let run = Run {
             run_id: run_id.clone(),
             project: Arc::new(project),

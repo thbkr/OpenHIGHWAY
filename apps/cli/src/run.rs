@@ -1,0 +1,223 @@
+//! `openhighway run`: starts a flow and prints its events until it has finished.
+
+use openhighway_core::{AppEvent, LogSeverity, NodeStatus, ProjectManifest, RunMetrics, RunRecord};
+use openhighway_executor::RunManager;
+use std::process::ExitCode;
+
+use crate::Error;
+
+/// Exit code of programs stopped with Ctrl-C.
+const INTERRUPTED: u8 = 130;
+
+pub(crate) async fn run(
+    runs: &RunManager,
+    project: ProjectManifest,
+    target_node_id: Option<String>,
+    json: bool,
+) -> Result<ExitCode, Error> {
+    let mut events = runs.subscribe();
+    let run_id = runs.start_run(project, target_node_id)?;
+    let mut interrupted = false;
+    loop {
+        let event = tokio::select! {
+            event = events.next() => event.ok_or("the event stream ended early")?,
+            _ = stop_requested() => {
+                if interrupted {
+                    continue;
+                }
+                interrupted = true;
+                eprintln!("Cancelling, waiting for the tools to stop");
+                // An error means that the run has just finished.
+                let _ = runs.cancel_run(&run_id);
+                continue;
+            }
+        };
+        if json {
+            println!("{}", serde_json::to_string(&event)?);
+        } else {
+            print_event(&event);
+        }
+        if let AppEvent::RunFinished { record } = event {
+            return Ok(match record.succeeded {
+                true => ExitCode::SUCCESS,
+                false if interrupted => ExitCode::from(INTERRUPTED),
+                false => ExitCode::FAILURE,
+            });
+        }
+    }
+}
+
+/// Ctrl-C, or `kill` by a script or job scheduler. The tools run in process groups and
+/// containers of their own, so they have to be stopped explicitly in both cases.
+async fn stop_requested() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        if let Ok(mut terminate) = signal(SignalKind::terminate()) {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = terminate.recv() => {}
+            }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+fn print_event(event: &AppEvent) {
+    match event {
+        AppEvent::RunStarted { run_id, .. } => println!("Started {run_id}"),
+        AppEvent::NodeStatusChanged {
+            node_id, status, ..
+        } => println!("[{node_id}] {}", status_text(*status)),
+        AppEvent::LogBatch { lines, .. } => {
+            for line in lines {
+                let level = match line.severity {
+                    LogSeverity::Warning => "warning: ",
+                    LogSeverity::Error => "error: ",
+                    _ => "",
+                };
+                match &line.node_id {
+                    Some(node) => println!("[{node}] {level}{}", line.text),
+                    None => println!("{level}{}", line.text),
+                }
+            }
+        }
+        AppEvent::RunFinished { record } => print_record(record),
+        AppEvent::Error { message } => eprintln!("error: {message}"),
+        // The final metrics are part of the record.
+        _ => {}
+    }
+}
+
+fn status_text(status: NodeStatus) -> &'static str {
+    match status {
+        NodeStatus::Pending => "pending",
+        NodeStatus::Queued => "queued",
+        NodeStatus::Running => "running",
+        NodeStatus::Succeeded => "succeeded",
+        NodeStatus::SucceededWithWarnings => "succeeded with warnings",
+        NodeStatus::Failed => "failed",
+        NodeStatus::Skipped => "skipped",
+        NodeStatus::Cancelled => "cancelled",
+    }
+}
+
+fn print_record(record: &RunRecord) {
+    let outcome = if record.succeeded {
+        "Finished"
+    } else {
+        "Did not finish"
+    };
+    println!(
+        "\n{outcome} after {:.1} s",
+        record.duration_secs.unwrap_or_default()
+    );
+    for line in metric_lines(&record.metrics) {
+        println!("  {line}");
+    }
+}
+
+fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(m) = &metrics.digital {
+        let count = |n: Option<u64>| n.map(|n| n as f64);
+        let rows = [
+            ("Die area", m.die_area_um2, "um²"),
+            ("Utilization", m.utilization_pct, "%"),
+            ("Instances", count(m.instance_count), ""),
+            ("Setup WNS", m.wns_ns, "ns"),
+            ("Setup TNS", m.tns_ns, "ns"),
+            ("Hold WNS", m.hold_wns_ns, "ns"),
+            ("Fmax", m.fmax_mhz, "MHz"),
+            ("Power", m.total_power_mw, "mW"),
+            ("DRC violations", count(m.drc_violations), ""),
+            ("LVS errors", count(m.lvs_errors), ""),
+            ("Antenna violations", count(m.antenna_violations), ""),
+        ];
+        for (name, value, unit) in rows {
+            if let Some(value) = value {
+                lines.push(format!("{name}: {} {unit}", short(value)).trim_end().into());
+            }
+        }
+    }
+    for c in &metrics.analog_corners {
+        let mut line = format!(
+            "{}: {}, {} V, {} °C",
+            c.corner_name,
+            if c.passed { "passed" } else { "failed" },
+            c.voltage_v,
+            c.temperature_c
+        );
+        let fields = [
+            ("gain", c.dc_gain_db, " dB"),
+            ("UGBW", c.ugbw_hz, " Hz"),
+            ("phase margin", c.phase_margin_deg, "°"),
+            ("power", c.power_mw, " mW"),
+        ];
+        for (name, value, unit) in fields {
+            if let Some(value) = value {
+                line += &format!(", {name} {}{unit}", short(value));
+            }
+        }
+        for (name, value) in &c.custom_specs {
+            line += &format!(", {name} {}", short(*value));
+        }
+        lines.push(line);
+    }
+    if let Some(layout) = metrics
+        .extra
+        .get("layout_document")
+        .and_then(|v| v.as_str())
+    {
+        lines.push(format!("Layout: {layout}"));
+    }
+    lines
+}
+
+/// Four significant digits, without an exponent for everyday magnitudes.
+fn short(value: f64) -> String {
+    let magnitude = value.abs();
+    if value.fract() == 0.0 && magnitude < 1e6 {
+        format!("{value}")
+    } else if (1e-3..1e6).contains(&magnitude) {
+        let digits = 3 - magnitude.log10().floor() as i32;
+        format!("{value:.*}", digits.max(0) as usize)
+    } else {
+        format!("{value:.3e}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openhighway_core::AnalogCornerMetrics;
+
+    #[test]
+    fn numbers_keep_four_significant_digits() {
+        let shown = [0.0, 87.0, 1698.6, 81.0712, -0.31234, 1.59193e10, 7.2e-7].map(short);
+        let expected = [
+            "0", "87", "1699", "81.07", "-0.3123", "1.592e10", "7.200e-7",
+        ];
+        assert_eq!(shown, expected);
+    }
+
+    #[test]
+    fn corners_are_listed_with_their_measurements() {
+        let metrics = RunMetrics {
+            analog_corners: vec![AnalogCornerMetrics {
+                corner_name: "ss_125c".into(),
+                voltage_v: 1.62,
+                temperature_c: 125.0,
+                dc_gain_db: Some(60.0),
+                custom_specs: [("slew".to_string(), 2.5)].into(),
+                ..AnalogCornerMetrics::default()
+            }],
+            ..RunMetrics::default()
+        };
+        assert_eq!(
+            metric_lines(&metrics),
+            ["ss_125c: failed, 1.62 V, 125 °C, gain 60 dB, slew 2.500"]
+        );
+    }
+}

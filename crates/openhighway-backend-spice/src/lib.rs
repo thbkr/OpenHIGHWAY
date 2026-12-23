@@ -1,7 +1,8 @@
-//! Analog SPICE (`ngspice`) backend adapter skeleton — Cadence ADE Explorer style PVT corner sweeps.
+//! Analog SPICE (`ngspice`) backend adapter — Cadence ADE Explorer style PVT corner sweeps.
 //!
-//! Proves that OpenHIGHWAY's DAG + Typed Artifact core handles parallel analog corner sweeps
-//! and mixed-signal workflows with ZERO changes to `openhighway-core`.
+//! Generates one ngspice deck per corner around a shared testbench, simulates the corners in
+//! parallel through an `ExecutionRuntime`, and turns measurements and waveforms into
+//! `AnalogCornerMetrics`. Schematics are exported with Xschem first.
 
 use async_trait::async_trait;
 use openhighway_core::{
@@ -12,11 +13,28 @@ use openhighway_core::{
 use serde_json::json;
 use std::collections::BTreeMap;
 
+mod config;
+mod exec;
+mod netlist;
+mod results;
+
+use config::{Corner, Sweep, node_id};
+
+pub(crate) const NETLIST_NODE: &str = "netlist";
+pub(crate) const SUMMARIZE_NODE: &str = "summarize";
+
+/// `RunMetrics::extra` key holding the worst cases over all corners.
+pub const SUMMARY_KEY: &str = "corner_summary";
+
 pub struct SpiceBackend;
 
 impl SpiceBackend {
     pub fn new() -> Self {
         Self
+    }
+
+    fn sweep(&self, project: &ProjectManifest) -> Result<Sweep> {
+        Sweep::of(project, &self.config_schema())
     }
 }
 
@@ -32,18 +50,30 @@ impl FlowBackend for SpiceBackend {
         BackendInfo {
             id: "spice".into(),
             display_name: "Analog SPICE Cockpit (ngspice)".into(),
-            description: "Headless ngspice simulation with parallel PVT corner sweeps and spec summaries."
-                .into(),
+            description:
+                "Headless ngspice simulation with parallel PVT corner sweeps and spec summaries."
+                    .into(),
             supported_domains: vec![DesignDomain::Analog, DesignDomain::MixedSignal],
-            supported_pdks: vec![
-                "sky130A".into(),
-                "ihp-sg13g2".into(),
-                "gf180mcuD".into(),
-            ],
+            supported_pdks: vec!["sky130A".into(), "ihp-sg13g2".into(), "gf180mcuD".into()],
         }
     }
 
     fn config_schema(&self) -> ConfigSchema {
+        let field = |key: &str,
+                     label: &str,
+                     description: &str,
+                     field_type: ConfigFieldType,
+                     default_value: Option<serde_json::Value>,
+                     unit: Option<&str>| ConfigField {
+            key: key.into(),
+            label: label.into(),
+            description: description.into(),
+            field_type,
+            required: false,
+            default_value,
+            unit: unit.map(String::from),
+            advanced: true,
+        };
         ConfigSchema {
             backend_id: "spice".into(),
             version: "1.0".into(),
@@ -55,7 +85,7 @@ impl FlowBackend for SpiceBackend {
                     ConfigField {
                         key: "vdd_v".into(),
                         label: "Nominal Supply (VDD)".into(),
-                        description: "Nominal supply voltage".into(),
+                        description: "Nominal supply voltage. Netlists refer to the supply of the corner as {VDD}".into(),
                         field_type: ConfigFieldType::Float {
                             min: Some(0.5),
                             max: Some(5.0),
@@ -69,53 +99,119 @@ impl FlowBackend for SpiceBackend {
                     ConfigField {
                         key: "corners".into(),
                         label: "Corners".into(),
-                        description: "Comma-separated corner preset names".into(),
+                        description: "Comma-separated: process, temperature, and optionally supply, e.g. tt_25c, ff_m40c, ss_125c_1v62".into(),
                         field_type: ConfigFieldType::String,
                         required: false,
                         default_value: Some(json!("tt_25c,ss_125c,ff_m40c")),
                         unit: None,
                         advanced: false,
                     },
+                    ConfigField {
+                        advanced: false,
+                        ..field(
+                            "specs",
+                            "Specifications",
+                            "Comma-separated limits, e.g. dc_gain_db >= 60, phase_margin_deg >= 55",
+                            ConfigFieldType::String,
+                            None,
+                            None,
+                        )
+                    },
+                    field(
+                        "supply_tolerance_pct",
+                        "Supply Tolerance",
+                        "How far ss corners are below and ff corners above the nominal supply",
+                        ConfigFieldType::Float {
+                            min: Some(0.0),
+                            max: Some(50.0),
+                            step: Some(1.0),
+                        },
+                        Some(json!(10.0)),
+                        Some("%"),
+                    ),
+                ],
+            },
+            ConfigSection {
+                id: "testbench".into(),
+                title: "Testbench".into(),
+                description: Some("Amplifiers without a testbench get a generated one.".into()),
+                fields: vec![
+                    field(
+                        "load_cap_pf",
+                        "Load Capacitance",
+                        "Load of the generated amplifier testbench",
+                        ConfigFieldType::Float {
+                            min: Some(0.0),
+                            max: Some(1e6),
+                            step: Some(0.5),
+                        },
+                        Some(json!(1.0)),
+                        Some("pF"),
+                    ),
+                    field(
+                        "output_node",
+                        "Output Node",
+                        "Gain and phase margin are taken from here if a testbench has an .ac analysis with a 1 V source but does not measure them",
+                        ConfigFieldType::String,
+                        Some(json!("out")),
+                        None,
+                    ),
+                    field(
+                        "load_pdk_models",
+                        "Load PDK Models",
+                        "Load the device models of the PDK for the process of each corner",
+                        ConfigFieldType::Boolean,
+                        Some(json!(true)),
+                        None,
+                    ),
+                ],
+            },
+            ConfigSection {
+                id: "environment".into(),
+                title: "Tools".into(),
+                description: Some("Paths on the machine or in the container running the flow.".into()),
+                fields: vec![
+                    field(
+                        "max_parallel",
+                        "Parallel Corners",
+                        "Corners simulated at the same time",
+                        ConfigFieldType::Integer {
+                            min: Some(1),
+                            max: Some(256),
+                        },
+                        Some(json!(4)),
+                        None,
+                    ),
+                    field(
+                        "ngspice_home",
+                        "ngspice Location",
+                        "Executable or installation directory. Searched on PATH if blank",
+                        ConfigFieldType::String,
+                        None,
+                        None,
+                    ),
+                    field(
+                        "pdk_root",
+                        "PDK Location",
+                        "Directory containing the PDK. Uses PDK_ROOT if blank",
+                        ConfigFieldType::String,
+                        None,
+                        None,
+                    ),
                 ],
             }],
         }
     }
 
     fn generate_config(&self, project: &ProjectManifest) -> Result<GeneratedConfigBundle> {
-        let vdd = project
-            .config
-            .get("vdd_v")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.8);
-        let deck = format!(
-            "* Generated by OpenHIGHWAY SPICE Adapter\n\
-             .title {name}\n\
-             .param VDD={vdd:.3}\n\
-             * TODO(Claude): Include PDK model libs and analysis deck\n\
-             .end\n",
-            name = project.top_module,
-            vdd = vdd
-        );
-        let mut files = BTreeMap::new();
-        files.insert("tb_top.spice".into(), deck);
-        Ok(GeneratedConfigBundle { files })
+        config::generate(project, &self.config_schema())
     }
 
     fn build_flow_graph(&self, project: &ProjectManifest) -> Result<FlowGraph> {
-        let corners_raw = project
-            .config
-            .get("corners")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tt_25c,ss_125c,ff_m40c");
-        let corners: Vec<String> = corners_raw
-            .split(',')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-
+        let sweep = self.sweep(project)?;
         let mut nodes = vec![FlowNode {
-            id: "netlist".into(),
-            label: "Schematic → SPICE Netlist (Xschem)".into(),
+            id: NETLIST_NODE.into(),
+            label: "SPICE Netlist & Testbench".into(),
             kind: NodeKind::SchematicExport,
             domain: DesignDomain::Analog,
             group: "Preparation".into(),
@@ -130,19 +226,19 @@ impl FlowBackend for SpiceBackend {
         }];
 
         let mut corner_node_ids = Vec::new();
-        for c in corners {
-            let nid = format!("sim_{}", c);
+        for corner in &sweep.corners {
+            let nid = node_id(corner);
             corner_node_ids.push(nid.clone());
             nodes.push(FlowNode {
                 id: nid,
-                label: format!("ngspice ({})", c),
+                label: format!("ngspice ({})", corner.name),
                 kind: NodeKind::SpiceSimulation,
                 domain: DesignDomain::Analog,
                 group: "PVT Corners".into(),
-                depends_on: vec!["netlist".into()],
+                depends_on: vec![NETLIST_NODE.into()],
                 inputs: vec![ArtifactKind::SpiceNetlist],
-                outputs: vec![ArtifactKind::SpiceRaw],
-                backend_params: BTreeMap::from([("corner".into(), json!(c))]),
+                outputs: vec![ArtifactKind::SpiceRaw, ArtifactKind::Log],
+                backend_params: BTreeMap::from([("corner".into(), json!(corner.name))]),
                 status: NodeStatus::Pending,
                 started_at: None,
                 finished_at: None,
@@ -151,13 +247,13 @@ impl FlowBackend for SpiceBackend {
         }
 
         nodes.push(FlowNode {
-            id: "summarize".into(),
+            id: SUMMARIZE_NODE.into(),
             label: "Spec & Corner Summary".into(),
             kind: NodeKind::CornerSummarize,
             domain: DesignDomain::Analog,
             group: "Signoff".into(),
             depends_on: corner_node_ids,
-            inputs: vec![ArtifactKind::SpiceRaw],
+            inputs: vec![ArtifactKind::SpiceRaw, ArtifactKind::Log],
             outputs: vec![ArtifactKind::MetricsJson],
             backend_params: BTreeMap::new(),
             status: NodeStatus::Pending,
@@ -173,40 +269,45 @@ impl FlowBackend for SpiceBackend {
         })
     }
 
-    fn parse_metrics(&self, _raw_reports: &BTreeMap<String, String>) -> Result<RunMetrics> {
-        // TODO(Claude): Parse ngspice `.raw` and measurement logs into `AnalogCornerMetrics`.
-        Ok(RunMetrics::default())
+    /// Accepts the files of each corner, keyed by paths like `sim_tt_25c/ngspice.log`: the log,
+    /// `ac.raw` (ASCII), and `deck.spice` for the supply voltage. Limits are not part of these
+    /// files, so corners pass if all of their measurements succeeded.
+    fn parse_metrics(&self, raw_reports: &BTreeMap<String, String>) -> Result<RunMetrics> {
+        let mut corners = Vec::new();
+        for (path, log) in raw_reports {
+            let Some((dir, exec::LOG)) = path.rsplit_once('/') else {
+                continue;
+            };
+            let directory = dir.rsplit('/').next().unwrap_or(dir);
+            let name = directory.strip_prefix("sim_").unwrap_or(directory);
+            let file = |name: &str| {
+                raw_reports
+                    .get(&format!("{dir}/{name}"))
+                    .map(String::as_str)
+            };
+            let supply = file(config::DECK).and_then(|deck| {
+                let mut lines = deck.lines().rev();
+                lines.find_map(|line| line.strip_prefix(".param VDD=")?.parse().ok())
+            });
+            let mut corner = Corner::parse(name, 0.0, 0.0)?;
+            corner.voltage_v = supply.unwrap_or(corner.voltage_v);
+            let measurements = results::parse_log(log);
+            let ac_raw = file(exec::AC_RAW);
+            corners.push(results::corner_metrics(
+                &corner,
+                &measurements,
+                ac_raw,
+                "out",
+                &[],
+            ));
+        }
+        Ok(RunMetrics {
+            extra: BTreeMap::from([(SUMMARY_KEY.into(), results::summary(&corners))]),
+            analog_corners: corners,
+            digital: None,
+        })
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use chrono::Utc;
-    use openhighway_core::ExecutionTargetConfig;
-
-    #[test]
-    fn generates_parallel_pvt_corner_waves() {
-        let project = ProjectManifest {
-            id: "opamp-1".into(),
-            name: "Two-Stage OpAmp".into(),
-            domain: DesignDomain::Analog,
-            pdk: "sky130A".into(),
-            backend_id: "spice".into(),
-            top_module: "opamp_top".into(),
-            source_files: vec!["sch/opamp_top.sch".into()],
-            target: ExecutionTargetConfig::Local { tool_root: None },
-            config: BTreeMap::new(),
-            macros: vec![],
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
-        };
-
-        let graph = SpiceBackend::new().build_flow_graph(&project).unwrap();
-        let waves = graph.execution_waves().unwrap();
-        assert_eq!(waves.len(), 3);
-        assert_eq!(waves[0], vec!["netlist"]);
-        assert_eq!(waves[1].len(), 3); // 3 corners execute in parallel!
-        assert_eq!(waves[2], vec!["summarize"]);
-    }
-}
+mod tests;

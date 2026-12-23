@@ -32,6 +32,17 @@ pub enum DockerImageFamily {
 }
 
 impl DockerImageFamily {
+    /// Families with EDA tools, preferred first.
+    pub const EDA: &'static [Self] = &[Self::Orfs, Self::IicOsicTools];
+
+    /// What `docker pull` gets a usable image of this family with.
+    fn default_image(self) -> &'static str {
+        match self {
+            Self::IicOsicTools => "hpretl/iic-osic-tools:latest",
+            Self::Orfs | Self::Other => "openroad/orfs:latest",
+        }
+    }
+
     pub fn of(image: &str) -> Self {
         // Compare the repository only: strip digest and tag, keep a possible registry port.
         let repo = image.split('@').next().unwrap_or(image);
@@ -54,6 +65,8 @@ impl DockerImageFamily {
 pub struct DockerRuntime {
     /// Configured image; blank or `auto` selects a known EDA image that is already installed.
     image: String,
+    /// Which images may be selected automatically, preferred first.
+    auto_images: &'static [DockerImageFamily],
     /// Extra `host:container[:options]` bind mounts.
     mounts: Vec<String>,
     /// Host side of the workspace mount. File I/O goes through it directly.
@@ -69,6 +82,7 @@ impl DockerRuntime {
         let workspace = std::path::absolute(&local_workspace).unwrap_or(local_workspace);
         Self {
             image: image.trim().to_string(),
+            auto_images: DockerImageFamily::EDA,
             mounts,
             files: LocalRuntime::new(workspace.clone()),
             workspace,
@@ -83,12 +97,18 @@ impl DockerRuntime {
         self
     }
 
-    /// Lists installed images of known EDA families, preferred first.
+    /// Restricts automatic selection to images with the tools of a flow.
+    pub fn with_auto_images(mut self, families: &'static [DockerImageFamily]) -> Self {
+        self.auto_images = families;
+        self
+    }
+
+    /// Lists installed images that can be selected automatically, preferred first.
     pub async fn detect_eda_images(&self) -> Result<Vec<String>> {
         let listing = self
             .docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
             .await?;
-        Ok(known_eda_images(&listing))
+        Ok(known_eda_images(&listing, self.auto_images))
     }
 
     async fn resolve_image(&self) -> Result<&str> {
@@ -114,9 +134,11 @@ impl DockerRuntime {
                 let detected = self.detect_eda_images().await?;
                 if auto {
                     return detected.into_iter().next().ok_or_else(|| {
-                        CoreError::Runtime(
-                            "no EDA image installed; run `docker pull openroad/orfs:latest`".into(),
-                        )
+                        let family = self.auto_images.first();
+                        let image = family.map_or("<image>", |f| f.default_image());
+                        CoreError::Runtime(format!(
+                            "no Docker image with the tools of this flow is installed; run `docker pull {image}`"
+                        ))
                     });
                 }
                 // Never pull implicitly: these images are several gigabytes.
@@ -328,16 +350,16 @@ fn unique_container_name() -> String {
 }
 
 /// Filters a `repository:tag` listing down to known EDA images, preferred family first.
-fn known_eda_images(listing: &str) -> Vec<String> {
+fn known_eda_images(listing: &str, families: &[DockerImageFamily]) -> Vec<String> {
     let tagged = || {
         listing
             .lines()
             .map(str::trim)
             .filter(|l| !l.is_empty() && !l.contains("<none>"))
     };
-    [DockerImageFamily::Orfs, DockerImageFamily::IicOsicTools]
-        .into_iter()
-        .flat_map(|family| tagged().filter(move |l| DockerImageFamily::of(l) == family))
+    families
+        .iter()
+        .flat_map(|family| tagged().filter(move |l| DockerImageFamily::of(l) == *family))
         .map(String::from)
         .collect()
 }
@@ -379,8 +401,12 @@ mod tests {
     fn filters_and_ranks_installed_images() {
         let listing = "ubuntu:24.04\nhpretl/iic-osic-tools:2026.10\nopenroad/orfs:<none>\nopenroad/orfs:latest\n";
         assert_eq!(
-            known_eda_images(listing),
+            known_eda_images(listing, DockerImageFamily::EDA),
             ["openroad/orfs:latest", "hpretl/iic-osic-tools:2026.10"]
+        );
+        assert_eq!(
+            known_eda_images(listing, &[DockerImageFamily::IicOsicTools]),
+            ["hpretl/iic-osic-tools:2026.10"]
         );
     }
 

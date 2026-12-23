@@ -19,8 +19,6 @@ mod config;
 mod exec;
 mod reports;
 
-pub use reports::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY};
-
 pub struct OrfsBackend;
 
 impl OrfsBackend {

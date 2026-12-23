@@ -1,0 +1,557 @@
+use super::*;
+use crate::config::Limit;
+use crate::netlist::{Contents, adapt_export, testbench};
+use crate::results::{corner_metrics, parse_log};
+use chrono::Utc;
+use openhighway_core::{CoreError, ExecutionTargetConfig};
+
+/// Log of ngspice 47 for the generated testbench with an amplifier in ihp-sg13g2.
+const LOG: &str = include_str!("fixtures/ngspice.log");
+
+const AMPLIFIER: &str = "* demo\n.subckt opamp_top inp inn out\n\
+    E1 mid 0 inp inn 1000\nR1 mid out 1k\nC1 out 0 1n\n.ends\n";
+
+fn sample_project() -> ProjectManifest {
+    ProjectManifest {
+        id: "amp-1".into(),
+        name: "OpAmp".into(),
+        domain: DesignDomain::Analog,
+        pdk: "sky130A".into(),
+        backend_id: "spice".into(),
+        top_module: "opamp_top".into(),
+        source_files: vec!["spice/opamp_top.spice".into()],
+        target: ExecutionTargetConfig::Local { tool_root: None },
+        // The UI sends form values as text.
+        config: BTreeMap::from([
+            ("vdd_v".into(), json!("1.8")),
+            ("corners".into(), json!("tt_25c,ss_125c,ff_m40c")),
+        ]),
+        macros: vec![],
+        created_at: Utc::now(),
+        updated_at: Utc::now(),
+    }
+}
+
+fn with(settings: &[(&str, serde_json::Value)]) -> ProjectManifest {
+    let mut project = sample_project();
+    let settings = settings.iter().cloned();
+    project
+        .config
+        .extend(settings.map(|(k, v)| (k.to_string(), v)));
+    project
+}
+
+fn decks(project: &ProjectManifest) -> BTreeMap<String, String> {
+    SpiceBackend::new().generate_config(project).unwrap().files
+}
+
+fn scan(netlist: &str) -> Contents {
+    let mut contents = Contents::default();
+    contents.scan(netlist);
+    contents
+}
+
+#[test]
+fn generates_parallel_pvt_corner_waves() {
+    let project = with(&[("max_parallel", json!("2"))]);
+    let backend = SpiceBackend::new();
+    let graph = backend.build_flow_graph(&project).unwrap();
+    let waves = graph.execution_waves().unwrap();
+    assert_eq!(waves.len(), 3);
+    assert_eq!(waves[0], ["netlist"]);
+    assert_eq!(waves[1].len(), 3);
+    assert_eq!(waves[2], ["summarize"]);
+    // One corner can be simulated on its own.
+    assert_eq!(
+        graph.subgraph_to("sim_ss_125c").unwrap(),
+        ["netlist", "sim_ss_125c"]
+    );
+    use openhighway_executor::ExecutableBackend;
+    assert_eq!(backend.max_parallel_nodes(&project), Some(2));
+}
+
+#[test]
+fn corner_names_define_the_operating_condition() {
+    let parse = |name| {
+        let c = Corner::parse(name, 1.8, 10.0).unwrap();
+        (c.process, c.voltage_v, c.temperature_c)
+    };
+    assert_eq!(parse("tt_25c"), ("tt".into(), 1.8, 25.0));
+    assert_eq!(parse("ss_125c"), ("ss".into(), 1.62, 125.0));
+    assert_eq!(parse("ff_m40c"), ("ff".into(), 1.98, -40.0));
+    assert_eq!(parse("SF_0C"), ("sf".into(), 1.8, 0.0));
+    assert_eq!(parse("ss_85c_1v7"), ("ss".into(), 1.7, 85.0));
+    for name in [
+        "tt",
+        "xx_25c",
+        "tt_25",
+        "tt_infc",
+        "tt_1e3c",
+        "tt_25c_",
+        "tt_25c_1v8_x",
+    ] {
+        assert!(Corner::parse(name, 1.8, 10.0).is_err(), "accepted: {name}");
+    }
+}
+
+#[test]
+fn decks_differ_in_models_supply_and_temperature() {
+    let files = decks(&sample_project());
+    assert_eq!(files.len(), 3);
+    let deck = &files["sim_ss_125c/deck.spice"];
+    assert!(deck.contains(".lib \"../pdk/libs.tech/ngspice/sky130.lib.spice\" ss\n"));
+    assert!(deck.contains(".param VDD=1.62\n"));
+    assert!(deck.contains(".temp 125\n"));
+    // Settings of the netlist must not win over those of the corner.
+    assert!(deck.find("testbench.spice") < deck.find(".param VDD"));
+    assert!(files["sim_ff_m40c/deck.spice"].contains(".temp -40\n"));
+
+    let mut project = with(&[("corners", json!("sf_25c"))]);
+    project.pdk = "gf180mcuD".into();
+    let deck = &decks(&project)["sim_sf_25c/deck.spice"];
+    assert!(deck.contains("sm141064.ngspice\" sf\n"));
+    assert!(deck.contains("sm141064.ngspice\" res_typical\n"));
+
+    project.pdk = "ihp-sg13g2".into();
+    let deck = &decks(&project)["sim_sf_25c/deck.spice"];
+    assert!(deck.contains("cornerMOSlv.lib\" mos_sf\n"));
+    assert!(deck.contains("cornerCAP.lib\" cap_typ\n"));
+
+    let deck = &decks(&with(&[("load_pdk_models", json!("false"))]))["sim_tt_25c/deck.spice"];
+    assert!(!deck.contains(".lib"));
+}
+
+#[test]
+fn rejects_invalid_or_unsafe_settings() {
+    type Edit = fn(&mut ProjectManifest);
+    let cases: &[(&str, Edit)] = &[
+        ("no sources", |p| p.source_files.clear()),
+        ("second line", |p| {
+            p.source_files = vec!["a.spice\n.control".into()]
+        }),
+        ("top cell", |p| p.top_module = "a b".into()),
+        ("pdk traversal", |p| p.pdk = "../x".into()),
+        ("unknown models", |p| p.pdk = "asap7".into()),
+        ("corner", |p| {
+            p.config.insert("corners".into(), json!("tt_25c,../x"));
+        }),
+        ("corner twice", |p| {
+            p.config.insert("corners".into(), json!("tt_25c, TT_25C"));
+        }),
+        ("no corner", |p| {
+            p.config.insert("corners".into(), json!(","));
+        }),
+        ("limit without a number", |p| {
+            p.config.insert("specs".into(), json!("dc_gain_db >= high"));
+        }),
+        ("limit without a comparison", |p| {
+            p.config.insert("specs".into(), json!("dc_gain_db"));
+        }),
+        ("output node", |p| {
+            p.config.insert("output_node".into(), json!("out) quit"));
+        }),
+        ("no parallelism", |p| {
+            p.config.insert("max_parallel".into(), json!(0));
+        }),
+    ];
+    for (name, edit) in cases {
+        let mut project = sample_project();
+        edit(&mut project);
+        let result = SpiceBackend::new().generate_config(&project);
+        assert!(
+            matches!(result, Err(CoreError::Config(_))),
+            "accepted: {name}"
+        );
+    }
+}
+
+#[test]
+fn finds_analyses_and_subcircuits_in_netlists() {
+    let contents = scan(
+        "* .tran in a comment\n.SUBCKT Amp INP inn\n+ out PARAMS: w=1\n.ends\n\
+         .ac dec 10 1 1g ; sweep\n.lib \"/pdk/sky130.lib.spice\" tt\n",
+    );
+    assert!(!contents.has_control);
+    assert_eq!(contents.analyses, ["ac dec 10 1 1g"]);
+    assert_eq!(contents.subcircuits["amp"], ["inp", "inn", "out"]);
+    assert_eq!(contents.libraries, ["/pdk/sky130.lib.spice"]);
+
+    let contents = scan(".control\nop\n.ac is not a card here\n.endc\n");
+    assert!(contents.has_control && contents.analyses.is_empty());
+}
+
+#[test]
+fn bare_amplifiers_get_an_open_loop_testbench() {
+    let files = ["../../spice/amp.spice".to_string()];
+    let build = |netlist: &str| testbench(&files, &scan(netlist), "amp", 2.0);
+    let (text, warning) = build(".subckt amp vdd out inn inp vss\n.ends\n").unwrap();
+    assert!(text.contains(".include \"../../spice/amp.spice\"\n"));
+    assert!(text.contains("Xtb_dut tb_vdd tb_out tb_inn tb_inp 0 amp\n"));
+    assert!(text.contains("Ctb_load tb_out 0 2p\n"));
+    assert!(text.contains("print power_mw\n"));
+    assert_eq!(warning, None);
+    // Without a supply pin there is no supply current to measure.
+    let (text, _) = build(".subckt amp inp inn out\n.ends\n").unwrap();
+    assert!(!text.contains("power_mw") && !text.contains("tb_vdd"));
+
+    let error = |netlist: &str| build(netlist).unwrap_err().to_string();
+    assert!(error(".subckt amp inp inn out bias\n.ends\n").contains("port 'bias'"));
+    assert!(error(".subckt amp inp out vdd\n.ends\n").contains("like 'inn'"));
+    assert!(error(".subckt other a b\n.ends\n").contains("nothing to simulate"));
+}
+
+#[test]
+fn testbenches_of_the_user_are_kept() {
+    let build = |netlist: &str| testbench(&["tb.spice".into()], &scan(netlist), "tb", 1.0).unwrap();
+    // Its own `.control` section does everything.
+    let (text, _) = build(".control\nrun\n.endc\n");
+    assert!(!text.contains(".control"));
+    // Otherwise each analysis runs on its own, because only one of a `run` can be measured.
+    let (text, warning) = build(".tran 1n 1u\n.ac dec 10 1 1g\n.tran 1n 2u\n");
+    for line in [
+        "\ntran 1n 1u\n",
+        "write tran.raw\n",
+        "write ac.raw\n",
+        "write tran_2.raw\n",
+    ] {
+        assert!(text.contains(line), "{line} is not in {text}");
+    }
+    assert_eq!(warning, None);
+    let (text, warning) = build(".tran 1n {stop}\n.op\n");
+    assert!(text.contains("\nrun\n"));
+    assert!(warning.is_some());
+}
+
+#[test]
+fn adapts_xschem_netlists_to_corners() {
+    let is_model = |file: &str| config::is_model_file("sky130A", file);
+    let cell = "**.subckt amp inp out\nR1 inp out 1k\n**.ends\n\
+                .lib /pdk/libs.tech/combined/sky130.lib.spice tt\n.include other.spice\n.end\n";
+    let adapted = adapt_export(cell, is_model);
+    assert!(adapted.starts_with(".subckt amp inp out\nR1 inp out 1k\n.ends\n* replaced"));
+    assert!(adapted.contains("\n.include other.spice\n"));
+    assert!(scan(&adapted).libraries.is_empty());
+    // The top level of a testbench has to stay at the top level.
+    let bench = format!("{cell}.op\n");
+    assert!(adapt_export(&bench, is_model).starts_with("**.subckt amp"));
+    // The models stay if nothing replaces them.
+    assert_eq!(scan(&adapt_export(cell, |_| false)).libraries.len(), 1);
+}
+
+fn evaluate(
+    log: &str,
+    ac_raw: Option<&str>,
+    limits: &[(&str, bool, f64)],
+) -> openhighway_core::AnalogCornerMetrics {
+    let limits: Vec<Limit> = limits
+        .iter()
+        .map(|&(name, is_minimum, value)| Limit {
+            name: name.into(),
+            is_minimum,
+            value,
+        })
+        .collect();
+    let corner = Corner::parse("ss_125c", 1.8, 10.0).unwrap();
+    corner_metrics(&corner, &parse_log(log), ac_raw, "out", &limits)
+}
+
+#[test]
+fn parses_the_log_of_a_real_simulation() {
+    let deck = ".param VDD=9\n.param VDD=1.2\n";
+    let files = [
+        ("work/sim_tt_25c/ngspice.log", LOG),
+        ("work/sim_tt_25c/deck.spice", deck),
+    ];
+    let files = files.map(|(k, v)| (k.to_string(), v.to_string()));
+    let metrics = SpiceBackend::new().parse_metrics(&files.into()).unwrap();
+    let [corner] = &metrics.analog_corners[..] else {
+        panic!("{metrics:?}");
+    };
+    assert_eq!(corner.corner_name, "tt_25c");
+    assert_eq!((corner.voltage_v, corner.temperature_c), (1.2, 25.0));
+    assert_eq!(corner.dc_gain_db, Some(24.3931));
+    assert_eq!(corner.ugbw_hz, Some(2.27942e7));
+    assert_eq!(corner.phase_margin_deg, Some(90.34676));
+    assert_eq!(corner.power_mw, Some(0.03913723));
+    // Neither internal values nor messages like `TEMP = 25` are measurements.
+    assert!(corner.custom_specs.is_empty(), "{corner:?}");
+    assert!(corner.passed);
+    assert_eq!(metrics.extra[SUMMARY_KEY]["passed"], true);
+}
+
+#[test]
+fn units_and_names_of_measurements_are_normalized() {
+    let m = evaluate("power = 2.0e-3\nPM = 61\nslew = 2.5 at= 1e-6\n", None, &[]);
+    assert_eq!((m.power_mw, m.phase_margin_deg), (Some(2.0), Some(61.0)));
+    assert_eq!(m.custom_specs, BTreeMap::from([("slew".into(), 2.5)]));
+}
+
+#[test]
+fn corners_pass_if_every_limit_is_met() {
+    let log = "dc_gain_db = 60\npower = 2.0e-3\nslew = 2.5\n";
+    let passed = |limits: &[(&str, bool, f64)]| evaluate(log, None, limits).passed;
+    assert!(passed(&[]));
+    assert!(passed(&[("dc_gain_db", true, 60.0), ("slew", false, 3.0)]));
+    assert!(!passed(&[("dc_gain_db", true, 60.1)]));
+    // In the unit that belongs to the name.
+    assert!(passed(&[
+        ("power_mw", false, 2.1),
+        ("power", false, 2.1e-3)
+    ]));
+    assert!(!passed(&[("not_measured", true, 0.0)]));
+
+    let failed = "meas ac ugbw_hz when vdb(out)=0 fall=1 failed!\n";
+    let log = format!("{log}{failed}");
+    assert!(!evaluate(&log, None, &[]).passed);
+    assert_eq!(parse_log(&log).failed, ["ugbw_hz"]);
+    // Measured by a later command after all.
+    assert!(
+        parse_log(&format!("{failed}ugbw_hz = 1e6\n"))
+            .failed
+            .is_empty()
+    );
+}
+
+/// Waveform of an amplifier with a single pole, a gain of 1000, and an AC source of 1 V.
+fn single_pole(sign: f64, pole_hz: f64) -> String {
+    let mut raw = String::from(
+        "Title: x\nPlotname: Operating Point\nVariables:\n\t0\tv(out)\tvoltage\nValues:\n 0\t9\n\
+         Plotname: AC Analysis\nFlags: complex\nVariables:\n\t0\tfrequency\tfrequency grid=3\n\
+         \t1\tv(in)\tvoltage\n\t2\tv(out)\tvoltage\nValues:\n",
+    );
+    for i in 0..=140 {
+        let f = 10f64.powf(f64::from(i) / 20.0);
+        let x = f / pole_hz;
+        let gain = sign * 1e3 / (1.0 + x * x);
+        raw += &format!(" {i}\t{f:e},0.0\n\t1.0,0.0\n\t{gain:e},{:e}\n\n", -gain * x);
+    }
+    raw
+}
+
+#[test]
+fn missing_ac_metrics_are_taken_from_the_waveform() {
+    for sign in [1.0, -1.0] {
+        let raw = single_pole(sign, 1e3);
+        let m = evaluate("", Some(&raw), &[]);
+        assert!((m.dc_gain_db.unwrap() - 60.0).abs() < 1e-3);
+        assert!((m.ugbw_hz.unwrap() / 1e6 - 1.0).abs() < 1e-3);
+        assert!((m.phase_margin_deg.unwrap() - 90.057).abs() < 0.01);
+        // The pole is below the first point of the sweep.
+        let m = evaluate("", Some(&single_pole(sign, 0.5)), &[]);
+        assert!((m.phase_margin_deg.unwrap() - 90.057).abs() < 0.01);
+    }
+    // Measurements win, and failed ones are not made up for.
+    let log = "gain_db = 50\nmeas ac pm find vp(out) when vdb(out)=0 failed!\n";
+    let m = evaluate(log, Some(&single_pole(1.0, 1e3)), &[]);
+    assert_eq!((m.dc_gain_db, m.phase_margin_deg), (Some(50.0), None));
+}
+
+/// Full runs through `RunManager` and `LocalRuntime` against a stand-in for ngspice.
+#[cfg(unix)]
+mod flow {
+    use super::*;
+    use openhighway_core::{AppEvent, LogLine, RunRecord};
+    use openhighway_executor::{EventStream, RunManager};
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    struct Workspace(PathBuf);
+
+    impl Workspace {
+        fn new(name: &str, netlist: &str) -> Self {
+            let dir = std::env::temp_dir()
+                .join(format!("openhighway-spice-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(dir.join("spice")).unwrap();
+            std::fs::write(dir.join("spice/opamp_top.spice"), netlist).unwrap();
+            // Enough to be recognized as an installed PDK.
+            std::fs::create_dir_all(dir.join("pdks/sky130A/libs.tech")).unwrap();
+            Self(dir)
+        }
+
+        fn manager(&self) -> RunManager {
+            RunManager::new(self.0.clone(), [Arc::new(SpiceBackend::new()) as _])
+        }
+
+        fn project(&self, settings: &[(&str, serde_json::Value)]) -> ProjectManifest {
+            let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
+            let mut project = with(settings);
+            project
+                .config
+                .insert("pdk_root".into(), json!(self.0.join("pdks")));
+            project.target = ExecutionTargetConfig::Local {
+                tool_root: Some(tools.display().to_string()),
+            };
+            project
+        }
+    }
+
+    impl Drop for Workspace {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    struct Finished {
+        record: RunRecord,
+        statuses: BTreeMap<String, NodeStatus>,
+        logs: Vec<LogLine>,
+        /// Number of corners in each update of the metrics.
+        updates: Vec<usize>,
+    }
+
+    impl Finished {
+        fn has_log(&self, text: &str) -> bool {
+            self.logs.iter().any(|l| l.text.contains(text))
+        }
+    }
+
+    async fn next(events: &mut EventStream) -> AppEvent {
+        let event = tokio::time::timeout(Duration::from_secs(30), events.next()).await;
+        event.expect("run timed out").unwrap()
+    }
+
+    async fn finish(events: &mut EventStream) -> Finished {
+        let (mut statuses, mut logs, mut updates) = (BTreeMap::new(), vec![], vec![]);
+        loop {
+            match next(events).await {
+                AppEvent::NodeStatusChanged {
+                    node_id, status, ..
+                } => {
+                    statuses.insert(node_id, status);
+                }
+                AppEvent::LogBatch { lines, .. } => logs.extend(lines),
+                AppEvent::RunMetricsUpdated { metrics, .. } => {
+                    updates.push(metrics.analog_corners.len());
+                }
+                AppEvent::RunFinished { record } => {
+                    return Finished {
+                        record,
+                        statuses,
+                        logs,
+                        updates,
+                    };
+                }
+                _ => {}
+            }
+        }
+    }
+
+    async fn run(ws: &Workspace, project: ProjectManifest) -> Finished {
+        let manager = ws.manager();
+        let mut events = manager.subscribe();
+        manager.start_run(project, None).unwrap();
+        finish(&mut events).await
+    }
+
+    #[tokio::test]
+    async fn corners_run_side_by_side_and_stream_metrics() {
+        let ws = Workspace::new("sweep", &format!("{AMPLIFIER}* together\n"));
+        let done = run(&ws, ws.project(&[("specs", json!("dc_gain_db >= 55"))])).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(done.updates, [1, 2, 3, 3]);
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        let warned = NodeStatus::SucceededWithWarnings;
+        assert_eq!(done.statuses["sim_ss_125c"], warned);
+        assert_eq!(done.statuses["summarize"], warned);
+
+        // In the configured order, whichever finished first.
+        let corners = done.record.metrics.analog_corners.iter().map(|c| {
+            assert_eq!(c.custom_specs["supply"], c.voltage_v);
+            (c.corner_name.as_str(), c.dc_gain_db, c.passed)
+        });
+        assert_eq!(
+            corners.collect::<Vec<_>>(),
+            [
+                ("tt_25c", Some(60.0), true),
+                ("ss_125c", Some(52.5), false),
+                ("ff_m40c", Some(60.0), true)
+            ]
+        );
+        let summary = &done.record.metrics.extra[SUMMARY_KEY];
+        assert_eq!(summary["failed_corners"], json!(["ss_125c"]));
+        assert_eq!(summary["ranges"]["dc_gain_db"]["min_corner"], "ss_125c");
+        assert!(ws.0.join(".openhighway-work/amp-1/summary.json").is_file());
+    }
+
+    #[tokio::test]
+    async fn aborted_simulations_fail_despite_their_exit_code() {
+        let ws = Workspace::new("abort", &format!("{AMPLIFIER}* abort ff_m40c\n"));
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(!done.record.succeeded);
+        assert_eq!(done.statuses["sim_ff_m40c"], NodeStatus::Failed);
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        assert_eq!(done.statuses["summarize"], NodeStatus::Skipped);
+        assert!(done.has_log("the simulation failed: run simulation(s) aborted"));
+        // The other corners are still of use.
+        assert_eq!(done.record.metrics.analog_corners.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn cancelling_stops_all_corners() {
+        let ws = Workspace::new("cancel", &format!("{AMPLIFIER}* hang\n"));
+        let manager = ws.manager();
+        let mut events = manager.subscribe();
+        // The third corner is still waiting for a free place.
+        let project = ws.project(&[("max_parallel", json!("2"))]);
+        let run_id = manager.start_run(project, None).unwrap();
+        let mut waiting = 0;
+        while waiting < 2 {
+            if let AppEvent::LogBatch { lines, .. } = next(&mut events).await {
+                waiting += lines.iter().filter(|l| l.text == "waiting").count();
+            }
+        }
+        manager.cancel_run(&run_id).unwrap();
+        let done = finish(&mut events).await;
+        assert!(!done.record.succeeded);
+        for id in ["sim_tt_25c", "sim_ss_125c", "sim_ff_m40c", "summarize"] {
+            assert_eq!(done.statuses[id], NodeStatus::Cancelled, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn problems_are_explained() {
+        let fixed = format!("{AMPLIFIER}.lib \"/pdk/sky130.lib.spice\" tt\n");
+        let silent = format!("{AMPLIFIER}* silent\n");
+        let cases = [
+            ("fixed", &fixed[..], None, "models of a fixed corner"),
+            ("silent", &silent, None, "measured nothing"),
+            (
+                "ngspice",
+                AMPLIFIER,
+                Some("ngspice_home"),
+                "ngspice not found in '/does/not/exist'",
+            ),
+            (
+                "pdk",
+                AMPLIFIER,
+                Some("pdk_root"),
+                "PDK sky130A not found in '/does/not/exist'",
+            ),
+        ];
+        for (name, netlist, wrong_path, message) in cases {
+            let ws = Workspace::new(name, netlist);
+            let mut project = ws.project(&[]);
+            if let Some(key) = wrong_path {
+                project.config.insert(key.into(), json!("/does/not/exist"));
+            }
+            let done = run(&ws, project).await;
+            assert!(!done.record.succeeded, "{name}");
+            assert!(done.has_log(message), "{name}: {:#?}", done.logs);
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires ngspice"]
+    async fn real_ngspice_simulates_the_generated_testbench() {
+        let ws = Workspace::new("real", AMPLIFIER);
+        let mut project = ws.project(&[("load_pdk_models", json!(false))]);
+        project.target = ExecutionTargetConfig::Local { tool_root: None };
+        let done = run(&ws, project).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        for corner in &done.record.metrics.analog_corners {
+            assert!((corner.dc_gain_db.unwrap() - 60.0).abs() < 0.01);
+            assert!((corner.phase_margin_deg.unwrap() - 90.0).abs() < 1.0);
+        }
+    }
+}

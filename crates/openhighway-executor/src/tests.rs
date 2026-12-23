@@ -25,6 +25,9 @@ struct FakeBackend {
     executed: Mutex<Vec<String>>,
     corners: Option<Barrier>,
     blocked: Notify,
+    limit: Option<usize>,
+    /// Corners running now, and the most at any time.
+    running: Mutex<(usize, usize)>,
 }
 
 #[async_trait]
@@ -89,6 +92,10 @@ impl ExecutableBackend for FakeBackend {
         }
     }
 
+    fn max_parallel_nodes(&self, _: &ProjectManifest) -> Option<usize> {
+        self.limit
+    }
+
     async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
         self.executed.lock().unwrap().push(node.id.clone());
         ctx.log(LogSeverity::Info, format!("hello from {}", node.id))
@@ -96,6 +103,15 @@ impl ExecutableBackend for FakeBackend {
         let is_corner = ["tt", "ss", "ff"].contains(&node.id.as_str());
         if let (true, Some(barrier)) = (is_corner, &self.corners) {
             barrier.wait().await;
+        }
+        if is_corner && self.limit.is_some() {
+            {
+                let mut running = self.running.lock().unwrap();
+                running.0 += 1;
+                running.1 = running.1.max(running.0);
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            self.running.lock().unwrap().0 -= 1;
         }
         let action = ctx.project.config.get(&node.id).and_then(|v| v.as_str());
         match action {
@@ -206,6 +222,21 @@ async fn runs_waves_in_order_with_parallel_nodes() {
         }
         other => panic!("expected RunStarted, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn backends_can_limit_parallel_nodes() {
+    let backend = Arc::new(FakeBackend {
+        limit: Some(2),
+        ..Default::default()
+    });
+    let m = manager(&backend);
+    let mut stream = m.subscribe();
+    m.start_run(project(&[]), None).unwrap();
+    let (_, record) = collect(&mut stream).await;
+    assert!(record.succeeded);
+    assert_eq!(record.metrics.analog_corners.len(), 3);
+    assert_eq!(*backend.running.lock().unwrap(), (0, 2));
 }
 
 #[tokio::test]
@@ -320,7 +351,7 @@ async fn rejects_invalid_requests_up_front() {
     unknown.backend_id = "spice".into();
     assert!(matches!(
         m.start_run(unknown, None),
-        Err(CoreError::Config(_))
+        Err(CoreError::NotFound(_))
     ));
     let mut invalid = project(&[]);
     invalid.top_module.clear();

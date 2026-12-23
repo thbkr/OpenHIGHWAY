@@ -1,6 +1,7 @@
 //! Runs ORFS make targets through the `ExecutionRuntime` and collects their reports.
 
 use async_trait::async_trait;
+use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, Result, RunMetrics,
 };
@@ -9,11 +10,8 @@ use openhighway_runtime::ExecOutput;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
-use crate::config::{CONFIG_MK, flow_home, work_dir};
-use crate::reports::{
-    self, FINAL_DEF, FINAL_GDS, FINISH_RPT, LAYOUT_DOCUMENT_KEY, METADATA, OVERLAY_MARKERS_KEY,
-    ROUTE_DRC_RPT,
-};
+use crate::config::{CONFIG_MK, flow_home};
+use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT};
 
 /// Locates ORFS wherever the runtime executes, then becomes `make`. `$1` is the configured ORFS
 /// location (may be empty), the remaining arguments go to make.
@@ -158,7 +156,13 @@ impl ExecutableBackend for OrfsBackend {
             }
         };
         if node.id == "finish" {
-            match publish_layout(ctx, &mut metrics).await {
+            let gds = format!(
+                "{}/results/{}/{}/base/{FINAL_GDS}",
+                work_dir(&ctx.project),
+                ctx.project.pdk,
+                ctx.project.top_module
+            );
+            match publish_layout(ctx, &gds, &mut metrics).await {
                 Ok(()) => {}
                 Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
                 Err(e) => {
@@ -187,39 +191,6 @@ fn has_violations(node_id: &str, metrics: &RunMetrics) -> bool {
         "finish" => physical || negative(m.wns_ns) || negative(m.hold_wns_ns),
         _ => false,
     }
-}
-
-/// Only a missing file counts as absent. Taking a failed connection for one would make `prepare`
-/// keep the results of an outdated configuration.
-async fn read_if_exists(ctx: &ExecContext, path: &str) -> Result<Option<String>> {
-    match ctx.runtime.read_text_file(path).await {
-        Ok(text) => Ok(Some(text)),
-        Err(CoreError::NotFound(_)) => Ok(None),
-        Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    }
-}
-
-/// Brings the final layout and its markers to the local workspace, where the viewer opens them.
-async fn publish_layout(ctx: &ExecContext, metrics: &mut RunMetrics) -> Result<()> {
-    let project = &ctx.project;
-    let gds = format!(
-        "{}/results/{}/{}/base/{FINAL_GDS}",
-        work_dir(project),
-        project.pdk,
-        project.top_module
-    );
-    let markers = metrics.extra.get(OVERLAY_MARKERS_KEY);
-    let markers = markers.map_or("[]".into(), |m| m.to_string());
-    // Next to the layout: cleaning the results removes both.
-    let markers_path = format!("{gds}.markers.json");
-    ctx.runtime.write_text_file(&markers_path, &markers).await?;
-    ctx.fetch_artifact(&markers_path).await?;
-    ctx.fetch_artifact(&gds).await?;
-    ctx.log(LogSeverity::Info, format!("Layout ready: {gds}"))
-        .await;
-    metrics.extra.insert(LAYOUT_DOCUMENT_KEY.into(), gds.into());
-    Ok(())
 }
 
 async fn collect_metrics(ctx: &ExecContext, node_id: &str) -> Result<RunMetrics> {
