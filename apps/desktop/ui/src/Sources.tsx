@@ -50,7 +50,7 @@ function Editor({ path, project }: { path: string; project: string }) {
   const [status, setStatus] = useState("Local draft");
   useEffect(() => {
     const key = "openhighway:" + project + ":" + path;
-    let doc = examples[path] ?? "";
+    let doc = Object.hasOwn(examples, path) ? examples[path] : "";
     try {
       doc = localStorage.getItem(key) ?? doc;
     } catch {
@@ -93,6 +93,7 @@ function Editor({ path, project }: { path: string; project: string }) {
         <small className="push">{status}</small>
         <button
           title="Restore example"
+          disabled={!Object.hasOwn(examples, path)}
           onClick={() => {
             const view = editor.current!;
             if (window.confirm("Replace this local draft with the example?"))
@@ -123,32 +124,30 @@ function Editor({ path, project }: { path: string; project: string }) {
 
 export default function Sources({ project }: { project: ProjectManifest }) {
   const [path, select] = useState(project.source_files[0]);
-  const files =
-    project.domain === "analog"
-      ? project.source_files
-      : [...project.source_files, "constraints/constraint.sdc"];
+  const files = [...new Set(project.source_files)];
+  const directory = (file: string) => file.slice(0, file.lastIndexOf("/") + 1);
   return (
     <div className="sources">
       <aside>
         <h3>Project files</h3>
-        {[...new Set(files.map((f) => f.split("/")[0]))].map((dir) => (
+        {[...new Set(files.map(directory))].map((dir) => (
           <details open key={dir}>
-            <summary>
+            <summary title={dir}>
               <ChevronDown />
               <FolderOpen className="blue" />
-              {dir}
+              {dir.slice(0, -1).split("/").pop() || "Project root"}
             </summary>
             {files
-              .filter((f) => f.startsWith(dir + "/"))
+              .filter((f) => directory(f) === dir)
               .map((file) => (
-                <button key={file} aria-pressed={file === path} onClick={() => select(file)}>
+                <button key={file} title={file} aria-pressed={file === path} onClick={() => select(file)}>
                   <FileCode2 />
-                  {file.slice(dir.length + 1)}
+                  {file.slice(dir.length)}
                 </button>
               ))}
           </details>
         ))}
-        <p>Example files · Edits stay in this browser.</p>
+        <p>Edits stay in this browser. Runs read files from the workspace.</p>
       </aside>
       <Editor path={path} project={project.id} key={path} />
     </div>

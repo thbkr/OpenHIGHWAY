@@ -73,14 +73,16 @@ header { grid-area: top; padding: 0 20px; background: #191c24; gap: clamp(12px, 
 .brand span { font-weight: 750 }
 .brand svg { color: var(--accent); margin-right: 9px }
 header fieldset { gap: 0; flex: 1; max-width: 820px }
-.picker { flex: 1; position: relative; border-left: 1px solid #333743; display: grid; grid-template-columns: auto 1fr auto; gap: 3px 9px; align-items: center; padding: 0 clamp(10px, 1.35vw, 24px) }
+.picker { flex: 1; min-width: 0; position: relative; border-left: 1px solid #333743; display: grid; grid-template-columns: auto 1fr auto; gap: 3px 9px; align-items: center; padding: 0 clamp(10px, 1.35vw, 24px) }
+.picker:first-child { flex: 1.45 }
 .picker span { font-size: 11px; color: var(--muted); grid-area: 1 / 2 }
 .picker svg:first-child { grid-area: 1 / 1 / 3; color: #99a4bc; width: 17px; height: 17px }
 .picker select, .selector select { appearance: none; background: transparent; padding: 0; border: 0; font-weight: 550 }
-.picker select { grid-area: 2 / 2 / 3 / 4; padding-right: 14px; width: 100% }
+.picker select { text-overflow: ellipsis; grid-area: 2 / 2 / 3 / 4; padding-right: 14px; width: 100% }
 .picker svg:last-child, .selector svg:last-child { grid-area: 2 / 3; pointer-events: none; width: 14px; color: var(--muted) }
 .actions { margin-left: auto }
 .actions button { height: 34px; padding: 0 14px; border-radius: 6px; font-weight: 600; font-size: 12.5px }
+.actions .project-file { padding: 0 8px; color: #c6ccda }
 .actions .primary { color: #151128; background: #ac95ff; box-shadow: inset 0 1px 0 #ffffff42 }
 .primary:hover:enabled { color: #171323; background: #c4b5ff }
 .actions svg { width: 14px }
@@ -90,7 +92,7 @@ header fieldset { gap: 0; flex: 1; max-width: 820px }
 .hardware svg { color: var(--amber) }
 
 .edit-target { padding: 7px; border: 1px solid #383d49; border-radius: 5px; color: var(--accent) }
-.target-settings { width: min(440px, 95vw); padding: 22px; border: 1px solid #414659; border-radius: 10px; background: var(--panel); color: var(--text) }
+.target-settings { width: min(490px, 95vw); padding: 22px; border: 1px solid #414659; border-radius: 10px; background: var(--panel); color: var(--text) }
 .target-settings::backdrop { background: #04060db3 }
 .target-settings form, .target-settings label { display: grid; gap: 14px }
 .target-settings h2 { display: flex; align-items: center; gap: 9px; margin-bottom: 4px }
@@ -129,6 +131,20 @@ nav button[aria-pressed=true] { color: #c2b3ff; background: #242235; box-shadow:
 .error { padding: 8px 16px; background: #371e2b }
 
 .dashboard { --gap: 14px; padding: 17px 20px 19px; display: grid; gap: var(--gap); grid-template-rows: 32px auto minmax(205px, 1.22fr) minmax(154px, 1fr); height: 100% }
+.dashboard.analog { grid-template-rows: auto auto minmax(185px, 1fr); grid-template-columns: minmax(0,1fr) }
+.analog .comparison { grid-row: 3 }
+.digital-summary, .corner-summary { display: grid; gap: 10px }
+.signoff { display: flex; align-items: center; flex-wrap: wrap; padding: 10px 16px; gap: 8px 18px; font-size: 12px; color: #adb6c9 }
+.signoff strong { margin-left: 4px; font: 13px var(--mono) }
+.corner-summary h3 { flex-wrap: wrap; overflow-wrap: anywhere }
+.corner-summary span { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px }
+.ranges { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(212px, 100%), 1fr)); gap: 10px }
+.range { padding: 12px }
+.range h3 { color: #c9beff; margin-bottom: 8px }
+.range div { display: grid; grid-template-columns: 27px auto 1fr; align-items: baseline; gap: 4px; line-height: 1.7 }
+.range small { text-transform: uppercase; font-size: 10px }
+.range strong { font-weight: 550; overflow-wrap: anywhere }
+.range code { font-size: 11px; text-align: right; color: #adb6c9; overflow-wrap: anywhere }
 .dash-head { gap: 14px }
 .empty { text-align: center; margin: auto; padding: 18px }
 .selector { position: relative; background: #20232e; border: 1px solid #343947; border-radius: 5px; font-size: 12px }
@@ -278,6 +294,10 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
   .progress { margin-block: 6px 12px; padding-top: 10px }
   .stages details { margin-bottom: 4px }
 }
+@media (max-width: 1390px) {
+  .actions .project-file span { display: none }
+  .actions .project-file { border: 1px solid #383d49 }
+}
 @media (max-width: 1280px) {
   header { gap: 12px; padding: 0 12px }
   .picker { padding: 0 10px }
@@ -293,7 +313,7 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
   .brand { font-size: 14px }
   .brand svg { width: 22px; margin-right: 4px }
   .picker { font-size: 12px; padding: 0 6px }
-  .hardware svg { display: none }
+  .hardware { font-size: 0; gap: 0; padding: 6px }
   .metrics { gap: 6px }
   .metric strong { font-size: 16px }
   .metric small, .metric span { font-size: 11px }

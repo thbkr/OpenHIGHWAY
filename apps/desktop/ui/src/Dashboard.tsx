@@ -9,9 +9,10 @@ import {
   Clock3,
   Cpu,
   Gauge,
+  TriangleAlert,
   Zap,
 } from "lucide-react";
-import type { DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
+import type { AnalogCornerMetrics, DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { LayoutPreview, layoutDocument } from "./Layout";
 
@@ -183,6 +184,126 @@ function Status({ pass }: { pass: boolean }) {
   );
 }
 
+// Backend-specific entries in RunMetrics.extra.
+type Signoff = {
+  route_drc: number | null;
+  magic_drc: number | null;
+  klayout_drc: number | null;
+  lvs_errors: number | null;
+  lvs_result: string | null;
+};
+
+type CornerSummary = {
+  corners: number;
+  passed: boolean;
+  failed_corners: string[];
+  ranges: Record<string, { min: number; min_corner: string; max: number; max_corner: string }>;
+};
+
+function SignoffChecks({ data }: { data: Signoff }) {
+  const results = [
+    ["Routing DRC", data.route_drc],
+    ["Magic DRC", data.magic_drc],
+    ["KLayout DRC", data.klayout_drc],
+    ["Netgen LVS", data.lvs_errors],
+  ] as const;
+  return (
+    <section aria-label="LibreLane signoff" className="panel signoff">
+      {results.map(([name, count]) => (
+        <div key={name}>
+          {name}{" "}
+          <strong className={count == null ? "muted" : count === 0 ? "green" : "red"}>
+            {fmt(count, 0)}
+          </strong>
+        </div>
+      ))}
+      {data.lvs_result && <small>{data.lvs_result}</small>}
+    </section>
+  );
+}
+
+const measurements = [
+  ["dc_gain_db", "DC gain", "dB"],
+  ["ugbw_hz", "UGBW", "MHz"],
+  ["phase_margin_deg", "Phase margin", "°"],
+  ["power_mw", "Power", "mW"],
+] as const;
+
+function measurement(value: number | null | undefined, unit = "") {
+  if (value == null) return "—";
+  const scaled = unit === "MHz" ? value / 1e6 : value;
+  const text = scaled.toLocaleString("en-US", { maximumSignificantDigits: 6 });
+  return unit ? text + (unit === "°" ? "" : " ") + unit : text;
+}
+
+function CornerOverview({ summary }: { summary: CornerSummary }) {
+  const { corners, passed, failed_corners, ranges } = summary;
+  const custom = Object.keys(ranges).filter((key) => !measurements.some(([name]) => name === key));
+  const fields = [
+    ...measurements.filter(([key]) => ranges[key]),
+    ...custom.map((key) => [key, key, ""] as const),
+  ];
+  return (
+    <section className="corner-summary">
+      <h3>
+        Corner summary
+        <Status pass={passed} />
+        <small>{corners - failed_corners.length} of {corners} passed</small>
+        {failed_corners.length > 0 && <small className="red">Failed · {failed_corners.join(", ")}</small>}
+      </h3>
+      <div className="ranges">
+        {fields.map(([key, label, unit]) => {
+          const range = ranges[key];
+          return (
+            <div key={key} className="panel range">
+              <h3>{label}</h3>
+              {(["min", "max"] as const).map((bound) => (
+                <div key={bound}>
+                  <small>{bound}</small>
+                  <strong>{measurement(range[bound], unit)}</strong>
+                  <code>{range[`${bound}_corner`]}</code>
+                </div>
+              ))}
+            </div>
+          );
+        })}
+      </div>
+    </section>
+  );
+}
+
+function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
+  const custom = [...new Set(corners.flatMap((c) => Object.keys(c.custom_specs)))].sort();
+  return (
+    <table aria-label="PVT corner matrix">
+      <thead>
+        <tr>
+          <th>Corner</th>
+          <th>Status</th>
+          <th>Process</th>
+          <th>Voltage</th>
+          <th>Temp.</th>
+          {measurements.map(([key, label]) => <th key={key}>{label}</th>)}
+          {custom.map((key) => <th key={key}>{key}</th>)}
+        </tr>
+      </thead>
+      <tbody>
+        {corners.map((c) => (
+          <tr key={c.corner_name}>
+            <td>{c.corner_name}</td>
+            <td><Status pass={c.passed} /></td>
+            <td>{c.process}</td>
+            <td>{measurement(c.voltage_v, "V")}</td>
+            <td>{measurement(c.temperature_c, "°C")}</td>
+            {measurements.map(([key, , unit]) => <td key={key}>{measurement(c[key], unit)}</td>)}
+            {custom.map((key) => <td key={key}>{measurement(c.custom_specs[key])}</td>)}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
 export function Dashboard({
   client,
   open,
@@ -209,9 +330,11 @@ export function Dashboard({
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const data = metrics?.digital ?? {};
   const corners = metrics?.analog_corners ?? [];
+  const signoff = metrics?.extra.signoff as Signoff | undefined;
+  const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
   const count = pvt ? corners.length : runs.length;
   return (
-    <div className="dashboard">
+    <div className={analog ? "dashboard analog" : "dashboard"}>
       <div className="dash-head">
         <h2>Run overview</h2>
         <label className="selector">
@@ -236,33 +359,50 @@ export function Dashboard({
           <ChevronDown />
         </label>
         {client.mode === "mock" && <small>Sample data</small>}
-        <div className="checks">
-          {checks.map(([label, key]) => (
-            <span key={key} className={data[key] === 0 ? "green" : data[key] == null ? "amber" : "red"}>
-              {data[key] == null ? null : data[key] === 0 ? <Check /> : <CircleX />} {label}{" "}
-              {fmt(data[key], 0)}
-            </span>
-          ))}
-        </div>
+        {!analog && (
+          <div className="checks">
+            {checks.map(([label, key]) => (
+              <span key={key} className={data[key] === 0 ? "green" : data[key] == null ? "amber" : "red"}>
+                {data[key] == null ? null : data[key] === 0 ? <Check /> : <CircleX />} {label}{" "}
+                {fmt(data[key], 0)}
+              </span>
+            ))}
+          </div>
+        )}
       </div>
-      <Summary data={data} />
-      <div className="charts">
-        <Trend records={runs} selected={index} select={select} />
-        <LayoutPreview
-          key={selected?.run_id}
-          client={client}
-          documentId={layoutDocument(metrics)}
-          open={open}
-        />
-      </div>
+      {analog ? (
+        summary && <CornerOverview summary={summary} />
+      ) : (
+        <>
+          <div className="digital-summary">
+            <Summary data={data} />
+            {signoff && <SignoffChecks data={signoff} />}
+          </div>
+          <div className="charts">
+            <Trend records={runs} selected={index} select={select} />
+            <LayoutPreview
+              key={selected?.run_id}
+              client={client}
+              documentId={layoutDocument(metrics)}
+              open={open}
+            />
+          </div>
+        </>
+      )}
       <div className="panel comparison">
         <div className="panel-title">
-          <button aria-pressed={!pvt} onClick={() => setPvt(false)}>
-            Run comparison
-          </button>
-          <button aria-pressed={pvt} onClick={() => setPvt(true)}>
-            PVT corners
-          </button>
+          {analog ? (
+            <h3>PVT corner matrix</h3>
+          ) : (
+            <>
+              <button aria-pressed={!pvt} onClick={() => setPvt(false)}>
+                Run comparison
+              </button>
+              <button aria-pressed={pvt} onClick={() => setPvt(true)}>
+                PVT corners
+              </button>
+            </>
+          )}
           <small className="push">
             {projectName} · {count} {pvt ? "corner" : "run"}
             {count !== 1 && "s"}
@@ -270,42 +410,7 @@ export function Dashboard({
         </div>
         <div className="table-wrap">
           {pvt ? (
-            <table>
-              <thead>
-                <tr>
-                  {[
-                    "Corner",
-                    "Process",
-                    "Voltage",
-                    "Temp.",
-                    "DC gain",
-                    "UGBW",
-                    "Phase margin",
-                    "Power",
-                    "Status",
-                  ].map((t) => (
-                    <th key={t}>{t}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {corners.map((c) => (
-                  <tr key={c.corner_name}>
-                    <td>{c.corner_name}</td>
-                    <td>{c.process}</td>
-                    <td>{c.voltage_v} V</td>
-                    <td>{c.temperature_c} °C</td>
-                    <td>{fmt(c.dc_gain_db, 1)} dB</td>
-                    <td>{c.ugbw_hz == null ? "—" : c.ugbw_hz / 1e6 + " MHz"}</td>
-                    <td>{fmt(c.phase_margin_deg, 1)}°</td>
-                    <td>{fmt(c.power_mw)} mW</td>
-                    <td>
-                      <Status pass={c.passed} />
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+            <CornerMatrix corners={corners} />
           ) : (
             <table>
               <thead>
@@ -329,6 +434,8 @@ export function Dashboard({
                 {runs
                   .map(({ run_id, label, metrics, succeeded }, i) => {
                     const d = metrics.digital ?? {};
+                    const violations = checks.some(([, key]) => (d[key] ?? 0) > 0) ||
+                      (d.wns_ns ?? 0) < 0 || (d.hold_wns_ns ?? 0) < 0;
                     return (
                       <tr key={run_id} className={index === i ? "current" : ""} onClick={() => select(i)}>
                         <td>
@@ -349,7 +456,11 @@ export function Dashboard({
                         <td>{fmt(d.fmax_mhz, 1)}</td>
                         <td>{fmt(d.total_power_mw, 1)}</td>
                         <td>
-                          <Status pass={succeeded} />
+                          {succeeded && violations ? (
+                            <span className="amber"><TriangleAlert /> Warning</span>
+                          ) : (
+                            <Status pass={succeeded} />
+                          )}
                         </td>
                       </tr>
                     );
