@@ -1,0 +1,152 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-binaries:
+    name: Build CLI & Server (${{ matrix.target }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-aarch64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI and GPU-enabled Server
+        run: |
+          cargo build --release -p openhighway-cli
+          cargo build --release -p openhighway-server --features gpu
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p staging/openhighway-${{ matrix.target }}
+          cp target/release/openhighway staging/openhighway-${{ matrix.target }}/
+          cp target/release/openhighway-server staging/openhighway-${{ matrix.target }}/
+          cp README.md staging/openhighway-${{ matrix.target }}/
+          cp -r schemas staging/openhighway-${{ matrix.target }}/
+          mkdir -p dist
+          tar -czf dist/openhighway-${{ matrix.target }}.tar.gz -C staging openhighway-${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "staging/openhighway-${{ matrix.target }}" | Out-Null
+          Copy-Item "target/release/openhighway.exe" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "target/release/openhighway-server.exe" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "README.md" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item -Recurse "schemas" "staging/openhighway-${{ matrix.target }}/"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "staging/openhighway-${{ matrix.target }}" -DestinationPath "dist/openhighway-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+
+  build-remote-agent:
+    name: Build Static Lab Server Agent (Linux musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain (musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static openhighway-agent
+        run: |
+          cargo build --release -p openhighway-agent --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/openhighway-agent dist/openhighway-agent-Linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-agent-linux-x86_64
+          path: dist/openhighway-agent-Linux-x86_64
+
+  build-ui:
+    name: Build Web UI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: Build UI
+        working-directory: apps/desktop/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Archive Web UI
+        run: |
+          mkdir -p dist
+          tar -czf dist/openhighway-ui-web.tar.gz -C apps/desktop/ui dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-web-bundle
+          path: dist/openhighway-ui-web.tar.gz
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-remote-agent, build-ui]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*
