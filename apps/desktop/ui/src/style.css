@@ -89,6 +89,18 @@ header fieldset { gap: 0; flex: 1; max-width: 820px }
 .hardware { color: #c6ccda; font-size: 12px; padding: 6px 9px; background: #222630; border: 1px solid #383d49; border-radius: 5px; gap: 6px }
 .hardware svg { color: var(--amber) }
 
+.edit-target { padding: 7px; border: 1px solid #383d49; border-radius: 5px; color: var(--accent) }
+.target-settings { width: min(440px, 95vw); padding: 22px; border: 1px solid #414659; border-radius: 10px; background: var(--panel); color: var(--text) }
+.target-settings::backdrop { background: #04060db3 }
+.target-settings form, .target-settings label { display: grid; gap: 14px }
+.target-settings h2 { display: flex; align-items: center; gap: 9px; margin-bottom: 4px }
+.target-settings h2 svg { color: var(--accent); width: 20px; height: 20px }
+.target-settings label { gap: 6px; min-width: 0; color: #c6ccda; font-size: 12px; font-weight: 500 }
+.target-settings input, .target-settings textarea { font: 13px var(--mono); color: var(--text); resize: vertical }
+.target-settings small { margin-top: -7px }
+.ssh-address { display: grid; grid-template-columns: 1fr 95px; gap: 12px }
+.target-settings .actions { margin-top: 6px }
+
 .navigator { grid-area: nav; display: flex; flex-direction: column; background: #161920; border-right: 1px solid var(--line); min-height: 0 }
 .navigator h3 { height: 45px; flex-shrink: 0; padding: 0 18px; border-bottom: 1px solid var(--line); gap: 9px }
 .navigator h3 svg { color: var(--accent) }
@@ -201,9 +213,20 @@ tr:has(button) { cursor: pointer }
 .log.error, .log.stderr, .log.stderr b, .log.error b { color: var(--red) }
 .log.stdout b { color: var(--mint) }
 footer { grid-area: footer; background: #20232d; padding: 0 16px; font-size: 11px; color: #b1bbce; border-top: 1px solid #303440; gap: 22px }
+footer code { max-width: 20vw; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: inherit }
 footer svg.lucide { width: 13px; height: 13px }
 footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50% }
 
+.layout-tab { height: 100%; display: grid; grid-template-rows: auto minmax(0, 1fr); grid-template-columns: minmax(0, 1fr) }
+.layout-message { margin: auto; padding: 16px; color: var(--muted); overflow-wrap: anywhere; text-align: center; white-space: normal }
+.layout-message[role=alert] { color: var(--red) }
+.document-picker input { flex: 1; padding-block: 5px; font: 12px var(--mono) }
+.document-picker button[aria-pressed=true] { color: #c2b3ff; background: #2b2641; border-color: #625888 }
+.viewport strong, .document-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.viewport small, .viewport code:first-of-type { white-space: nowrap; flex-shrink: 0 }
+.document-id { color: var(--muted) }
+.layer-list { max-height: 40vh; overflow: auto }
+.layer-list label:hover { background: #ffffff09 }
 .layout, .config, .sources { display: grid; height: 100%; grid-template-columns: minmax(0,1fr) 224px; grid-template-rows: minmax(0,1fr) }
 .viewport, .editor { display: flex; flex-direction: column; overflow: hidden }
 .viewport canvas { cursor: grab; touch-action: none }

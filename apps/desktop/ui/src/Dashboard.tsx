@@ -13,7 +13,7 @@ import {
 } from "lucide-react";
 import type { DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { LayoutPreview } from "./Layout";
+import { LayoutPreview, layoutDocument } from "./Layout";
 
 function fmt(value?: number | null, decimals = 2, signed = false) {
   if (value == null) return "—";
@@ -248,7 +248,12 @@ export function Dashboard({
       <Summary data={data} />
       <div className="charts">
         <Trend records={runs} selected={index} select={select} />
-        <LayoutPreview client={client} open={open} />
+        <LayoutPreview
+          key={selected?.run_id}
+          client={client}
+          documentId={layoutDocument(metrics)}
+          open={open}
+        />
       </div>
       <div className="panel comparison">
         <div className="panel-title">
