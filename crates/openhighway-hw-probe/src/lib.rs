@@ -34,7 +34,11 @@ pub fn probe_hardware(pref: DevicePreference) -> HardwareProfile {
     cpu_fallback_profile(
         cpu_logical_cores,
         system_memory_mib,
-        "CPU multi-thread fallback (enable `gpu` feature for wgpu probing)",
+        if cfg!(feature = "gpu") {
+            "CPU multi-thread fallback (no GPU found)"
+        } else {
+            "CPU multi-thread fallback (enable `gpu` feature for wgpu probing)"
+        },
     )
 }
 
