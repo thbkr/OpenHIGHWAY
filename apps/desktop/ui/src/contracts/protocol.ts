@@ -835,3 +835,34 @@ export interface WaveformEdgeResponse {
   x?: number | null;
   value?: string | null;
 }
+
+// --- v0.3.5 Contracts (crates/openhighway-core/src/v035.rs) ---
+
+export interface CancelLvsResponse {
+  cancelled: boolean;
+}
+
+export type DetachedPanelKind =
+  | "sources"
+  | "config"
+  | "dashboard"
+  | "layout"
+  | "waveforms"
+  | "sweep"
+  | "logs";
+
+export interface OpenDetachedWindowRequest {
+  panel: DetachedPanelKind;
+  title: string;
+  project_id?: string | null;
+  project_path?: string | null;
+  document_id?: string | null;
+  width?: number | null;
+  height?: number | null;
+}
+
+export interface DetachedWindowInfo {
+  label: string;
+  panel: DetachedPanelKind;
+  title: string;
+}
