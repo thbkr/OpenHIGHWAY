@@ -2,19 +2,15 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
-import { topModuleError } from "../hdl";
-import { proControls } from "./mockProConfig";
-import { mockDigitalConfig } from "./mockDigitalConfig";
-import { MockAnalysis } from "./mockAnalysis";
-import { simulate } from "./simulate";
 import type {
+  CreateProjectRequest, ExtractOdbDefRequest, ExtractOdbDefResponse, InspectTestbenchesRequest,
+  InspectTestbenchesResponse, LogLine, NetlistSummary,
   DoctorReport, ExecutionTargetConfig, ExternalViewerKind, OpenedProject, ProjectTemplateInfo,
   RecentProjectEntry, RunRecord, SaveProjectResponse, StageCheckpoint, WorkspaceEntry,
   WorkspaceFileContent, WriteFileResponse,
   AppEvent,
   BackendInfo,
   ConfigSchema,
-  ConfigField,
   FlowGraph,
   GeneratedConfigBundle,
   HardwareProfile,
@@ -48,6 +44,11 @@ export interface OpenHighwayClient extends WorkspaceClient {
   cancelRun(runId: string): Promise<void>;
   // Returns cleanup immediately, even while the event stream is connecting.
   subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler): () => void;
+  createProject(req: CreateProjectRequest): Promise<OpenedProject>;
+  getRunLogs(projectId: string, runId: string): Promise<LogLine[]>;
+  inspectTestbenches(req: InspectTestbenchesRequest): Promise<InspectTestbenchesResponse>;
+  getNetlistSummary(projectId: string): Promise<NetlistSummary>;
+  extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
   getDesignReport(projectId: string): Promise<DesignReport>;
   scanRtlProject(req: RtlScanRequest): Promise<RtlScanReport>;
   importFilelist(req: ImportFilelistRequest): Promise<ImportFilelistResponse>;
@@ -198,6 +199,21 @@ class TauriTransport implements OpenHighwayClient {
       disposed = true;
       unlisten?.();
     };
+  }
+  createProject(req: CreateProjectRequest) {
+    return invoke<OpenedProject>("create_project", { req });
+  }
+  getRunLogs(projectId: string, runId: string) {
+    return invoke<LogLine[]>("get_run_logs", { projectId, runId });
+  }
+  inspectTestbenches(req: InspectTestbenchesRequest) {
+    return invoke<InspectTestbenchesResponse>("inspect_testbenches", { req });
+  }
+  getNetlistSummary(projectId: string) {
+    return invoke<NetlistSummary>("get_netlist_summary", { projectId });
+  }
+  extractOdbDef(req: ExtractOdbDefRequest) {
+    return invoke<ExtractOdbDefResponse>("extract_odb_def", { req });
   }
   getDesignReport(projectId: string) {
     return invoke<DesignReport>("get_design_report", { projectId });
@@ -387,6 +403,21 @@ class HttpTransport implements OpenHighwayClient {
       socket.close();
     };
   }
+  createProject(req: CreateProjectRequest) {
+    return this.json<OpenedProject>("/api/project/create", "POST", req);
+  }
+  getRunLogs(projectId: string, runId: string) {
+    return this.json<LogLine[]>(`/api/runs/${encodeURIComponent(projectId)}/${encodeURIComponent(runId)}/logs`);
+  }
+  inspectTestbenches(req: InspectTestbenchesRequest) {
+    return this.json<InspectTestbenchesResponse>("/api/sim/inspect", "POST", req);
+  }
+  getNetlistSummary(projectId: string) {
+    return this.json<NetlistSummary>(`/api/project/${encodeURIComponent(projectId)}/netlist`);
+  }
+  extractOdbDef(req: ExtractOdbDefRequest) {
+    return this.json<ExtractOdbDefResponse>("/api/viz/extract-odb", "POST", req);
+  }
   getDesignReport(projectId: string) {
     return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report");
   }
@@ -446,335 +477,24 @@ class HttpTransport implements OpenHighwayClient {
   }
 }
 
-/**
- * Standalone MockTransport so GPT can develop & iterate on the entire UI
- * without needing Docker, ORFS, or a running Rust backend.
- */
-class MockTransport extends MockAnalysis implements OpenHighwayClient {
-  mode = "mock" as const;
-
-  async probeHardware(): Promise<HardwareProfile> {
-    return {
-      device_class: "integrated_gpu",
-      adapter_name: "Mock Integrated GPU (Unified Memory)",
-      graphics_backend: "mock-canvas",
-      unified_memory: true,
-      cpu_logical_cores: 12,
-      system_memory_mib: 32768,
-      recommended_tile_cache_mib: 1024,
-    };
-  }
-
-  async listBackends(): Promise<BackendInfo[]> {
-    return [
-      {
-        id: "orfs",
-        display_name: "OpenROAD-flow-scripts (ORFS)",
-        description: "Yosys + OpenROAD/OpenSTA + KLayout unified digital RTL-to-GDSII flow.",
-        supported_domains: ["digital", "mixed_signal"],
-        supported_pdks: ["sky130hd", "asap7", "nangate45", "ihp-sg13g2", "gf180"],
-      },
-      {
-        id: "librelane",
-        display_name: "LibreLane (FOSSi Foundation)",
-        description: "Turnkey tapeout flow with Magic/Netgen/KLayout signoff.",
-        supported_domains: ["digital", "mixed_signal"],
-        supported_pdks: ["sky130A", "gf180mcuD", "ihp-sg13g2"],
-      },
-      {
-        id: "spice",
-        display_name: "Analog SPICE Cockpit (ngspice)",
-        description: "Headless ngspice simulation with parallel PVT corner sweeps.",
-        supported_domains: ["analog", "mixed_signal"],
-        supported_pdks: ["sky130A", "ihp-sg13g2", "gf180mcuD"],
-      },
-    ];
-  }
-
-  async getConfigSchema(backendId: string): Promise<ConfigSchema> {
-    const field = (
-      key: string,
-      label: string,
-      default_value: unknown,
-      field_type: ConfigField["field_type"],
-      unit?: string,
-    ): ConfigField => ({
-      key,
-      label,
-      default_value,
-      field_type,
-      unit,
-      required: true,
-      description: label,
-      advanced: false,
-    });
-    if (backendId === "spice")
-      return {
-        backend_id: backendId,
-        version: "1.0",
-        sections: [
-          {
-            id: "pvt",
-            title: "PVT Corner Matrix",
-            fields: [
-              field(
-                "vdd_v",
-                "Nominal Supply (VDD)",
-                1.8,
-                { type: "float", min: 0.5, max: 5, step: 0.1 },
-                "V",
-              ),
-              field("corners", "Corners", "tt_25c,ss_125c,ff_m40c", { type: "string" }),
-            ],
-          },
-        ],
-      };
-    const orfs = backendId === "orfs";
-    const frontends = orfs ? ["auto", "default", "slang"] : ["auto", "true", "false"];
-    const schema: ConfigSchema = {
-      backend_id: backendId,
-      version: "1.0",
-      sections: [
-        {
-          id: "hdl",
-          title: "SystemVerilog",
-          description: "Auto selects slang for .sv and .svh sources.",
-          fields: [field(orfs ? "hdl_frontend" : "USE_SLANG", orfs ? "HDL Frontend" : "Use slang", "auto", {
-            type: "enum", options: frontends.map(value => ({ value, label: value })),
-          })],
-        },
-        {
-          id: "timing",
-          title: "Clock & Timing",
-          fields: [
-            field(orfs ? "clock_port" : "CLOCK_PORT", "Clock Port", "clk", { type: "string" }),
-            field(
-              orfs ? "clock_period_ns" : "CLOCK_PERIOD",
-              "Clock Period",
-              10,
-              { type: "float", min: 0.5, max: 1000, step: 0.5 },
-              "ns",
-            ),
-          ],
-        },
-      ],
-    };
-    if (!orfs)
-      schema.sections.push({
-        id: "floorplan", title: "Floorplan",
-        fields: [field("FP_CORE_UTIL", "Core Utilization", 40, { type: "integer", min: 5, max: 95 }, "%")],
-      });
-    if (orfs)
-      schema.sections.push({
-        id: "floorplan",
-        title: "Floorplan & Density",
-        fields: [
-          field("core_utilization", "Core Utilization", 40, { type: "integer", min: 5, max: 95 }, "%"),
-          field("place_density", "Placement Density", 0.6, {
-            type: "float",
-            min: 0.1,
-            max: 0.95,
-            step: 0.05,
-          }),
-          {
-            ...field("abc_area", "Synthesis Goal", "delay", {
-              type: "enum",
-              options: [
-                { value: "delay", label: "Speed (Delay)" },
-                { value: "area", label: "Compact (Area)" },
-              ],
-            }),
-            advanced: true,
-          },
-        ],
-      });
-    schema.sections.push({
-      id: "areas",
-      title: "Explicit floorplan",
-      description: "Optional x0 y0 x1 y1 in µm. Die area overrides core utilization.",
-      fields: [
-        { ...field(orfs ? "die_area" : "DIE_AREA", "Die Area", "", { type: "string" }, "µm"), required: false },
-        { ...field(orfs ? "core_area" : "CORE_AREA", "Core Area", "", { type: "string" }, "µm"), required: false },
-      ],
-    });
-    schema.sections.push(proControls(orfs));
-    return schema;
-  }
-
-  async previewConfig(project: ProjectManifest): Promise<GeneratedConfigBundle> {
-    const { top_module, backend_id } = project;
-    const error = topModuleError(top_module);
-    if (error) throw new Error(error);
-    const schema = await this.getConfigSchema(backend_id);
-    const defaults = Object.fromEntries(
-      schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
-    );
-    const config = { ...defaults, ...project.config };
-    if (backend_id === "spice")
-      return {
-        files: {
-          "tb_top.spice": `* Mock SPICE deck\n.title ${top_module}\n.param VDD=${config.vdd_v}\n.end`,
-        },
-      };
-    return mockDigitalConfig(project, config);
-  }
-
-  async planFlow(project: ProjectManifest): Promise<FlowGraph> {
-    const analog = project.backend_id === "spice";
-    const corners = String(project.config.corners ?? "tt_25c,ss_125c,ff_m40c")
-      .split(",")
-      .map((c) => c.trim())
-      .filter(Boolean);
-    type Stage = [string, string, string, string[]];
-    const stages: Stage[] = analog
-      ? [
-          ["netlist", "SPICE Netlist", "Preparation", []],
-          ...corners.map((c): Stage => ["sim_" + c, "ngspice (" + c + ")", "PVT Corners", ["netlist"]]),
-          ["summarize", "Spec & Corner Summary", "Signoff", corners.map((c) => "sim_" + c)],
-        ]
-      : project.backend_id === "librelane"
-        ? [
-            ["synth", "Synthesis", "Frontend", []],
-            ["floorplan", "Floorplan", "Physical", ["synth"]],
-            ["place", "Placement", "Physical", ["floorplan"]],
-            ["cts", "Clock Tree Synthesis", "Physical", ["place"]],
-            ["route", "Routing", "Physical", ["cts"]],
-            ["signoff", "Signoff (DRC / LVS / GDSII)", "Signoff", ["route"]],
-          ]
-        : [
-            ["synth", "Synthesis (Yosys)", "Synthesis", []],
-            ["floorplan", "Floorplan & PDN", "Physical Design", ["synth"]],
-            ["place", "Placement", "Physical Design", ["floorplan"]],
-            ["cts", "Clock Tree Synthesis", "Physical Design", ["place"]],
-            ["route", "Global & Detailed Route", "Physical Design", ["cts"]],
-            ["finish", "Signoff STA & GDSII", "Signoff & GDSII", ["route"]],
-          ];
-
-    return {
-      id: `mock-${project.id}`,
-      backend_id: project.backend_id,
-      nodes: stages.map(([id, label, group, deps]) => ({
-        id,
-        label,
-        kind: id,
-        domain: project.domain,
-        group,
-        depends_on: [...deps],
-        inputs: [],
-        outputs: [],
-        backend_params: {},
-        status: "pending",
-        produced_artifacts: [],
-      })),
-    };
-  }
-
-  private simulation?: ReturnType<typeof simulate>;
-
-  subscribeEvents(onEvent: EventHandler, onConnection?: ConnectionHandler) {
-    this.listeners.add(onEvent);
-    this.replaySweeps(onEvent);
-    onConnection?.(true);
-    return () => {
-      this.listeners.delete(onEvent);
-    };
-  }
-  async runFlow(project: ProjectManifest, targetNodeId?: string) {
-    const graph = await this.planFlow(project);
-    if (this.simulation) throw new Error("Simulation already running");
-    this.simulation = simulate(project, graph, targetNodeId, (event) => {
-      if (event.event === "run_finished") {
-        this.simulation = undefined;
-        this.recordRun(event.record);
-      }
-      this.listeners.forEach((listener) => listener(event));
-    });
-    return this.simulation.runId;
-  }
-  async cancelRun(runId: string) {
-    if (this.simulation?.runId === runId) this.simulation.cancel();
-  }
-
-  async cleanProjectWork(projectId: string, keepHistory = true) {
-    if (this.simulation?.projectId === projectId) throw new Error("Wait for the active flow to finish before cleaning.");
-    return this.cleanSweepWork(projectId, keepHistory);
-  }
-
-  async describeLayout(documentId: string): Promise<LayoutInfo> {
-    if (documentId !== "demo_soc") await this.readWorkspaceFile(documentId);
-    return {
-      document_id: documentId,
-      top_cell: documentId === "demo_soc" ? "picorv32_demo" : documentId.split("/").pop()!,
-      bounds_um: [0, 0, 200, 200],
-      layers: [
-        { name: "prBoundary", category: "boundary", gds_layer: 235, gds_datatype: 4, color_hex: "#A0AAB9" },
-        { name: "diff", category: "device", gds_layer: 65, gds_datatype: 20, color_hex: "#7F76CB" },
-        { name: "met1", category: "routing", gds_layer: 68, gds_datatype: 20, color_hex: "#4895EF" },
-        { name: "met2", category: "routing", gds_layer: 69, gds_datatype: 20, color_hex: "#E6618E" },
-        { name: "met3", category: "routing", gds_layer: 70, gds_datatype: 20, color_hex: "#52D69E" },
-      ],
-      overlay_markers: 0,
-    };
-  }
-
-  async renderLayoutFrame(req: ViewportRequest): Promise<Uint8ClampedArray> {
-    const {
-      width_px: w,
-      height_px: h,
-      world_bounds_um: [x0, y0, x1, y1],
-    } = req;
-    const buf = new Uint8ClampedArray(w * h * 4);
-    const enabled = (id: number, type: number) =>
-      !req.visible_layers.length || req.visible_layers.some(([l, d]) => l === id && d === type);
-    const cells = enabled(65, 20),
-      local = enabled(68, 20),
-      vertical = enabled(69, 20),
-      horizontal = enabled(70, 20),
-      die = enabled(235, 4);
-    const colors = [
-      [11, 16, 32, 255],
-      [52, 61, 82, 255],
-      [61, 132, 215, 255],
-      [201, 87, 163, 255],
-      [70, 190, 154, 255],
-      [127, 118, 203, 255],
-    ];
-    for (let y = 0; y < h; y++) {
-      const v = y1 - (y * (y1 - y0)) / h;
-      for (let x = 0; x < w; x++) {
-        const u = x0 + (x * (x1 - x0)) / w;
-        let color = 0;
-        if (u >= 0 && v >= 0 && u <= 200 && v <= 200) {
-          if (die) color = 1;
-          if (
-            cells &&
-            u > 10 &&
-            u < 190 &&
-            v > 10 &&
-            v < 190 &&
-            (v < 110 ? u % 7 < 5 && v % 6 < 4 : v > 120 && Math.abs(u - 100) > 15)
-          )
-            color = 5;
-          if (local && u % 7 < 5 && v % 6 < 1.5) color = 2;
-          if (vertical && u % 10 < 1.2) color = 3;
-          if (horizontal && v % 13 < 1.6) color = 4;
-        }
-        buf.set(colors[color], (y * w + x) * 4);
-      }
-    }
-    return buf;
-  }
+async function offlineClient() {
+  const { MockTransport } = await import("./mockClient");
+  return new MockTransport();
 }
 
 export async function createClient(): Promise<OpenHighwayClient> {
   if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
     return new TauriTransport();
   }
+  const mode = new URLSearchParams(globalThis.location?.search).get("mode");
+  if (mode === "mock") return offlineClient();
   const http = new HttpTransport();
+  // A failed live server connection must never open sample projects in production.
+  if (mode === "http" || (import.meta.env.PROD && !import.meta.env.SSR)) return http;
   try {
     await http.probeHardware();
     return http;
   } catch {
-    return new MockTransport();
+    return offlineClient();
   }
 }

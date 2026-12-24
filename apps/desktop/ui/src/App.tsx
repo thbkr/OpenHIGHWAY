@@ -38,9 +38,8 @@ import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
-import { ProjectTools } from "./ProjectTools";
+import { Brand, ProjectTools } from "./ProjectTools";
 import { parseProject } from "./projectFile";
-import { projects } from "./demo";
 import { useFlow } from "./useFlow";
 import "./style.css";
 
@@ -105,10 +104,13 @@ function Picker({
 async function loadServices() {
   const client = await createClient();
   const [hw, backends] = await Promise.all([client.probeHardware(), client.listBackends()]);
-  return { client, hw, backends };
+  const demo = client.mode === "mock" ? await import("./transport/mockClient") : undefined;
+  return { client, hw, backends, demo };
 }
 
 export function App() {
+  const [initial, setInitial] = useState<OpenedProject>();
+  const [busy, setBusy] = useState(false);
   const [services, connect] = useState<Awaited<ReturnType<typeof loadServices>>>();
   const [error, fail] = useState("");
   useEffect(() => {
@@ -125,12 +127,23 @@ export function App() {
     };
   }, []);
   if (!services) return <div className="loading">{error || "Connecting to OpenHIGHWAY…"}</div>;
-  return <Workbench {...services} />;
+  if (services.demo)
+    return <Workbench {...services} initial={{ project: services.demo.projects[0], path: "", runs: services.demo.runs }} />;
+  if (!initial) return <>
+    <ProjectTools client={services.client} backends={services.backends} locked={busy} setBusy={setBusy}
+      reportError={fail} confirmSwitch={() => true} opened={value => {
+        if (!services.backends.some(b => b.id === value.project.backend_id)) throw new Error("Unsupported project backend.");
+        setInitial(value);
+      }} />
+    {error && <div role="alert" className="error">{error}<button onClick={() => fail("")}>Dismiss</button></div>}
+  </>;
+  return <Workbench {...services} initial={initial} />;
 }
 
-function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServices>>) {
-  const [projectPath, bind] = useState("");
-  const [snapshot, setSnapshot] = useState(projects[0]);
+function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<typeof loadServices>> & { initial: OpenedProject }) {
+  const first = initial.project;
+  const [projectPath, bind] = useState(initial.path);
+  const [snapshot, setSnapshot] = useState(first);
   const [sourceDirty, setSourceDirty] = useState(false);
   const [opened, setOpened] = useState(0);
   const [location, goTo] = useState<SourceLocation>();
@@ -144,11 +157,12 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const [artifact, setArtifact] = useState<string>();
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [checkpointRevision, reloadCheckpoints] = useState(0);
-  const [catalog, setCatalog] = useState(() => projects.map((project) => ({ project, path: "" })));
+  const [catalog, setCatalog] = useState(() => demo
+    ? demo.projects.map(project => ({ project, path: "" })) : [{ project: first, path: projectPath }]);
   const [sourceBusy, setSourceBusy] = useState(false);
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectError, setProjectError] = useState("");
-  const [project, setProject] = useState(projects[0]);
+  const [project, setProject] = useState(first);
   const [targets, setTargets] = useState<Record<string, ProjectManifest["target"] | undefined>>({});
   const [editing, edit] = useState<ConfigurableTarget>();
   const [schema, setSchema] = useState<ConfigSchema>();
@@ -166,13 +180,15 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
-  const flow = useFlow(client, project, current ? plan.graph : undefined);
+  const flow = useFlow(client, project, current ? plan.graph : undefined, initial.runs,
+    demo?.projects[0] === project ? demo.sampleSession : undefined);
+  const sample = !!demo && demo.projects.some(p => p.id === project.id);
   const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
     flow.nodes.find(n => n.status === "failed")?.id, flow.running,
-    client.mode === "mock" && !flow.runId && projects.some(p => p.id === project.id));
+    sample && !flow.runId);
   const locked = flow.running || projectBusy || sourceBusy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
-  const documentId = layoutDocument(flow.metrics);
+  const documentId = layoutDocument(flow.metrics, sample);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
   const selected = flow.nodes.find((n) => n.id === stage);
@@ -230,7 +246,9 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
     remember(next, path);
     setSnapshot(next);
     goTo(undefined);
-    setShowSources(tab === "Sources");
+    setShowSources(false);
+    setTab("PPA & Timing");
+    collapse(false);
     setSourceDirty(false);
     setProjectError("");
     setOpened((n) => n + 1);
@@ -306,7 +324,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   function switchBackend(id: string) {
     const next = backends.find((b) => b.id === id)!;
     const sameDomain = (id === "spice") === (project.backend_id === "spice");
-    const example = projects.find((p) => p.backend_id === id);
+    const example = demo?.projects.find((p) => p.backend_id === id);
     if (!sameDomain && example) {
       void selectProject({ project: { ...example, target: project.target }, path: "" });
       return;
@@ -386,13 +404,8 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
   return (
     <div className={"workbench" + (collapsed ? " collapsed" : "")}>
       <header>
-        <div className="brand">
-          <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
-            <path fill="currentColor" d="M9 3h6L5 29H0zM26 3h6L22 29h-6zM13 13h9l-2 6h-9z" />
-          </svg>
-          Open<span>HIGHWAY</span>
-        </div>
-        <ProjectTools
+        <Brand />
+        <ProjectTools backends={backends}
           client={client} project={project} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
           sweepActive={flow.sweeps.some(s => !s.completed && !s.cancelled)}
@@ -432,7 +445,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
             label="Backend"
             icon={Workflow}
             value={project.backend_id}
-            choices={backends.map((b) => [b.id, backendNames[b.id] ?? b.display_name])}
+            choices={backends.filter(b => client.mode === "mock" || b.supported_domains.includes(project.domain)).map((b) => [b.id, backendNames[b.id] ?? b.display_name])}
             change={switchBackend}
           />
           <Picker
@@ -538,21 +551,27 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
         <div className="workspace">
           {tab === "PPA & Timing" && (
             <Dashboard
-              key={project.id + project.backend_id}
+              key={opened + project.id + project.backend_id}
+              documentId={documentId}
               projectName={project.name}
               projectId={project.id}
               reportRevision={cleanRevision}
               runs={flow.runs}
               metrics={flow.metrics}
               selected={flow.selected}
-              selectRun={flow.selectRun}
+              selectRun={id => {
+                setArtifact(undefined);
+                select(undefined);
+                collapse(false);
+                flow.selectRun(id);
+              }}
               live={!!flow.active}
               client={client}
-              open={() => viewArtifact()}
+              open={viewArtifact}
               analog={project.backend_id === "spice"}
             />
           )}
-          {tab === "Waveforms" && <Waveforms key={opened + ":" + cleanRevision} {...{ client, project, locked }} />}
+          {tab === "Waveforms" && <Waveforms sample={sample} key={opened + ":" + cleanRevision} {...{ client, project, locked }} />}
           {tab === "Sweep" && schema?.backend_id === project.backend_id && (
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
@@ -570,7 +589,7 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
               checkpoints={checkpoints}
               checkpointError={checkpointError}
               refresh={() => reloadCheckpoints((n) => n + 1)}
-              sources={project.source_files}
+              project={project}
               metrics={flow.metrics}
             />
           )}
@@ -616,10 +635,12 @@ function Workbench({ client, hw, backends }: Awaited<ReturnType<typeof loadServi
           )}
         </div>
       </main>
-      <Dock
+      <Dock key={opened + ":" + flow.logRevision}
         {...selection}
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
+        archivedId={flow.archivedId}
+        loading={flow.loadingLogs}
         logs={flow.logs}
         clear={flow.clear}
         collapsed={collapsed}

@@ -1,14 +1,15 @@
 import { useEffect, useRef, useState } from "react";
 import { Brush, ClipboardCheck, ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
 import type {
-  DoctorReport, OpenedProject, ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, SaveProjectResponse,
+  DoctorReport, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry, SaveProjectResponse,
 } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { workspacePath } from "./transport/workspace";
+import { CreateProject, defaultTarget } from "./CreateProject";
 import { Modal, saveShortcut } from "./Modal";
 import { exportProject } from "./projectFile";
 
-type Panel = "New from Template" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
+type Panel = "Create New Project" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
 
 function Doctor({ report }: { report: DoctorReport }) {
   const [copied, setCopied] = useState("");
@@ -45,28 +46,42 @@ function Doctor({ report }: { report: DoctorReport }) {
   );
 }
 
-export function ProjectTools({ cleaned, sweepActive, preflight, client, project, path, dirty, locked, setBusy, confirmSwitch, opened, saved, importFile, reportError }: {
-  cleaned: () => void;
-  sweepActive: boolean;
-  preflight: () => void;
+export function Brand() {
+  return <div className="brand">
+    <svg width="32" height="32" viewBox="0 0 32 32" fill="none" aria-hidden="true">
+      <path fill="currentColor" d="M9 3h6L5 29H0zM26 3h6L22 29h-6zM13 13h9l-2 6h-9z" />
+    </svg>
+    Open<span>HIGHWAY</span>
+  </div>;
+}
+
+type Props = {
   client: OpenHighwayClient;
-  project: ProjectManifest;
-  path: string;
-  dirty: boolean;
+  backends: BackendInfo[];
   locked: boolean;
   setBusy: (busy: boolean) => void;
   confirmSwitch: () => boolean;
   opened: (value: OpenedProject) => void;
+  reportError: (message: string) => void;
+} & ({ project?: undefined } | {
+  project: ProjectManifest;
+  path: string;
+  dirty: boolean;
+  cleaned: () => void;
+  sweepActive: boolean;
+  preflight: () => void;
   saved: (value: SaveProjectResponse) => void;
   importFile: (file: File) => void;
-  reportError: (message: string) => void;
-}) {
+});
+
+export function ProjectTools(props: Props) {
+  const { client, backends, project, locked, setBusy, confirmSwitch, opened, reportError } = props;
+  const path = project ? props.path : "";
   const menu = useRef<HTMLDivElement>(null);
   const upload = useRef<HTMLInputElement>(null);
   const [panel, setPanel] = useState<Panel>();
   const [error, setError] = useState("");
   const [recent, setRecent] = useState<RecentProjectEntry[]>();
-  const [templates, setTemplates] = useState<ProjectTemplateInfo[]>();
   const [doctor, setDoctor] = useState<DoctorReport>();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -80,29 +95,25 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
   }
 
   useEffect(() => {
-    if (!panel) return;
+    if (!panel && project) return;
     let active = true;
     async function load() {
-      if (panel === "Recent Projects") {
+      if (!panel || panel === "Recent Projects") {
         const data = await client.listRecentProjects();
         if (active) setRecent(data);
-      } else if (panel === "New from Template") {
-        const data = await client.listTemplates();
-        if (active) setTemplates(data);
       } else if (panel === "Environment Doctor") {
-        const data = await client.runDoctor(project.target, project.backend_id);
+        const data = await client.runDoctor(project?.target ?? defaultTarget(), project?.backend_id ?? "orfs");
         if (active) setDoctor(data);
       }
     }
     setLoading(true);
     setError("");
     setDoctor(undefined);
-    setRecent(undefined);
-    setTemplates(undefined);
+    if (project) setRecent(undefined);
     load().catch((e) => { if (active) setError(String(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [client, panel, project.target, project.backend_id, retry]);
+  }, [client, panel, project?.target, project?.backend_id, retry]);
 
   async function perform(action: () => Promise<void>) {
     if (locked) return;
@@ -122,7 +133,7 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
   }
 
   async function clean() {
-    if (locked || sweepActive || saving) return;
+    if (!project || locked || props.sweepActive || saving) return;
     setBusy(true);
     setSaving(true);
     setError("");
@@ -130,7 +141,7 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
       const result = await client.cleanProjectWork(project.id, true);
       if (!result.cleaned) throw new Error("Build artifacts were not cleaned.");
       setRemoved(result.removed_bytes);
-      cleaned();
+      props.cleaned();
     } catch (e) {
       setError(String(e));
     } finally {
@@ -139,21 +150,20 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
     }
   }
 
-  const pathInput = useRef<HTMLInputElement>(null);
-  const [picking, setPicking] = useState(false);
+
 
   function suggestedSavePath() {
     return (
-      (path || project.top_module).replace(/\.(ohw|json)$/i, "") +
+      (path || project?.top_module || "project").replace(/\.(ohw|json)$/i, "") +
       (path.endsWith(".ohw") ? "-copy" : "") +
       ".ohw"
     );
   }
 
   function save(as: boolean) {
-    if (locked) return;
+    if (!project || locked) return;
     if (!as && /\.ohw$/i.test(path)) {
-      void perform(async () => saved(await client.saveProject(path, project)));
+      void perform(async () => props.saved(await client.saveProject(path, project)));
       return;
     }
     if (client.pickSaveProjectPath) {
@@ -161,7 +171,7 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
         const picked = await client.pickSaveProjectPath!(suggestedSavePath());
         if (!picked) return;
         const dest = /\.(ohw|json)$/i.test(picked) ? picked : picked + ".ohw";
-        saved(await client.saveProjectAs(dest, project));
+        props.saved(await client.saveProjectAs(dest, project));
       });
     } else {
       setPanel("Save Project As");
@@ -181,24 +191,9 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
     }
   }
 
-  async function browseDirectory() {
-    if (!client.pickDirectory || locked || saving || picking) return;
-    setPicking(true);
-    setError("");
-    try {
-      const current = pathInput.current?.value.trim() || undefined;
-      const picked = await client.pickDirectory(current);
-      if (picked && pathInput.current) pathInput.current.value = picked;
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setPicking(false);
-    }
-  }
-
   useEffect(() => {
     function key(e: KeyboardEvent) {
-      if (!saveShortcut(e)) return;
+      if (!project || !saveShortcut(e)) return;
       e.preventDefault();
       if (e.repeat || document.querySelector("dialog[open]")) return;
       menu.current?.hidePopover();
@@ -242,114 +237,115 @@ export function ProjectTools({ cleaned, sweepActive, preflight, client, project,
     const data = new FormData(form);
     const field = (key: string) => String(data.get(key) ?? "").trim();
     if (panel === "Open Project") return open(field("path"));
-    if (panel === "Save Project As") {
+    if (project && panel === "Save Project As") {
       void perform(async () => {
         const input = field("path");
         if (!input) throw new Error("Enter a project file name.");
         const dest = projectLocation(/\.ohw$/i.test(input) ? input : input + ".ohw");
         if (dest === path) throw new Error("Choose a new path or use Save.");
-        saved(await client.saveProjectAs(dest, project));
-      });
-    } else if (confirmSwitch()) {
-      void perform(async () => {
-        if (!field("name")) throw new Error("Enter a project name.");
-        opened(await client.createFromTemplate(field("template"), projectLocation(field("path")), field("name")));
+        props.saved(await client.saveProjectAs(dest, project));
       });
     }
   }
 
+  const recentList = <div className="recents">
+    {recent && !recent.length && <p>No recent projects. Create a project or open an .ohw file to get started.</p>}
+    {recent?.map(entry => (
+      <button key={entry.path} disabled={locked} onClick={() => open(entry.path)}>
+        <FolderOpen /><span>{entry.name}<small>{entry.path}</small></span>
+        <span>{entry.backend_id} · {entry.pdk}<small>{new Date(entry.opened_at).toLocaleString()}</small></span>
+      </button>
+    ))}
+  </div>;
+
   return (
     <>
-      <button className="file-button" popoverTarget="file-menu" title={path || "Unbound project"}>
-        File {dirty && <span aria-label="Unsaved project" className="dirty">●</span>}<ChevronDown />
-      </button>
-      <div id="file-menu" className="file-menu panel" popover="auto" ref={menu} onClick={() => menu.current?.hidePopover()}>
-        <small>{path || "No project file linked"}</small>
-        <fieldset disabled={locked}>
-          <button onClick={() => setPanel("New from Template")}><FilePlus2 />New from Template</button>
-          <button onClick={openWithPicker}><FolderOpen />Open…</button>
-          <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
-          <hr />
-          <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
-          <button onClick={() => save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
-          <hr />
-          <button onClick={preflight}><ClipboardCheck />Preflight</button>
-          <button disabled={sweepActive} onClick={() => setPanel("Clean Build")}><Brush />Clean Build</button>
-          <hr />
-          <button onClick={() => upload.current?.click()}><Upload />Import project.json</button>
-          <button onClick={() => exportProject(project)}><Download />Export project.json</button>
-        </fieldset>
-      </div>
-      <input hidden type="file" accept=".json,application/json" ref={upload} onChange={(e) => {
-        const file = e.target.files?.[0];
-        e.target.value = "";
-        if (file && confirmSwitch()) importFile(file);
-      }} />
-      <button className="doctor-button" title="Environment Doctor" aria-label="Doctor" onClick={() => setPanel("Environment Doctor")}>
-        <Stethoscope /><span>Doctor</span>
-      </button>
+      {!project ? <section className="manager">
+        <Brand />
+        <h1>Project Manager</h1>
+        <div className="manager-grid">
+          <fieldset className="actions" disabled={locked}>
+            <button className="primary" onClick={() => setPanel("Create New Project")}><FilePlus2 />Create New Project</button>
+            <button className="cancel" onClick={openWithPicker}><FolderOpen />Open Project (.ohw)</button>
+            <button onClick={() => setPanel("Environment Doctor")}><Stethoscope />Environment Doctor</button>
+          </fieldset>
+          <section className="panel">
+            <h2><History />Recent Projects</h2>
+            {!panel && loading && <p role="status">Loading…</p>}
+            {!panel && error && <div className="error" role="alert">{error}<button onClick={() => setRetry(retry + 1)}>Retry</button></div>}
+            {recentList}
+          </section>
+        </div>
+      </section> : <>
+        <button className="file-button" popoverTarget="file-menu" title={path || "Unbound project"}>
+          File {props.dirty && <span aria-label="Unsaved project" className="dirty">●</span>}<ChevronDown />
+        </button>
+        <div id="file-menu" className="file-menu panel" popover="auto" ref={menu} onClick={() => menu.current?.hidePopover()}>
+          <small>{path || "No project file linked"}</small>
+          <fieldset disabled={locked}>
+            <button onClick={() => setPanel("Create New Project")}><FilePlus2 />Create New Project</button>
+            <button onClick={openWithPicker}><FolderOpen />Open…</button>
+            <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
+            <hr />
+            <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
+            <button onClick={() => save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
+            <hr />
+            <button onClick={props.preflight}><ClipboardCheck />Preflight</button>
+            <button disabled={props.sweepActive} onClick={() => setPanel("Clean Build")}><Brush />Clean Build</button>
+            <hr />
+            <button onClick={() => upload.current?.click()}><Upload />Import project.json</button>
+            <button onClick={() => exportProject(project)}><Download />Export project.json</button>
+          </fieldset>
+        </div>
+        <input hidden type="file" accept=".json,application/json" ref={upload} onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = "";
+          if (file && confirmSwitch()) props.importFile(file);
+        }} />
+        <button className="doctor-button" title="Environment Doctor" aria-label="Doctor" onClick={() => setPanel("Environment Doctor")}>
+          <Stethoscope /><span>Doctor</span>
+        </button>
+      </>}
       {panel && (
         <Modal title={panel} close={close} busy={saving}>
           {loading && <p role="status">Loading…</p>}
           {error && <div className="error" role="alert">{error}</div>}
-          {panel === "Clean Build" && <>
+          {project && panel === "Clean Build" && <>
             {removed == null ? <>
               <p>Remove build artifacts for <strong>{project.name}</strong>? Sources, run history and sweep history are preserved.</p>
               <code>.openhighway-work/{project.id}/</code>
               <div className="actions">
                 <button disabled={saving} className="cancel" onClick={close}>Cancel</button>
-                <button className="danger" disabled={locked || sweepActive || saving} onClick={clean}>Clean Build</button>
+                <button className="danger" disabled={locked || props.sweepActive || saving} onClick={clean}>Clean Build</button>
               </div>
             </> : <p role="status">Cleaned {removed.toLocaleString()} bytes. Run and sweep history retained.</p>}
           </>}
           {doctor && <Doctor report={doctor} />}
-          {recent && (
-            <div className="recents">
-              {!recent.length && <p>No recent projects.</p>}
-              {recent.map((entry) => (
-                <button key={entry.path} disabled={locked} onClick={() => open(entry.path)}>
-                  <FolderOpen /><span>{entry.name}<small>{entry.path}</small></span>
-                  <small className="push">{entry.backend_id} · {entry.pdk}</small>
-                </button>
-              ))}
-            </div>
-          )}
-          {!loading && (panel === "Open Project" || panel === "Save Project As" || templates) && (
+          {panel === "Recent Projects" && recentList}
+          {panel === "Create New Project" && <CreateProject {...{ client, backends, close }} busy={locked || saving}
+            create={req => {
+              if (confirmSwitch()) void perform(async () => opened(await client.createProject(req)));
+            }} />}
+          {!loading && (panel === "Open Project" || panel === "Save Project As") && (
             <form onSubmit={(e) => { e.preventDefault(); submit(e.currentTarget); }}>
-              {templates && (
-                <>
-                  {templates.map((t, i) => (
-                    <label key={t.id} className="template">
-                      <input type="radio" name="template" value={t.id} required defaultChecked={i === 0} />
-                      <span>{t.name} · {t.pdk}<small>{t.description}</small><code>{t.id}</code></span>
-                    </label>
-                  ))}
-                  <label>Project name<input name="name" required placeholder="My design" /></label>
-                </>
-              )}
               <label>
-                {templates ? "Destination directory" : panel === "Open Project" ? "Project path (.ohw or .json)" : "New project path (.ohw)"}
+                {panel === "Open Project" ? "Project path (.ohw or .json)" : "New project path (.ohw)"}
                 <div className="input-row">
-                  <input ref={pathInput} name="path" required spellCheck={false} autoFocus={!templates}
-                    placeholder={templates ? "designs/counter" : "designs/counter.ohw"}
+                  <input name="path" required spellCheck={false} autoFocus
+                    placeholder="designs/counter.ohw"
                     defaultValue={panel === "Save Project As" ? suggestedSavePath() : ""} />
-                  {templates && client.pickDirectory && (
-                    <button type="button" className="browse" disabled={locked || saving || picking} onClick={() => void browseDirectory()}>
-                      Browse…
-                    </button>
-                  )}
                 </div>
               </label>
               <small>{client.mode === "tauri" ? "Choose a folder or enter an absolute or workspace-relative path." : "Paths are relative to the workspace."}</small>
               <div className="actions">
                 <button type="button" className="cancel" onClick={close} disabled={saving}>Cancel</button>
-                <button className="primary" disabled={locked || templates?.length === 0}>
-                  {templates ? "Create & Open" : panel === "Open Project" ? "Open" : "Save As"}
+                <button className="primary" disabled={locked}>
+                  {panel === "Open Project" ? "Open" : "Save As"}
                 </button>
               </div>
             </form>
           )}
-          {!loading && (panel === "Environment Doctor" || (error && panel !== "Clean Build" && !templates && !recent && panel !== "Open Project" && panel !== "Save Project As")) && (
+          {!loading && (panel === "Environment Doctor" || (error && panel === "Recent Projects" && !recent)) && (
             <div className="actions"><button className="cancel" onClick={() => setRetry(retry + 1)}>Run again</button></div>
           )}
         </Modal>

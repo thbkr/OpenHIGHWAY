@@ -1,4 +1,5 @@
 import type {
+  InspectTestbenchesRequest, TestbenchInfo,
   ImportFilelistResponse, PreflightIssue, ProjectManifest, RtlScanReport, WorkspaceEntry,
 } from "../contracts/protocol";
 import { inside, parentDir, workspacePath } from "./workspace";
@@ -135,4 +136,52 @@ export function parseFilelist(files: Files, path: string, text: string): ImportF
     }
   }
   return result;
+}
+
+// A small Verilog subset for offline fixtures. Live modes use openhighway-rtl.
+export function inspect(files: Files, { project, extra_paths = [] }: InspectTestbenchesRequest) {
+  const legacy = (path: string) => /(?:^|[./_-])(legacy|old|stub|deprecated|bak)(?=[./_-]|$)/i.test(path);
+  const body = (path: string) => uncomment(files.get(path)?.content ?? "");
+  const instances = (text: string) => [...new Set(Array.from(
+    text.matchAll(/\b(\w+)(?=(?:\s*#\s*\([^;]*?\)\s*|\s+)\w+\s*\()/g), m => m[1],
+  ).filter(name => !["module", "if", "else", "begin"].includes(name)))];
+  const modules = (paths: string[]) => {
+    const result = new Map<string, string>();
+    for (const path of [...paths].sort((a,b) => +legacy(a) - +legacy(b))) {
+      for (const [, name] of body(path).matchAll(/\bmodule\s+(\w+)/g))
+        if (!result.has(name)) result.set(name, path);
+    }
+    return result;
+  };
+  const all = scan(files);
+  const design = modules(project.source_files);
+  const sim = project.sim_files ?? [];
+  const helpers = modules([...sim, ...all.sim_helper_files]);
+  const packages = project.source_files.filter(path => all.package_files.includes(path));
+  const candidates = new Set([...sim, ...extra_paths, ...all.testbench_files]);
+  const testbenches: TestbenchInfo[] = [];
+  for (const path of candidates) {
+    const text = body(path);
+    if (!text || (!all.testbench_files.includes(path) && !/\binitial\b|\$dump/.test(text))) continue;
+    const instantiated_modules = instances(text);
+    const target_dut = instantiated_modules.find(m => design.has(m));
+    const closure = new Set<string>();
+    function visit(name: string) {
+      const file = design.get(name);
+      if (!file || closure.has(file)) return;
+      closure.add(file);
+      instances(body(file)).forEach(visit);
+    }
+    if (target_dut) visit(target_dut);
+    const recommended_sources = target_dut ? [...packages, ...closure] : project.source_files;
+    const recommended_helpers = instantiated_modules.flatMap(m => helpers.has(m) && !design.has(m) ? [helpers.get(m)!] : []);
+    testbenches.push({
+      path, top_module: text.match(/\bmodule\s+(\w+)/)?.[1], instantiated_modules, target_dut,
+      recommended_sources: [...new Set(recommended_sources)], recommended_helpers: [...new Set(recommended_helpers)],
+      is_legacy: legacy(path), has_dumpfile: /\$dump(file|vars)\b/.test(text),
+      detected_plusargs: [...new Set(Array.from(text.matchAll(/\$(?:test|value)\$plusargs\s*\(\s*"(\w+)/g), m => m[1]))],
+    });
+  }
+  return { testbenches: testbenches.sort((a,b) => +a.is_legacy - +b.is_legacy ||
+    +(b.target_dut === project.top_module) - +(a.target_dut === project.top_module)) };
 }

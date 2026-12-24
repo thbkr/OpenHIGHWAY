@@ -1,9 +1,9 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, Maximize, Play, RefreshCw } from "lucide-react";
-import type { ProjectManifest, RtlSimulator, WaveformArtifact, WaveformInfo, WaveformSignalInfo } from "./contracts/protocol";
+import type { ProjectManifest, RtlSimulator, TestbenchInfo, WaveformArtifact, WaveformInfo, WaveformSignalInfo } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { formats, measure, mountCanvas, type Camera, type Format } from "./waveformCanvas";
-import { extraCandidates, simulationErrors, simulationRequest } from "./hdl";
+import { isPackageOrHeader, pathKey, simulationErrors, simulationRequest } from "./hdl";
 import { Modal } from "./Modal";
 
 type Props = { client: OpenHighwayClient; project: ProjectManifest; locked: boolean };
@@ -11,6 +11,10 @@ const demo = "demo_waveform";
 
 function Simulation({ client, project, locked, close, open }: Props & { close: () => void; open: (path: string) => void }) {
   const [files, setFiles] = useState<string[]>([]);
+  const [benches, setBenches] = useState<TestbenchInfo[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [recommended, setRecommended] = useState(false);
+  const [design, setDesign] = useState(project.source_files);
   const [path, setPath] = useState("");
   const [top, setTop] = useState("");
   const [args, setArgs] = useState("");
@@ -18,28 +22,68 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
   const [simulator, select] = useState<RtlSimulator>("auto");
   const [busy, setBusy] = useState(false);
   const [message, report] = useState("");
-  const candidates = useMemo(() => extraCandidates(files, project.source_files, path), [files, project.source_files, path]);
-  const request = simulationRequest(project, simulator, path, top, args, extras);
+  const bench = benches.find(tb => tb.path === path.trim());
+  // Share a single ordered list between the checklist and request, including an empty override.
+  const used = new Set([pathKey(path.trim())]);
+  const unique = (paths: string[]) => paths.filter(file => {
+    const key = pathKey(file);
+    if (used.has(key)) return false;
+    used.add(key);
+    return true;
+  });
+  const suggested = bench?.recommended_sources ?? [];
+  const suggestedHelpers = bench?.recommended_helpers ?? [];
+  const order = recommended ? [...suggested, ...project.source_files] : [...project.source_files, ...suggested];
+  const helperKeys = new Set(suggestedHelpers.map(pathKey));
+  const rtl = unique(order.filter(f => !helperKeys.has(pathKey(f))));
+  benches.forEach(tb => used.add(pathKey(tb.path)));
+  const helpers = unique([...suggestedHelpers, ...(project.sim_files ?? []), ...files]);
+  const request = simulationRequest(project, simulator, path, top, args, helpers.filter(f => extras.includes(f)),
+    rtl.filter(f => design.includes(f)));
   const { topError, argsError } = simulationErrors(request);
   const invalid = topError || argsError;
 
   function chooseTestbench(file: string) {
     setPath(file);
-    setExtras(prev => extraCandidates(prev, project.source_files, file));
+    setTop("");
+    setRecommended(false);
+    setDesign(project.source_files);
+    setExtras([]);
     report("");
   }
 
+  function addArgument(file: string, name: string) {
+    if (file !== path) chooseTestbench(file);
+    const arg = "+" + name;
+    if (!args.split(/\s+/).some(value => value.split("=")[0] === arg))
+      setArgs([args.trim(), arg].filter(Boolean).join(" "));
+  }
+
   useEffect(() => {
+    let active = true;
+    client.inspectTestbenches({ project }).then(({ testbenches }) => {
+      if (!active) return;
+      const ordered = [...testbenches].sort((a,b) => +a.is_legacy - +b.is_legacy ||
+        +(b.target_dut === project.top_module) - +(a.target_dut === project.top_module));
+      setBenches(ordered);
+      setPath(prev => prev || ordered[0]?.path || "");
+    }, e => { if (active) report(String(e)); }).finally(() => { if (active) setLoading(false); });
     client.listWorkspaceTree().then(entries => {
-      const available = [...new Set([...project.source_files, ...entries.filter(e => !e.is_dir).map(e => e.path)])]
-        .filter(f => /\.s?v$/i.test(f));
-      setFiles(available);
-      setPath(prev => prev || available.find(f => /(^|[/_.])(tb|testbench)([._]|$)/i.test(f)) || "");
-    }, e => report(String(e)));
+      if (active) setFiles(entries.filter(e => !e.is_dir && /\.s?v$/i.test(e.path)).map(e => e.path));
+    }, () => { /* Manual paths and the inspector remain usable without a workspace listing. */ });
+    return () => { active = false; };
   }, [client, project]);
 
+  function checklist(label: string, paths: string[], checked: string[], update: (files: string[]) => void) {
+    return paths.map(file => <label key={file}>
+      <input type="checkbox" checked={checked.includes(file)}
+        onChange={e => update(paths.filter(p => p === file ? e.target.checked : checked.includes(p)))} />
+      <span><b>{label === "RTL" && isPackageOrHeader(file) ? "Package / header" : label}</b> {file}</span>
+    </label>);
+  }
+
   async function simulate() {
-    if (invalid || !request.testbench_file || busy || locked) return;
+    if (invalid || !request.testbench_file || busy || locked || loading) return;
     setBusy(true);
     report("");
     try {
@@ -55,13 +99,23 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
   }
   return <Modal title="Run RTL Sim" close={close} busy={busy}>
     <form onSubmit={e => { e.preventDefault(); void simulate(); }}>
-      <label>Testbench file
-        <select disabled={busy} value={files.includes(path) ? path : ""} onChange={e => chooseTestbench(e.target.value)}>
-          <option value="">Choose a workspace file…</option>
-          {files.map(f => <option key={f}>{f}</option>)}
-        </select>
-      </label>
-      <label>Workspace path<input disabled={busy} value={path} placeholder="rtl/tb.sv" onChange={e => chooseTestbench(e.target.value)} /></label>
+      <fieldset className="testbenches" disabled={busy}>
+        <legend>Testbenches</legend>
+        {loading ? <small role="status">Inspecting testbenches…</small> : !benches.length &&
+          <small>No testbenches detected. Enter a workspace path below.</small>}
+        {benches.map(tb => <div key={tb.path} className={tb.is_legacy ? "legacy" : ""}>
+          <button type="button" aria-pressed={path === tb.path} onClick={() => chooseTestbench(tb.path)}>
+            <code>{tb.path}</code>
+            <span className="dut" title="Target DUT">→ {tb.target_dut || "Unknown DUT"}</span>
+            {tb.is_legacy && <span>legacy</span>}
+            {tb.has_dumpfile && <span className="green">$dumpfile</span>}
+          </button>
+          {tb.detected_plusargs.map(arg => <button key={arg} className="plusarg" type="button"
+            onClick={() => addArgument(tb.path, arg)}>+{arg}</button>)}
+        </div>)}
+      </fieldset>
+      <label>Workspace path<input disabled={busy} value={path} list="sim-files" placeholder="rtl/tb.sv" onChange={e => chooseTestbench(e.target.value)} /></label>
+      <datalist id="sim-files">{files.map(f => <option key={f} value={f} />)}</datalist>
       {path.length > 48 && <code>{path}</code>}
       <div className="sim-options">
         <label>Simulator
@@ -70,7 +124,7 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
           </select>
         </label>
         <label>Top module (optional)
-          <input disabled={busy} spellCheck={false} placeholder="Auto-detect testbench" value={top} aria-invalid={!!topError}
+          <input disabled={busy} spellCheck={false} placeholder={bench?.top_module || "Auto-detect testbench"} value={top} aria-invalid={!!topError}
             onChange={e => setTop(e.target.value)} />
         </label>
       </div>
@@ -79,19 +133,22 @@ function Simulation({ client, project, locked, close, open }: Props & { close: (
           onChange={e => setArgs(e.target.value)} />
       </label>
       <fieldset className="sim-extras" disabled={busy}>
-        <legend>Extra simulation files</legend>
-        <small>Compiled after project sources, before the testbench.</small>
+        <legend>Compile Sources Checklist</legend>
+        <button type="button" className="auto-dut" disabled={!bench} onClick={() => {
+          if (!bench) return;
+          setRecommended(true);
+          setDesign(bench.recommended_sources);
+          setExtras(bench.recommended_helpers);
+        }}>Auto-select DUT files</button>
+        <small>Compile order · {request.source_files_override!.length} design · {request.extra_sources.length} helpers · testbench last</small>
         <div>
-          {candidates.map(file => <label key={file}>
-            <input type="checkbox" checked={extras.includes(file)} onChange={e =>
-              setExtras(e.target.checked ? [...extras, file] : extras.filter(f => f !== file))} />
-            <span>{file}</span>
-          </label>)}
-          {!candidates.length && <small>No additional .sv or .v files available.</small>}
+          {checklist("RTL", rtl, design, setDesign)}
+          {checklist("Helper", helpers, extras, setExtras)}
+          {path.trim() && <label><input type="checkbox" checked disabled /><span><b>TB</b> {path.trim()}</span></label>}
         </div>
       </fieldset>
       {(invalid || message) && <div className="error" role="alert">{invalid || message}</div>}
-      <div className="actions"><button className="primary" disabled={locked || busy || !!invalid || !request.testbench_file}>
+      <div className="actions"><button className="primary" disabled={locked || busy || loading || !!invalid || !request.testbench_file}>
         <Play />{busy ? "Running…" : "Run simulation"}
       </button></div>
     </form>
@@ -183,10 +240,10 @@ function Viewer({ info, client }: { info: WaveformInfo; client: OpenHighwayClien
   </>;
 }
 
-export function Waveforms({ client, project, locked }: Props) {
+export function Waveforms({ client, project, locked, sample }: Props & { sample: boolean }) {
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
   const [path, setPath] = useState("");
-  const [document, setDocument] = useState({ id: demo });
+  const [document, setDocument] = useState({ id: sample ? demo : "" });
   const [info, describe] = useState<WaveformInfo>();
   const [simulation, show] = useState(false);
   const [error, fail] = useState("");
@@ -201,6 +258,7 @@ export function Waveforms({ client, project, locked }: Props) {
   }, [client, project.id, revision]);
   useEffect(() => {
     let active = true;
+    if (!document.id || (document.id === demo && client.mode !== "mock")) return;
     client.describeWaveform(document.id).then(data => {
       if (!active) return;
       if (!(data.x_bounds[1] > data.x_bounds[0]) || (data.x_is_log && data.x_bounds[0] <= 0)) fail("Invalid waveform range.");
@@ -209,6 +267,7 @@ export function Waveforms({ client, project, locked }: Props) {
     return () => { active = false; };
   }, [client, document]);
   function open(id: string) {
+    if (id === demo && !sample) return fail("Choose a workspace waveform file.");
     describe(undefined);
     fail("");
     setPath(id === demo ? "" : id);
@@ -217,8 +276,8 @@ export function Waveforms({ client, project, locked }: Props) {
   return <div className="waveforms">
     <form className="strip" onSubmit={e => { e.preventDefault(); open(path.trim()); }}>
       <select aria-label="Waveform" value={document.id} onChange={e => open(e.target.value)}>
-        <option value={demo}>demo_waveform</option>
-        {document.id !== demo && !files.some(f => f.path === document.id) && <option>{document.id}</option>}
+        {sample ? <option value={demo}>demo_waveform</option> : <option value="" disabled>Choose waveform…</option>}
+        {document.id && document.id !== demo && !files.some(f => f.path === document.id) && <option>{document.id}</option>}
         {files.filter(f => f.path !== demo).map(f => <option key={f.path} value={f.path}>{f.path}</option>)}
       </select>
       <button type="button" title="Refresh waveforms" onClick={() => refresh(n => n + 1)}><RefreshCw /></button>
@@ -226,10 +285,10 @@ export function Waveforms({ client, project, locked }: Props) {
       <button disabled={!path.trim()}>Open</button>
       <button type="button" className="purple" disabled={locked} onClick={() => show(true)}><Play />Run RTL Sim</button>
     </form>
-    {document.id !== demo && <code className="wave-help">{document.id}</code>}
+    {document.id && document.id !== demo && <code className="wave-help">{document.id}</code>}
     {listError && <div className="error">{listError}</div>}
     {info ? <Viewer info={info} client={client} /> :
-      <div className="layout-message" role={error ? "alert" : undefined}>{error || "Opening waveform…"}</div>}
+      <div className="layout-message" role={error ? "alert" : undefined}>{error || (document.id ? "Opening waveform…" : "Select a waveform or run an RTL simulation.")}</div>}
     {simulation && <Simulation client={client} project={project} locked={locked} close={() => show(false)}
       open={id => { show(false); open(id); refresh(n => n + 1); }} />}
   </div>;

@@ -102,8 +102,10 @@ export function simulate(
   }
   function finish(succeeded: boolean) {
     const sample = runs[runs.length - 1].metrics;
+    const { synth_area_um2, instance_count, sequential_count } = sample.digital!;
+    const digital = target === "synth" ? { synth_area_um2, instance_count, sequential_count } : sample.digital;
     const metrics = {
-      digital: project.backend_id === "spice" || !succeeded ? null : sample.digital,
+      digital: project.backend_id === "spice" || !succeeded ? null : digital,
       analog_corners: project.backend_id === "spice" && succeeded ? sample.analog_corners : [],
       extra: {},
     };

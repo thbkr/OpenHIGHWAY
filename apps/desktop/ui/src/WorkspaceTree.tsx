@@ -8,6 +8,8 @@ type TreeProps = {
   dir: string;
   tree?: Map<string, WorkspaceEntry[]>;
   revision: number;
+  projectRoot?: string;
+  onRoot?: (entries: WorkspaceEntry[]) => void;
   expanded: Set<string>;
   selected?: string;
   select: (entry: WorkspaceEntry) => void;
@@ -19,10 +21,11 @@ export function WorkspaceTree(props: TreeProps) {
   const { client, dir, revision, expanded, selected, sources, select, disabled } = props;
   // The server returns descendants in one flat list. Only request a subdirectory
   // separately when it wasn't traversed (e.g. .openhighway-work or a symlink).
+  const onRoot = props.onRoot;
   const inherited = props.tree?.has(dir) ? props.tree : undefined;
   const [loaded, setLoaded] = useState<Map<string, WorkspaceEntry[]>>();
   const tree = inherited ?? loaded;
-  const entries = tree?.get(dir);
+  const entries = tree?.get(dir || props.projectRoot || "");
   const [error, setError] = useState("");
   useEffect(() => {
     if (inherited) return;
@@ -31,6 +34,7 @@ export function WorkspaceTree(props: TreeProps) {
     client.listWorkspaceTree(dir).then(
       (result) => {
         if (!active) return;
+        if (!dir) onRoot?.(result);
         const groups = new Map<string, WorkspaceEntry[]>([[dir, []]]);
         for (const item of result) {
           const parent = parentDir(item.path);
@@ -43,7 +47,7 @@ export function WorkspaceTree(props: TreeProps) {
       (e) => { if (active) setError(String(e)); },
     );
     return () => { active = false; };
-  }, [client, dir, revision, inherited]);
+  }, [client, dir, revision, inherited, onRoot]);
 
   if (!inherited && error) return <p role="alert" className="red">{error}</p>;
   if (!entries) return <small>Loading…</small>;
@@ -66,7 +70,7 @@ export function WorkspaceTree(props: TreeProps) {
               {is_dir ? (
                 open ? <><ChevronDown /><FolderOpen className="blue" /></> : <><ChevronRight /><Folder className="blue" /></>
               ) : included ? <FileCode2 className="purple" /> : <File />}
-              <span>{name}</span>
+              <span>{name}{is_dir && "/"}</span>
               {included && <small title="Project source" className="purple">●</small>}
             </button>
             {is_dir && open && <WorkspaceTree {...props} dir={path} tree={tree} />}

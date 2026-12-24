@@ -7,17 +7,20 @@ export function topModuleError(name: string) {
   return "";
 }
 
+export function isPackageOrHeader(path: string) {
+  return /pkg.*\.sv$|\.s?vh$/i.test(path.split(/[\\/]/).pop()!);
+}
+
 export function packagesFirst(paths: string[]) {
   const packages: string[] = [];
   const rest: string[] = [];
   for (const path of paths) {
-    const name = path.split(/[\\/]/).pop()!;
-    (/pkg.*\.sv$|\.s?vh$/i.test(name) ? packages : rest).push(path);
+    (isPackageOrHeader(path) ? packages : rest).push(path);
   }
   return [...packages, ...rest];
 }
 
-function pathKey(path: string) {
+export function pathKey(path: string) {
   return path.replaceAll("\\", "/").replace(/^(\.\/)+/, "");
 }
 
@@ -42,13 +45,14 @@ export function simulationErrors({ top_module, plusargs = [] }: RtlSimRequest) {
 }
 
 export function simulationRequest(project: ProjectManifest, simulator: RtlSimulator, path: string,
-  top: string, args: string, extras: string[]): RtlSimRequest {
+  top: string, args: string, extras: string[], override?: string[]): RtlSimRequest {
   return {
     project,
     simulator,
     testbench_file: path.trim(),
     top_module: top.trim() || undefined,
     plusargs: args.trim() ? args.trim().split(/\s+/) : [],
-    extra_sources: extraCandidates(extras, project.source_files, path),
+    source_files_override: override,
+    extra_sources: override === undefined ? extraCandidates(extras, project.source_files, path) : extras,
   };
 }

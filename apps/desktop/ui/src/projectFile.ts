@@ -49,6 +49,7 @@ export function parseProject(text: string, backends: BackendInfo[]): ProjectMani
     !project ||
     !strings([project.id, project.name, project.top_module, project.pdk, project.backend_id]) ||
     !strings(project.source_files) ||
+    (project.sim_files !== undefined && !strings(project.sim_files)) ||
     !project.config ||
     typeof project.config !== "object" ||
     Array.isArray(project.config) ||
@@ -72,4 +73,11 @@ export function exportProject(project: ProjectManifest) {
   link.download = "project.json";
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+}
+
+export const projectFolders = ["sources", "sim", "constraints", "logs", "outputs"];
+
+export function projectSlug(name: string) {
+  return name.split(/[^a-z0-9-]+/i).map(word => word.replace(/^-+|-+$/g, "").toLowerCase())
+    .filter(Boolean).join("_").slice(0, 64) || "project";
 }
