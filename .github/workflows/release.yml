@@ -43,6 +43,10 @@ jobs:
           cargo build --release -p openhighway-cli
           cargo build --release -p openhighway-server --features gpu
 
+      - name: Build slang
+        id: slang
+        uses: ./.github/actions/slang
+
       - name: Package (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
@@ -52,6 +56,8 @@ jobs:
           cp target/release/openhighway-server staging/openhighway-${{ matrix.target }}/
           cp README.md staging/openhighway-${{ matrix.target }}/
           cp -r schemas staging/openhighway-${{ matrix.target }}/
+          # The server looks for it next to itself.
+          cp ${{ steps.slang.outputs.directory }}/* staging/openhighway-${{ matrix.target }}/
           mkdir -p dist
           tar -czf dist/openhighway-${{ matrix.target }}.tar.gz -C staging openhighway-${{ matrix.target }}
 
@@ -64,6 +70,8 @@ jobs:
           Copy-Item "target/release/openhighway-server.exe" "staging/openhighway-${{ matrix.target }}/"
           Copy-Item "README.md" "staging/openhighway-${{ matrix.target }}/"
           Copy-Item -Recurse "schemas" "staging/openhighway-${{ matrix.target }}/"
+          # The server looks for it next to itself.
+          Copy-Item "${{ steps.slang.outputs.directory }}/*" "staging/openhighway-${{ matrix.target }}/"
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
           Compress-Archive -Path "staging/openhighway-${{ matrix.target }}" -DestinationPath "dist/openhighway-${{ matrix.target }}.zip"
 
@@ -175,6 +183,10 @@ jobs:
         working-directory: apps/desktop/ui
         run: npm ci
 
+      - name: Build slang
+        id: slang
+        uses: ./.github/actions/slang
+
       - name: Build and bundle
         working-directory: apps/desktop/src-tauri
         shell: bash
@@ -185,7 +197,15 @@ jobs:
             version="{\"version\":\"${BASH_REMATCH[1]}\"}"
           fi
           echo "$version" > "$RUNNER_TEMP/version.json"
-          npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundles }} --config "$RUNNER_TEMP/version.json"
+          # Only here, because every build fails if a file of tauri.conf.json is missing.
+          resources=
+          for file in ../../../${{ steps.slang.outputs.directory }}/*; do
+            resources+="${resources:+,}\"$file\":\"${file##*/}\""
+          done
+          echo "{\"bundle\":{\"resources\":{$resources}}}" > "$RUNNER_TEMP/resources.json"
+          cat "$RUNNER_TEMP/resources.json"
+          npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundles }} \
+            --config "$RUNNER_TEMP/version.json" --config "$RUNNER_TEMP/resources.json"
 
       - name: Collect installers
         shell: bash
