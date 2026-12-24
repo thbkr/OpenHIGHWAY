@@ -127,8 +127,7 @@ async fn a_compiler_replaces_the_estimate() {
     let parameters: Vec<_> = parameters
         .map(|p| (p.name.as_str(), p.default_value.as_str()))
         .collect();
-    // The compiler does not tell the default of a parameter that the project sets.
-    assert_eq!(parameters, [("CHANNELS", "2"), ("DEPTH", "8*8")]);
+    assert_eq!(parameters, [("CHANNELS", "2"), ("DEPTH", "64")]);
     assert_eq!(scan.warnings.len(), 1, "{:?}", scan.warnings);
     assert!(scan.warnings[0].ends_with("not counted as pins: bus"));
 

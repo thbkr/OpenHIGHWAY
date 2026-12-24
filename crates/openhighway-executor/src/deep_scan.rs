@@ -435,15 +435,13 @@ impl DeepScan {
 
         let mut parameters = design.parameters;
         for parameter in &mut parameters {
-            let name = &parameter.name;
-            // The compiler only tells the value that the project sets, and none if there is a mistake.
-            let is_default = !self.parameters.iter().any(|(set, _)| set == name);
-            if is_default && !["", "<unset>"].contains(&parameter.default_value.as_str()) {
-                continue;
+            // The compiler tells no value if there is a mistake.
+            if ["", "<unset>"].contains(&parameter.default_value.as_str()) {
+                let mut written = self.estimate.top_parameters.iter();
+                let written = written.find(|p| p.name == parameter.name);
+                parameter.default_value =
+                    written.map(|p| p.default_value.clone()).unwrap_or_default();
             }
-            let written = self.estimate.top_parameters.iter();
-            let written = written.into_iter().find(|p| p.name == *name);
-            parameter.default_value = written.map(|p| p.default_value.clone()).unwrap_or_default();
         }
         report.top_parameters = parameters;
         report.suggested_top_module = Some(design.top);

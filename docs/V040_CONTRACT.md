@@ -175,9 +175,9 @@ What the types do not tell.
 - `rtl_files`, `package_files`, `testbench_files` and `sim_helper_files` come from the Rust scan with every engine.
 - `engine` is `slang_native` for a `slang` next to the application, in `tool_root` of a local target, or on `PATH`. It is `slang_docker` for the execution target, **also over SSH**. A cached result has the engine that made it, and `duration_ms` of the lookup.
 - `openroad/orfs` has slang only as a plugin of Yosys, which cannot read designs with macros that have no Verilog. Projects with that image use `hpretl/iic-osic-tools` for the scan if it is installed, and the Rust fallback otherwise.
-- Results of a design with errors are returned with a warning, but not cached. Neither is the Rust fallback, so that a newly installed slang is used at once. If slang does not get as far as the top module, the result is the Rust fallback with the message of slang.
+- Results of a design with errors are returned with a warning, but not cached. The Rust fallback is not cached either, so that a newly installed slang is used at once. If slang does not get as far as the top module, the result is the Rust fallback with the message of slang.
 - Files that are only named by `` `include `` count for the hash as well. If a source is only on the SSH server, nothing is cached.
-- `default_value` is the evaluated value (`32` for `` `BUS_W(4) ``). For parameters in `verilog_top_params`, it is the text in the source, because slang only tells the new value. `estimated_io_pins` is for the values of the project.
+- `default_value` is the evaluated value (`32` for `` `BUS_W(4) ``). For parameters in `verilog_top_params`, it is the value that the project sets, so that the values can be written back there. `estimated_io_pins` is for the same values. Text and structures are shown as slang prints them, and cannot be used in `verilog_top_params`.
 - Ports that are interfaces are not counted, and there is a warning that lists them. Modules without a definition, such as memories, are not an error.
 - slang writes all of the design before it is read. A small design takes about 10 ms, or 0.5 to 1 s in a container. CVA6 with 166 files takes 4.5 s, and 50 ms from the cache.
 
