@@ -144,3 +144,54 @@ Shared Rust types live in `crates/openhighway-core/src/v034.rs` (+ additive `#[s
 ## 6. Ownership Boundaries (`AGENTS.md`)
 - **Claude (`feat/v034-verif-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v034.rs`.
 - **GPT (`feat/v034-verif-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
+
+---
+
+## 7. Implementation Notes (Backend)
+
+### Docker and SSH clients
+- `crates/openhighway-runtime/src/locate.rs` looks in `PATH` first and then at the locations of §1. `C:\Program Files\...` is searched as well if `%ProgramFiles%` is not set.
+
+### Simulation
+- `RtlSimResult` is answered with `200` in all cases that concern the simulation: compile errors, missing netlists or models, timeouts and cancellation. `error` then says what to do. A second simulation of the same project is a `409`, and a request with an invalid or missing file is a `400` or `404` as before.
+- After `cancel_rtl_sim`, the pending `run_rtl_sim` returns `succeeded: false` with `error: "the simulation was cancelled"`. The answer of `cancel_rtl_sim` comes when the simulation has ended, so another one can be started right away. `cancelled` is `false` if there was none. **The waveform of a cancelled simulation can be unreadable**, because the simulator is killed. After a timeout it is complete, because the simulator can close it.
+- The live log has `run_id: "sim-<project_id>"` and `node_id: "sim"`. `seq` starts at 1 for every simulation. At most 50,000 lines are shown live. `logs/sim-<time>-<n>.log` has up to 64 MB. There are no `run_started` and `run_finished` events for it.
+- Everything is one call of `sh` on the target (`crates/openhighway-executor/src/rtl_sim.sh`). For ORFS images, `hpretl/iic-osic-tools` is used as before.
+
+### Build cache
+- The key has the simulator, `sim_mode`, `build_profile`, the top modules, and the contents of the sources and headers. The script then compares the version of the simulator, the netlist, the cell models and all files that were really included. This way an entry is never used if a new netlist has been written, or if a file is included that is not in the list.
+- An entry has `state` and `inputs` next to `obj/simv` or `simv`. An interrupted build leaves no `state`, so it is not used.
+- The 8 entries that were used last are kept. `clean_project_work` deletes all of them.
+- **Deviation from §2.2:** `obj/` is not kept across edits. Verilator writes its makefile again each time, and Make then compiles everything again anyway. `ccache` does save that work. It is in the image, and its files are in `sim-cache/.ccache`. Without `ccache` on the target, an edit costs a complete build.
+- `fast_run` and `fast_debug` make no difference for Icarus.
+- FST needs `zlib.h` for Verilator. Without it, the automatic waveform is a VCD.
+
+### Functional gate-level simulation
+- The newest netlist is taken. If only the synthesis was run again, `post_pnr` still uses the older `6_final.v`.
+- `simulator: "auto"` tries Icarus first here, and Verilator only if Icarus cannot compile the files. Verilator does not support all of the primitives in cell models, and gives wrong results for those of IHP SG13G2.
+- Design sources are left out if they only define the design and modules below it. Packages stay, and so do modules that the testbench itself uses.
+- A netlist has no parameters. If the testbench overrides some, compilation fails and `error` says why.
+- There are models for sky130hd, gf180 and IHP SG13G2. There are none for nangate45, asap7 and sky130hs in the images, so these return an `error`.
+
+### Waveforms
+- `find_waveform_edge` also works for analog waveforms, where every sample with another value than the one before is an edge. A signal that is not in the file is a `404`.
+- The first recorded value counts as a transition. If there is none in that direction, `found` is `false` and `x` and `value` are `null`.
+- FST files of Icarus have no parameters at all. Those of Verilator have them, and they are `SignalKind::Other` as well.
+
+### Lint
+- `passed` is `error_count == 0`. Warnings do not count.
+- `code` is what the tool says, without a prefix. Current Verilator versions distinguish `WIDTHTRUNC`, `WIDTHEXPAND` and `UNUSEDSIGNAL`, so the UI should not compare with `WIDTH` and `UNUSED` alone. Errors without a code are `SYNTAX`, or else `ERROR`. `TOOL` means that the tool itself failed. Icarus has no codes. Some of its messages get the code of Verilator, and the other warnings are `WARNING`.
+- Which issues there are depends on the version of the tool on the target. For example, Verilator 5.020 rejects mixed blocking and non-blocking assignments (`BLKANDNBLK`), and 5.054 does not.
+- With `files`, the top module is only given if it is in one of them. Packages are put first.
+- `raw_output` leaves out the middle of very long outputs.
+
+### LVS
+- `supported: false` is only for PDKs without a mapping. A missing layout is a `404`, a running flow or a second LVS of the project is a `409`, and a tool that fails is an error, not a result with `passed: false`.
+- **sky130hs is mapped to `sky130A` but cannot be compared**: `hpretl/iic-osic-tools` does not have its cells. The error names the missing cell.
+- The netlist of ORFS says nothing about the wells of gf180 cells. They are connected to the supply of the same cell before the comparison.
+- `lvs_errors` goes to the run that was the latest one when the comparison started. It is not written if `gds_path` or `netlist_path` is given, since the result then says nothing about the run.
+- `error_count` is at least 1 if `passed` is `false`. It counts the listed differences, and Netgen lists many nets for one wrong connection. `mismatches` is therefore no list of causes.
+- The report is replaced each time. HTTP projects in one workspace with the same `top_module` share its name.
+
+### CLI
+- `openhighway sim --mode --profile --clean`, `openhighway lint` and `openhighway lvs` call the same code. `lint` and `lvs` have `--json`.

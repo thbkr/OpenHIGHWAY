@@ -10,7 +10,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::{ExecOutput, hide_console_window};
+use crate::{ExecOutput, ExecRequest, hide_console_window};
 
 /// How long a cancelled process tree gets to exit after SIGTERM before SIGKILL.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
@@ -29,7 +29,7 @@ impl StreamedProcess {
     pub(crate) fn spawn(
         mut cmd: Command,
         program: &str,
-        node_id: Option<String>,
+        req: &ExecRequest,
         log_tx: mpsc::Sender<LogLine>,
     ) -> Result<Self> {
         // stdin must be closed: EDA shells would otherwise wait on the server's terminal.
@@ -50,12 +50,19 @@ impl StreamedProcess {
             readers.spawn(forward_lines(
                 out,
                 LogSeverity::Stdout,
-                node_id.clone(),
+                req.plain_output,
+                req.node_id.clone(),
                 log_tx.clone(),
             ));
         }
         if let Some(err) = child.stderr.take() {
-            readers.spawn(forward_lines(err, LogSeverity::Stderr, node_id, log_tx));
+            readers.spawn(forward_lines(
+                err,
+                LogSeverity::Stderr,
+                req.plain_output,
+                req.node_id.clone(),
+                log_tx,
+            ));
         }
 
         let pgid = child.id();
@@ -124,7 +131,8 @@ impl Drop for StreamedProcess {
 
 async fn forward_lines<R: AsyncRead + Unpin>(
     stream: R,
-    fallback: LogSeverity,
+    source: LogSeverity,
+    plain: bool,
     node_id: Option<String>,
     log_tx: mpsc::Sender<LogLine>,
 ) {
@@ -149,7 +157,11 @@ async fn forward_lines<R: AsyncRead + Unpin>(
                 seq,
                 timestamp: Utc::now(),
                 node_id: node_id.clone(),
-                severity: classify_severity(&text, fallback),
+                severity: if plain {
+                    source
+                } else {
+                    classify_severity(&text, source)
+                },
                 text,
             })
             .await;

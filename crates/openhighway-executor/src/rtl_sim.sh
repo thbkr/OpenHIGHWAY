@@ -1,0 +1,308 @@
+# Builds a simulation unless it is in the cache, runs it, and finds its waveform. All of that is one
+# script, because every container that has to be started takes time.
+#
+# Arguments: number of directories to create, those directories, and the files to compile, the
+# testbench last. Paths of files have no spaces and special characters. Variables:
+#
+# SIM_MARK        In front of lines that are not output of the tools.
+# SIM_TOOLS       Tool location of the target, may be empty.
+# SIM_WORK        Work directory of the project.
+# SIM_SIMULATORS  Those that may be used, the best one first.
+# SIM_FALLBACK    1 to try the next one if the sources cannot be compiled.
+# SIM_KEY_IVERILOG, SIM_KEY_VERILATOR  Names for what is built from the current sources.
+# SIM_CLEAN       1 to build again in any case.
+# SIM_MODE        rtl, post_synth or post_pnr.
+# SIM_PROFILE     fast_debug or fast_run.
+# SIM_TOP         Top module of the testbench.
+# SIM_DESIGN      Module that a netlist replaces.
+# SIM_PDK, SIM_PLATFORM  What the PDK, and the platform of ORFS, may be called.
+# SIM_HEADERS, SIM_INCLUDES  Files that are included, and options with their directories.
+# SIM_FORMAT      Waveform that the testbench writes: vcd or fst.
+# SIM_PLUSARGS    Arguments for the simulation, without spaces and special characters.
+# SIM_TIMEOUT     Seconds that the simulation may take.
+# SIM_FILE_LIMIT  Limit for every file that is written, in blocks of 512 bytes.
+
+if [ -n "$SIM_TOOLS" ]; then PATH="$SIM_TOOLS:$SIM_TOOLS/bin:$PATH"; export PATH; fi
+
+has() { command -v "$1" >/dev/null 2>&1; }
+say() { printf '%s%s\n' "$SIM_MARK" "$1"; }
+
+# Whatever containers and login scripts print comes before this.
+say begin
+say begin >&2
+
+cache=$SIM_WORK/sim-cache
+waves=$SIM_WORK/sim
+mkdir -p -- "$cache" "$waves" || exit 1
+: > "$waves/started"
+rm -f -- "$waves/waves.vcd" "$waves/waves.fst" "$waves/timeout"
+while [ "$SIM_DIRS" -gt 0 ]; do mkdir -p -- "$1"; shift; SIM_DIRS=$((SIM_DIRS - 1)); done
+
+missing=
+for file in $SIM_HEADERS "$@"; do
+  if [ ! -f "$file" ]; then say "missing:$file"; missing=1; fi
+done
+if [ -n "$missing" ]; then exit 92; fi
+
+# --- Netlist
+
+newest() { ls -1t -- "$@" 2>/dev/null | head -n 1; }
+
+netlist=
+defines=
+case $SIM_MODE in
+  post_synth)
+    netlist=$(newest "$SIM_WORK"/results/*/"$SIM_DESIGN"/*/1_synth.v \
+      "$SIM_WORK"/results/*/"$SIM_DESIGN"/*/1_2_yosys.v \
+      "$SIM_WORK"/results/*/"$SIM_DESIGN"/*/1_1_yosys.v \
+      "$SIM_WORK"/runs/openhighway/*-yosys-synthesis/"$SIM_DESIGN".nl.v) ;;
+  post_pnr)
+    netlist=$(newest "$SIM_WORK"/results/*/"$SIM_DESIGN"/*/6_final.v \
+      "$SIM_WORK"/runs/openhighway/final/nl/"$SIM_DESIGN".nl.v)
+    if [ -z "$netlist" ]; then
+      netlist=$(newest "$SIM_WORK/runs/openhighway/final/pnl/$SIM_DESIGN.pnl.v")
+      defines=${netlist:+-DUSE_POWER_PINS}
+    fi ;;
+esac
+if [ "$SIM_MODE" != rtl ]; then
+  if [ -z "$netlist" ]; then exit 94; fi
+  defines="$defines -DFUNCTIONAL -DUNIT_DELAY=#0"
+fi
+
+# Prints the Verilog models of the cells in the netlist. A library belongs to it if it defines one
+# of its cells. Only one PDK may be used, since variants define the same ones.
+find_models() {
+  for root in "$PDK_ROOT" "${SIM_TOOLS:-/usr}/share/pdk" /foss/pdks "$HOME/.ciel" "$HOME/.volare" /usr/local/share/pdk; do
+    if [ -n "$root" ] && [ -d "$root/$SIM_PDK/libs.ref" ]; then
+      models_in "$root/$SIM_PDK/libs.ref"/*/verilog && return
+    fi
+  done
+  for root in "$FLOW_HOME" "$SIM_TOOLS/flow" "$SIM_TOOLS" /OpenROAD-flow-scripts/flow; do
+    if [ -d "$root/platforms/$SIM_PLATFORM/verilog" ]; then
+      models_in "$root/platforms/$SIM_PLATFORM/verilog" "$root/platforms/$SIM_PLATFORM/verilog"/*/ && return
+    fi
+  done
+  return 1
+}
+models_in() {
+  found=1
+  for library in "$@"; do
+    models=$(ls -1 -- "$library"/*.v 2>/dev/null | grep -v -e 'blackbox' -e '_bb\.v$' -e '_pg\.v$' -e '_pwr\.v$')
+    if [ -n "$models" ] && awk '
+      NR == FNR { if (NF > 1) used[$1]; next }
+      $1 == "module" { name = $2; sub(/[(;#].*/, "", name); if (name in used) { found = 1; exit } }
+      END { exit !found }' "$netlist" $models
+    then
+      echo "$models"; found=0
+    fi
+  done
+  return $found
+}
+
+# --- Simulators
+
+available=
+for candidate in $SIM_SIMULATORS; do
+  case $candidate in
+    iverilog) has iverilog && has vvp || continue ;;
+    verilator) has verilator || continue ;;
+    # Earlier ones cannot run testbenches.
+    verilator5)
+      has verilator || continue
+      case $(verilator --version 2>/dev/null) in "Verilator "[1-4].*) continue ;; esac
+      candidate=verilator ;;
+  esac
+  case " $available " in *" $candidate "*) ;; *) available="$available $candidate" ;; esac
+done
+if [ -z "$available" ]; then exit 93; fi
+if [ "$SIM_FALLBACK" != 1 ]; then available=$(set -- $available; echo "$1"); fi
+
+use() {
+  simulator=$1
+  case $simulator in
+    iverilog) entry=$cache/$SIM_KEY_IVERILOG; binary=$entry/simv ;;
+    verilator) entry=$cache/$SIM_KEY_VERILATOR; binary=$entry/obj/simv ;;
+  esac
+}
+
+# --- Cache
+
+if has sha256sum; then sum=sha256sum; elif has shasum; then sum='shasum -a 256'; else sum=cksum; fi
+
+# What an entry was built from. The key does not know the version of the simulator, and files that
+# are included without being listed.
+state() {
+  case $simulator in
+    iverilog) iverilog -V 2>/dev/null | head -n 1 ;;
+    verilator) verilator --version 2>/dev/null ;;
+  esac
+  echo "$netlist"
+  tr '\n' '\0' < "$entry/inputs" | xargs -0 $sum
+}
+
+is_cached() {
+  [ -f "$entry/state" ] && [ -f "$binary" ] && [ "$(state 2>/dev/null)" = "$(cat "$entry/state")" ]
+}
+
+# --- Build
+
+if sed 's|//.*||' $SIM_HEADERS "$@" 2>/dev/null | grep -q '[$]dumpvars'; then dumps=1; else dumps=; fi
+
+# Records all signals of a testbench that does not do so itself. Arguments: extension, scope, and
+# what follows the module.
+write_dump_module() {
+  cat > "$entry/openhighway_dump.v" <<END
+// Generated by OpenHIGHWAY: records the signals of testbenches without \$dumpvars.
+module openhighway_dump;
+  initial begin
+    \$dumpfile("$waves/waves.$1");
+    \$dumpvars$2;
+  end
+endmodule
+$3
+END
+}
+
+build_iverilog() {
+  if [ -z "$dumps" ]; then
+    # A second top module. It comes after the testbench, so that its time scale applies.
+    write_dump_module fst "(0, $SIM_TOP)" ""
+    set -- "$@" -s openhighway_dump "$entry/openhighway_dump.v"
+  fi
+  iverilog -g2012 -M "$entry/read" -o "$binary" -s "$SIM_TOP" $defines $SIM_INCLUDES "$@" $netlist $models || return 1
+  sort -u "$entry/read" > "$entry/inputs"
+}
+
+build_verilator() {
+  if [ -n "$dumps" ]; then
+    format=$SIM_FORMAT
+  elif echo '#include <zlib.h>' | ${CXX:-c++} -E -x c++ - >/dev/null 2>&1; then
+    format=fst
+  else
+    format=vcd
+  fi
+  if [ -z "$dumps" ]; then
+    # Only one top module is possible, so it becomes a part of the testbench.
+    write_dump_module "$format" "" "bind $SIM_TOP openhighway_dump openhighway_dump_i();"
+    set -- "$@" "$entry/openhighway_dump.v"
+  fi
+  if [ "$format" = fst ]; then trace=--trace-fst; else trace=--trace; fi
+  if [ "$SIM_PROFILE" = fast_run ]; then
+    set -- -O3 -CFLAGS -O3 "$@"
+  else
+    set -- -CFLAGS -O0 "$@"
+  fi
+  # Models of cells mix both kinds of assignments.
+  if [ -n "$netlist" ]; then set -- -Wno-BLKANDNBLK "$@"; fi
+  if has ccache; then
+    OBJCACHE=ccache
+    CCACHE_DIR=${CCACHE_DIR:-$PWD/$cache/.ccache}
+    CCACHE_MAXSIZE=${CCACHE_MAXSIZE:-1G}
+    export OBJCACHE CCACHE_DIR CCACHE_MAXSIZE
+    if [ "$SIM_CLEAN" = 1 ]; then CCACHE_RECACHE=1; export CCACHE_RECACHE; fi
+  fi
+  mkdir -p -- "$entry/obj"
+  # Otherwise, the waveform of a simulation that is stopped would be incomplete.
+  cat > "$entry/obj/openhighway_stop.cpp" <<'END'
+// Generated by OpenHIGHWAY: ends the simulation in an orderly way if it is told to stop.
+#include <csignal>
+#include "verilated.h"
+static void stop(int number) {
+    std::signal(number, SIG_DFL);
+    Verilated::threadContextp()->gotFinish(true);
+}
+static const auto previous = std::signal(SIGTERM, stop);
+END
+  # Verilator before 5.038 ignores assertions unless told otherwise, so that a testbench would pass
+  # whatever they say.
+  verilator --binary --timing --assert "$trace" -Wno-fatal -j 0 --top-module "$SIM_TOP" \
+    --Mdir "$entry/obj" -o simv $defines $SIM_INCLUDES "$@" $netlist $models openhighway_stop.cpp || return 1
+  # `targets : files`
+  sed 's/^[^:]*: *//' "$entry/obj/V${SIM_TOP}__ver.d" | tr ' ' '\n' | grep -v -e '^$' -e 'verilator_bin' |
+    sort -u > "$entry/inputs"
+}
+
+build() {
+  rm -rf -- "${entry:?}"
+  mkdir -p -- "$entry" || return 1
+  "build_$simulator" "$@" || return 1
+  # Without it, the entry is not used again.
+  state > "$entry/state.tmp" 2>/dev/null && mv -f -- "$entry/state.tmp" "$entry/state"
+  return 0
+}
+
+ulimit -f "$SIM_FILE_LIMIT" 2>/dev/null
+cached=
+if [ "$SIM_CLEAN" != 1 ]; then
+  for candidate in $available; do
+    use "$candidate"
+    if is_cached; then cached=1; break; fi
+  done
+fi
+if [ -n "$cached" ]; then
+  say "simulator:$simulator"
+  say cached:
+else
+  models=
+  if [ -n "$netlist" ]; then
+    models=$(find_models) || {
+      say "cell:$(awk '$1 ~ /__|_ASAP7_|^sg13|_X[0-9]+$/ { print $1; exit }' "$netlist")"
+      exit 95
+    }
+  fi
+  built=
+  for candidate in $available; do
+    use "$candidate"
+    say "simulator:$simulator"
+    if build "$@"; then built=1; break; fi
+    rm -rf -- "${entry:?}"
+  done
+  if [ -z "$built" ]; then exit 90; fi
+fi
+
+# The latest ones stay.
+touch -- "$entry"
+ls -1td -- "$cache"/*/ | tail -n +9 | while read -r old; do rm -rf -- "${old:?}"; done
+
+# --- Run
+
+set -- $SIM_PLUSARGS
+if [ "$simulator" = iverilog ]; then
+  if [ -z "$dumps" ] || [ "$SIM_FORMAT" = fst ]; then set -- -fst "$@"; fi
+  set -- vvp -n "$binary" "$@"
+else
+  set -- "$binary" "$@"
+fi
+# Otherwise, output would only arrive in large blocks.
+if has stdbuf; then set -- stdbuf -oL "$@"; fi
+say running:
+"$@" &
+simulation=$!
+(
+  trap 'kill "$nap" 2>/dev/null; exit' TERM
+  sleep "$SIM_TIMEOUT" & nap=$!
+  wait "$nap"
+  : > "$waves/timeout"
+  kill -TERM "$simulation"
+  sleep 5 & nap=$!
+  wait "$nap"
+  kill -KILL "$simulation"
+) >/dev/null 2>&1 &
+watchdog=$!
+wait "$simulation"
+code=$?
+kill -TERM "$watchdog" 2>/dev/null
+if [ -f "$waves/timeout" ]; then say timeout:; fi
+
+# --- Waveform
+
+latest=
+while read -r file; do
+  if [ ! -s "$file" ] || [ "$waves/started" -nt "$file" ]; then continue; fi
+  if [ -z "$latest" ] || [ "$file" -nt "$latest" ]; then latest=$file; fi
+done <<END
+$(find . \( -name .git -o -name .openhighway-work -o -name .venv -o -name node_modules -o -name target \) -prune -o -type f \( -name '*.vcd' -o -name '*.fst' \) -print
+find "$waves" -type f \( -name '*.vcd' -o -name '*.fst' \) -print)
+END
+if [ -n "$latest" ]; then say "waveform:$latest"; fi
+exit "$code"

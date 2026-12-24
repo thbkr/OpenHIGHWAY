@@ -823,3 +823,74 @@ async fn logs_netlists_and_databases_are_served() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn edges_lint_lvs_and_cancellation_are_served() {
+    let root = new_workspace("server-verify");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    let (status, reply) = call(&app, "POST", "/api/sim/cancel/p1", None).await;
+    assert_eq!(
+        (status, reply),
+        (StatusCode::OK, json!({ "cancelled": false }))
+    );
+
+    let vcd = "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+               $upscope $end\n$enddefinitions $end\n#0\n0!\n#5\n1!\n#90\n0!\n#100\n";
+    std::fs::write(root.join("a.vcd"), vcd).unwrap();
+    let (_, info) = call(&app, "GET", "/api/waveform/info?id=a.vcd", None).await;
+    let signal = &info["signals"][0]["id"];
+    let edge = |signal: &Value, from: f64, direction: &str| {
+        json!({
+            "document_id": "a.vcd", "signal_id": signal, "from_x": from, "direction": direction,
+        })
+    };
+    let uri = "/api/waves/edge";
+    for (from, direction, expected) in [
+        (
+            5.0,
+            "next",
+            json!({ "found": true, "x": 90.0, "value": "0" }),
+        ),
+        (
+            90.0,
+            "prev",
+            json!({ "found": true, "x": 5.0, "value": "1" }),
+        ),
+        (
+            90.0,
+            "next",
+            json!({ "found": false, "x": null, "value": null }),
+        ),
+    ] {
+        let (status, found) = post_json(&app, uri, edge(signal, from, direction)).await;
+        assert_eq!((status, found), (StatusCode::OK, expected));
+    }
+    let (status, _) = post_json(&app, uri, edge(&json!("none"), 0.0, "next")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    for (path, expected) in [("../a.sv", 400), ("none.sv", 404)] {
+        let request = json!({ "project": project(), "files": [path] });
+        let (status, reply) = post_json(&app, "/api/rtl/lint", request).await;
+        assert_eq!(status.as_u16(), expected, "{path}: {reply}");
+    }
+
+    let lvs = "/api/signoff/lvs";
+    let mut request = json!({ "project": project() });
+    request["project"]["pdk"] = json!("asap7");
+    let (status, result) = post_json(&app, lvs, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{result}");
+    assert_eq!(
+        (&result["supported"], &result["passed"]),
+        (&json!(false), &json!(false))
+    );
+    request["project"]["pdk"] = json!("sky130hd");
+    for (path, expected) in [("../a.gds", 400), ("none.gds", 404)] {
+        request["gds_path"] = json!(path);
+        let (status, reply) = post_json(&app, lvs, request.clone()).await;
+        assert_eq!(status.as_u16(), expected, "{path}: {reply}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

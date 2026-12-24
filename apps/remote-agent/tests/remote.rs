@@ -100,6 +100,7 @@ fn sh(script: &str, cancel: &CancellationToken) -> ExecRequest {
         cwd: ".".into(),
         env: BTreeMap::new(),
         node_id: Some("synth".into()),
+        plain_output: false,
         cancel: cancel.clone(),
     }
 }

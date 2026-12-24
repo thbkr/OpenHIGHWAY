@@ -1,6 +1,6 @@
 //! Values of one signal, and their reduction to what a viewport can show.
 
-use openhighway_core::{AnalogBucket, DigitalTransition, WaveformSeries};
+use openhighway_core::{AnalogBucket, DigitalTransition, EdgeDirection, WaveformSeries};
 use std::ops::Range;
 use std::sync::Arc;
 use wellen::{Signal, SignalValueRef};
@@ -169,6 +169,15 @@ impl DigitalTrace {
         (x, y)
     }
 
+    /// The closest transition before or after a position, which does not count itself.
+    pub(crate) fn edge(&self, from: f64, direction: EdgeDirection) -> Option<(f64, String)> {
+        let i = match direction {
+            EdgeDirection::Prev => first(0..self.len(), |i| self.x(i) >= from).checked_sub(1)?,
+            EdgeDirection::Next => first(0..self.len(), |i| self.x(i) > from),
+        };
+        (i < self.len()).then(|| (self.x(i), self.value(i)))
+    }
+
     pub(crate) fn query(&self, view: &Viewport, signal_id: &str, bit_width: u32) -> WaveformSeries {
         let start = first(0..self.len(), |i| self.x(i) >= view.low);
         let end = first(start..self.len(), |i| self.x(i) > view.high);
@@ -262,6 +271,23 @@ impl AnalogTrace {
             samples(to * BLOCK..range.end),
         ];
         extremes(parts.into_iter())
+    }
+
+    /// The closest sample before or after a position that differs from the one before it.
+    pub(crate) fn edge(&self, from: f64, direction: EdgeDirection) -> Option<(f64, String)> {
+        let count = self.y.len();
+        let mut changes = |i: &usize| *i > 0 && self.y[*i] != self.y[*i - 1];
+        let i = match direction {
+            EdgeDirection::Prev => {
+                let end = first(0..count, |i| self.x[i] >= from);
+                (0..end).rev().find(&mut changes)
+            }
+            EdgeDirection::Next => {
+                let start = first(0..count, |i| self.x[i] > from);
+                (start..count).find(&mut changes)
+            }
+        }?;
+        Some((self.x[i], self.y[i].to_string()))
     }
 
     /// Value on the line between sample `i - 1` and sample `i`.

@@ -37,7 +37,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
 type Shared = State<Arc<AppState>>;
 
 /// Loading a waveform takes long enough to hold up other requests.
-async fn with_waveforms<T: Serialize + Send + 'static>(
+pub(crate) async fn with_waveforms<T: Serialize + Send + 'static>(
     state: Arc<AppState>,
     work: impl FnOnce(&WaveformStore) -> Result<T> + Send + 'static,
 ) -> Response {

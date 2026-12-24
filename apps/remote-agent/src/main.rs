@@ -146,6 +146,7 @@ impl Agent {
             cwd: command.cwd,
             env: wrapped.env,
             node_id: command.node_id,
+            plain_output: command.plain_output,
             cancel: cancel.clone(),
         };
         let mut running = std::pin::pin!(runtime.exec(request, log_tx));

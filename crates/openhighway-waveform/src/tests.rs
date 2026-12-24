@@ -654,3 +654,98 @@ fn large_waveforms_are_answered_quickly() {
         );
     }
 }
+
+fn edge(
+    store: &WaveformStore,
+    document_id: &str,
+    signal_id: &str,
+    from_x: f64,
+    direction: EdgeDirection,
+) -> Option<(f64, String)> {
+    let request = WaveformEdgeRequest {
+        document_id: document_id.into(),
+        signal_id: signal_id.into(),
+        from_x,
+        direction,
+    };
+    let edge = store.find_edge(&request).unwrap();
+    assert_eq!(
+        (edge.found, edge.found),
+        (edge.x.is_some(), edge.value.is_some())
+    );
+    edge.x.zip(edge.value)
+}
+
+#[test]
+fn edges_are_found_wherever_they_are() {
+    use EdgeDirection::{Next, Prev};
+    let ws = TestWorkspace::new("edge");
+    // Changes every 5 ps, then nothing for a long time.
+    let mut vcd = String::from(
+        "$timescale 1ps $end $scope module t $end $var wire 4 ! c $end $upscope $end $enddefinitions $end\n",
+    );
+    for i in 0..100_000 {
+        vcd += &format!("#{}\nb{:b} !\n", i * 5, i % 16);
+    }
+    vcd += "#900000000\nbx !\n#1000000000\n";
+    ws.write("far.vcd", &vcd);
+    let store = ws.store();
+    let at = |from, direction| edge(&store, "far.vcd", "t.c", from, direction);
+    let found = |x: f64, value: &str| Some((x, value.to_string()));
+    // In microseconds.
+    let (last, far) = (at(400.0, Prev).unwrap().0, 900.0);
+    assert!(close(last, 0.499_995));
+    assert_eq!(at(last, Next), found(far, "xxxx"));
+    assert_eq!(at(far, Next), None);
+    assert_eq!(at(1e300, Prev), found(far, "xxxx"));
+    assert_eq!(at(far, Prev), found(last, "1111"));
+    assert_eq!(at(0.0, Prev), None);
+    assert_eq!(at(-1.0, Next), found(0.0, "0000"));
+
+    // Going from one to the next leaves none out, in both directions.
+    let mut x = 0.0;
+    for i in 1..200 {
+        let (next, value) = at(x, Next).unwrap();
+        assert_eq!(value, format!("{:04b}", i % 16));
+        assert_eq!(at(next, Prev).unwrap().0, x);
+        x = next;
+    }
+
+    for file in ["counter.vcd", "counter.fst"] {
+        let at = |from, direction| edge(&store, file, "tb.dut.count", from, direction);
+        assert_eq!(at(30.0, Next), found(35.0, "00000010"), "{file}");
+        assert_eq!(at(35.0, Next), found(45.0, "00000011"), "{file}");
+        assert_eq!(at(35.0, Prev), found(25.0, "00000001"), "{file}");
+        // 0.75 until 15 ns, then 1.0.
+        let at = |from, direction| edge(&store, file, "tb.level", from, direction);
+        assert_eq!(at(14.0, Next), found(15.0, "1"), "{file}");
+        assert!(at(15.0, Prev).unwrap().0 < 15.0);
+    }
+
+    let request = |signal_id: &str, from_x| WaveformEdgeRequest {
+        document_id: "far.vcd".into(),
+        signal_id: signal_id.into(),
+        from_x,
+        direction: Next,
+    };
+    let unknown = store.find_edge(&request("t.d", 0.0));
+    assert!(matches!(unknown, Err(CoreError::NotFound(_))));
+    let nowhere = store.find_edge(&request("t.c", f64::NAN));
+    assert!(matches!(nowhere, Err(CoreError::Config(_))));
+}
+
+#[test]
+fn parameters_are_no_signals() {
+    let ws = TestWorkspace::new("parameters");
+    ws.write(
+        "p.vcd",
+        "$timescale 1ns $end $scope module t $end $var parameter 32 ! WIDTH $end\n\
+         $var real_parameter 64 # RATIO $end $var parameter 1 % ON $end $var reg 1 \" clk $end\n\
+         $upscope $end $enddefinitions $end\n#0\nb100 !\nr0.5 #\n1%\n0\"\n#5\n1\"\n",
+    );
+    let info = ws.store().describe("p.vcd").unwrap();
+    for name in ["t.WIDTH", "t.RATIO", "t.ON"] {
+        assert_eq!(signal(&info, name).kind, SignalKind::Other, "{name}");
+    }
+    assert_eq!(signal(&info, "t.clk").kind, SignalKind::Reg);
+}

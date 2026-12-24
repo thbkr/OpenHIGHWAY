@@ -359,6 +359,16 @@ fn opening_a_project_restores_its_runs() {
     let ids: Vec<&str> = opened.runs.iter().map(|r| r.run_id.as_str()).collect();
     assert_eq!(ids, ["run-1", "run-2"]);
 
+    let id = &created.project.id;
+    set_lvs_errors(&fixture.root, id, "run-2", 3).unwrap();
+    let errors = |i: usize| {
+        let runs = load_runs(&fixture.root, id).unwrap();
+        runs[i].metrics.digital.as_ref().and_then(|d| d.lvs_errors)
+    };
+    assert_eq!((errors(0), errors(1)), (None, Some(3)));
+    let unknown = set_lvs_errors(&fixture.root, id, "run-9", 0);
+    assert!(matches!(unknown, Err(CoreError::NotFound(_))));
+
     // A damaged history does not get in the way, and is not thrown away.
     fixture.put(&file, "[{");
     assert!(load_runs(&fixture.root, &created.project.id).is_err());

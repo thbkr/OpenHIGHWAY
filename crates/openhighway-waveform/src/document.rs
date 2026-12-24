@@ -1,8 +1,8 @@
 //! An opened waveform file.
 
 use openhighway_core::{
-    CoreError, DEMO_WAVEFORM_ID, Result, WaveformDomain, WaveformFormat, WaveformInfo,
-    WaveformQueryRequest, WaveformQueryResponse,
+    CoreError, DEMO_WAVEFORM_ID, Result, WaveformDomain, WaveformEdgeRequest, WaveformEdgeResponse,
+    WaveformFormat, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Cursor};
@@ -188,6 +188,33 @@ impl Document {
         Ok(trace)
     }
 
+    fn position(&self, signal_id: &str) -> Result<usize> {
+        let position = self.index.get(signal_id).copied();
+        position.ok_or_else(|| {
+            let document_id = &self.info.document_id;
+            CoreError::NotFound(format!("signal '{signal_id}' in '{document_id}'"))
+        })
+    }
+
+    pub(crate) fn edge(&self, req: &WaveformEdgeRequest) -> Result<WaveformEdgeResponse> {
+        if !req.from_x.is_finite() {
+            return Err(CoreError::Config(format!(
+                "{} is not a position",
+                req.from_x
+            )));
+        }
+        let edge = match &*self.trace(self.position(&req.signal_id)?)? {
+            Trace::Digital(trace) => trace.edge(req.from_x, req.direction),
+            Trace::Analog(trace) => trace.edge(req.from_x, req.direction),
+        };
+        let (x, value) = edge.unzip();
+        Ok(WaveformEdgeResponse {
+            found: x.is_some(),
+            x,
+            value,
+        })
+    }
+
     pub(crate) fn query(&self, req: &WaveformQueryRequest) -> Result<WaveformQueryResponse> {
         let [low, high] = req.x_range;
         if !(low.is_finite() && high.is_finite() && low < high) {
@@ -205,9 +232,7 @@ impl Document {
         let mut requested = HashSet::new();
         let ids = req.signal_ids.iter().filter(|id| requested.insert(*id));
         let series = ids.map(|id| {
-            let i = *self.index.get(id).ok_or_else(|| {
-                CoreError::NotFound(format!("signal '{id}' in '{}'", self.info.document_id))
-            })?;
+            let i = self.position(id)?;
             let info = &self.info.signals[i];
             Ok(match &*self.trace(i)? {
                 Trace::Digital(trace) => trace.query(&view, id, info.bit_width),

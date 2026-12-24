@@ -3,7 +3,7 @@
 //! - [`Workspace`]: the file manager, confined to the workspace directory.
 //! - [`ProjectStore`]: opens, saves and creates `.ohw` projects, remembers recent ones, and
 //!   imports files.
-//! - [`load_runs`], [`append_run`]: the persistent run history of a project.
+//! - [`load_runs`], [`append_run`], [`set_lvs_errors`]: the persistent run history of a project.
 //! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
@@ -32,7 +32,7 @@ pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
-pub use history::{append_run, load_runs};
+pub use history::{append_run, load_runs, set_lvs_errors};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{

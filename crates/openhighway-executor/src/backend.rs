@@ -141,6 +141,7 @@ impl ExecContext {
             cwd: ".".into(),
             env,
             node_id: self.node_id.clone(),
+            plain_output: false,
             cancel: self.cancel.clone(),
         }
     }

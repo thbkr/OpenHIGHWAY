@@ -12,9 +12,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-/// Records its arguments. `simv` contains what `vvp` does.
+/// Records its arguments, and how often it was called.
 const FAKE_IVERILOG: &str = r#"#!/bin/sh
+if [ "$1" = -V ]; then echo "Icarus Verilog version 12.0"; cat tools/patch 2>/dev/null; exit; fi
+echo >> iverilog.calls
 printf '%s\n' "$@" > iverilog.args
+if [ -f rtl/defs.vh ]; then echo rtl/defs.vh > "$3"; fi
+printf 'rtl/dut.v\nrtl/tb.v\n' >> "$3"
 if grep -q SYNTAX_ERROR rtl/dut.v; then echo "rtl/dut.v:3: syntax error" >&2; exit 2; fi
 while [ "$1" != -o ]; do shift; done
 echo fake > "$2"
@@ -25,7 +29,7 @@ echo "hello from vvp"
 echo "a warning" >&2
 if [ -f block ]; then touch blocked; sleep 60; fi
 if [ -f fail ]; then exit 1; fi
-if grep -q dumpvars rtl/tb.v; then echo data > out.fst; else echo data > .openhighway-work/p/sim/waves.vcd; fi
+if grep -q dumpvars rtl/tb.v; then echo data > out.fst; else echo data > .openhighway-work/p/sim/waves.fst; fi
 "#;
 
 /// Compiles to a script that records its arguments.
@@ -33,7 +37,7 @@ const FAKE_VERILATOR: &str = r#"#!/bin/sh
 if [ "$1" = --version ]; then cat tools/version; exit; fi
 printf '%s\n' "$@" > verilator.args
 while [ "$1" != --Mdir ]; do shift; done
-mkdir -p "$2"
+echo "$2/Vtb.cpp : /opt/verilator_bin rtl/dut.v rtl/tb.v" > "$2/Vtb__ver.d"
 printf '#!/bin/sh\nprintf "%%s\\n" "$@" > simv.args\nif [ -d results ]; then echo data > results/xcelium/tb.vcd; fi\n' > "$2/simv"
 chmod +x "$2/simv"
 "#;
@@ -68,6 +72,20 @@ impl Workspace {
 
     fn read(&self, path: &str) -> String {
         std::fs::read_to_string(self.0.join(path)).unwrap()
+    }
+
+    /// Directories of what was compiled.
+    fn cached(&self) -> Vec<String> {
+        let cache = ".openhighway-work/p/sim-cache";
+        let entries = std::fs::read_dir(self.0.join(cache)).unwrap();
+        let names = entries.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+        let mut names: Vec<String> = names.filter(|name| !name.starts_with('.')).collect();
+        names.sort();
+        names.iter().map(|name| format!("{cache}/{name}")).collect()
+    }
+
+    fn compilations(&self) -> usize {
+        self.read("iverilog.calls").lines().count()
     }
 
     fn manager(&self) -> RunManager {
@@ -150,12 +168,16 @@ async fn compiles_and_records_signals() {
     assert_eq!(result.stderr, "a warning\n");
     assert_eq!(result.error, None);
     let waveform = result.waveform_path.unwrap();
-    assert_eq!(waveform, ".openhighway-work/p/sim/waves.vcd");
-    let dir = ".openhighway-work/p/sim";
+    assert_eq!(waveform, ".openhighway-work/p/sim/waves.fst");
+    let [dir] = &workspace.cached()[..] else {
+        panic!("{:?}", workspace.cached());
+    };
     assert_eq!(
         workspace.read("iverilog.args").lines().collect::<Vec<_>>(),
         [
             "-g2012",
+            "-M",
+            &format!("{dir}/read"),
             "-o",
             &format!("{dir}/simv"),
             "-s",
@@ -169,7 +191,16 @@ async fn compiles_and_records_signals() {
             &format!("{dir}/openhighway_dump.v"),
         ]
     );
-    assert_eq!(workspace.read("vvp.args"), format!("-n\n{dir}/simv\n"));
+    assert_eq!(
+        workspace.read("vvp.args"),
+        format!("-n\n{dir}/simv\n-fst\n")
+    );
+    let dump = workspace.read(&format!("{dir}/openhighway_dump.v"));
+    assert!(
+        dump.contains("$dumpfile(\".openhighway-work/p/sim/waves.fst\");")
+            && dump.contains("$dumpvars(0, tb);"),
+        "{dump}"
+    );
 }
 
 #[tokio::test]
@@ -362,6 +393,228 @@ async fn shutdown_stops_simulations() {
     assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
 }
 
+#[tokio::test]
+async fn unchanged_sources_are_compiled_once() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let base = workspace.fake();
+    let run = async |change: &dyn Fn(&mut RtlSimRequest)| {
+        let mut request = base.clone();
+        change(&mut request);
+        let result = manager.run_rtl_sim(request).await.unwrap();
+        assert!(result.succeeded, "{result:?}");
+        assert!(result.waveform_path.is_some(), "{result:?}");
+        assert_eq!(result.stdout, "hello from vvp\n");
+        result.cache_hit
+    };
+    assert!(!run(&|_| ()).await);
+    assert!(run(&|_| ()).await);
+    assert!(run(&|r| r.plusargs = vec!["+SEED=1".into()]).await);
+    assert!(workspace.read("vvp.args").ends_with("-fst\n+SEED=1\n"));
+    assert_eq!(workspace.compilations(), 1);
+
+    assert!(!run(&|r| r.clean_build = true).await);
+    assert!(!run(&|r| r.build_profile = SimBuildProfile::FastRun).await);
+    assert!(!run(&|r| r.top_module = Some("other".into())).await);
+    // All of them are kept.
+    assert!(run(&|_| ()).await);
+    assert_eq!(workspace.cached().len(), 3);
+
+    workspace.write("rtl/dut.v", &format!("{DUT}// changed\n"));
+    assert!(!run(&|_| ()).await);
+    workspace.write("rtl/dut.v", DUT);
+    assert!(run(&|_| ()).await);
+
+    // A header that is not among the files of the project, and another version of the tool.
+    workspace.write("rtl/defs.vh", "`define A 1");
+    assert!(!run(&|r| r.clean_build = true).await);
+    assert!(run(&|_| ()).await);
+    workspace.write("rtl/defs.vh", "`define A 2");
+    assert!(!run(&|_| ()).await);
+    workspace.write("tools/patch", "p1");
+    std::fs::write(
+        workspace.0.join("tools/bin/iverilog"),
+        FAKE_IVERILOG.replace("12.0", "13.0"),
+    )
+    .unwrap();
+    assert!(!run(&|_| ()).await);
+    assert!(run(&|_| ()).await);
+}
+
+#[tokio::test]
+async fn failed_builds_and_old_ones_are_not_kept() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let request = workspace.fake();
+    workspace.write("rtl/dut.v", "SYNTAX_ERROR");
+    for _ in 0..2 {
+        let failed = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert!(!failed.succeeded && !failed.cache_hit);
+        assert!(workspace.cached().is_empty());
+    }
+    for i in 0..10 {
+        workspace.write("rtl/dut.v", &format!("{DUT}// {i}\n"));
+        let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert!(result.succeeded && !result.cache_hit);
+    }
+    assert_eq!(workspace.cached().len(), 8);
+    for (i, is_kept) in [(9, true), (2, true), (1, false)] {
+        workspace.write("rtl/dut.v", &format!("{DUT}// {i}\n"));
+        let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert_eq!(result.cache_hit, is_kept, "{i}");
+    }
+}
+
+#[tokio::test]
+async fn profiles_change_what_verilator_does() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let mut request = workspace.fake_auto("Verilator 5.020 2024-01-01");
+    request.simulator = RtlSimulator::Verilator;
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    let args = workspace.read("verilator.args");
+    assert!(args.contains("\n-CFLAGS\n-O0\n"), "{args}");
+    assert!(!args.contains("-O3"), "{args}");
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded && result.cache_hit, "{result:?}");
+    request.build_profile = SimBuildProfile::FastRun;
+    let result = manager.run_rtl_sim(request).await.unwrap();
+    assert!(result.succeeded && !result.cache_hit, "{result:?}");
+    let args = workspace.read("verilator.args");
+    assert!(args.contains("\n-O3\n-CFLAGS\n-O3\n"), "{args}");
+}
+
+#[tokio::test]
+async fn output_is_published_while_it_runs() {
+    let workspace = Workspace::new();
+    workspace.write("block", "");
+    let manager = Arc::new(workspace.manager());
+    let mut events = manager.subscribe();
+    let simulation = tokio::spawn({
+        let (manager, request) = (Arc::clone(&manager), workspace.fake());
+        async move { manager.run_rtl_sim(request).await }
+    });
+    let mut lines = Vec::new();
+    while !lines.iter().any(|l: &LogLine| l.text == "a warning") {
+        let next = tokio::time::timeout(Duration::from_secs(10), events.next()).await;
+        let Some(AppEvent::LogBatch { run_id, lines: new }) = next.unwrap() else {
+            continue;
+        };
+        assert_eq!(run_id, "sim-p");
+        lines.extend(new);
+    }
+    assert!(!simulation.is_finished());
+    assert!(lines.iter().all(|l| l.node_id.as_deref() == Some("sim")));
+    let numbers: Vec<u64> = lines.iter().map(|l| l.seq).collect();
+    assert_eq!(numbers, (1..=lines.len() as u64).collect::<Vec<_>>());
+    let severity = |text: &str| lines.iter().find(|l| l.text == text).unwrap().severity;
+    assert_eq!(severity("hello from vvp"), LogSeverity::Stdout);
+    assert_eq!(severity("a warning"), LogSeverity::Stderr);
+
+    assert!(!manager.cancel_rtl_sim("other").await.cancelled);
+    assert!(manager.cancel_rtl_sim("p").await.cancelled);
+    // The next one may start at once.
+    std::fs::remove_file(workspace.0.join("block")).unwrap();
+    let next = manager.run_rtl_sim(workspace.fake()).await.unwrap();
+    assert!(next.succeeded && next.cache_hit, "{next:?}");
+    let result = simulation.await.unwrap().unwrap();
+    assert!(!result.succeeded);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("the simulation was cancelled")
+    );
+    assert_eq!(result.stdout, "hello from vvp\n");
+    assert!(!manager.cancel_rtl_sim("p").await.cancelled);
+
+    let logs = std::fs::read_dir(workspace.0.join("logs")).unwrap();
+    assert_eq!(logs.count(), 4);
+}
+
+/// Netlist and models as ORFS and a PDK have them.
+fn gate_level(workspace: &Workspace) -> RtlSimRequest {
+    let mut request = workspace.fake();
+    // Another one that is installed must not be found.
+    request.project.pdk = "test_pdk".into();
+    request.sim_mode = SimMode::PostSynth;
+    request
+}
+
+#[tokio::test]
+async fn gate_level_simulations_use_the_netlist() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let mut request = gate_level(&workspace);
+    let error = async |request: &RtlSimRequest| {
+        let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert!(!result.succeeded);
+        assert_eq!(result.sim_mode_used, request.sim_mode);
+        result.error.unwrap()
+    };
+    let e = error(&request).await;
+    assert!(e.contains("no synthesized netlist of 'dut'"), "{e}");
+    let results = ".openhighway-work/p/results/test_pdk/dut/base";
+    let netlist = "module dut(clk, q);\n  lib__inv_1 _0_ (\n    .A(clk));\nendmodule\n";
+    workspace.write(&format!("{results}/1_2_yosys.v"), netlist);
+    let e = error(&request).await;
+    assert!(e.contains("standard cells such as lib__inv_1"), "{e}");
+    request.sim_mode = SimMode::PostPnr;
+    let e = error(&request).await;
+    assert!(e.contains("after place and route"), "{e}");
+
+    let platform = "tools/flow/platforms/test_pdk/verilog";
+    workspace.write(
+        &format!("{platform}/lib.v"),
+        "module lib__inv_1 (A);\nendmodule\n",
+    );
+    workspace.write(
+        &format!("{platform}/lib__blackbox.v"),
+        "module lib__inv_1(A);\nendmodule\n",
+    );
+    workspace.write(
+        &format!("{platform}/other/other.v"),
+        "module other(A);\nendmodule\n",
+    );
+    workspace.write("rtl/my_pkg.sv", "package my_pkg; endpackage");
+    request
+        .project
+        .source_files
+        .insert(0, "rtl/my_pkg.sv".into());
+    request.sim_mode = SimMode::PostSynth;
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    assert_eq!(result.sim_mode_used, SimMode::PostSynth);
+    let args = workspace.read("iverilog.args");
+    let args: Vec<&str> = args.lines().skip_while(|a| *a != "tb").skip(1).collect();
+    let dump = format!("{}/openhighway_dump.v", workspace.cached()[0]);
+    let library = workspace.0.join(platform).join("lib.v");
+    assert_eq!(
+        args,
+        [
+            "-DFUNCTIONAL",
+            "-DUNIT_DELAY=#0",
+            "-Irtl",
+            "rtl/my_pkg.sv",
+            "rtl/tb.v",
+            "-s",
+            "openhighway_dump",
+            &dump,
+            &format!("{results}/1_2_yosys.v"),
+            library.to_str().unwrap(),
+        ]
+    );
+    let again = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(again.succeeded && again.cache_hit, "{again:?}");
+    // Another netlist
+    workspace.write(&format!("{results}/1_synth.v"), netlist);
+    let next = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(next.succeeded && !next.cache_hit, "{next:?}");
+
+    request.project.top_module = "elsewhere".into();
+    let e = error(&request).await;
+    assert!(e.contains("does not use the module 'elsewhere'"), "{e}");
+}
+
 /// Runs only where the tools are installed.
 #[tokio::test]
 async fn real_simulators_write_waveforms() {
@@ -378,8 +631,11 @@ async fn real_simulators_write_waveforms() {
         let result = manager.run_rtl_sim(request(simulator)).await.unwrap();
         assert!(result.succeeded, "{result:?}");
         assert_eq!(result.simulator_used, tool);
-        let vcd = workspace.read(&result.waveform_path.unwrap());
-        assert!(vcd.contains("clk") && vcd.contains("#100000"), "{vcd}");
+        let waveform = result.waveform_path.unwrap();
+        assert!(is_not_empty(&workspace.0.join(waveform)));
+        assert!(!result.cache_hit);
+        let again = manager.run_rtl_sim(request(simulator)).await.unwrap();
+        assert!(again.succeeded && again.cache_hit, "{again:?}");
 
         let dump = "initial begin $dumpfile(\"waves/out.fst\"); $dumpvars(0, tb); end\nendmodule";
         workspace.write("rtl/tb.v", &TB.replace("endmodule", dump));

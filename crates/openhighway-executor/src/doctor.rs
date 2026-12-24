@@ -290,6 +290,7 @@ async fn run_checks(
         cwd: ".".into(),
         env: BTreeMap::new(),
         node_id: None,
+        plain_output: false,
         cancel: cancel.clone(),
     };
     let (tx, mut rx) = mpsc::channel::<LogLine>(256);

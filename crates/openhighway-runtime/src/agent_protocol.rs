@@ -62,6 +62,9 @@ pub struct ExecCommand {
     pub env: BTreeMap<String, String>,
     #[serde(default)]
     pub node_id: Option<String>,
+    /// See `ExecRequest::plain_output`.
+    #[serde(default)]
+    pub plain_output: bool,
     #[serde(default)]
     pub launch: LaunchOptions,
 }
