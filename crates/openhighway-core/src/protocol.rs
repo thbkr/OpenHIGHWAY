@@ -130,5 +130,6 @@ pub enum AppEvent {
     RunFinished { record: RunRecord },
     SweepUpdated { sweep: crate::SweepRecord },
     MonteCarloUpdated { run: crate::MonteCarloRecord },
+    RegressionUpdated { run: crate::RegressionRecord },
     Error { message: String },
 }

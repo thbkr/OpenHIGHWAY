@@ -27,6 +27,9 @@ pub struct TimingPath {
     pub startpoint: String,
     pub endpoint: String,
     pub clock_group: Option<String>,
+    /// Multi-corner STA corner label that produced this path (e.g. `"max_ss_100C_1v60"`).
+    #[serde(default)]
+    pub corner: Option<String>,
     /// Slack in nanoseconds (negative indicates violation).
     pub slack_ns: f64,
     pub arrival_ns: Option<f64>,
@@ -56,6 +59,12 @@ pub struct DesignReport {
     pub critical_paths: Vec<TimingPath>,
     /// Submodule breakdown ordered largest area / cell count first.
     pub hierarchy_area: Vec<ModuleAreaEntry>,
+    /// Per-corner setup/hold STA & power summaries (multi-corner LibreLane or single-corner ORFS).
+    #[serde(default)]
+    pub sta_corners: Vec<crate::StaCornerSummary>,
+    /// Static IR Drop (OpenROAD PSM) worst/average voltage drop summaries per supply net.
+    #[serde(default)]
+    pub ir_drop: Vec<crate::IrDropNetSummary>,
 }
 
 // --- 2. RTL Auto-Scan, Filelist (.f) Import, Batch Import & Preflight ---
@@ -185,6 +194,7 @@ mod tests {
                 startpoint: "u_frontend/reg_q".into(),
                 endpoint: "u_fifo/mem_d".into(),
                 clock_group: Some("core_clock".into()),
+                corner: None,
                 slack_ns: -0.15,
                 arrival_ns: Some(10.15),
                 required_ns: Some(10.0),
@@ -197,6 +207,7 @@ mod tests {
                 area_um2: Some(18200.5),
                 area_pct: Some(42.3),
             }],
+            ..Default::default()
         };
         let encoded = serde_json::to_string(&report).unwrap();
         let decoded: DesignReport = serde_json::from_str(&encoded).unwrap();

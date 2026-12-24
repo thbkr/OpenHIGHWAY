@@ -88,6 +88,7 @@ fn critical_paths(mut paths: Vec<(sta::Path, f64)>) -> Vec<TimingPath> {
                 startpoint: path.startpoint.clone(),
                 endpoint: path.endpoint.clone(),
                 clock_group: Some(path.group.clone()).filter(|g| !g.is_empty()),
+                corner: None,
                 slack_ns: round(path.slack * unit),
                 arrival_ns: ns(path.arrival),
                 required_ns: ns(path.required),

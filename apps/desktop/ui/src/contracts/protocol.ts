@@ -287,6 +287,7 @@ export type AppEvent =
   | { event: "run_finished"; record: RunRecord }
   | { event: "sweep_updated"; sweep: SweepRecord }
   | { event: "monte_carlo_updated"; run: MonteCarloRecord }
+  | { event: "regression_updated"; run: RegressionRecord }
   | { event: "error"; message: string };
 
 // --- v0.2 Contracts (crates/openhighway-core/src/workspace.rs & protocol.rs) ---
@@ -596,6 +597,7 @@ export interface TimingPath {
   startpoint: string;
   endpoint: string;
   clock_group?: string | null;
+  corner?: string | null;
   slack_ns: number;
   arrival_ns?: number | null;
   required_ns?: number | null;
@@ -617,6 +619,8 @@ export interface DesignReport {
   power?: PowerBreakdown | null;
   critical_paths: TimingPath[];
   hierarchy_area: ModuleAreaEntry[];
+  sta_corners?: StaCornerSummary[];
+  ir_drop?: IrDropNetSummary[];
 }
 
 export interface RtlParameterInfo {
@@ -1328,4 +1332,151 @@ export interface PackageAnalogMacroResponse {
   macro_reference: MacroReference;
   warnings?: string[];
   duration_ms: number;
+}
+
+// --- v0.6.0 Contracts (crates/openhighway-core/src/v060.rs) ---
+
+export type LecTargetStage = "post_synth" | "post_pnr";
+
+export interface LecRequest {
+  project: ProjectManifest;
+  target_stage?: LecTargetStage;
+  netlist_path?: string | null;
+}
+
+export interface LecMismatch {
+  signal: string;
+  reason: string;
+}
+
+export interface LecResult {
+  passed: boolean;
+  engine: string;
+  target_stage: LecTargetStage;
+  netlist_path: string;
+  checked_points: number;
+  unproven_points: number;
+  mismatches?: LecMismatch[];
+  report_path?: string | null;
+  duration_ms: number;
+  detail: string;
+}
+
+export interface RegressionTestItem {
+  testbench_file: string;
+  top_module?: string | null;
+  simulator: RtlSimulator;
+  sim_mode?: SimMode;
+  plusargs?: string[];
+  source_files_override?: string[] | null;
+  extra_sources?: string[];
+}
+
+export interface RegressionRequest {
+  project: ProjectManifest;
+  tests?: RegressionTestItem[];
+  collect_coverage?: boolean;
+  max_parallel?: number | null;
+}
+
+export interface FileCoverageEntry {
+  file_path: string;
+  lines_hit: number;
+  lines_total: number;
+  line_pct: number;
+  toggles_hit: number;
+  toggles_total: number;
+  toggle_pct: number;
+  uncovered_lines?: number[];
+}
+
+export interface CoverageSummary {
+  total_lines_hit: number;
+  total_lines: number;
+  line_coverage_pct: number;
+  total_toggles_hit: number;
+  total_toggles: number;
+  toggle_coverage_pct: number;
+  files: FileCoverageEntry[];
+  warning?: string | null;
+}
+
+export interface RegressionTestOutcome {
+  index: number;
+  testbench_file: string;
+  top_module?: string | null;
+  simulator_used: string;
+  status: string;
+  duration_ms?: number | null;
+  error?: string | null;
+  waveform_path?: string | null;
+}
+
+export interface RegressionRecord {
+  reg_id: string;
+  project_id: string;
+  collect_coverage: boolean;
+  total_tests: number;
+  completed_tests: number;
+  passed_tests: number;
+  failed_tests: number;
+  started_at: string;
+  finished_at?: string | null;
+  completed: boolean;
+  cancelled: boolean;
+  results: RegressionTestOutcome[];
+  coverage?: CoverageSummary | null;
+}
+
+export interface StaCornerSummary {
+  corner_name: string;
+  setup_wns_ns?: number | null;
+  setup_tns_ns?: number | null;
+  hold_wns_ns?: number | null;
+  hold_tns_ns?: number | null;
+  max_slew_violations?: number | null;
+  max_cap_violations?: number | null;
+  total_power_mw?: number | null;
+  passed: boolean;
+}
+
+export interface IrDropNetSummary {
+  net_name: string;
+  corner_name?: string | null;
+  supply_v?: number | null;
+  worst_drop_mv: number;
+  avg_drop_mv?: number | null;
+  drop_pct?: number | null;
+  passed: boolean;
+}
+
+export interface TapeoutExportRequest {
+  project: ProjectManifest;
+  output_path?: string | null;
+  include_netlists?: boolean;
+  include_reports?: boolean;
+  include_sources?: boolean;
+}
+
+export interface TapeoutArtifactEntry {
+  category: string;
+  archive_path: string;
+  size_bytes: number;
+  sha256: string;
+}
+
+export interface TapeoutChecklistItem {
+  name: string;
+  status: string;
+  detail: string;
+}
+
+export interface TapeoutExportResponse {
+  zip_path: string;
+  size_bytes: number;
+  archive_sha256: string;
+  ready_for_tapeout: boolean;
+  checklist: TapeoutChecklistItem[];
+  files: TapeoutArtifactEntry[];
+  warnings?: string[];
 }
