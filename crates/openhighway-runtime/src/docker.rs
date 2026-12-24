@@ -12,6 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::process::Command;
 use tokio::sync::{OnceCell, mpsc};
 
+use crate::locate;
 use crate::process::StreamedProcess;
 use crate::{ExecOutput, ExecRequest, ExecutionRuntime, LocalRuntime, hide_console_window};
 
@@ -86,12 +87,12 @@ impl DockerRuntime {
             mounts,
             files: LocalRuntime::new(workspace.clone()),
             workspace,
-            docker_bin: PathBuf::from("docker"),
+            docker_bin: locate::docker(),
             resolved_image: OnceCell::new(),
         }
     }
 
-    /// Uses a specific `docker`-compatible executable instead of `docker` from `PATH`.
+    /// Uses a specific `docker`-compatible executable instead of the installed `docker`.
     pub fn with_docker_bin(mut self, docker_bin: PathBuf) -> Self {
         self.docker_bin = docker_bin;
         self
@@ -288,7 +289,7 @@ impl ExecutionRuntime for DockerRuntime {
         let mut cmd = Command::new(&self.docker_bin);
         cmd.args(self.run_args(image, &container, &req));
 
-        let mut client = StreamedProcess::spawn(cmd, "docker", req.node_id, log_tx)?;
+        let mut client = StreamedProcess::spawn(cmd, "docker", &req, log_tx)?;
         // Killing the client does not stop the container, so an aborted `exec` must do it.
         let mut guard = ContainerGuard {
             docker_bin: self.docker_bin.clone(),
@@ -394,6 +395,7 @@ mod tests {
             cwd: ".".into(),
             env: BTreeMap::from([("NUM_CORES".into(), "4".into())]),
             node_id: None,
+            plain_output: false,
             cancel: CancellationToken::new(),
         }
     }

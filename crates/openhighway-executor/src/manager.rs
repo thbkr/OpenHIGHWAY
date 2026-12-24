@@ -1,24 +1,29 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, ProjectManifest, Result, RtlSimRequest,
-    RtlSimResult, RunRecord, SweepRecord, SweepRequest,
+    AppEvent, CancelSimResponse, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig,
+    ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, ProjectManifest, Result,
+    RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
+    SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
-use openhighway_workspace::{RunLog, append_run, clean_work_dir};
+use openhighway_workspace::{append_run, clean_work_dir, load_runs, set_lvs_errors};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
+use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
+use crate::lint::Lint;
+use crate::lvs::{self, Lvs};
 use crate::odb::Extraction;
 use crate::rtl_sim::{self, Simulation};
-use crate::run::{Run, plan_waves};
+use crate::run::{Run, blocking, plan_waves};
+use crate::sim_log::SimLog;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
@@ -35,6 +40,19 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
+/// How long a request to cancel a simulation waits for its end.
+const CANCEL_WAIT: Duration = Duration::from_secs(15);
+
+/// Simulations in progress, by project.
+type ActiveSims = Arc<Mutex<HashMap<String, ActiveSim>>>;
+
+#[derive(Clone)]
+struct ActiveSim {
+    cancel: CancellationToken,
+    /// Cancelled as soon as the next one may start.
+    ended: CancellationToken,
+}
+
 /// Starts, tracks and cancels flow runs.
 pub struct RunManager {
     workspace_root: RwLock<PathBuf>,
@@ -42,10 +60,11 @@ pub struct RunManager {
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
-    /// Projects with a running RTL simulation.
-    simulating: Projects,
+    simulating: ActiveSims,
     /// Projects with a database that is being read.
     extracting: Projects,
+    /// Projects with a layout that is being compared to its netlist.
+    comparing: Projects,
     /// OpenROAD needs much memory, so databases are read one after the other.
     extraction: tokio::sync::Mutex<()>,
     /// Projects whose results are being deleted.
@@ -57,7 +76,21 @@ pub struct RunManager {
 
 pub(crate) type Projects = Arc<Mutex<HashSet<String>>>;
 
-/// Releases a project when its simulation or cleanup ends, even if nobody waits for it any more.
+/// Releases a project when its simulation ends, even if nobody waits for it any more.
+struct SimClaim {
+    simulating: ActiveSims,
+    project_id: String,
+}
+
+impl Drop for SimClaim {
+    fn drop(&mut self) {
+        if let Some(sim) = lock(&self.simulating).remove(&self.project_id) {
+            sim.ended.cancel();
+        }
+    }
+}
+
+/// Releases a project when its extraction or cleanup ends, even if nobody waits for it any more.
 struct Claim {
     projects: Projects,
     project_id: String,
@@ -81,8 +114,9 @@ impl RunManager {
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
-            simulating: Projects::default(),
+            simulating: ActiveSims::default(),
             extracting: Projects::default(),
+            comparing: Projects::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
             stopping: CancellationToken::new(),
@@ -282,41 +316,114 @@ impl RunManager {
             let own = records.filter(|record| record.project_id == project_id);
             own.cloned().collect()
         };
-        tokio::task::spawn_blocking(move || saved_sweeps(&root, &project_id, active))
-            .await
-            .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
+        blocking(move || saved_sweeps(&root, &project_id, active)).await
     }
 
     /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
-    /// the tools are part of it. Dropping the future stops the simulation.
+    /// the tools are part of it, and so is a cancellation. Its output is published while it runs,
+    /// as the log of a run with the id `sim-<project id>`. Dropping the future stops the simulation.
     pub async fn run_rtl_sim(&self, request: RtlSimRequest) -> Result<RtlSimResult> {
-        let project_id = request.project.id.clone();
-        let simulation = Simulation::new(request, self.workspace_root())?;
+        let root = self.workspace_root();
+        let simulation = Simulation::new(request, root.clone())?;
+        let project_id = simulation.request().project.id.clone();
+        let cancel = self.stopping.child_token();
         {
             let mut simulating = lock(&self.simulating);
             self.require_not_cleaning(&project_id)?;
             // Simulations of one project share a directory.
-            if !simulating.insert(project_id.clone()) {
+            if simulating.contains_key(&project_id) {
                 return Err(CoreError::Conflict(format!(
                     "project '{project_id}' already has a running simulation"
                 )));
             }
+            let sim = ActiveSim {
+                cancel: cancel.clone(),
+                ended: CancellationToken::new(),
+            };
+            simulating.insert(project_id.clone(), sim);
         }
-        let _simulating = Claim {
-            projects: Arc::clone(&self.simulating),
-            project_id,
+        let _simulating = SimClaim {
+            simulating: Arc::clone(&self.simulating),
+            project_id: project_id.clone(),
         };
-        let started_at = Utc::now();
-        let result = simulation.run(&self.stopping, rtl_sim::timeout()).await?;
-        let (root, lines) = (
-            self.workspace_root(),
-            rtl_sim::log_lines(&result, started_at),
-        );
-        // Nice to have, so a failure does not matter.
-        let saved = tokio::task::spawn_blocking(move || {
-            RunLog::create(&root, &new_id("sim"))?.append(&lines)
-        });
-        let _ = saved.await;
+        let hub = Arc::clone(&self.hub);
+        let mut log = SimLog::create(hub, &project_id, root, new_id("sim")).await;
+        let result = simulation
+            .run(&cancel, rtl_sim::timeout(), &mut log)
+            .await?;
+        if self.stopping.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        Ok(result)
+    }
+
+    /// Stops the simulation of a project, and waits until the next one can be started. Tells
+    /// whether there was one. Its result says that it was cancelled.
+    pub async fn cancel_rtl_sim(&self, project_id: &str) -> CancelSimResponse {
+        let sim = lock(&self.simulating).get(project_id).cloned();
+        if let Some(sim) = &sim {
+            sim.cancel.cancel();
+            // Processes that do not react are stopped in the end, too.
+            let _ = tokio::time::timeout(CANCEL_WAIT, sim.ended.cancelled()).await;
+        }
+        CancelSimResponse {
+            cancelled: sim.is_some(),
+        }
+    }
+
+    /// Checks the RTL of a project, or some files, with a linter. Dropping the future stops it.
+    pub async fn lint_rtl(&self, request: RtlLintRequest) -> Result<RtlLintResponse> {
+        let root = self.workspace_root();
+        let lint = blocking(move || Lint::new(request, root)).await?;
+        lint.run(&self.stopping.child_token()).await
+    }
+
+    /// Compares the final layout of a project to its netlist with Magic and Netgen. Mismatches are
+    /// the result, and their number is added to the latest run. Dropping the future stops it.
+    pub async fn run_lvs(&self, request: RunLvsRequest) -> Result<LvsResult> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let images = match self.backend(&request.project.backend_id) {
+            Ok(backend) => backend.docker_images(),
+            Err(_) => DockerImageFamily::EDA,
+        };
+        let Some(comparison) = Lvs::new(request, root.clone())? else {
+            return Ok(lvs::unsupported());
+        };
+        let _comparing = {
+            // Its results would be replaced meanwhile.
+            let active = lock(&self.active);
+            if active.values().any(|run| run.project_id == project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' has an active run; wait for its end before LVS"
+                )));
+            }
+            let mut comparing = lock(&self.comparing);
+            self.require_not_cleaning(&project_id)?;
+            if !comparing.insert(project_id.clone()) {
+                return Err(CoreError::Conflict(format!(
+                    "LVS of project '{project_id}' is already running"
+                )));
+            }
+            Claim {
+                projects: Arc::clone(&self.comparing),
+                project_id: project_id.clone(),
+            }
+        };
+        // The next one may end before the comparison does.
+        let history = (root.clone(), project_id.clone());
+        let latest = blocking(move || load_runs(&history.0, &history.1)).await;
+        let latest = latest.ok().and_then(|mut runs| Some(runs.pop()?.run_id));
+
+        let cancel = self.stopping.child_token();
+        let mut result = comparison.run(images, &cancel).await?;
+        if let Some(run_id) = latest.filter(|_| comparison.is_of_latest_run()) {
+            let errors = result.error_count;
+            let saved = blocking(move || set_lvs_errors(&root, &project_id, &run_id, errors));
+            if let Err(e) = saved.await {
+                result.detail += &format!(" The result could not be added to the run history: {e}");
+            }
+        }
         Ok(result)
     }
 
@@ -378,14 +485,17 @@ impl RunManager {
             let sweeps = lock(&self.sweeps);
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
+            let comparing = lock(&self.comparing);
             let running = if active.values().any(|r| r.project_id == project_id) {
                 Some("run")
             } else if sweeps.values().any(|s| s.record.project_id == project_id) {
                 Some("sweep")
-            } else if simulating.contains(&project_id) {
+            } else if simulating.contains_key(&project_id) {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
                 Some("extraction of a layout")
+            } else if comparing.contains(&project_id) {
+                Some("LVS")
             } else {
                 None
             };
@@ -406,9 +516,7 @@ impl RunManager {
         };
         let root = self.workspace_root();
         // Goes on if the client disconnects, and so does the claim.
-        tokio::task::spawn_blocking(move || clean_work_dir(&root, &claim.project_id, keep_history))
-            .await
-            .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
+        blocking(move || clean_work_dir(&root, &claim.project_id, keep_history)).await
     }
 
     /// Cancels all runs, sweeps and simulations, refuses new ones, and waits until every process has been stopped.
@@ -430,9 +538,7 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 async fn save_record(workspace_root: PathBuf, record: RunRecord) -> Result<()> {
-    tokio::task::spawn_blocking(move || append_run(&workspace_root, &record))
-        .await
-        .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
+    blocking(move || append_run(&workspace_root, &record)).await
 }
 
 /// An id that is unique among all applications that were started at different times.

@@ -24,6 +24,7 @@ mod tests {
         let sources = [
             ("docker.rs", include_str!("docker.rs")),
             ("lib.rs", include_str!("lib.rs")),
+            ("locate.rs", include_str!("locate.rs")),
             ("process.rs", include_str!("process.rs")),
             ("ssh.rs", include_str!("ssh.rs")),
         ];

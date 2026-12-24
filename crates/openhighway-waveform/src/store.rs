@@ -1,6 +1,6 @@
 use openhighway_core::{
-    CoreError, DEMO_WAVEFORM_ID, Result, WaveformArtifact, WaveformInfo, WaveformQueryRequest,
-    WaveformQueryResponse,
+    CoreError, DEMO_WAVEFORM_ID, Result, WaveformArtifact, WaveformEdgeRequest,
+    WaveformEdgeResponse, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
 };
 use openhighway_workspace::Workspace;
 use std::collections::VecDeque;
@@ -67,6 +67,11 @@ impl WaveformStore {
     /// The requested signals in the visible range, reduced to at most `max_buckets` items each.
     pub fn query(&self, req: &WaveformQueryRequest) -> Result<WaveformQueryResponse> {
         self.open(&req.document_id)?.query(req)
+    }
+
+    /// The closest transition of a signal before or after a position, wherever it is.
+    pub fn find_edge(&self, req: &WaveformEdgeRequest) -> Result<WaveformEdgeResponse> {
+        self.open(&req.document_id)?.edge(req)
     }
 
     /// Returns the document in its current state, loading it if necessary.

@@ -3,8 +3,8 @@ use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{
-    DiagnosticSeverity, PreflightRequest, RtlScanRequest, RtlSimRequest, RtlSimulator, SweepAxis,
-    SweepRequest,
+    DiagnosticSeverity, PreflightRequest, RtlLintRequest, RtlScanRequest, RtlSimRequest,
+    RtlSimulator, RunLvsRequest, SimBuildProfile, SimMode, SweepAxis, SweepRequest,
 };
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
@@ -19,6 +19,7 @@ use std::sync::Arc;
 mod run;
 mod sim;
 mod sweep;
+mod verify;
 
 #[derive(Parser)]
 #[command(
@@ -103,8 +104,43 @@ enum Commands {
         /// Argument for the testbench, e.g. `+DUMP_VCD` or `+N_CYCLES=1000`. May be repeated
         #[arg(long = "plusarg", value_name = "+NAME[=VALUE]")]
         plusargs: Vec<String>,
+        /// What stands in for the design: its RTL, or a netlist that the flow made of it
+        #[arg(long, value_enum, default_value = "rtl")]
+        mode: Mode,
+        /// What Verilator optimizes for
+        #[arg(long, value_enum, default_value = "fast-debug")]
+        profile: Profile,
+        /// Compile everything again, even if nothing has changed
+        #[arg(long)]
+        clean: bool,
         #[command(flatten)]
         workspace: WorkspaceArgs,
+    },
+    /// Check the RTL of a project with Verilator, or with Icarus Verilog if there is none
+    Lint {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Files to check instead of those of the project, relative to the project directory
+        files: Vec<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Compare the final layout of a project to its netlist with Magic and Netgen
+    Lvs {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Layout (.gds) [default: the one of the latest run]
+        #[arg(long, value_name = "FILE")]
+        gds: Option<String>,
+        /// Netlist (.v) [default: the one of the latest run, with its supply]
+        #[arg(long, value_name = "FILE")]
+        netlist: Option<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
     },
     /// Sort the RTL files of a directory into design and testbench, and find the top module. Prints JSON
     Scan {
@@ -162,6 +198,24 @@ enum Simulator {
     Auto,
     Iverilog,
     Verilator,
+}
+
+/// What stands in for the design.
+#[derive(Clone, Copy, ValueEnum)]
+enum Mode {
+    Rtl,
+    /// Netlist after synthesis
+    PostSynth,
+    /// Netlist after place and route
+    PostPnr,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Profile {
+    /// Compiles quickly
+    FastDebug,
+    /// Runs quickly
+    FastRun,
 }
 
 type Error = Box<dyn std::error::Error>;
@@ -283,6 +337,9 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             simulator,
             extra_sources,
             plusargs,
+            mode,
+            profile,
+            clean,
             workspace,
         } => {
             let request = RtlSimRequest {
@@ -297,12 +354,43 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                 extra_sources,
                 plusargs,
                 source_files_override: None,
-                sim_mode: Default::default(),
-                build_profile: Default::default(),
-                clean_build: false,
+                sim_mode: match mode {
+                    Mode::Rtl => SimMode::Rtl,
+                    Mode::PostSynth => SimMode::PostSynth,
+                    Mode::PostPnr => SimMode::PostPnr,
+                },
+                build_profile: match profile {
+                    Profile::FastDebug => SimBuildProfile::FastDebug,
+                    Profile::FastRun => SimBuildProfile::FastRun,
+                },
+                clean_build: clean,
             };
             let runs = run_manager(workspace.root()?);
             return sim::simulate(&runs, request).await;
+        }
+        Commands::Lint {
+            project,
+            files,
+            workspace,
+            json,
+        } => {
+            let project = read_project(&project)?;
+            let request = RtlLintRequest { project, files };
+            return verify::lint(&run_manager(workspace.root()?), request, json).await;
+        }
+        Commands::Lvs {
+            project,
+            gds,
+            netlist,
+            workspace,
+            json,
+        } => {
+            let request = RunLvsRequest {
+                project: read_project(&project)?,
+                gds_path: gds,
+                netlist_path: netlist,
+            };
+            return verify::lvs(&run_manager(workspace.root()?), request, json).await;
         }
         Commands::Waves {
             waveform,

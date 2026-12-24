@@ -192,6 +192,7 @@ mod tests {
             cwd: ".".into(),
             env: BTreeMap::from([("K".into(), "a,b=c".into())]),
             node_id: None,
+            plain_output: false,
             launch,
         }
     }

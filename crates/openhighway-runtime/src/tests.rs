@@ -34,6 +34,7 @@ fn sh(script: &str, cancel: &CancellationToken) -> ExecRequest {
         cwd: ".".into(),
         env: BTreeMap::new(),
         node_id: Some("n".into()),
+        plain_output: false,
         cancel: cancel.clone(),
     }
 }
@@ -247,4 +248,23 @@ async fn real_docker_bind_mount_and_cancel() {
             .is_ok_and(|o| o.status.success() && o.stdout.is_empty())
     })
     .await;
+}
+
+#[tokio::test]
+async fn plain_output_tells_where_lines_were_printed() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    let script = "echo 'ERROR: a'; echo 'WARNING: b' >&2";
+    let severities = async |plain_output| {
+        let request = ExecRequest {
+            plain_output,
+            ..sh(script, &CancellationToken::new())
+        };
+        let (_, mut lines) = run(&rt, request).await;
+        lines.sort_by_key(|line| line.text.clone());
+        lines.iter().map(|line| line.severity).collect::<Vec<_>>()
+    };
+    let (by_source, by_text) = (severities(true).await, severities(false).await);
+    assert_eq!(by_source, [LogSeverity::Stdout, LogSeverity::Stderr]);
+    assert_eq!(by_text, [LogSeverity::Error, LogSeverity::Warning]);
 }

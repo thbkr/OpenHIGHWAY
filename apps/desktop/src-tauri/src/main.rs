@@ -9,23 +9,24 @@ use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{
-    BackendInfo, ConfigSchema, FlowGraph, GeneratedConfigBundle, HardwareProfile,
-    ProjectManifest, ViewportRequest,
+    BackendInfo, ConfigSchema, FlowGraph, GeneratedConfigBundle, HardwareProfile, ProjectManifest,
+    ViewportRequest,
 };
 use openhighway_executor::RunManager;
-use openhighway_hw_probe::{probe_hardware, DevicePreference};
-use openhighway_renderer::{select_render_backend, RenderBackend};
+use openhighway_hw_probe::{DevicePreference, probe_hardware};
+use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::{LayoutInfo, LayoutStore};
 use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{ProjectScope, ProjectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{async_runtime::JoinHandle, App, Emitter, Manager, RunEvent, State, WebviewWindow};
+use tauri::{App, Emitter, Manager, RunEvent, State, WebviewWindow, async_runtime::JoinHandle};
 
 mod analysis;
 mod launch;
 mod rtl;
 mod v033;
+mod v034;
 mod workspace;
 
 use launch::LaunchProject;
@@ -167,7 +168,10 @@ fn describe_layout(
     state: State<'_, DesktopState>,
     document_id: String,
 ) -> Result<LayoutInfo, String> {
-    let document = state.layouts.open(&document_id).map_err(|e| e.to_string())?;
+    let document = state
+        .layouts
+        .open(&document_id)
+        .map_err(|e| e.to_string())?;
     Ok(document.info())
 }
 
@@ -284,6 +288,10 @@ fn main() {
             v033::inspect_testbenches,
             v033::get_netlist_summary,
             v033::extract_odb_def,
+            v034::cancel_rtl_sim,
+            v034::find_waveform_edge,
+            v034::lint_rtl_project,
+            v034::run_post_lvs,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenHIGHWAY desktop")

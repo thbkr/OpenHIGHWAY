@@ -19,6 +19,7 @@ use crate::agent_protocol::{
     AgentRequest, AgentResponse, ExecCommand, LaunchOptions, PROTOCOL_VERSION, check_relative_path,
     hash_file,
 };
+use crate::locate;
 use crate::{ExecOutput, ExecRequest, ExecutionRuntime, hide_console_window};
 
 /// Login and agent start, including slow shell profiles on busy servers.
@@ -64,14 +65,14 @@ impl SshRemoteRuntime {
         Self {
             target,
             local_workspace,
-            ssh_bin: PathBuf::from("ssh"),
+            ssh_bin: locate::ssh(),
             agent_bin: std::env::var_os("OPENHIGHWAY_AGENT_BIN").map(PathBuf::from),
             remote_agent: OnceCell::new(),
             logins: Semaphore::new(PARALLEL_LOGINS),
         }
     }
 
-    /// Uses a specific `ssh`-compatible executable instead of `ssh` from `PATH`.
+    /// Uses a specific `ssh`-compatible executable instead of the installed `ssh`.
     pub fn with_ssh_bin(mut self, ssh_bin: PathBuf) -> Self {
         self.ssh_bin = ssh_bin;
         self
@@ -353,6 +354,7 @@ impl ExecutionRuntime for SshRemoteRuntime {
             cwd: req.cwd,
             env: req.env,
             node_id: req.node_id,
+            plain_output: req.plain_output,
             launch: self.launch_options(),
         });
         session.send(&command).await?;

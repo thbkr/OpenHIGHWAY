@@ -5,6 +5,7 @@
 //! - [`preflight`]: checks a project before its flow is run.
 //! - [`create_project`]: creates a project from sources that it sorts itself.
 //! - [`inspect_testbenches`]: finds testbenches, and the files needed to run them.
+//! - [`gate_level_sources`]: finds what a testbench needs besides the netlist of its design.
 //! - [`module_ports`]: the ports of a module with their widths.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
@@ -18,6 +19,7 @@ pub mod lexer;
 mod preflight;
 mod preprocess;
 mod scan;
+mod selection;
 mod source;
 mod top;
 
@@ -26,6 +28,7 @@ pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
 pub use preflight::preflight;
 pub use scan::{scan, scan_files};
+pub use selection::{defines_module, gate_level_sources, packages_first};
 pub use top::module_ports;
 
 #[cfg(test)]

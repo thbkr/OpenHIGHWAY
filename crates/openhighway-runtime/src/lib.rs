@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 pub mod agent_protocol;
 mod console;
 mod docker;
+mod locate;
 mod process;
 mod ssh;
 
@@ -31,6 +32,9 @@ pub struct ExecRequest {
     pub cwd: String,
     pub env: BTreeMap<String, String>,
     pub node_id: Option<String>,
+    /// Log lines always have the severity `Stdout` or `Stderr` then. Otherwise, those that look like
+    /// an error or a warning get that severity, and it is unknown where they were printed.
+    pub plain_output: bool,
     /// Cancelling this token stops the command and everything it spawned;
     /// `exec` then returns `CoreError::Cancelled`.
     pub cancel: CancellationToken,
@@ -146,7 +150,7 @@ impl ExecutionRuntime for LocalRuntime {
             .current_dir(self.resolve(&req.cwd))
             .envs(&req.env);
 
-        let mut process = StreamedProcess::spawn(cmd, &req.program, req.node_id, log_tx)?;
+        let mut process = StreamedProcess::spawn(cmd, &req.program, &req, log_tx)?;
         tokio::select! {
             output = process.wait() => output,
             _ = req.cancel.cancelled() => {

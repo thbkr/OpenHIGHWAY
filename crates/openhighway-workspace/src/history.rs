@@ -26,10 +26,28 @@ pub fn load_runs(workspace_root: &Path, project_id: &str) -> Result<Vec<RunRecor
     }
 }
 
+/// Reading and writing back has to happen in one piece.
+static LOCK: Mutex<()> = Mutex::new(());
+
+/// Adds the result of a layout versus schematic comparison to a finished run.
+pub fn set_lvs_errors(
+    workspace_root: &Path,
+    project_id: &str,
+    run_id: &str,
+    lvs_errors: u64,
+) -> Result<()> {
+    let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut runs = load_runs(workspace_root, project_id)?;
+    let run = runs.iter_mut().find(|run| run.run_id == run_id);
+    let run = run.ok_or_else(|| CoreError::NotFound(format!("run '{run_id}'")))?;
+    let digital = run.metrics.digital.get_or_insert_default();
+    digital.lvs_errors = Some(lvs_errors);
+    let path = runs_path(workspace_root, project_id);
+    Ok(atomic::write_path(&path, &serde_json::to_vec(&runs)?)?)
+}
+
 /// Adds a finished run to the history of its project.
 pub fn append_run(workspace_root: &Path, record: &RunRecord) -> Result<()> {
-    // Reading and writing back has to happen in one piece.
-    static LOCK: Mutex<()> = Mutex::new(());
     let _guard = LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let path = runs_path(workspace_root, &record.project_id);

@@ -122,6 +122,8 @@ fn signals(hierarchy: &Hierarchy) -> Vec<(WaveformSignalInfo, SignalRef)> {
 fn kind(var: &Var, is_real: bool) -> SignalKind {
     use VarType::*;
     match var.var_type() {
+        // Constants, which are of no interest among signals.
+        Parameter | RealParameter => SignalKind::Other,
         _ if is_real => SignalKind::Real,
         Reg | TriReg | Logic | Bit | BitVector => SignalKind::Reg,
         Integer | Int | ShortInt | LongInt | Byte | Time => SignalKind::Integer,

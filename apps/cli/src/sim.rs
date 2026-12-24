@@ -23,7 +23,8 @@ pub(crate) async fn simulate(runs: &RunManager, request: RtlSimRequest) -> Resul
         eprintln!("error: {error}");
     }
     let seconds = result.duration_ms as f64 / 1e3;
-    println!("{} took {seconds:.1} s", result.simulator_used);
+    let cached = if result.cache_hit { " (cached)" } else { "" };
+    println!("{}{cached} took {seconds:.1} s", result.simulator_used);
     if let Some(path) = &result.waveform_path {
         println!("Waveform: {path}");
     }

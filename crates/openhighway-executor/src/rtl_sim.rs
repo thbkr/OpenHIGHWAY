@@ -1,114 +1,52 @@
-//! RTL simulation: compiles a testbench with Icarus Verilog or Verilator, runs it, and finds the
-//! waveform it wrote.
+//! RTL and gate-level simulation: compiles a testbench with Icarus Verilog or Verilator unless that
+//! was done before, runs it, and finds the waveform it wrote.
 //!
 //! Simulations run in the workspace root, like the flows, so that `$readmemh` finds the same files
-//! in both.
+//! in both. What is compiled is kept in `sim-cache/` of the work directory, by a hash of everything
+//! it was made from.
 
-use chrono::{DateTime, Utc};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, LogLine, LogSeverity, Result, RtlSimRequest, RtlSimResult,
-    RtlSimulator,
+    RtlSimulator, SimBuildProfile, SimMode,
 };
 use openhighway_rtl::lexer::{is_identifier, tokens, without_comments};
-use openhighway_rtl::testbench_top;
-use openhighway_runtime::{DockerImageFamily, ExecRequest, ExecutionRuntime, build_runtime};
+use openhighway_rtl::{gate_level_sources, testbench_top};
+use openhighway_runtime::agent_protocol::check_relative_path;
+use openhighway_runtime::{ExecRequest, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{
     Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
 };
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
-/// `openroad/orfs` has no simulator.
-const IMAGES: &[DockerImageFamily] = &[DockerImageFamily::IicOsicTools];
+use crate::pdk;
+use crate::script::{self, IMAGES};
+use crate::sim_log::{Output, SimLog};
 
 /// Testbenches without `$finish` never end by themselves.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
+/// How much longer the target may take to stop a simulation and to find its waveform.
+const GRACE: Duration = Duration::from_secs(60);
 /// Same limit for every file that a simulation writes, in blocks of 512 bytes: 2 GiB.
 const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
-/// Output returned per stream. Of longer ones, the middle is left out.
-const MAX_OUTPUT_BYTES: usize = 512 * 1024;
+/// Pause between two batches of output, which limits the rate of events.
+const LOG_INTERVAL: Duration = Duration::from_millis(50);
+/// Must be changed whenever other things are built from the same sources.
+const CACHE_VERSION: &str = "1";
 
-/// Marks our lines among whatever containers and login scripts print.
-const MARKER: &str = "openhighway-sim:";
-
-/// Exit code of [`RUN`] if the sources could not be compiled.
+const SCRIPT: &str = include_str!("rtl_sim.sh");
+// Its exit codes. Those of the simulation itself are passed on.
 const COMPILE_FAILED: i32 = 90;
+const FILE_MISSING: i32 = 92;
+const NO_SIMULATOR: i32 = 93;
+const NO_NETLIST: i32 = 94;
+const NO_MODELS: i32 = 95;
 /// Exit code of a shell whose command was stopped by `SIGXFSZ`.
 const FILE_TOO_LARGE: i32 = 128 + 25;
-
-/// First argument of all scripts: tool location of the target, which may be empty.
-const SETUP: &str = r#"
-if [ -n "$1" ]; then PATH="$1:$1/bin:$PATH"; export PATH; fi
-shift
-"#;
-
-/// Arguments: testbench, and all files including it. Prints what is known about them.
-const INSPECT: &str = r#"
-testbench=$1; shift
-for file in "$@"; do [ -f "$file" ] || echo "openhighway-sim:missing:$file"; done
-if command -v iverilog >/dev/null 2>&1 && command -v vvp >/dev/null 2>&1; then echo openhighway-sim:iverilog:; fi
-if command -v verilator >/dev/null 2>&1; then echo "openhighway-sim:verilator:$(verilator --version 2>/dev/null | head -n 1)"; fi
-if sed 's|//.*||' "$@" 2>/dev/null | grep -q '[$]dumpvars'; then echo openhighway-sim:dumps:; fi
-sed 's/^/openhighway-sim:text:/' "$testbench"
-"#;
-
-/// Arguments: directory for the results, simulator, format of the waveform, limit for files, top
-/// module, plusargs separated by spaces, number of directories to create, those directories, and
-/// the options and files for the compiler.
-///
-/// Verilator before 5.038 ignores assertions unless told otherwise, so that a testbench would pass
-/// whatever they say.
-const RUN: &str = r#"
-dir=$1; simulator=$2; format=$3; limit=$4; top=$5; plusargs=$6; dirs=$7; shift 7
-rm -rf -- "${dir:?}/obj" "$dir/simv"
-: > "$dir/started"
-ulimit -f "$limit" 2>/dev/null
-exec >"$dir/stdout.log" 2>"$dir/stderr.log"
-while [ "$dirs" -gt 0 ]; do mkdir -p -- "$1"; shift; dirs=$((dirs - 1)); done
-case $simulator in
-  iverilog)
-    iverilog -g2012 -o "$dir/simv" -s "$top" "$@" || exit 90
-    if [ "$format" = fst ]; then set -- -fst; else set --; fi
-    vvp -n "$dir/simv" "$@" $plusargs ;;
-  verilator)
-    if [ "$format" = fst ]; then trace=--trace-fst; else trace=--trace; fi
-    verilator --binary --timing --assert "$trace" -Wno-fatal -j 0 --top-module "$top" --Mdir "$dir/obj" -o simv "$@" || exit 90
-    "$dir/obj/simv" $plusargs ;;
-esac
-"#;
-
-/// Arguments: directory of the results, and the limit for the output. Prints the output, and the
-/// latest waveform written since the start.
-const COLLECT: &str = r#"
-dir=$1; limit=$2; half=$((limit / 2))
-for stream in stdout stderr; do
-  file=$dir/$stream.log
-  [ -f "$file" ] || continue
-  size=$(($(wc -c < "$file")))
-  if [ "$size" -gt "$limit" ]; then
-    head -c "$half" "$file"; echo
-    echo "[... $((size - limit)) bytes left out, see $file ...]"
-    tail -c "$half" "$file"
-  else
-    cat "$file"
-  fi | sed "s/^/openhighway-sim:$stream:/"
-  echo
-done
-latest=
-while read -r file; do
-  if [ -z "$latest" ] || [ "$file" -nt "$latest" ]; then latest=$file; fi
-done <<END
-$(find . \( -name .git -o -name .openhighway-work -o -name .venv -o -name node_modules -o -name target \) -prune -o -type f \( -name '*.vcd' -o -name '*.fst' \) -newer "$dir/started" -print
-find "$dir" -type f \( -name '*.vcd' -o -name '*.fst' \) -newer "$dir/started" -print)
-END
-if [ -n "$latest" ]; then echo "openhighway-sim:waveform:$latest"; fi
-"#;
-
-/// Records all signals of a testbench that does not do so itself.
-const DUMP_MODULE: &str = "openhighway_dump";
 
 /// `OPENHIGHWAY_SIM_TIMEOUT` in seconds, for testbenches that take longer than usual.
 pub(crate) fn timeout() -> Duration {
@@ -121,10 +59,29 @@ pub(crate) fn timeout() -> Duration {
 pub(crate) struct Simulation {
     request: RtlSimRequest,
     workspace_root: PathBuf,
-    /// Files to compile, the testbench last.
-    sources: Vec<String>,
-    /// Everything that is needed, including headers and data files.
+    /// Everything that is needed, including headers, the testbench last.
     files: Vec<String>,
+}
+
+/// What a simulation has printed, apart from its output.
+#[derive(Default)]
+struct Report {
+    /// Whether the script was started. Containers and login scripts print something before.
+    stdout_began: bool,
+    stderr_began: bool,
+    /// The last line before that.
+    before: Option<String>,
+    simulator: Option<String>,
+    cached: bool,
+    /// Whether the exit code is that of the simulation.
+    running: bool,
+    timed_out: bool,
+    missing: Option<String>,
+    /// A cell of the netlist, if there are no models.
+    cell: Option<String>,
+    waveform: Option<String>,
+    /// The first message of a compiler that is an error.
+    error: Option<String>,
 }
 
 /// Nothing that separates arguments or that a shell replaces.
@@ -195,18 +152,23 @@ impl Simulation {
             }
         }
         Ok(Self {
-            sources: files.iter().filter(|f| is_verilog(f)).cloned().collect(),
             files,
             request,
             workspace_root,
         })
     }
 
-    /// Runs the simulation. Everything that goes wrong on the target is part of the result.
+    pub(crate) fn request(&self) -> &RtlSimRequest {
+        &self.request
+    }
+
+    /// Runs the simulation. Everything that goes wrong on the target is part of the result, and so
+    /// is a cancellation.
     pub(crate) async fn run(
         &self,
         cancel: &CancellationToken,
         timeout: Duration,
+        log: &mut SimLog,
     ) -> Result<RtlSimResult> {
         let start = Instant::now();
         let mut result = RtlSimResult {
@@ -224,18 +186,28 @@ impl Simulation {
             cache_hit: false,
             sim_mode_used: self.request.sim_mode,
         };
-        match self.attempt(cancel, timeout, &mut result).await {
-            Ok(()) => {}
+        match self.attempt(cancel, timeout, &mut result, log).await {
+            Ok(()) => result.succeeded = true,
+            Err(CoreError::Cancelled) => {
+                result.error = Some("the simulation was cancelled".into());
+            }
             // Mistakes in the request, as opposed to problems of the target.
-            Err(e @ (CoreError::Config(_) | CoreError::NotFound(_) | CoreError::Cancelled)) => {
+            Err(e @ (CoreError::Config(_) | CoreError::NotFound(_))) => {
+                log.end(LogSeverity::Error, e.to_string()).await;
                 return Err(e);
             }
             Err(e) => {
-                result.succeeded = false;
                 result.error = Some(e.to_string().replace("runtime execution error: ", ""));
             }
         }
         result.duration_ms = start.elapsed().as_millis() as u64;
+        match &result.error {
+            None => {
+                let text = format!("simulation finished after {} ms", result.duration_ms);
+                log.end(LogSeverity::Info, text).await;
+            }
+            Some(error) => log.end(LogSeverity::Error, error.clone()).await,
+        }
         Ok(result)
     }
 
@@ -244,278 +216,448 @@ impl Simulation {
         cancel: &CancellationToken,
         timeout: Duration,
         result: &mut RtlSimResult,
+        log: &mut SimLog,
     ) -> Result<()> {
-        let target = &self.request.project.target;
-        let mut runtime = build_runtime(target, self.workspace_root.clone(), IMAGES);
-        let mut inspected = self.inspect(&*runtime, cancel).await;
-        let usable = |found: &Result<Inspected>| {
-            let found = found.as_ref().ok();
-            found.is_some_and(|found| self.choose(found).is_some())
-        };
-        if !usable(&inspected)
-            && let ExecutionTargetConfig::Docker { mounts, .. } = target
-        {
-            // The image of the flow may lack a simulator. Another one that is installed may do.
-            let other = ExecutionTargetConfig::Docker {
-                image: "auto".into(),
-                mounts: mounts.clone(),
+        let mut first_problem = None;
+        for target in script::targets(&self.request.project.target) {
+            let runtime = build_runtime(&target, self.workspace_root.clone(), IMAGES);
+            match self
+                .simulate(&*runtime, cancel, timeout, result, log)
+                .await?
+            {
+                Ok(()) => return Ok(()),
+                Err(problem) => drop(first_problem.get_or_insert(problem)),
+            }
+        }
+        Err(first_problem.unwrap_or(CoreError::Cancelled))
+    }
+
+    /// The inner error is a problem that another target may not have.
+    async fn simulate(
+        &self,
+        runtime: &dyn ExecutionRuntime,
+        cancel: &CancellationToken,
+        timeout: Duration,
+        result: &mut RtlSimResult,
+        log: &mut SimLog,
+    ) -> Result<Result<()>> {
+        let testbench = self.testbench(runtime).await?;
+        let plan = self.plan(&testbench)?;
+        if let Err(e) = runtime.sync_inputs(&plan.files).await {
+            return match e {
+                CoreError::Cancelled | CoreError::NotFound(_) => Err(e),
+                e => Ok(Err(e)),
             };
-            let other = build_runtime(&other, self.workspace_root.clone(), IMAGES);
-            let found = self.inspect(&*other, cancel).await;
-            if usable(&found) {
-                (runtime, inspected) = (other, found);
-            }
         }
-        let inspected = inspected?;
-        if let Some(file) = inspected.missing.first() {
-            return Err(CoreError::NotFound(format!("source file '{file}'")));
-        }
-        let simulator = self.choose(&inspected).ok_or_else(|| {
-            let wanted = match self.request.simulator {
-                RtlSimulator::Iverilog => "Icarus Verilog was",
-                RtlSimulator::Verilator => "Verilator was",
-                RtlSimulator::Auto => "Icarus Verilog and Verilator were",
-            };
-            CoreError::Runtime(format!(
-                "{wanted} not found on the execution target. Install it (e.g. `apt install iverilog`), or use the Docker image hpretl/iic-osic-tools."
-            ))
-        })?;
-        result.simulator_used = simulator.into();
 
-        let code = without_comments(&inspected.testbench);
-        let top = match self.request.top_module.as_deref().map(str::trim) {
-            Some(top) if !top.is_empty() => top.to_string(),
-            _ => testbench_top(&code).ok_or_else(|| {
-                CoreError::Config(format!(
-                    "'{}' has no module to simulate",
-                    self.request.testbench_file
-                ))
-            })?,
-        };
-
-        let dir = format!("{}/sim", work_dir(&self.request.project.id));
-        let mut options = Vec::new();
-        for file in &self.files {
-            let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
-            let option = format!("-I{parent}");
-            if (is_verilog_header(file) || is_verilog(file)) && !options.contains(&option) {
-                options.push(option);
-            }
-        }
-        options.extend(self.sources.iter().cloned());
-        // Also creates the directory.
-        let dump_file = format!("{dir}/{DUMP_MODULE}.v");
-        let dump = dump_module(simulator, &top, &format!("{dir}/waves.vcd"));
-        runtime.write_text_file(&dump_file, &dump).await?;
-        if !inspected.dumps {
-            if simulator == "iverilog" {
-                options.extend(["-s".into(), DUMP_MODULE.into()]);
-            }
-            // Last, so that the time scale of the testbench applies to it as well.
-            options.push(dump_file);
-        }
-        let format = if inspected.dumps && writes_fst(&code) {
-            "fst"
-        } else {
-            "vcd"
-        };
-
-        let limit = MAX_FILE_BLOCKS.to_string();
-        let plusargs = self.request.plusargs.join(" ");
-        let dump_dirs = dump_dirs(&code);
-        let count = dump_dirs.len().to_string();
-        let mut args = vec![
-            dir.as_str(),
-            simulator,
-            format,
-            &limit,
-            &top,
-            &plusargs,
-            &count,
-        ];
-        args.extend(dump_dirs);
-        args.extend(options.iter().map(String::as_str));
+        // Unknown to testbenches, which may print anything.
+        let mark = format!("openhighway-{}:", crate::manager::new_id("mark"));
+        let mut env = plan.env;
+        env.insert("SIM_MARK".into(), mark.clone());
+        env.insert("SIM_TIMEOUT".into(), timeout.as_secs().max(1).to_string());
         let stop = cancel.child_token();
-        let run = self.script(&*runtime, RUN, &args, &stop);
-        tokio::pin!(run);
-        let finished = tokio::select! {
-            finished = &mut run => Some(finished?),
-            _ = tokio::time::sleep(timeout) => {
-                stop.cancel();
-                match run.await {
-                    // It ended at the last moment.
-                    Ok(finished) => Some(finished),
-                    Err(CoreError::Cancelled) if !cancel.is_cancelled() => None,
-                    Err(e) => return Err(e),
+        let request = ExecRequest {
+            program: "sh".into(),
+            args: ["-c", SCRIPT, "openhighway-sim"]
+                .into_iter()
+                .map(String::from)
+                .chain(plan.dump_dirs)
+                .chain(plan.sources)
+                .collect(),
+            cwd: ".".into(),
+            env,
+            node_id: None,
+            plain_output: true,
+            cancel: stop.clone(),
+        };
+
+        let (tx, rx) = mpsc::channel::<LogLine>(4096);
+        let mut report = Report::default();
+        let finished = {
+            let run = async {
+                let record = record(rx, &mark, &mut report, result, log);
+                tokio::join!(runtime.exec(request, tx), record).0
+            };
+            tokio::pin!(run);
+            // The script limits the simulation itself. This is for compilers that hang.
+            tokio::select! {
+                finished = &mut run => Some(finished),
+                _ = tokio::time::sleep(timeout * 2 + GRACE) => {
+                    stop.cancel();
+                    match run.await {
+                        Err(CoreError::Cancelled) if !cancel.is_cancelled() => None,
+                        finished => Some(finished),
+                    }
                 }
             }
         };
+        if let Some(simulator) = report.simulator.take() {
+            result.simulator_used = simulator;
+        }
+        result.cache_hit = report.cached;
+        let code = match finished {
+            Some(Ok(output)) => output.exit_code,
+            Some(Err(CoreError::Cancelled)) => return Err(CoreError::Cancelled),
+            // For example, there is no such image.
+            Some(Err(e)) => return Ok(Err(e)),
+            None => {
+                return Err(CoreError::Runtime(format!(
+                    "the simulation was stopped because compiling and running it took longer than {} seconds",
+                    (timeout * 2 + GRACE).as_secs()
+                )));
+            }
+        };
 
-        let args = [dir.as_str(), &MAX_OUTPUT_BYTES.to_string()];
-        let (_, lines) = self.script(&*runtime, COLLECT, &args, cancel).await?;
-        let (stdout, stderr) = (stream(&lines, "stdout"), stream(&lines, "stderr"));
-        (result.stdout, result.stderr) = (stdout, stderr);
-        let waveform = marked(&lines, "waveform").next();
-        let waveform = waveform.map(|path| path.trim_start_matches("./").to_string());
-        if let Some(path) = waveform {
+        if let Some(path) = report.waveform.take() {
+            let path = path.trim_start_matches("./").to_string();
+            check_relative_path(&path)?;
             let local = self.workspace_root.join(&path);
             runtime.fetch_artifact_to_local(&path, &local).await?;
             result.waveform_path = Some(path);
         }
-
-        let problem = match &finished {
-            Some((0, _)) => {
-                result.succeeded = true;
-                return Ok(());
-            }
-            Some((COMPILE_FAILED, _)) => {
-                let messages = result.stderr.lines().chain(result.stdout.lines());
-                let is_error = |l: &&str| l.to_ascii_lowercase().contains("error");
-                let mut messages = messages.map(str::trim).filter(is_error);
-                match messages.next() {
-                    Some(message) => format!("the sources cannot be compiled: {message}"),
-                    None => "the sources cannot be compiled".into(),
-                }
-            }
-            Some((FILE_TOO_LARGE, _)) => {
-                "the simulation was stopped because it wrote more than 2 GiB into a file. Does the testbench call $finish?".into()
-            }
-            // Containers and login shells that print something else are of no help here.
-            Some((code, _)) => format!("the simulation failed with exit code {code}"),
-            None => format!(
+        if !report.stdout_began {
+            let before = report.before.map(|line| format!(": {line}"));
+            return Ok(Err(CoreError::Runtime(format!(
+                "the simulation could not be started (exit code {code}){}",
+                before.unwrap_or_default()
+            ))));
+        }
+        if report.timed_out {
+            return Err(CoreError::Runtime(format!(
                 "the simulation was stopped after {} seconds. Does the testbench call $finish?",
                 timeout.as_secs()
-            ),
+            )));
+        }
+        let problem = match code {
+            0 => return Ok(Ok(())),
+            FILE_TOO_LARGE => {
+                "the simulation was stopped because it wrote more than 2 GiB into a file. Does the testbench call $finish?".into()
+            }
+            code if report.running => format!("the simulation failed with exit code {code}"),
+            FILE_MISSING => {
+                let file = report.missing.unwrap_or_default();
+                return Err(CoreError::NotFound(format!("source file '{file}'")));
+            }
+            NO_SIMULATOR => {
+                return Ok(Err(self.no_simulator()));
+            }
+            NO_NETLIST => self.no_netlist(),
+            NO_MODELS => return Ok(Err(no_models(report.cell.as_deref()))),
+            COMPILE_FAILED => {
+                let message = report.error.unwrap_or_default();
+                let hint = if self.request.sim_mode != SimMode::Rtl
+                    && message.to_ascii_lowercase().contains("parameter")
+                {
+                    " (parameters are fixed in a netlist, so the testbench must not set them)"
+                } else {
+                    ""
+                };
+                match message.as_str() {
+                    "" => "the sources cannot be compiled".into(),
+                    message => format!("the sources cannot be compiled: {message}{hint}"),
+                }
+            }
+            code => format!("the simulation could not be started (exit code {code})"),
         };
         Err(CoreError::Runtime(problem))
     }
 
-    fn choose(&self, inspected: &Inspected) -> Option<&'static str> {
+    fn no_simulator(&self) -> CoreError {
         let wanted = match self.request.simulator {
+            RtlSimulator::Iverilog => "Icarus Verilog was",
+            RtlSimulator::Verilator => "Verilator was",
+            RtlSimulator::Auto => "Icarus Verilog and Verilator were",
+        };
+        CoreError::Runtime(format!(
+            "{wanted} not found on the execution target. Install it (e.g. `apt install iverilog`), or use the Docker image hpretl/iic-osic-tools."
+        ))
+    }
+
+    fn no_netlist(&self) -> String {
+        let top = &self.request.project.top_module;
+        match self.request.sim_mode {
+            SimMode::PostPnr => format!(
+                "there is no netlist of '{top}' after place and route yet. Run the flow to its last step first, so that it writes 6_final.v"
+            ),
+            _ => format!(
+                "there is no synthesized netlist of '{top}' yet. Run the flow at least up to synthesis first, so that it writes 1_2_yosys.v"
+            ),
+        }
+    }
+
+    /// The testbench as it is in the workspace, or on the server if it is only there.
+    async fn testbench(&self, runtime: &dyn ExecutionRuntime) -> Result<String> {
+        let path = &self.request.testbench_file;
+        match std::fs::read(self.workspace_root.join(path)) {
+            Ok(bytes) => Ok(String::from_utf8_lossy(&bytes).into_owned()),
+            Err(_) => runtime.read_text_file(path).await,
+        }
+    }
+
+    /// What the script needs to know.
+    fn plan(&self, testbench: &str) -> Result<Plan> {
+        let request = &self.request;
+        let project = &request.project;
+        let code = without_comments(testbench);
+        let top = match request.top_module.as_deref().map(str::trim) {
+            Some(top) if !top.is_empty() => top.to_string(),
+            _ => testbench_top(&code).ok_or_else(|| {
+                CoreError::Config(format!(
+                    "'{}' has no module to simulate",
+                    request.testbench_file
+                ))
+            })?,
+        };
+        // None if a file is on the server only. The script compares files as well.
+        let contents: Vec<Option<Vec<u8>>> = self
+            .files
+            .iter()
+            .map(|file| std::fs::read(self.workspace_root.join(file)).ok())
+            .collect();
+        let is_gate_level = request.sim_mode != SimMode::Rtl;
+        let files = if is_gate_level {
+            self.gate_level_files(&contents)?
+        } else {
+            self.files.clone()
+        };
+        let mut includes: Vec<String> = Vec::new();
+        for file in &self.files {
+            let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
+            let option = format!("-I{parent}");
+            if (is_verilog_header(file) || is_verilog(file)) && !includes.contains(&option) {
+                includes.push(option);
+            }
+        }
+
+        let simulators = match request.simulator {
+            // The models of some PDKs behave differently in Verilator.
+            RtlSimulator::Auto if is_gate_level => "iverilog verilator5",
             // Icarus Verilog knows only a part of SystemVerilog.
-            RtlSimulator::Auto if self.needs_systemverilog(inspected) => {
-                &["verilator", "iverilog"][..]
+            RtlSimulator::Auto
+                if self.files.iter().any(|f| is_systemverilog(f)) || uses_systemverilog(&code) =>
+            {
+                "verilator5 iverilog verilator"
             }
             // Compiles in an instant, unlike Verilator.
-            RtlSimulator::Auto => &["iverilog", "verilator"][..],
-            RtlSimulator::Iverilog => &["iverilog"],
-            RtlSimulator::Verilator => &["verilator"],
+            RtlSimulator::Auto => "iverilog verilator",
+            RtlSimulator::Iverilog => "iverilog",
+            RtlSimulator::Verilator => "verilator",
         };
-        let mut wanted = wanted.iter().copied();
-        wanted.find(|s| inspected.simulators.iter().any(|found| found == s))
-    }
+        let mode = match request.sim_mode {
+            SimMode::Rtl => "rtl",
+            SimMode::PostSynth => "post_synth",
+            SimMode::PostPnr => "post_pnr",
+        };
+        let profile = match request.build_profile {
+            SimBuildProfile::FastDebug => "fast_debug",
+            SimBuildProfile::FastRun => "fast_run",
+        };
+        let format = if writes_fst(&code) { "fst" } else { "vcd" };
+        let pdk = project.pdk.trim();
 
-    /// Whether Verilator is the better choice. Versions before 5 cannot run testbenches.
-    fn needs_systemverilog(&self, inspected: &Inspected) -> bool {
-        !inspected.old_verilator
-            && (self.files.iter().any(|f| is_systemverilog(f))
-                || uses_systemverilog(&without_comments(&inspected.testbench)))
-    }
-
-    async fn inspect(
-        &self,
-        runtime: &dyn ExecutionRuntime,
-        cancel: &CancellationToken,
-    ) -> Result<Inspected> {
-        tokio::select! {
-            status = runtime.health_check() => drop(status?),
-            _ = cancel.cancelled() => return Err(CoreError::Cancelled),
-        }
-        runtime.sync_inputs(&self.files).await?;
-        let mut args = vec![self.request.testbench_file.as_str()];
-        args.extend(self.files.iter().map(String::as_str));
-        let (_, lines) = self.script(runtime, INSPECT, &args, cancel).await?;
-        let found = |name| marked(&lines, name).next().is_some();
-        Ok(Inspected {
-            missing: marked(&lines, "missing").map(String::from).collect(),
-            simulators: ["iverilog", "verilator"]
-                .into_iter()
-                .filter(|s| found(s))
-                .collect(),
-            old_verilator: marked(&lines, "verilator").any(is_old_verilator),
-            dumps: found("dumps"),
-            testbench: stream(&lines, "text"),
+        // Not the plusargs, which are only for running it.
+        let key = |simulator: &str| -> Result<String> {
+            let mut hasher = Sha256::new();
+            let mut add = |part: &[u8]| {
+                hasher.update((part.len() as u64).to_le_bytes());
+                hasher.update(part);
+            };
+            let target = serde_json::to_string(&project.target)?;
+            let design = if is_gate_level {
+                [project.top_module.as_str(), pdk]
+            } else {
+                ["", ""]
+            };
+            let settings = [
+                CACHE_VERSION,
+                simulator,
+                mode,
+                profile,
+                &top,
+                format,
+                &target,
+            ];
+            settings
+                .iter()
+                .chain(&design)
+                .for_each(|part| add(part.as_bytes()));
+            for (file, content) in self.files.iter().zip(&contents) {
+                if files.contains(file) {
+                    add(file.as_bytes());
+                    add(content.as_deref().unwrap_or(b"unknown"));
+                }
+            }
+            Ok(format!("{:x}", hasher.finalize()))
+        };
+        let (sources, headers): (Vec<String>, Vec<String>) =
+            files.iter().cloned().partition(|f| is_verilog(f));
+        let dump_dirs: Vec<String> = dump_dirs(&code).into_iter().map(String::from).collect();
+        let plusargs = request.plusargs.join(" ");
+        let flag = |value: bool| if value { "1" } else { "0" };
+        let env = [
+            ("SIM_TOOLS", script::tool_root(&project.target)),
+            ("SIM_WORK", &work_dir(&project.id)),
+            ("SIM_SIMULATORS", simulators),
+            (
+                "SIM_FALLBACK",
+                flag(is_gate_level && request.simulator == RtlSimulator::Auto),
+            ),
+            ("SIM_KEY_IVERILOG", &key("iverilog")?),
+            ("SIM_KEY_VERILATOR", &key("verilator")?),
+            ("SIM_CLEAN", flag(request.clean_build)),
+            ("SIM_MODE", mode),
+            ("SIM_PROFILE", profile),
+            ("SIM_TOP", &top),
+            ("SIM_DESIGN", project.top_module.trim()),
+            ("SIM_PDK", pdk::foundry_name(pdk).unwrap_or(pdk)),
+            ("SIM_PLATFORM", pdk),
+            ("SIM_HEADERS", &headers.join(" ")),
+            ("SIM_INCLUDES", &includes.join(" ")),
+            ("SIM_FORMAT", format),
+            ("SIM_PLUSARGS", &plusargs),
+            ("SIM_FILE_LIMIT", &MAX_FILE_BLOCKS.to_string()),
+            ("SIM_DIRS", &dump_dirs.len().to_string()),
+        ];
+        let env = env.map(|(name, value)| (name.to_string(), value.to_string()));
+        Ok(Plan {
+            env: env.into(),
+            files,
+            sources,
+            dump_dirs,
         })
     }
 
-    /// Runs a script after [`SETUP`]. Returns its exit code and what it printed.
-    async fn script(
-        &self,
-        runtime: &dyn ExecutionRuntime,
-        script: &str,
-        args: &[&str],
-        cancel: &CancellationToken,
-    ) -> Result<(i32, Vec<String>)> {
-        let tool_root = match &self.request.project.target {
-            ExecutionTargetConfig::Local { tool_root } => tool_root.as_deref(),
-            _ => None,
+    /// What is compiled in addition to the netlist: no design, but everything the testbench needs.
+    fn gate_level_files(&self, contents: &[Option<Vec<u8>>]) -> Result<Vec<String>> {
+        let top = self.request.project.top_module.trim();
+        if !is_identifier(top) {
+            return Err(CoreError::Config(format!(
+                "the netlist cannot be found, because '{top}' is not a valid top module of the design"
+            )));
+        }
+        let given = |file: &String| {
+            *file == self.request.testbench_file || self.request.extra_sources.contains(file)
         };
-        let script = format!("{SETUP}{script}");
-        let fixed = [
-            "-c",
-            &script,
-            "openhighway-sim",
-            tool_root.unwrap_or("").trim(),
-        ];
-        let request = ExecRequest {
-            program: "sh".into(),
-            args: fixed.iter().chain(args).map(|a| a.to_string()).collect(),
-            cwd: ".".into(),
-            env: BTreeMap::new(),
-            node_id: None,
-            cancel: cancel.clone(),
+        let files: Option<Vec<(String, String)>> = self
+            .files
+            .iter()
+            .zip(contents)
+            .map(|(file, content)| {
+                let text = String::from_utf8_lossy(content.as_ref()?).into_owned();
+                Some((file.clone(), text))
+            })
+            .collect();
+        let Some(files) = files else {
+            // Files that are on the server only can be told apart by their names at most.
+            let is_package = |file: &String| {
+                let stem = file
+                    .rsplit_once('.')
+                    .map_or(file.as_str(), |(stem, _)| stem);
+                is_verilog_header(file) || stem.to_ascii_lowercase().ends_with("_pkg")
+            };
+            let kept = self.files.iter().filter(|f| given(f) || is_package(f));
+            return Ok(kept.cloned().collect());
         };
-        let (tx, mut rx) = mpsc::channel::<LogLine>(1024);
-        let collect = async {
-            let mut lines = Vec::new();
-            while let Some(line) = rx.recv().await {
-                lines.push(line.text);
+        let kept: Vec<String> = self.files.iter().filter(|f| given(f)).cloned().collect();
+        gate_level_sources(&files, &kept, top).ok_or_else(|| {
+            CoreError::Runtime(format!(
+                "'{}' does not use the module '{top}', but only the netlist of that one can be simulated. Choose a testbench of '{top}', or simulate the RTL",
+                self.request.testbench_file
+            ))
+        })
+    }
+}
+
+/// Input of the script.
+struct Plan {
+    env: BTreeMap<String, String>,
+    /// All files that are needed.
+    files: Vec<String>,
+    /// Those to compile.
+    sources: Vec<String>,
+    dump_dirs: Vec<String>,
+}
+
+fn no_models(cell: Option<&str>) -> CoreError {
+    let cell = cell.map(|cell| format!(" such as {cell}"));
+    CoreError::Runtime(format!(
+        "no Verilog models of the standard cells{} were found on the execution target (searched: PDK_ROOT, /foss/pdks, ORFS platforms). Install the PDK there and set PDK_ROOT, or use the Docker image hpretl/iic-osic-tools, which has those of sky130hd, gf180 and ihp-sg13g2.",
+        cell.unwrap_or_default()
+    ))
+}
+
+impl Report {
+    /// Takes a line that the script marked.
+    fn add(&mut self, mark: &str, is_stdout: bool) {
+        let (name, value) = mark.split_once(':').unwrap_or((mark, ""));
+        match name {
+            "begin" if is_stdout => self.stdout_began = true,
+            "begin" => self.stderr_began = true,
+            "simulator" => self.simulator = Some(value.into()),
+            "cached" => self.cached = true,
+            "running" => self.running = true,
+            "timeout" => self.timed_out = true,
+            "missing" => drop(self.missing.get_or_insert(value.into())),
+            "cell" => self.cell = Some(value.into()).filter(|cell: &String| !cell.is_empty()),
+            "waveform" => self.waveform = Some(value.into()),
+            _ => {}
+        }
+    }
+}
+
+/// Sorts what the script prints into the report, the output that is returned, and the log.
+async fn record(
+    mut rx: mpsc::Receiver<LogLine>,
+    mark: &str,
+    report: &mut Report,
+    result: &mut RtlSimResult,
+    log: &mut SimLog,
+) {
+    let (mut stdout, mut stderr) = (Output::default(), Output::default());
+    let mut batch = Vec::new();
+    while rx.recv_many(&mut batch, 4096).await > 0 {
+        let mut lines = Vec::new();
+        for line in batch.drain(..) {
+            let is_stdout = line.severity != LogSeverity::Stderr;
+            // The last line of a simulation may have no end.
+            let (text, marked) = match line.text.split_once(mark) {
+                Some((text, marked)) => (text, Some(marked)),
+                None => (line.text.as_str(), None),
+            };
+            let began = if is_stdout {
+                report.stdout_began
+            } else {
+                report.stderr_began
+            };
+            if !began {
+                if !text.trim().is_empty() {
+                    report.before = Some(text.trim().into());
+                }
+            } else if marked.is_none() || !text.is_empty() {
+                let output = if is_stdout { &mut stdout } else { &mut stderr };
+                output.add(text);
+                if report.error.is_none() && text.to_ascii_lowercase().contains("error") {
+                    report.error = Some(text.trim().into());
+                }
+                lines.push((line.severity, text.to_string()));
             }
-            lines
-        };
-        let (output, lines) = tokio::join!(runtime.exec(request, tx), collect);
-        Ok((output?.exit_code, lines))
+            if let Some(marked) = marked {
+                report.add(marked, is_stdout);
+                let note = match marked.split_once(':') {
+                    Some(("simulator", simulator)) => simulator.to_string(),
+                    Some(("cached", _)) => {
+                        "nothing has changed, so it is not compiled again".into()
+                    }
+                    _ => continue,
+                };
+                lines.push((LogSeverity::Info, note));
+            }
+        }
+        // Whoever cancels it gets what there is.
+        log.add(lines).await;
+        tokio::time::sleep(LOG_INTERVAL).await;
     }
-}
-
-struct Inspected {
-    missing: Vec<String>,
-    simulators: Vec<&'static str>,
-    old_verilator: bool,
-    /// Whether the sources record waveforms.
-    dumps: bool,
-    testbench: String,
-}
-
-/// Lines printed for a purpose, without what marks them.
-fn marked<'a>(lines: &'a [String], name: &'a str) -> impl Iterator<Item = &'a str> {
-    let lines = lines.iter().filter_map(|line| line.strip_prefix(MARKER));
-    lines.filter_map(move |line| line.strip_prefix(name)?.strip_prefix(':'))
-}
-
-fn stream(lines: &[String], name: &str) -> String {
-    let lines: Vec<&str> = marked(lines, name).collect();
-    let mut text = lines.join("\n");
-    if !text.is_empty() {
-        text.push('\n');
-    }
-    text
-}
-
-fn dump_module(simulator: &str, top: &str, path: &str) -> String {
-    let (scope, bind) = match simulator {
-        // A second top module.
-        "iverilog" => (format!("(0, {top})"), String::new()),
-        // Only one is possible, so it becomes a part of the testbench.
-        _ => (
-            String::new(),
-            format!("bind {top} {DUMP_MODULE} {DUMP_MODULE}_i();\n"),
-        ),
-    };
-    format!(
-        "// Generated by OpenHIGHWAY: records the signals of testbenches without $dumpvars.\n\
-         module {DUMP_MODULE};\n  initial begin\n    $dumpfile(\"{path}\");\n    $dumpvars{scope};\n  end\nendmodule\n{bind}"
-    )
+    (result.stdout, result.stderr) = (stdout.text(), stderr.text());
 }
 
 /// Whether the file given to `$dumpfile` is an FST file.
@@ -548,40 +690,11 @@ fn dump_dirs(code: &str) -> Vec<&str> {
     dirs
 }
 
-/// From e.g. `Verilator 5.020 2024-01-01 rev (Debian 5.020-1)`.
-fn is_old_verilator(version: &str) -> bool {
-    let number = version.split_whitespace().nth(1);
-    let major = number.and_then(|n| n.split('.').next()?.parse().ok());
-    major.is_some_and(|major: u32| major < 5)
-}
-
 /// Whether a testbench has packages or concurrent assertions, whatever its file is called.
 fn uses_systemverilog(code: &str) -> bool {
     let tokens = tokens(code);
     let is_assertion = |pair: &[&str]| pair == ["assert", "property"];
     tokens.iter().any(|t| ["package", "import"].contains(t)) || tokens.windows(2).any(is_assertion)
-}
-
-/// What a simulation printed, in the form of the log of a run.
-pub(crate) fn log_lines(result: &RtlSimResult, started_at: DateTime<Utc>) -> Vec<LogLine> {
-    let error = result.error.as_deref().unwrap_or_default();
-    let parts = [
-        (LogSeverity::Info, result.simulator_used.as_str()),
-        (LogSeverity::Stdout, &result.stdout),
-        (LogSeverity::Stderr, &result.stderr),
-        (LogSeverity::Error, error),
-    ];
-    let lines = parts
-        .into_iter()
-        .flat_map(|(severity, text)| text.lines().map(move |line| (severity, line)));
-    let lines = (1..).zip(lines).map(|(seq, (severity, text))| LogLine {
-        seq,
-        timestamp: started_at,
-        node_id: Some("rtl_sim".into()),
-        severity,
-        text: text.into(),
-    });
-    lines.collect()
 }
 
 #[cfg(test)]
@@ -681,10 +794,6 @@ mod tests {
             "initial $display(\"import \\\" package\"); reg imported, property;"
         ));
         assert!(!uses("initial assert (property);"));
-
-        assert!(is_old_verilator("Verilator 4.038 2020-07-11 rev v4.036"));
-        assert!(!is_old_verilator("Verilator 5.020 2024-01-01 rev"));
-        assert!(!is_old_verilator(""));
     }
 
     #[test]
