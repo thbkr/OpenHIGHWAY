@@ -1,4 +1,4 @@
-import type { BackendInfo, ExecutionTargetConfig, MacroReference, ProjectManifest } from "./contracts/protocol";
+import type { BackendInfo, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile } from "./contracts/protocol";
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
@@ -39,6 +39,16 @@ function validMacro(macro: MacroReference) {
   );
 }
 
+function validProfile(profile: SimProfile) {
+  return profile && typeof profile.testbench_file === "string" && optionalText(profile.top_module) &&
+    ["auto", "iverilog", "verilator"].includes(profile.simulator) &&
+    (profile.sim_mode === undefined || ["rtl", "post_synth", "post_pnr"].includes(profile.sim_mode)) &&
+    (profile.build_profile === undefined || ["fast_debug", "fast_run"].includes(profile.build_profile)) &&
+    (profile.plusargs === undefined || strings(profile.plusargs)) &&
+    (profile.extra_sources === undefined || strings(profile.extra_sources)) &&
+    (profile.source_files_override == null || strings(profile.source_files_override));
+}
+
 function timestamp(value: unknown) {
   return typeof value === "string" && /T.+(Z|[+-]\d\d:\d\d)$/i.test(value) && Number.isFinite(Date.parse(value));
 }
@@ -50,6 +60,7 @@ export function parseProject(text: string, backends: BackendInfo[]): ProjectMani
     !strings([project.id, project.name, project.top_module, project.pdk, project.backend_id]) ||
     !strings(project.source_files) ||
     (project.sim_files !== undefined && !strings(project.sim_files)) ||
+    (project.sim_profiles !== undefined && (!Array.isArray(project.sim_profiles) || !project.sim_profiles.every(validProfile))) ||
     !project.config ||
     typeof project.config !== "object" ||
     Array.isArray(project.config) ||

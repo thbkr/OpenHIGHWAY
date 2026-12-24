@@ -5,7 +5,11 @@ export const formats = ["Hex", "Bin", "Dec", "Signed"] as const;
 export type Format = typeof formats[number];
 type Range = [number, number];
 export type Camera = { range: Range; cursors: Range; secondary: boolean };
-const gutter = 154, ruler = 29;
+export const rowHeight = 56, ruler = 29;
+
+export function logicColor(value: string, normal: string) {
+  return /x/i.test(value) ? "#f87171" : /z/i.test(value) ? "#fbbf24" : normal;
+}
 const colors = ["#54d7a4", "#75bfff", "#ba9aff", "#efad64", "#66dee7", "#fa8cac"];
 const cursorColors = ["#ffce70", "#dd9dff"];
 const seconds: Record<string, number> = { s: 1, ms: 1e-3, us: 1e-6, "µs": 1e-6, "μs": 1e-6, ns: 1e-9, ps: 1e-12, fs: 1e-15 };
@@ -75,6 +79,13 @@ function trace(ctx: CanvasRenderingContext2D, series: WaveformSeries, width: num
   const y = (v: string) => v === "1" ? top : v === "0" ? bottom : height / 2;
   let from = 0, value = series.initial_value ?? "x";
   function segment(to: number) {
+    const tint = logicColor(value, color);
+    if (ctx.strokeStyle !== tint) {
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.strokeStyle = ctx.fillStyle = tint;
+      if (!multiBit) ctx.moveTo(from, y(value));
+    }
     if (multiBit) {
       const bevel = Math.min(4, (to - from) / 2);
       for (const edge of [top, bottom]) {
@@ -96,6 +107,7 @@ function trace(ctx: CanvasRenderingContext2D, series: WaveformSeries, width: num
   }
   for (const t of series.transitions) {
     segment(pixel(t.x));
+    if (!multiBit) ctx.lineTo(from, y(t.value));
     value = t.value;
   }
   segment(width);
@@ -129,7 +141,9 @@ function trace(ctx: CanvasRenderingContext2D, series: WaveformSeries, width: num
 
 // Keep pointer input and cached frame projection independent of React and query latency.
 export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient, info: WaveformInfo,
-  ids: string[], format: Format, camera: Camera, readout: (values: string[]) => void, fail: (msg: string) => void) {
+  ids: string[], formats: ReadonlyMap<string, Format>, camera: Camera, readout: (values: string[]) => void,
+  fail: (msg: string) => void, scroll: HTMLDivElement, first: number,
+  values: (data: Map<string, string[]>) => void, select: (id: string) => void) {
   const ctx = canvas.getContext("2d")!;
   const cache = document.createElement("canvas");
   const log = info.x_is_log;
@@ -137,11 +151,22 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
   const unproject = (v: number) => log ? Math.exp(v) : v;
   const min = project(info.x_bounds[0]), max = project(info.x_bounds[1]);
   const at = (v: number) => v <= min ? info.x_bounds[0] : v >= max ? info.x_bounds[1] : unproject(v);
-  let width = 0, height = 0, row = 0, dpr = 1;
+  let width = 0, height = 0, dpr = 1;
   let response: WaveformQueryResponse | undefined;
   let frame = 0, timer = 0;
   let disposed = false, querying = false, dirty = false;
   let drag: { x: number; start: number; moved: boolean } | undefined;
+
+  function cursorValues() {
+    const data = new Map<string, string[]>();
+    for (const series of response?.series ?? []) {
+      data.set(series.signal_id, camera.cursors.map(x => {
+        if (!response || x < response.x_range[0] || x > response.x_range[1]) return "—";
+        return valueAt(series, x, formats.get(series.signal_id) ?? "Hex");
+      }));
+    }
+    values(data);
+  }
 
   function draw() {
     frame = 0;
@@ -149,33 +174,18 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
     const px = (x: number) => (project(x) - left) * width / (right - left);
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.fillStyle = "#0e1118";
-    ctx.fillRect(0, 0, width + gutter, height);
+    ctx.fillRect(0, 0, width, height);
     ctx.font = "11px 'JetBrains Mono', monospace";
     ctx.textBaseline = "middle";
     ctx.fillStyle = "#191d27";
-    ctx.fillRect(0, 0, gutter, height);
-    ctx.fillStyle = "#abb5ca";
-    ctx.fillText(info.x_axis_label + " (" + info.x_unit + ")" + (log ? " · log" : ""), 10, ruler / 2);
-    for (let i = 0; i < ids.length; i++) {
-      const y = ruler + i * row;
-      ctx.fillStyle = "#252a36";
-      ctx.fillRect(0, y, width + gutter, 1);
-      ctx.fillStyle = colors[i % colors.length];
-      const id = ids[i];
-      ctx.fillText(id.length > 19 ? "…" + id.slice(-18) : id, 10, y + row / 2 - 9);
-      const series = response?.series.find(s => s.signal_id === id);
-      camera.cursors.forEach((x, j) => {
-        ctx.fillStyle = cursorColors[j];
-        const inside = response && x >= response.x_range[0] && x <= response.x_range[1];
-        const value = series && inside ? valueAt(series, x, format) : "—";
-        ctx.fillText((j ? "B " : "A ") + value, 10 + 72 * j, y + row / 2 + 10, 67);
-      });
+    ctx.fillRect(0, 0, width, ruler);
+    const offset = first * rowHeight - scroll.scrollTop;
+    ctx.fillStyle = "#252a36";
+    for (let i = 0; i <= ids.length; i++) {
+      const y = ruler + offset + i * rowHeight;
+      if (y >= ruler) ctx.fillRect(0, y, width, 1);
     }
     ctx.save();
-    ctx.translate(gutter, 0);
-    ctx.beginPath();
-    ctx.rect(0, 0, width, height);
-    ctx.clip();
     const ticks = Math.max(2, Math.floor(width / 92));
     for (let i = 0; i <= ticks; i++) {
       const x = width * i / ticks;
@@ -184,12 +194,19 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
       ctx.fillStyle = "#aab4c9";
       ctx.textAlign = i === ticks ? "right" : i ? "center" : "left";
       const tick = fmt(at(left + i * (right - left) / ticks));
-      if (camera.cursors.every(v => Math.abs(px(v) - x) > tick.length * 4 + 10))
+      if (!i && camera.cursors.every(v => px(v) < -1 || px(v) > 47))
+        ctx.fillText("Trace", 6, ruler / 2);
+      else if (i && camera.cursors.every(v => Math.abs(px(v) - x) > tick.length * 4 + 10))
         ctx.fillText(tick, x, ruler / 2);
     }
     if (response) {
       const [a, b] = response.x_range;
-      ctx.drawImage(cache, px(a), ruler, px(b) - px(a), height - ruler);
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(0, ruler, width, height - ruler);
+      ctx.clip();
+      ctx.drawImage(cache, px(a), ruler + offset, px(b) - px(a), ids.length * rowHeight);
+      ctx.restore();
     }
     ctx.textAlign = "center";
     camera.cursors.forEach((v, i) => {
@@ -225,7 +242,7 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
       response = data;
       const [lo, hi] = data.x_range.map(project);
       cache.width = Math.ceil(width * density * dpr);
-      cache.height = Math.ceil((height - ruler) * dpr);
+      cache.height = Math.ceil(ids.length * rowHeight * dpr);
       const c = cache.getContext("2d")!;
       const pixel = (x: number) => (project(x) - lo) * cache.width / dpr / (hi - lo);
       c.scale(dpr, dpr);
@@ -236,11 +253,12 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
         const s = data.series.find(item => item.signal_id === id);
         if (!s) return;
         c.save();
-        c.translate(0, row * i);
-        trace(c, s, cache.width / dpr, row, pixel, colors[i % colors.length], format);
+        c.translate(0, rowHeight * i);
+        trace(c, s, cache.width / dpr, rowHeight, pixel, colors[(first + i) % colors.length], formats.get(id) ?? "Hex");
         c.restore();
       });
       fail("");
+      cursorValues();
       repaint();
     } catch (e) {
       if (!disposed && !dirty) fail(String(e));
@@ -259,9 +277,9 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
   }
   function resize() {
     dpr = window.devicePixelRatio || 1;
-    width = canvas.clientWidth - gutter;
-    height = canvas.clientHeight;
-    row = (height - ruler) / Math.max(1, ids.length);
+    width = canvas.clientWidth;
+    height = scroll.clientHeight;
+    canvas.style.height = height + "px";
     canvas.width = Math.round(canvas.clientWidth * dpr);
     canvas.height = Math.round(height * dpr);
     refresh(0);
@@ -272,14 +290,15 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
     refresh();
   }
   function wheel(e: WheelEvent) {
+    if (scroll.scrollHeight > scroll.clientHeight && !e.ctrlKey && !e.metaKey) return;
     e.preventDefault();
     const [a, b] = camera.range;
-    const anchor = Math.max(0, Math.min(1, (e.clientX - canvas.getBoundingClientRect().left - gutter) / width));
+    const anchor = Math.max(0, Math.min(1, (e.clientX - canvas.getBoundingClientRect().left) / width));
     const span = Math.max((max - min) * 1e-8, Math.min(max - min, (b - a) * Math.exp(e.deltaY * 0.002)));
     move(a + (b - a - span) * anchor, span);
   }
   function down(e: PointerEvent) {
-    if (e.button !== 0 || e.offsetX < gutter) return;
+    if (e.button !== 0) return;
     canvas.setPointerCapture(e.pointerId);
     drag = { x: e.clientX, start: camera.range[0], moved: false };
   }
@@ -294,16 +313,20 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
   function up(e: PointerEvent) {
     if (drag && !drag.moved) {
       const [a, b] = camera.range;
-      const x = Math.min(1, Math.max(0, (e.offsetX - gutter) / width));
+      const x = Math.min(1, Math.max(0, (e.offsetX) / width));
       camera.cursors[e.shiftKey || camera.secondary ? 1 : 0] = at(a + (b - a) * x);
+      const id = ids[Math.floor((e.offsetY - ruler + scroll.scrollTop) / rowHeight) - first];
+      if (id && e.offsetY >= ruler) select(id);
       readout(measure(camera.cursors, info.x_unit));
+      cursorValues();
       repaint();
     }
     cancel();
   }
   function cancel() { drag = undefined; }
   const observer = new ResizeObserver(resize);
-  observer.observe(canvas);
+  observer.observe(scroll);
+  scroll.addEventListener("scroll", repaint);
   canvas.addEventListener("wheel", wheel, { passive: false });
   canvas.addEventListener("pointerdown", down);
   canvas.addEventListener("pointermove", pan);
@@ -312,6 +335,7 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
   return () => {
     disposed = true;
     observer.disconnect();
+    scroll.removeEventListener("scroll", repaint);
     window.clearTimeout(timer);
     cancelAnimationFrame(frame);
     canvas.removeEventListener("wheel", wheel);

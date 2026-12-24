@@ -1,4 +1,4 @@
-import type { ProjectManifest, RtlSimulator, RtlSimRequest } from "./contracts/protocol";
+import type { ProjectManifest, RtlSimulator, RtlSimRequest, TestbenchInfo } from "./contracts/protocol";
 
 export function topModuleError(name: string) {
   if (!name.trim()) return "Top Module is required.";
@@ -55,4 +55,32 @@ export function simulationRequest(project: ProjectManifest, simulator: RtlSimula
     source_files_override: override,
     extra_sources: override === undefined ? extraCandidates(extras, project.source_files, path) : extras,
   };
+}
+
+export function simSettings(project: ProjectManifest, path: string, tb?: TestbenchInfo) {
+  const saved = project.sim_profiles?.find(p => pathKey(p.testbench_file) === pathKey(path));
+  return {
+    path, simulator: saved?.simulator ?? "auto",
+    mode: saved?.sim_mode ?? "rtl", build: saved?.build_profile ?? "fast_debug",
+    args: saved?.plusargs?.join(" ") ?? "", top: saved?.top_module ?? "",
+    design: saved?.source_files_override ?? tb?.recommended_sources ?? project.source_files,
+    extras: saved?.extra_sources ?? tb?.recommended_helpers ?? [],
+  };
+}
+
+export function withProfile(project: ProjectManifest, req: RtlSimRequest) {
+  const { testbench_file, simulator, top_module, sim_mode, build_profile, extra_sources, source_files_override, plusargs } = req;
+  const other = (project.sim_profiles ?? []).filter(p => pathKey(p.testbench_file) !== pathKey(testbench_file));
+  return [...other, { testbench_file, simulator, top_module, sim_mode, build_profile, extra_sources, source_files_override, plusargs }];
+}
+
+// Link diagnostics back to workspace files even when the tool prints its container path.
+export function sourceLinks(text: string, files: string[]) {
+  return Array.from(text.matchAll(/((?:[a-z]:)?[^\s:"'()]+?\.s?vh?):(\d+)(?::(\d+))?/gi), match => {
+    const path = pathKey(match[1]);
+    const matches = files.filter(f => pathKey(f).endsWith("/" + path));
+    const known = files.find(f => pathKey(f) === path) ?? files.find(f => path.endsWith("/" + pathKey(f)))
+      ?? (matches.length === 1 ? matches[0] : undefined);
+    return { index: match.index!, text: match[0], path: known ?? path, line: Number(match[2]), column: Number(match[3]) || 1 };
+  });
 }

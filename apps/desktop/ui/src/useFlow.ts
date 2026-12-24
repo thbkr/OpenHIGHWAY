@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type {
   AppEvent,
   FlowGraph,
@@ -53,6 +53,7 @@ function update(session: Session, event: AppEvent, now: string): Session {
 
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
   initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session) {
+  const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState(initialRuns);
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
@@ -71,9 +72,14 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
 
   useEffect(() => {
     setError("");
+    function simulationLog(event: AppEvent) {
+      if (event.event !== "log_batch" || event.run_id !== "sim-" + project.id) return false;
+      simStream.current?.(event.lines);
+      return true;
+    }
     if (!graph) {
       setSession({ nodes: [], logs: [] });
-      return;
+      return client.subscribeEvents(simulationLog);
     }
     setSession(
       sampleSession
@@ -92,6 +98,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
     const unsubscribe = client.subscribeEvents(
       (event) => {
+        if (simulationLog(event)) return;
         if (event.event === "sweep_updated") {
           const { sweep } = event;
           if (sweep.project_id === project.id) {
@@ -190,6 +197,13 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const loaded = archive?.key === key ? archive : undefined;
   return {
     ...session,
+    simStream,
+    recordLvs(count: number) {
+      const latest = runs.at(-1);
+      setHistory(prev => prev.map(run => run !== latest ? run : {
+        ...run, metrics: { ...run.metrics, digital: { ...run.metrics.digital, lvs_errors: count } },
+      }));
+    },
     logRevision,
     archivedId,
     loadingLogs: !!archivedId && !loaded,

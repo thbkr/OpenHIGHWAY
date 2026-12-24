@@ -1,3 +1,4 @@
+import type { Verification } from "./Verification";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
@@ -52,6 +53,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
+  lint, locked,
   nodes,
   selected,
   select,
@@ -59,7 +61,8 @@ export function Navigator({
   disabled,
   checkpoints,
   open,
-}: Selection & {
+}: Selection & Pick<Verification, "lint"> & {
+  locked: boolean;
   start: (id: string) => void;
   checkpoints: StageCheckpoint[];
   open: (path: string) => void;
@@ -79,6 +82,7 @@ export function Navigator({
     <aside className="navigator">
       <h3>
         <Workflow /> Flow Navigator
+        {lint && <button className="push purple" disabled={locked} onClick={lint.run}>{lint.busy ? "Linting…" : "Lint RTL"}</button>}
       </h3>
       <div className="stages">
         {groups.map((group) => (

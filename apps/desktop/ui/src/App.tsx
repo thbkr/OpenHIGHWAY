@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ChartNoAxesCombined,
@@ -25,12 +25,14 @@ import type {
   QuickFixAction,
   OpenedProject,
   StageCheckpoint,
+  SimProfile,
 } from "./contracts/protocol";
 import { createClient } from "./transport/client";
 import { topModuleError } from "./hdl";
 import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
 import type { SourceLocation } from "./Sources";
+import { hasFinalGds, useVerification } from "./Verification";
 import { Waveforms } from "./Waveforms";
 import { Sweep } from "./Sweep";
 import { Dashboard } from "./Dashboard";
@@ -176,7 +178,12 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [collapsed, collapse] = useState(false);
   const [error, fail] = useState("");
   const [retry, refresh] = useState(0);
-  const dirty = JSON.stringify(snapshot) !== JSON.stringify(project);
+  // Profile changes must not invalidate a flow plan or reconnect its event stream.
+  const [profileUpdate, setProfileUpdate] = useState<Pick<ProjectManifest, "sim_profiles" | "updated_at">>();
+  const [simBusy, setSimBusy] = useState(false);
+  const [showWaves, setShowWaves] = useState(false);
+  const manifest = useMemo(() => profileUpdate ? { ...project, ...profileUpdate } : project, [project, profileUpdate]);
+  const dirty = JSON.stringify(snapshot) !== JSON.stringify(manifest);
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
@@ -186,7 +193,13 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
     flow.nodes.find(n => n.status === "failed")?.id, flow.running,
     sample && !flow.runId);
-  const locked = flow.running || projectBusy || sourceBusy;
+  function jump(location: SourceLocation) {
+    goTo({ ...location });
+    setTab("Sources");
+  }
+  const verification = useVerification(client, manifest, opened + ":" + cleanRevision,
+    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"));
+  const locked = flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const documentId = layoutDocument(flow.metrics, sample);
   const target = project.target;
@@ -194,6 +207,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const selected = flow.nodes.find((n) => n.id === stage);
 
   useEffect(() => {
+    if (tab === "Waveforms") setShowWaves(true);
     if (tab === "Sources") setShowSources(true);
   }, [tab]);
 
@@ -240,6 +254,17 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setCatalog((prev) => [...prev.filter((item) => item.project.id !== project.id), { project, path }]);
   }
 
+  async function saveProfiles(sim_profiles: SimProfile[]) {
+    setProfileUpdate({ sim_profiles, updated_at: manifest.updated_at });
+    if (!/\.ohw$/i.test(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
+    // Autosave just this profile change, leaving unsaved project edits in memory.
+    const saved = { ...snapshot, sim_profiles };
+    const { updated_at } = await client.saveProject(projectPath, saved);
+    setProfileUpdate({ sim_profiles, updated_at });
+    setSnapshot({ ...saved, updated_at });
+    remember({ ...saved, updated_at }, projectPath);
+  }
+
   function loadProject({ project: next, path, runs }: OpenedProject) {
     if (!backends.some((b) => b.id === next.backend_id)) throw new Error("Unsupported project backend.");
     setTargets({});
@@ -247,6 +272,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setSnapshot(next);
     goTo(undefined);
     setShowSources(false);
+    setShowWaves(false);
+    setProfileUpdate(undefined);
     setTab("PPA & Timing");
     collapse(false);
     setSourceDirty(false);
@@ -406,7 +433,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       <header>
         <Brand />
         <ProjectTools backends={backends}
-          client={client} project={project} path={projectPath} dirty={dirty} locked={locked}
+          client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
           sweepActive={flow.sweeps.some(s => !s.completed && !s.cancelled)}
           cleaned={() => {
@@ -417,7 +444,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           }}
           setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
           saved={({ path, updated_at }) => {
-            const next = { ...project, updated_at };
+            const next = { ...manifest, updated_at };
+            setProfileUpdate(undefined);
             remember(next, path);
             setSnapshot(next);
             setProject(next);
@@ -508,7 +536,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           }}
         />
       )}
-      <Navigator {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
+      <Navigator lint={verification.lint} locked={locked} {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
       <main>
         <nav>
           {tabs.map(([name, Icon]) => (
@@ -551,6 +579,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         <div className="workspace">
           {tab === "PPA & Timing" && (
             <Dashboard
+              lvs={verification.lvs}
+              lvsEnabled={!locked && hasFinalGds(checkpoints, documentId)}
               key={opened + project.id + project.backend_id}
               documentId={documentId}
               projectName={project.name}
@@ -571,7 +601,13 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               analog={project.backend_id === "spice"}
             />
           )}
-          {tab === "Waveforms" && <Waveforms sample={sample} key={opened + ":" + cleanRevision} {...{ client, project, locked }} />}
+          {(tab === "Waveforms" || showWaves) && (
+            <div className="source-host" hidden={tab !== "Waveforms"}>
+              <Waveforms sample={sample} key={opened + ":" + cleanRevision} active={tab === "Waveforms"}
+                project={manifest} client={client} locked={locked} stream={flow.simStream}
+                jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
+            </div>
+          )}
           {tab === "Sweep" && schema?.backend_id === project.backend_id && (
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
@@ -603,7 +639,9 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
                     change(next);
                     if (names) setModules(names);
                   }}
-                  projectPath={projectPath} locked={flow.running || projectBusy} dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
+                  lint={verification.lint} projectPath={projectPath}
+                  locked={flow.running || projectBusy || simBusy || verification.busy}
+                  dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
                   update={(source_files) => change({ ...project, source_files })}
                   relocate={(path) => remember(snapshot, path)}
                   openProject={async (path) => {

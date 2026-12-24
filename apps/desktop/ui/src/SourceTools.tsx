@@ -1,3 +1,4 @@
+import type { Verification } from "./Verification";
 import { useState } from "react";
 import { FileInput, Files, FolderInput, FolderOpen, ScanSearch } from "lucide-react";
 import type { ImportFilelistResponse, ImportFilesResponse, ProjectManifest, RtlScanReport } from "./contracts/protocol";
@@ -13,7 +14,7 @@ function Paths({ title, paths }: { title: string; paths: string[] }) {
   </section>;
 }
 
-export function SourceTools({ sourceDir, client, disabled, selected, project, apply, refresh }: {
+export function SourceTools({ lint, sourceDir, client, disabled, selected, project, apply, refresh }: Pick<Verification, "lint"> & {
   sourceDir: string;
   client: OpenHighwayClient;
   disabled: boolean;
@@ -106,6 +107,7 @@ export function SourceTools({ sourceDir, client, disabled, selected, project, ap
 
   return <>
     <div className="strip source-tools">
+      {lint && <button disabled={disabled} onClick={lint.run}>{lint.busy ? "Linting…" : "Lint RTL"}</button>}
       <button disabled={disabled} onClick={() => start("Import Files")}><Files />Import Files…</button>
       <button disabled={disabled} onClick={() => start("Import Folder")}><FolderInput />Import Folder…</button>
       <button disabled={disabled} onClick={() => start("Import .f Filelist")}><FileInput />Import .f Filelist</button>

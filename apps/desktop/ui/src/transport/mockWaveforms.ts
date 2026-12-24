@@ -1,5 +1,5 @@
 import type {
-  DigitalTransition, WaveformArtifact, WaveformInfo, WaveformQueryRequest,
+  WaveformEdgeRequest, DigitalTransition, WaveformArtifact, WaveformInfo, WaveformQueryRequest,
   WaveformQueryResponse, WaveformSeries, WaveformSignalInfo,
 } from "../contracts/protocol";
 
@@ -46,6 +46,9 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
       const step = name === "clk" ? 5 : name === "valid" ? 0.125 : 10;
       function logic(t: number) {
         const tick = Math.floor(t / step);
+        if (name === "count" && t < 20) return t < 10 ? "xxxxxxxx" : "zzzzzzzz";
+        if (name === "rst_n" && t < 10) return "x";
+        if (name === "valid" && t < 10) return "z";
         if (name === "rst_n") return t >= 20 ? "1" : "0";
         if (name === "count") return (t < 20 ? 0 : 122 + tick).toString(2).padStart(8, "0");
         if (name === "valid" && (t < 88 || t >= 132)) return t >= 20 && t % 40 < 20 ? "1" : "0";
@@ -77,4 +80,21 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
     return { domain: "analog", signal_id, unit: "V", buckets, y_bounds: [0, 1.8] };
   });
   return { document_id, x_range, series };
+}
+
+// The entire demo is 240 ns with a shortest step of 0.125 ns. At 4096
+// buckets every transition is distinct, independent of the displayed range.
+export function findEdge({ document_id, signal_id, from_x, direction }: WaveformEdgeRequest) {
+  const { x_bounds } = describe(document_id);
+  const [series] = query({ document_id, signal_ids: [signal_id], x_range: x_bounds, max_buckets: 4096 }).series;
+  if (series.domain !== "digital") return { found: false };
+  const edges = series.transitions;
+  let lo = 0, hi = edges.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1;
+    if (direction === "prev" ? edges[mid].x < from_x : edges[mid].x <= from_x) lo = mid + 1;
+    else hi = mid;
+  }
+  const edge = edges[direction === "prev" ? lo - 1 : lo];
+  return edge ? { found: true, x: edge.x, value: edge.value } : { found: false };
 }

@@ -1,12 +1,13 @@
 import type {
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse, AppEvent, FlowDiagnostic, RtlSimRequest,
+  RunLvsRequest, LvsResult, RtlLintIssue, RtlLintRequest, RtlSimResult, WaveformEdgeRequest,
   RunMetrics, SweepPoint, SweepRecord, SweepRequest, WaveformQueryRequest,
 } from "../contracts/protocol";
-import { simulationErrors } from "../hdl";
+import { isPackageOrHeader, simulationErrors } from "../hdl";
 import { runs } from "../demo";
 import { analogAxes, digitalAxes, frontier } from "../pareto";
 import { MockWorkspace } from "./mockWorkspace";
-import { describe, query, waveformFormat } from "./mockWaveforms";
+import { describe, findEdge, query, waveformFormat } from "./mockWaveforms";
 
 function measurements(record: SweepRecord, point: SweepPoint, project: SweepRequest["project"]): RunMetrics {
   const config = { ...project.config, ...point.overrides };
@@ -52,13 +53,75 @@ export abstract class MockAnalysis extends MockWorkspace {
   async queryWaveform(req: WaveformQueryRequest) {
     return query(req);
   }
-  async runRtlSim(req: RtlSimRequest) {
+  async findWaveformEdge(req: WaveformEdgeRequest) {
+    return findEdge(req);
+  }
+
+  async lintRtlProject({ project, files }: RtlLintRequest) {
+    const issues: RtlLintIssue[] = [];
+    for (const file_path of files?.length ? files : project.source_files) {
+      if (!/\.s?vh?$/i.test(file_path)) continue;
+      const file = await this.readWorkspaceFile(file_path).catch(() => null);
+      if (!file || (/\bmodule\b/.test(file.content) && !/\bendmodule\b/.test(file.content))) {
+        issues.push({ severity: "error", code: file ? "SYNTAX" : "MISSING", file_path,
+          line: 1, message: file ? "Missing endmodule." : "Source file not found." });
+      } else if (project.id === "demo-picorv32") {
+        issues.push({ severity: "warning", code: "WIDTH", file_path, line: 2, column: 1,
+          message: "Mock warning: check the width of this assignment.", snippet: file.content.split("\n")[1] });
+      }
+    }
+    const error_count = issues.filter(i => i.severity === "error").length;
+    return { tool_used: "Mock Verilator", passed: !error_count, error_count, warning_count: issues.length - error_count,
+      duration_ms: 400, issues, raw_output: issues.map(i => i.message).join("\n") };
+  }
+
+  async runPostLvs({ project, gds_path }: RunLvsRequest): Promise<LvsResult> {
+    const mapping: Record<string, string> = { sky130A: "sky130A", sky130hd: "sky130A", sky130hs: "sky130A",
+      gf180: "gf180mcuD", gf180mcuD: "gf180mcuD", "ihp-sg13g2": "ihp-sg13g2" };
+    const pdk_mapped = mapping[project.pdk];
+    if (!pdk_mapped) return { supported: false, passed: false, error_count: 0, mismatches: [],
+      duration_ms: 0, detail: "LVS requires foundry Magic/Netgen PDK techfiles." };
+    const gds = gds_path || (await this.listCheckpoints(project.id)).find(c => c.gds_path)?.gds_path;
+    if (!gds) throw new Error("Run signoff to generate 6_final.gds.");
+    await this.readWorkspaceFile(gds);
+    const report_path = "outputs/lvs/" + project.top_module + "_lvs.rpt";
+    const detail = "Mock Netgen: Circuits match uniquely.";
+    await this.writeWorkspaceFile(report_path, detail, true);
+    this.recordLvs(project.id, 0);
+    return { supported: true, passed: true, error_count: 0, mismatches: [], detail,
+      duration_ms: 320, pdk_mapped, matched_nets: 124, matched_devices: 210, report_path };
+  }
+
+  private simulations = new Map<string, AbortController>();
+  private builds = new Map<string, string[]>();
+
+  async cancelRtlSim(projectId: string) {
+    const running = this.simulations.get(projectId);
+    running?.abort();
+    return { cancelled: !!running };
+  }
+
+  async runRtlSim(req: RtlSimRequest): Promise<RtlSimResult> {
+    const id = req.project.id;
+    if (this.simulations.has(id)) throw new Error("Simulation already running.");
+    const controller = new AbortController();
+    this.simulations.set(id, controller);
+    try {
+      return await this.simulate(req, controller.signal);
+    } finally {
+      this.simulations.delete(id);
+    }
+  }
+
+  private async simulate(req: RtlSimRequest, signal: AbortSignal): Promise<RtlSimResult> {
     const { simulator, testbench_file, extra_sources, plusargs = [], project } = req;
     const top = req.top_module?.trim() ?? "";
     const { topError, argsError } = simulationErrors(req);
     if (topError || argsError) throw new Error(topError || argsError);
     const files = await Promise.all([...extra_sources, testbench_file].map(path => this.readWorkspaceFile(path)));
-    const design = req.source_files_override ?? project.source_files;
+    const sim_mode_used = req.sim_mode ?? "rtl";
+    const rtl = req.source_files_override ?? project.source_files;
+    const design = sim_mode_used === "rtl" ? rtl : rtl.filter(isPackageOrHeader);
     const sources = [...new Set([...design, ...extra_sources, testbench_file])];
     let simulator_used = simulator;
     if (simulator === "auto") {
@@ -73,6 +136,27 @@ export abstract class MockAnalysis extends MockWorkspace {
       }
       simulator_used = sv ? "verilator" : "iverilog";
     }
+    const contents = await Promise.all(sources.map(p => this.readWorkspaceFile(p).then(f => f.content)));
+    const key = JSON.stringify([project.pdk, project.top_module, simulator_used, sim_mode_used, req.build_profile ?? "fast_debug", top, sources, contents]);
+    const builds = this.builds.get(project.id) ?? [];
+    const cache_hit = !req.clean_build && builds.includes(key);
+    const duration_ms = cache_hit ? 80 : 320;
+    const base = { simulator_used, sim_mode_used, duration_ms, cache_hit, stdout: "", stderr: "" };
+    if (sim_mode_used !== "rtl") {
+      const checkpoints = await this.listCheckpoints(project.id);
+      if (!checkpoints.some(cp => sim_mode_used === "post_synth" ? cp.node_id === "synth" : cp.gds_path))
+        return { ...base, succeeded: false, error: "Generate the requested gate netlist before simulation." };
+    }
+    this.listeners.forEach(listener => listener({ event: "log_batch", run_id: "sim-" + project.id, lines: [
+      { node_id: "sim", seq: 1, timestamp: new Date().toISOString(), severity: "stdout",
+        text: (cache_hit ? "Cached build" : "Compiling") + " · " + testbench_file },
+    ] }));
+    if (!signal.aborted) await new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, duration_ms);
+      signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+    if (signal.aborted) return { ...base, succeeded: false, error: "Simulation cancelled." };
+    this.builds.set(project.id, [...builds.filter(k => k !== key), key].slice(-8));
     const waveform_path = ".openhighway-work/" + project.id + "/simulation.vcd";
     await this.writeWorkspaceFile(waveform_path, "$timescale 1ns $end\n", true);
     const stdout = [
@@ -82,7 +166,7 @@ export abstract class MockAnalysis extends MockWorkspace {
       "Extra sources: " + extra_sources.join(" "),
       "Plusargs: " + plusargs.join(" "),
     ].join("\n");
-    return { succeeded: true, simulator_used, duration_ms: 20, waveform_path, stdout, stderr: "" };
+    return { ...base, succeeded: true, waveform_path, stdout };
   }
 
   protected replaySweeps(listener: Listener) {
@@ -97,6 +181,8 @@ export abstract class MockAnalysis extends MockWorkspace {
   protected cleanSweepWork(projectId: string, keepHistory: boolean) {
     if (this.sweeps.some(s => s.project_id === projectId && !s.completed && !s.cancelled))
       throw new Error("Cancel the active sweep before cleaning.");
+    if (this.simulations.has(projectId)) throw new Error("Cancel the active simulation before cleaning.");
+    this.builds.delete(projectId);
     if (!keepHistory) this.sweeps = this.sweeps.filter(s => s.project_id !== projectId);
     return this.cleanArtifacts(projectId, keepHistory);
   }
