@@ -1,6 +1,7 @@
 //! Which supply pins of the macros are connected to the power grid.
 
 use openhighway_core::{CoreError, MacroReference, ProjectManifest, Result};
+use openhighway_workspace::map_setting;
 
 use super::placement::placed_macros;
 
@@ -59,8 +60,8 @@ pub(super) fn has_own_connections(project: &ProjectManifest) -> bool {
         ),
         _ => ("extra_mk_vars", &["PDN_TCL"][..]),
     };
-    let settings = project.config.get(key).and_then(|value| value.as_object());
-    settings.is_some_and(|settings| names.iter().any(|name| settings.contains_key(*name)))
+    map_setting(project, key)
+        .is_some_and(|settings| names.iter().any(|name| settings.contains_key(*name)))
 }
 
 /// Power and ground pin of a macro that is to be connected, unless one of them is missing.
@@ -84,8 +85,9 @@ pub(super) fn pin_problem(reference: &MacroReference) -> Option<String> {
     })
 }
 
-/// A plain word, which also is a regular expression for itself. `VDD!` is a usual name for global nets.
-fn is_pin_name(name: &str) -> bool {
+/// Whether a supply pin of a macro can have this name: a plain word, which also is a regular expression
+/// for itself. `VDD!` is a usual name for global nets.
+pub fn is_pin_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
         && name
             .chars()

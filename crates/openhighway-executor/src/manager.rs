@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
+use crate::analog::AnalogJobs;
 use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
@@ -49,10 +50,10 @@ struct ActiveRun {
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 
 /// Simulations or comparisons in progress, by project.
-type ActiveJobs = Arc<Mutex<HashMap<String, ActiveJob>>>;
+pub(crate) type ActiveJobs = Arc<Mutex<HashMap<String, ActiveJob>>>;
 
 #[derive(Clone)]
-struct ActiveJob {
+pub(crate) struct ActiveJob {
     cancel: CancellationToken,
     /// Cancelled as soon as the next one may start.
     ended: CancellationToken,
@@ -62,7 +63,7 @@ struct ActiveJob {
 pub struct RunManager {
     workspace_root: RwLock<PathBuf>,
     backends: BTreeMap<String, Arc<dyn ExecutableBackend>>,
-    hub: Arc<EventHub>,
+    pub(crate) hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
     monte_carlo: ActiveMonteCarlo,
@@ -71,26 +72,28 @@ pub struct RunManager {
     extracting: Projects,
     /// Projects with a layout that is being compared to its netlist.
     comparing: ActiveJobs,
+    /// Projects with an analog layout that is being worked on.
+    pub(crate) analog: AnalogJobs,
     /// OpenROAD needs much memory, so databases are read one after the other.
     extraction: tokio::sync::Mutex<()>,
     /// Projects whose results are being deleted.
     pub(crate) cleaning: Projects,
     /// Cancelled on shutdown.
-    stopping: CancellationToken,
+    pub(crate) stopping: CancellationToken,
     tasks: TaskTracker,
 }
 
 pub(crate) type Projects = Arc<Mutex<HashSet<String>>>;
 
 /// Releases a project when its simulation or comparison ends, even if nobody waits for it any more.
-struct JobClaim {
+pub(crate) struct JobClaim {
     jobs: ActiveJobs,
     project_id: String,
 }
 
 impl JobClaim {
     /// Adds a job. The caller holds the lock and has checked that the project has none.
-    fn new(
+    pub(crate) fn new(
         jobs: &ActiveJobs,
         active: &mut HashMap<String, ActiveJob>,
         project_id: &str,
@@ -118,7 +121,7 @@ impl Drop for JobClaim {
 
 /// Stops the job of a project, and waits until the next one can be started. Tells whether there
 /// was one.
-async fn cancel_job(jobs: &ActiveJobs, project_id: &str) -> bool {
+pub(crate) async fn cancel_job(jobs: &ActiveJobs, project_id: &str) -> bool {
     let job = lock(jobs).get(project_id).cloned();
     if let Some(job) = &job {
         job.cancel.cancel();
@@ -156,6 +159,7 @@ impl RunManager {
             simulating: ActiveJobs::default(),
             extracting: Projects::default(),
             comparing: ActiveJobs::default(),
+            analog: AnalogJobs::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
             stopping: CancellationToken::new(),
@@ -163,7 +167,7 @@ impl RunManager {
         }
     }
 
-    fn workspace_root(&self) -> PathBuf {
+    pub(crate) fn workspace_root(&self) -> PathBuf {
         let root = self.workspace_root.read();
         root.unwrap_or_else(PoisonError::into_inner).clone()
     }
@@ -210,7 +214,9 @@ impl RunManager {
         let project = &request.project;
         if !matches!(project.domain, DesignDomain::Digital)
             && let Ok(backend) = self.backend(&project.backend_id)
-            && let Err(e) = backend.generate_config(project)
+            && let Err(e) = backend
+                .generate_config(project)
+                .and_then(|_| backend.check_files(project, workspace))
         {
             let detail = match e {
                 CoreError::Config(detail) => detail,
@@ -245,6 +251,8 @@ impl RunManager {
         let backend = self.backend(&project.backend_id)?;
         // Surface configuration mistakes to the caller instead of a run that fails at once.
         backend.generate_config(&project)?;
+        let workspace_root = self.workspace_root();
+        backend.check_files(&project, &Workspace::open(&workspace_root)?)?;
         let graph = backend.build_flow_graph(&project)?;
         let waves = plan_waves(&graph, target_node_id.as_deref())?;
 
@@ -272,7 +280,6 @@ impl RunManager {
             );
         }
 
-        let workspace_root = self.workspace_root();
         let runtime: Arc<dyn ExecutionRuntime> = Arc::from(build_runtime(
             &project.target,
             workspace_root.clone(),
@@ -333,6 +340,7 @@ impl RunManager {
             workspace_root.clone(),
             backend.docker_images(),
         ));
+        backend.check_files(&request.project, &Workspace::open(&workspace_root)?)?;
         let sweep = Sweep::new(request, Arc::clone(backend), workspace_root)?;
         let sweep_id = sweep.record.sweep_id.clone();
         {
@@ -400,7 +408,10 @@ impl RunManager {
             backend.docker_images(),
         ));
         let hub = Arc::clone(&self.hub);
+        let workspace = Workspace::open(&workspace_root)?;
+        let project = request.project.clone();
         let run = MonteCarlo::new(request, Arc::clone(backend), runtime, workspace_root, hub)?;
+        backend.check_files(&project, &workspace)?;
         let record = run.record().clone();
         {
             let mut active = lock(&self.monte_carlo);
@@ -616,7 +627,7 @@ impl RunManager {
 
     /// Must be called with the lock of what is about to start, which [`Self::clean_project`] also
     /// takes.
-    fn require_not_cleaning(&self, project_id: &str) -> Result<()> {
+    pub(crate) fn require_not_cleaning(&self, project_id: &str) -> Result<()> {
         if lock(&self.cleaning).contains(project_id) {
             return Err(CoreError::Conflict(format!(
                 "the results of project '{project_id}' are being deleted"
@@ -640,6 +651,8 @@ impl RunManager {
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
             let comparing = lock(&self.comparing);
+            let analog = self.analog.all().map(|(what, jobs)| (what, lock(jobs)));
+            let mut analog = analog.iter();
             let running = if active.values().any(|r| r.project_id == project_id) {
                 Some("run")
             } else if sweeps.values().any(|s| s.record.project_id == project_id) {
@@ -653,7 +666,8 @@ impl RunManager {
             } else if comparing.contains_key(&project_id) {
                 Some("LVS")
             } else {
-                None
+                let job = analog.find(|(_, jobs)| jobs.contains_key(&project_id));
+                job.map(|(what, _)| *what)
             };
             if let Some(running) = running {
                 return Err(CoreError::Conflict(format!(
@@ -691,8 +705,10 @@ impl RunManager {
         self.tasks.wait().await;
         // They belong to whoever asked for them, but their containers would outlive the application.
         let jobs = [&self.simulating, &self.comparing];
+        let analog = self.analog.all().map(|(_, jobs)| jobs);
         let ended: Vec<CancellationToken> = jobs
             .into_iter()
+            .chain(analog)
             .flat_map(|jobs| {
                 lock(jobs)
                     .values()

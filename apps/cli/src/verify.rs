@@ -48,7 +48,7 @@ pub(crate) async fn lvs(
     Ok(exit_code(result.passed))
 }
 
-fn exit_code(passed: bool) -> ExitCode {
+pub(crate) fn exit_code(passed: bool) -> ExitCode {
     match passed {
         true => ExitCode::SUCCESS,
         false => ExitCode::FAILURE,
@@ -80,7 +80,7 @@ fn describe_lint(result: &RtlLintResponse) -> String {
     )
 }
 
-fn describe_lvs(result: &LvsResult) -> String {
+pub(crate) fn describe_lvs(result: &LvsResult) -> String {
     let mut text = String::new();
     for mismatch in &result.mismatches {
         text += &format!("{}: {}\n", mismatch.kind, mismatch.summary);

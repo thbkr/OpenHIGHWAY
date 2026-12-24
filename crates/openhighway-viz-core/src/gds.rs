@@ -40,8 +40,9 @@ pub(crate) struct ArraySpec {
     pub(crate) row_step: Point,
 }
 
-mod record {
+pub(crate) mod record {
     pub const HEADER: u8 = 0x00;
+    pub const BGNLIB: u8 = 0x01;
     pub const UNITS: u8 = 0x03;
     pub const ENDLIB: u8 = 0x04;
     pub const BGNSTR: u8 = 0x05;
@@ -70,14 +71,29 @@ mod record {
     pub const ENDEXTN: u8 = 0x31;
 }
 
-struct Records<R> {
+pub(crate) struct Records<R> {
     input: R,
-    offset: u64,
-    data: Vec<u8>,
+    /// Where the last record begins.
+    pub(crate) offset: u64,
+    /// Its contents, which come after four bytes.
+    pub(crate) data: Vec<u8>,
 }
 
 impl<R: Read> Records<R> {
-    fn error(&self, message: impl std::fmt::Display) -> CoreError {
+    /// Fails if it does not begin like a GDSII file.
+    pub(crate) fn open(input: R) -> Result<Self> {
+        let mut records = Self {
+            input,
+            offset: 0,
+            data: Vec::new(),
+        };
+        match records.next() {
+            Ok(record::HEADER) => Ok(records),
+            _ => Err(records.error("not a GDSII stream file")),
+        }
+    }
+
+    pub(crate) fn error(&self, message: impl std::fmt::Display) -> CoreError {
         CoreError::Runtime(format!(
             "invalid GDSII data at byte {}: {message}",
             self.offset
@@ -92,7 +108,7 @@ impl<R: Read> Records<R> {
     }
 
     /// Reads the next record. Its contents are in `self.data`.
-    fn next(&mut self) -> Result<u8> {
+    pub(crate) fn next(&mut self) -> Result<u8> {
         self.offset += if self.offset == 0 && self.data.is_empty() {
             0
         } else {
@@ -120,11 +136,11 @@ impl<R: Read> Records<R> {
     }
 
     /// Layer numbers above 32767 are out of spec, but common tools store them unsigned.
-    fn u16(&self) -> Result<u16> {
+    pub(crate) fn u16(&self) -> Result<u16> {
         self.i16().map(|v| v as u16)
     }
 
-    fn i32s(&self) -> impl Iterator<Item = i32> {
+    pub(crate) fn i32s(&self) -> impl Iterator<Item = i32> {
         self.data
             .chunks_exact(4)
             .map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]))
@@ -136,7 +152,7 @@ impl<R: Read> Records<R> {
             .ok_or_else(|| self.error("missing integer"))
     }
 
-    fn f64(&self, index: usize) -> Result<f64> {
+    pub(crate) fn f64(&self, index: usize) -> Result<f64> {
         self.data
             .chunks_exact(8)
             .nth(index)
@@ -144,7 +160,7 @@ impl<R: Read> Records<R> {
             .ok_or_else(|| self.error("missing number"))
     }
 
-    fn string(&self) -> String {
+    pub(crate) fn string(&self) -> String {
         let end = self.data.iter().rposition(|b| *b != 0).map_or(0, |i| i + 1);
         String::from_utf8_lossy(&self.data[..end]).into_owned()
     }
@@ -197,14 +213,7 @@ impl Element {
 /// Reads a GDSII stream up to its ENDLIB record. References to undefined cells are kept: such
 /// cells are empty.
 pub(crate) fn read(input: impl Read) -> Result<Library> {
-    let mut records = Records {
-        input,
-        offset: 0,
-        data: Vec::new(),
-    };
-    if !matches!(records.next(), Ok(record::HEADER)) {
-        return Err(records.error("not a GDSII stream file"));
-    }
+    let mut records = Records::open(input)?;
     let mut lib = Library::default();
     let mut index: HashMap<String, u32> = HashMap::new();
     let mut element = Element::default();

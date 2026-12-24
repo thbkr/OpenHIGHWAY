@@ -23,7 +23,7 @@ const OUTPUT: &str = "lvs";
 
 /// Shell function that prints the given directory, which it creates, or one next to it if another
 /// user has created that one, such as `root` in a container.
-const WRITABLE_DIR: &str = r#"
+pub(crate) const WRITABLE_DIR: &str = r#"
 writable_dir() {
   for dir in "$1" "$1-$(id -u)"; do
     if mkdir -p -- "$dir" 2>/dev/null && [ -w "$dir" ]; then echo "$dir"; return; fi
@@ -82,6 +82,8 @@ say "netlist:$netlist"
 const NO_LAYOUT: i32 = 94;
 const NO_NETLIST: i32 = 95;
 
+/// Shell functions that find a PDK and run Magic.
+pub(crate) const MAGIC: &str = include_str!("magic.sh");
 const COMPARE: &str = include_str!("lvs.sh");
 const NO_PDK: i32 = 94;
 const NO_CELLS: i32 = 95;
@@ -89,7 +91,7 @@ const NOTHING_EXTRACTED: i32 = 96;
 const NOT_COMPARED: i32 = 97;
 
 /// Lines of Magic and Netgen that say nothing about the progress. There are thousands of them.
-fn is_noise(line: &str) -> bool {
+pub(crate) fn is_noise(line: &str) -> bool {
     const PREFIXES: [&str; 9] = [
         "Processing ",
         "Class: ",
@@ -327,7 +329,7 @@ impl Lvs {
         for target in script::targets(&self.request.project.target) {
             let runtime = build_runtime(&target, self.workspace_root.clone(), IMAGES);
             let script = Script {
-                code: &format!("{WRITABLE_DIR}{COMPARE}"),
+                code: &format!("{WRITABLE_DIR}{MAGIC}{COMPARE}"),
                 args: vec![],
                 env: [
                     ("LVS_TOP", self.request.project.top_module.trim()),

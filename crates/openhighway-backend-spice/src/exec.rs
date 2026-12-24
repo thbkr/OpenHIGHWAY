@@ -3,8 +3,8 @@
 use async_trait::async_trait;
 use openhighway_backend_common::{read_if_exists, work_dir};
 use openhighway_core::{
-    AnalogCornerMetrics, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity,
-    MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
+    AnalogCornerMetrics, AnalogSimView, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode,
+    LogSeverity, MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
 };
 use openhighway_executor::{
     ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits, ToolCheck, Trial,
@@ -12,6 +12,7 @@ use openhighway_executor::{
 };
 use openhighway_reports::{DEVICE_PARAMETERS, DEVICE_TABLE, parse_device_table};
 use openhighway_runtime::DockerImageFamily;
+use openhighway_workspace::Workspace;
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -19,10 +20,11 @@ use crate::config::{
     Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
 };
 use crate::netlist::{Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench};
+use crate::post_layout::{self, Source, extracted_netlist};
 use crate::results::{
     self, NON_SATURATED, Outputs, corner_metrics, field_of, parse_log, quantities,
 };
-use crate::{NETLIST_NODE, SUMMARIZE_NODE, SUMMARY_KEY, SpiceBackend};
+use crate::{NETLIST_NODE, SIM_VIEW_KEY, SUMMARIZE_NODE, SUMMARY_KEY, SpiceBackend};
 
 pub(crate) const LOG: &str = "ngspice.log";
 pub(crate) const AC_RAW: &str = "ac.raw";
@@ -186,16 +188,23 @@ impl ExecutableBackend for SpiceBackend {
         ]
     }
 
+    fn check_files(&self, project: &ProjectManifest, workspace: &Workspace) -> Result<()> {
+        match extracted_netlist(project)? {
+            Some(path) => post_layout::check_file(workspace, &path),
+            None => Ok(()),
+        }
+    }
+
     fn max_parallel_nodes(&self, project: &ProjectManifest) -> Option<usize> {
         Some(self.sweep(project).ok()?.max_parallel)
     }
 
     /// Writes one deck per corner into the run directory of the project.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
-        let sources = &ctx.project.source_files;
-        let uploaded = ctx.runtime.sync_inputs(sources).await?;
+        let inputs = inputs(&ctx.project, &self.sweep(&ctx.project)?);
+        let uploaded = ctx.runtime.sync_inputs(&inputs).await?;
         if uploaded > 0 {
-            let text = format!("Uploaded {uploaded} of {} source files", sources.len());
+            let text = format!("Uploaded {uploaded} of {} source files", inputs.len());
             ctx.log(LogSeverity::Info, text).await;
         }
         for (name, content) in self.generate_config(&ctx.project)?.files {
@@ -281,8 +290,10 @@ impl ExecutableBackend for SpiceBackend {
         _request: &MonteCarloRequest,
         dir: &str,
     ) -> Result<Option<String>> {
-        ctx.runtime.sync_inputs(&ctx.project.source_files).await?;
-        write_testbench(ctx, &self.sweep(&ctx.project)?, dir).await
+        let sweep = self.sweep(&ctx.project)?;
+        let inputs = inputs(&ctx.project, &sweep);
+        ctx.runtime.sync_inputs(&inputs).await?;
+        write_testbench(ctx, &sweep, dir).await
     }
 
     async fn run_trial(
@@ -309,6 +320,22 @@ impl ExecutableBackend for SpiceBackend {
     }
 }
 
+/// Files of the workspace that are needed on the execution target.
+fn inputs(project: &ProjectManifest, sweep: &Sweep) -> Vec<String> {
+    let mut inputs = project.source_files.clone();
+    inputs.extend(sweep.extracted.clone().filter(|p| !inputs.contains(p)));
+    inputs
+}
+
+/// Tells which netlist the results are of, so that they can be compared to those of the other one.
+fn sim_view(sweep: &Sweep) -> (String, serde_json::Value) {
+    let view = match sweep.extracted {
+        Some(_) => AnalogSimView::PostLayoutPex,
+        None => AnalogSimView::Schematic,
+    };
+    (SIM_VIEW_KEY.into(), json!(view))
+}
+
 /// What the `netlist` node does: exports the schematic if there is one, and adds what is missing to
 /// run it. The testbench goes to `dir`, for all simulations in directories below it. Returns a
 /// warning that was also logged.
@@ -323,8 +350,11 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<
     let is_replaced = |file: &str| sweep.load_models && is_model_file(&project.pdk, file);
 
     let mut contents = Contents::default();
-    let mut files = Vec::new();
-    for source in project.source_files.iter().filter(|path| is_netlist(path)) {
+    let mut files: Vec<Source> = Vec::new();
+    // It may be one of the sources as well.
+    let is_extracted = |path: &&String| sweep.extracted.as_ref() == Some(path);
+    let sources = project.source_files.iter().filter(|path| is_netlist(path));
+    for source in sources.filter(|path| !is_extracted(path)) {
         let text = match read_if_exists(ctx, source).await? {
             Some(text) => text,
             None => return Err(CoreError::NotFound(format!("source file '{source}'"))),
@@ -336,7 +366,10 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<
                 "'{source}' loads the models of a fixed corner from '{library}'. Remove that line, or turn off 'Load PDK Models'"
             )));
         }
-        files.push(path_from(dir, source));
+        files.push(Source {
+            path: source.clone(),
+            text,
+        });
     }
     if let Some(schematic) = top_schematic(project)? {
         ctx.log(LogSeverity::Info, format!("Exporting {schematic}"))
@@ -350,10 +383,22 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<
         let adapted = adapt_export(&exported, is_replaced, !sweep.setup.is_empty());
         ctx.runtime.write_text_file(&path, &adapted).await?;
         contents.scan(&adapted);
-        files.push(EXPORTED.into());
+        files.push(Source {
+            path,
+            text: adapted,
+        });
     }
 
     let top = &project.top_module;
+    let files = match &sweep.extracted {
+        Some(extracted) => {
+            post_layout::replace_circuit(ctx, dir, extracted, files, &mut contents).await?
+        }
+        None => files
+            .iter()
+            .map(|file| path_from(dir, &file.path))
+            .collect(),
+    };
     let (text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
     let path = format!("{dir}/{TESTBENCH}");
     ctx.runtime.write_text_file(&path, &text).await?;
@@ -430,8 +475,9 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
     Ok(NodeOutcome {
         warnings: !metrics.passed,
         metrics: Some(RunMetrics {
+            digital: None,
             analog_corners: vec![metrics],
-            ..RunMetrics::default()
+            extra: BTreeMap::from([sim_view(sweep)]),
         }),
     })
 }
@@ -539,7 +585,7 @@ async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
         metrics: Some(RunMetrics {
             digital: None,
             analog_corners: corners,
-            extra: BTreeMap::from([(SUMMARY_KEY.into(), summary)]),
+            extra: BTreeMap::from([(SUMMARY_KEY.into(), summary), sim_view(sweep)]),
         }),
     })
 }

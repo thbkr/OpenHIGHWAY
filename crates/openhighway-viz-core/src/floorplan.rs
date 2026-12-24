@@ -12,7 +12,7 @@ pub use area::{Area, DieSize, check_area, die_size};
 pub use lef::inspect_macro_lef;
 pub use pins::{EdgePins, edge_pins, other_pins};
 pub use placement::{Orientation, PlacedMacro, macro_references, placed_macros};
-pub use power::{MacroPower, powered_macros};
+pub use power::{MacroPower, is_pin_name, powered_macros};
 pub use validate::validate_floorplan;
 
 #[cfg(test)]

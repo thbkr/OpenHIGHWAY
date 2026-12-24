@@ -40,3 +40,5 @@ mod tests;
 mod v033_tests;
 #[cfg(test)]
 mod v040_tests;
+#[cfg(test)]
+mod v051_tests;

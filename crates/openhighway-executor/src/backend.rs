@@ -5,6 +5,7 @@ use openhighway_core::{
     Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
+use openhighway_workspace::Workspace;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -50,6 +51,11 @@ pub trait ExecutableBackend: FlowBackend {
     /// Most nodes of this project to run at the same time. Unlimited by default.
     fn max_parallel_nodes(&self, _project: &ProjectManifest) -> Option<usize> {
         None
+    }
+
+    /// Checks files of the workspace that `generate_config` cannot look for, before anything starts.
+    fn check_files(&self, _project: &ProjectManifest, _workspace: &Workspace) -> Result<()> {
+        Ok(())
     }
 
     /// Docker images that have the tools of this backend, preferred first. Selected

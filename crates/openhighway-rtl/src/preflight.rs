@@ -4,7 +4,7 @@ use openhighway_core::{
     CoreError, DesignDomain, DiagnosticSeverity, ExecutionTargetConfig, PreflightIssue,
     PreflightRequest, PreflightResponse, ProjectManifest, QuickFix, QuickFixAction, Result,
 };
-use openhighway_workspace::Workspace;
+use openhighway_workspace::{Workspace, map_setting};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -153,6 +153,9 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
             }
         }
     }
+    if project.backend_id == "librelane" {
+        check_macro_streamout(project, &mut checks);
+    }
     if !is_digital {
         return Ok(finish(checks));
     }
@@ -242,9 +245,9 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
         if !(has_constraints && project.backend_id == "orfs") {
             check_clock(project, keys.clock_port, found.module, &mut checks);
         }
-        let extra = |name| project.config.get(keys.extra).and_then(|v| v.get(name));
+        let settings = map_setting(project, keys.extra).unwrap_or_default();
         let clocks = top::clock_ports(found.module);
-        if clocks.len() > 1 && !has_constraints && extra(keys.extra_constraints).is_none() {
+        if clocks.len() > 1 && !has_constraints && !settings.contains_key(keys.extra_constraints) {
             let detail = format!(
                 "Detected clocks: {}. Single-clock auto-generated SDC only constrains one clock; generate a multi-clock SDC file to define periods and async clock groups.",
                 clocks.join(", ")
@@ -260,7 +263,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
         let pins = top::io_pins(found, &design, &overrides);
         let plan = project.floorplan.as_ref();
         let has_area = !text(project, keys.die_area).is_empty()
-            || extra("DIE_AREA").is_some()
+            || settings.contains_key("DIE_AREA")
             || plan.is_some_and(|plan| plan.die_area_um.is_some());
         if pins >= MANY_PINS && !has_area {
             let detail = format!(
@@ -351,6 +354,53 @@ fn check_clock(
             value: json!(port),
             rerun_from_node: None,
         },
+    });
+}
+
+/// With macros of these PDKs, Magic writes a GDSII file with several top cells, which the next step of
+/// LibreLane cannot handle. KLayout does not, and is the default for the other PDKs already.
+fn check_macro_streamout(project: &ProjectManifest, checks: &mut Checks) {
+    const KEY: &str = "extra_json";
+    const TOOL: &str = "PRIMARY_GDSII_STREAMOUT_TOOL";
+    let is_affected = ["sky130", "gf180mcu"]
+        .iter()
+        .any(|pdk| project.pdk.starts_with(pdk));
+    if !is_affected || project.macros.is_empty() {
+        return;
+    }
+    let settings = map_setting(project, KEY);
+    if settings.as_ref().is_some_and(|map| map.contains_key(TOOL)) {
+        return;
+    }
+    let detail = format!(
+        "By default, LibreLane takes the GDSII file that Magic writes. With macros in '{}', that file can have several top cells, and the flow then stops in KLayout.Render, after routing is done. Setting {TOOL} to 'klayout' in '{KEY}' avoids this.",
+        project.pdk
+    );
+    let issue = checks.add(
+        DiagnosticSeverity::Warning,
+        "librelane_macro_streamout_tool",
+        "LibreLane macro streamout may stall KLayout.Render with default Magic GDSII",
+        detail,
+    );
+    // What cannot be read cannot be kept either.
+    issue.quick_fix = settings.map(|mut settings| {
+        settings.insert(TOOL.into(), json!("klayout"));
+        let value = match project.config.get(KEY) {
+            Some(Value::String(text)) if !text.trim().is_empty() => {
+                json!(Value::Object(settings).to_string())
+            }
+            _ => Value::Object(settings),
+        };
+        QuickFix {
+            id: "set_librelane_klayout_streamout".into(),
+            label: "Use KLayout as Primary GDSII Streamout".into(),
+            description: format!("Adds {TOOL} = klayout to '{KEY}', and keeps the rest of it."),
+            action: QuickFixAction::SetConfig {
+                key: KEY.into(),
+                value,
+                rerun_from_node: None,
+            },
+        }
     });
 }
 

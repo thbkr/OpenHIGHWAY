@@ -1,4 +1,4 @@
-//! Shows the output of a simulation or LVS while it runs, and keeps it.
+//! Shows the output of a simulation, LVS or the like while it runs, and keeps it.
 
 use chrono::Utc;
 use openhighway_core::{LogLine, LogSeverity};
@@ -32,19 +32,20 @@ pub(crate) struct LiveLog {
 }
 
 impl LiveLog {
-    /// The log `<node>-<project id>`.
+    /// The log `<node>-<project id>`, with `-` in place of `_` in the name of the node.
     pub(crate) async fn create(
         node: &'static str,
         hub: Arc<EventHub>,
         project_id: &str,
         workspace_root: PathBuf,
     ) -> Self {
-        let file_name = new_id(node);
+        let kind = node.replace('_', "-");
+        let file_name = new_id(&kind);
         let name = file_name.clone();
         let file = tokio::task::spawn_blocking(move || RunLog::create(&workspace_root, &name));
         Self {
             hub,
-            run_id: format!("{node}-{project_id}"),
+            run_id: format!("{kind}-{project_id}"),
             node,
             file: file.await.ok().and_then(Result::ok).map(Arc::new),
             file_name,

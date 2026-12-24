@@ -11,13 +11,7 @@ for name in netgen-lvs netgen; do
 done
 if [ -z "$netgen" ] || ! has magic; then exit 93; fi
 
-found=
-for root in "$PDK_ROOT" "${SCRIPT_TOOLS:-/usr}/share/pdk" /foss/pdks "$HOME/.ciel" "$HOME/.volare" /usr/local/share/pdk; do
-  if [ -n "$root" ] && [ -f "$root/$LVS_PDK/libs.tech/magic/$LVS_PDK.magicrc" ]; then found=$root; break; fi
-done
-if [ -z "$found" ]; then exit 94; fi
-PDK_ROOT=$found; PDK=$LVS_PDK; PDKPATH=$PDK_ROOT/$PDK
-export PDK_ROOT PDK PDKPATH
+if ! find_pdk "" "$LVS_PDK"; then exit 94; fi
 
 root=$PWD
 for name in LVS_GDS LVS_NETLIST; do
@@ -26,23 +20,7 @@ for name in LVS_GDS LVS_NETLIST; do
 done
 export LVS_GDS LVS_NETLIST
 
-# Magic writes a file for every cell. In the workspace, that is slow in Docker Desktop, and fails if
-# another user has created the directory.
-scratch_root=${TMPDIR:-/tmp}
-# What is left of comparisons that were killed. None takes a day.
-find "$scratch_root"/openhighway-lvs.* -prune -user "$(id -u)" -mtime +0 -exec rm -rf -- {} + 2>/dev/null
-scratch=$(mktemp -d "$scratch_root/openhighway-lvs.XXXXXX") || exit 1
-trap 'rm -rf -- "$scratch"' EXIT
-# The trap above is not used if a signal ends the shell.
-trap 'exit 143' HUP INT TERM
-cd "$scratch" && scratch=$PWD || exit 1
-
-# Runs a tool so that signals are handled at once, and lines are printed as soon as there are any.
-run() {
-  if has stdbuf; then set -- stdbuf -oL "$@"; fi
-  "$@" < /dev/null 2>&1 &
-  wait "$!"
-}
+enter_scratch
 
 # Transistors of the cells in the netlist. Prints each file that defines one that no other did.
 awk '
@@ -92,7 +70,7 @@ ext2spice -o layout.spice
 quit -noprompt
 END
 say "step:Extracting layout with Magic ($LVS_PDK)..."
-run magic -dnull -noconsole -rcfile "$PDKPATH/libs.tech/magic/$PDK.magicrc" extract.tcl
+run_magic extract.tcl
 if ! grep -q -i '^[XM]' layout.spice 2>/dev/null; then exit 96; fi
 # Labels of the top cell become its pins.
 say "pins:$(awk -v top="$LVS_TOP" '

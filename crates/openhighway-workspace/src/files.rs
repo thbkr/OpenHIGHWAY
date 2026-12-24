@@ -223,6 +223,16 @@ impl Workspace {
 
     /// Creates or replaces a file atomically.
     pub fn write(&self, path: &str, content: &str, create_dirs: bool) -> Result<WriteFileResponse> {
+        self.write_bytes(path, content.as_bytes(), create_dirs)
+    }
+
+    /// Like [`Self::write`], for files that are not text.
+    pub fn write_bytes(
+        &self,
+        path: &str,
+        content: &[u8],
+        create_dirs: bool,
+    ) -> Result<WriteFileResponse> {
         let relative = self.entry_path(path)?;
         let is_link = |m: Metadata| m.file_type().is_symlink();
         // Write to the target of a link instead of replacing the link. Fails if it leads outside.
@@ -245,7 +255,7 @@ impl Workspace {
             dir = self.dir.open_dir(parent);
         }
         let dir = dir.map_err(failed(path))?;
-        atomic::write(&dir, name, content.as_bytes()).map_err(failed(path))?;
+        atomic::write(&dir, name, content).map_err(failed(path))?;
         let metadata = dir.metadata(name).map_err(failed(path))?;
         Ok(WriteFileResponse {
             path: portable(&relative),
