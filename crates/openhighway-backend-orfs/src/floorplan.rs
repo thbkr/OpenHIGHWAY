@@ -2,8 +2,11 @@
 
 use openhighway_backend_common::{
     EdgePins, PlacedMacro, edge_pins, is_identifier, macro_references, placed_macros,
+    powered_macros,
 };
 use openhighway_core::{PinEdge, ProjectManifest, Result};
+
+use crate::power::{PDN_MACROS_TCL, power_grid};
 
 pub(crate) const MACRO_PLACEMENT_TCL: &str = "macro_placement.tcl";
 pub(crate) const IO_CONSTRAINTS_TCL: &str = "io_constraints.tcl";
@@ -75,10 +78,15 @@ pub(crate) fn generate(project: &ProjectManifest) -> Result<Floorplan> {
         let paths = references.iter().filter_map(path);
         paths.filter(|path| !path.is_empty()).collect::<Vec<_>>()
     };
+    // The only platform with a name of its own.
+    let libraries = match project.pdk.as_str() {
+        "ihp-sg13g2" => "ADDITIONAL_TYP_LIBS",
+        _ => "ADDITIONAL_LIBS",
+    };
     for (variable, paths) in [
         ("ADDITIONAL_LEFS", paths(|r| Some(&r.lef_path))),
         ("ADDITIONAL_GDS", paths(|r| Some(&r.gds_path))),
-        ("ADDITIONAL_LIBS", paths(|r| r.lib_path.as_deref())),
+        (libraries, paths(|r| r.lib_path.as_deref())),
     ] {
         if !paths.is_empty() {
             floorplan.variables += &format!("export {variable} = {}\n", paths.join(" "));
@@ -87,6 +95,11 @@ pub(crate) fn generate(project: &ProjectManifest) -> Result<Floorplan> {
     let placed = placed_macros(project)?;
     if !placed.is_empty() {
         floorplan.add_script("MACRO_PLACEMENT_TCL", MACRO_PLACEMENT_TCL, macros(&placed));
+    }
+    let powered = powered_macros(project)?;
+    if !powered.is_empty() {
+        let script = power_grid(&project.pdk, &powered);
+        floorplan.add_script("PDN_TCL", PDN_MACROS_TCL, script);
     }
     let edges = edge_pins(project)?;
     if !edges.is_empty() {

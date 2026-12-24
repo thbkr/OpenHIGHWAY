@@ -190,6 +190,163 @@ fn a_floorplan_places_macros_and_pins() {
     assert!(backend.generate_config(&project).is_err());
 }
 
+/// The configuration, and the script for the power grid if there is one.
+fn powered(edit: impl FnOnce(&mut ProjectManifest)) -> Result<(Value, Option<String>)> {
+    let mut project = floorplanned();
+    let power = json!({ "vdd_pin": "vccd1", "gnd_pin": "vssd1" });
+    project.macros[0].power = Some(serde_json::from_value(power).unwrap());
+    edit(&mut project);
+    let mut files = LibreLaneBackend::new().generate_config(&project)?.files;
+    let config = serde_json::from_str(&files["config.json"])?;
+    Ok((config, files.remove("pdn_macros.tcl")))
+}
+
+#[test]
+fn macros_are_connected_to_the_power_grid() {
+    // Brackets have backslashes in the database of OpenROAD.
+    let (config, script) = powered(|_| {}).unwrap();
+    assert_eq!(
+        config["PDN_MACRO_CONNECTIONS"],
+        json!([r"g_bank\\?\[1\\?\][./]u_ram VPWR VGND vccd1 vssd1"])
+    );
+    assert_eq!((config.get("PDN_CFG"), script), (None, None));
+
+    let connections = |edit: fn(&mut ProjectManifest)| {
+        let config = powered(edit).unwrap().0;
+        let connections = config["PDN_MACRO_CONNECTIONS"].as_array().cloned();
+        let connections = connections.unwrap_or_default().into_iter();
+        let connections = connections.map(|c| c.as_str().unwrap().to_string());
+        connections.collect::<Vec<_>>()
+    };
+    let none = [""; 0];
+    assert_eq!(connections(|p| p.macros[0].power = None), none);
+    assert_eq!(
+        connections(|p| p.macros[0].power.as_mut().unwrap().connect_pdn = false),
+        none
+    );
+    assert_eq!(
+        connections(|p| p.macros[0].power.as_mut().unwrap().gnd_pin.clear()),
+        none
+    );
+    // Not in the floorplan.
+    assert_eq!(
+        connections(|p| p.floorplan = None),
+        [".* VPWR VGND vccd1 vssd1"]
+    );
+    let two = connections(|p| {
+        let placements = &mut p.floorplan.as_mut().unwrap().macro_placements;
+        placements[0].instance_name = "u_a".into();
+        let mut second = placements[0].clone();
+        (second.instance_name, second.x_um) = ("u_b".into(), 200.0);
+        placements.push(second);
+    });
+    let expected = ["u_a VPWR VGND vccd1 vssd1", "u_b VPWR VGND vccd1 vssd1"];
+    assert_eq!(two, expected);
+}
+
+#[test]
+fn supply_nets_depend_on_the_pdk_and_the_settings() {
+    let nets = |edit: &dyn Fn(&mut ProjectManifest)| {
+        let config = powered(edit).unwrap().0;
+        let text = config["PDN_MACRO_CONNECTIONS"][0].as_str().unwrap();
+        let words: Vec<&str> = text.split(' ').collect();
+        words[1..3].join(" ")
+    };
+    for (pdk, expected) in [
+        ("sky130A", "VPWR VGND"),
+        ("sky130B", "VPWR VGND"),
+        ("gf180mcuD", "VDD VSS"),
+        ("ihp-sg13g2", "VPWR VGND"),
+    ] {
+        assert_eq!(nets(&|p| p.pdk = pdk.into()), expected, "{pdk}");
+    }
+    for (settings, expected) in [
+        (
+            json!({ "VDD_NETS": ["vccd1", "vccd2"], "GND_NETS": ["vssd1", "vssd2"] }),
+            "vccd1 vssd1",
+        ),
+        (
+            json!({ "VDD_NETS": "vccd1 vccd2", "GND_PIN": "vssd1" }),
+            "vccd1 vssd1",
+        ),
+        (
+            json!({ "VDD_PIN": "VDD", "VDD_NETS": ["core"] }),
+            "core VGND",
+        ),
+        // They would become other words of the entry.
+        (json!({ "VDD_NETS": [], "GND_NETS": ["a[0]"] }), "VPWR VGND"),
+    ] {
+        let edit = |p: &mut ProjectManifest| {
+            p.config.insert("extra_json".into(), settings.clone());
+        };
+        assert_eq!(nets(&edit), expected, "{settings}");
+    }
+}
+
+#[test]
+fn pdks_with_low_macro_pins_get_a_grid_of_their_own() {
+    let generate = |pdk: &str, extra: Value| {
+        powered(|p| {
+            p.pdk = pdk.into();
+            let power = p.macros[0].power.as_mut().unwrap();
+            (power.vdd_pin, power.gnd_pin) = ("VDD!".into(), "VSS!".into());
+            p.config.insert("extra_json".into(), extra);
+        })
+        .unwrap()
+    };
+    for (pdk, helpers) in [("gf180mcuD", "{}"), ("ihp-sg13g2", "{Metal5 2.0 15.0}")] {
+        let (config, script) = generate(pdk, json!({}));
+        assert_eq!(config["PDN_CFG"], "dir::pdn_macros.tcl");
+        let connections = config["PDN_MACRO_CONNECTIONS"].as_array().unwrap();
+        assert_eq!(connections.len(), 2, "{connections:?}");
+        assert!(
+            connections[1]
+                .as_str()
+                .unwrap()
+                .ends_with(" VDDARRAY! VSS!")
+        );
+        let script = script.unwrap();
+        let default = "\nsource $::env(SCRIPTS_DIR)/openroad/common/pdn_cfg.tcl\n";
+        let grid = format!(
+            "\nopenhighway_macro_grid {{ram}} {{VDD! VDDARRAY!}} {{VSS!}} $straps {helpers} [list "
+        );
+        let positions = [default, &grid].map(|text| script.find(text));
+        assert!(positions.is_sorted() && positions[0].is_some(), "{script}");
+    }
+    // The script of the user stays, and still needs the connections.
+    for setting in ["PDN_CFG", "FP_PDN_CFG"] {
+        let (config, script) = generate("gf180mcuD", json!({ setting: "scripts/pdn.tcl" }));
+        assert_eq!(
+            (&config[setting], script),
+            (&json!("scripts/pdn.tcl"), None)
+        );
+        assert!(config["PDN_MACRO_CONNECTIONS"].is_array());
+    }
+    let own = json!({ "PDN_MACRO_CONNECTIONS": ["u_ram VDD VSS VDD VSS"] });
+    let (config, script) = generate("gf180mcuD", own.clone());
+    assert_eq!(
+        config["PDN_MACRO_CONNECTIONS"],
+        own["PDN_MACRO_CONNECTIONS"]
+    );
+    assert_eq!((config.get("PDN_CFG"), script), (None, None));
+}
+
+#[test]
+fn rejects_unsafe_power_pins() {
+    for pin in ["a b", "[exec id]", "$x", "a\nb", ".*", "expr::1", "dir::x"] {
+        let error = powered(|p| p.macros[0].power.as_mut().unwrap().vdd_pin = pin.into());
+        assert!(
+            matches!(error, Err(CoreError::Config(_))),
+            "{pin}: {error:?}"
+        );
+        let error = powered(|p| p.macros[0].power.as_mut().unwrap().gnd_pin = pin.into());
+        assert!(
+            matches!(error, Err(CoreError::Config(_))),
+            "{pin}: {error:?}"
+        );
+    }
+}
+
 #[test]
 fn moving_a_macro_keeps_the_synthesis() {
     let inputs = |edit: fn(&mut ProjectManifest)| {
@@ -200,8 +357,7 @@ fn moving_a_macro_keeps_the_synthesis() {
             .unwrap()
             .files;
         let config: Value = serde_json::from_str(&files["config.json"]).unwrap();
-        let order = files.get("pin_order.cfg").map(String::as_str);
-        crate::stages::inputs(&project, &config, order, &Default::default(), vec![])
+        crate::stages::inputs(&project, &config, &files, &Default::default(), vec![])
     };
     let before = inputs(|_| {});
     // The first stage that has to run again.
@@ -225,6 +381,11 @@ fn moving_a_macro_keeps_the_synthesis() {
         first(|p| p.macros[0].lib_path = Some("ip/fast.lib".into())),
         stage("synth")
     );
+    let connect: fn(&mut ProjectManifest) = |p| {
+        let power = json!({ "vdd_pin": "VDD", "gnd_pin": "VSS" });
+        p.macros[0].power = Some(serde_json::from_value(power).unwrap());
+    };
+    assert_eq!(first(connect), stage("floorplan"));
 }
 
 fn with_settings(settings: Value) -> Result<Value> {
