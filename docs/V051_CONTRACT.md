@@ -112,3 +112,67 @@ Shared Rust types live in `crates/openhighway-core/src/v051.rs` (plus additive `
    - **Claude (`feat/v051-pex-ams-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`) and `docs/V051_CONTRACT.md` §6 Backend Notes if needed. Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v051.rs`.
    - **GPT (`feat/v051-pex-ams-ui`):** `apps/desktop/ui/**` only. Never touches Rust files, `apps/desktop/ui/src/contracts/protocol.ts`, `Layout.tsx` core rendering, or `WaveViewer.tsx` core rendering.
    - **Language Policy:** Write ALL commits, PR text, docs, and code comments strictly in **English**.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above. Checked with Magic 8.3.715, Netgen 1.5.336, ngspice 47, Xschem 3.4.8RC, Yosys 0.71, OpenSTA 3.2.0 and LibreLane 3 in `hpretl/iic-osic-tools`, with the PDKs `sky130A`, `gf180mcuD` and `ihp-sg13g2`.
+
+### 6.1 Jobs
+- **Overlap:** a project can have one verification or extraction at a time (`409` for both kinds). Packaging is counted on its own, and has no endpoint for cancelling. It takes a few seconds, and stops if the client disconnects or the application is closed.
+- **Logs:** packaging also has one, as `run_id: "analog-package-<project_id>"` with `node_id: "analog_package"`. All three end with a line that tells the result.
+- **Cancelling** answers when the tools are stopped and the next job can start. The pending request then fails with `cancelled`, which is `400` over HTTP, as for LVS of digital designs.
+- **Projects cannot be cleaned** while one of the jobs is active (`409`).
+- Magic works in a directory in `/tmp` of the target. Only the results are copied to the workspace.
+- PDKs without files for Magic: verification and extraction answer with `supported: false`. Packaging has no such field, so it fails with `400`.
+
+### 6.2 Layouts and schematics
+- **Cells are flattened** before anything is extracted. Magic looks at each cell on its own, and a well often has its contacts in another cell than its devices. They would not be connected.
+- **Ports:** labels that are drawn on another layer than that for pins are no ports in Magic. Labels with the name of a port of the schematic become ports. If there are none, all labels do.
+- `.mag` files can use others in the same directory. The cell has the name that is asked for, whatever the file is called. In a `.gds` file, the name has to exist, and the error lists the top cells.
+- **The schematic** is, in this order: `schematic_path`, `<cell>.sch` among the sources, `<cell>.sch` next to one of them (a project may only have the testbench), netlists among the sources, and other schematics. Xschem exports the cell as a subcircuit, and leaves out what is only for simulations (`lvs_ignore`).
+- The schematic is looked for before the rules are checked, so that mistakes are reported at once.
+- The parameter `mm_ok` of `ihp-sg13g2`, which only is for Monte Carlo analyses, is not compared.
+
+### 6.3 Extraction of parasitics
+- **Resistances:** Magic only extracts nets with a delay above a threshold, and leaves out most of the supply. With `extresist mindelay 0` and `extresist minres <rthresh>`, `rthresh_ohm` alone decides. Magic does this as a part of `extract all`. Versions without that get the commands of §2.1.
+- `parasitic_caps` and `parasitic_resistors` only count elements with a value, and not devices of the PDK.
+- `extracted_ports` has the order of Magic, even if the netlist has that of the schematic. The names stay those of the layout. SPICE does not distinguish upper and lower case.
+- `port_order_matched` is `false` if there is no schematic, with a warning.
+- `VSUBS` among the ports means that the substrate has no contact on a labeled net. `<name>_uq1` is a second net with the same label that is not connected to the first one. The warnings say so.
+- `output_path` cannot be one of the sources of the project.
+- Extracted devices of `ihp-sg13g2` have no `mm_ok`, so a Monte Carlo analysis of the post-layout view does not vary their mismatch.
+
+### 6.4 Post-layout view
+- The circuit is the top module if the extracted netlist has it. Otherwise it is the only top cell of the netlist, if the design uses it. So a project can have a testbench as its top module.
+- ngspice silently takes the first of two subcircuits with the same name. The extracted netlist is included first, and the definition of the schematic is removed from copies of the netlists in the run directory (`without_<n>_<file>`), also if it comes from an included file. Sources are never changed.
+- Cells inside of the extracted netlist are moved into its subcircuit, so that they do not replace those with the same name in the schematic.
+- Ports are put into order again. Other ports than those of the schematic are an error, because the testbench would connect the wrong nets.
+- **Checks:** `generate_config` checks that the path is set and valid. That the file exists is checked by preflight (`invalid_config`) and when a run, a sweep or a Monte Carlo analysis starts.
+- Each run has `extra["sim_view"]`, also while it is active.
+- `.control` lines of a testbench that save values inside of devices by their path in the schematic only give warnings, because the extracted netlist has other names. Terminals of the circuit stay the same.
+- Five-transistor amplifier in `sky130A` with its own Xschem testbench, `tt_25c`: UGBW 15.95 MHz and phase margin 87.0° (schematic), 15.70 MHz and 85.9° (`c_only`), 15.68 MHz and 85.8° (`rc`). Delay of three gates, `tt_25c`: 100 ps and 137 ps in `gf180mcuD`, 106 ps and 117 ps in `ihp-sg13g2`.
+
+### 6.5 Hard macros
+- **`add_obstructions: true`** covers everything but the pins on all layers that the layout uses (`lef write -hide`). With `false`, the obstructions are the real shapes. Routing may then cross free areas, but does not cause shorts.
+- **Origin:** tools do not agree on LEF files with an `ORIGIN` other than (0, 0). They place the layout elsewhere than its pins. The macro always begins at (0, 0), and the layout is moved in the `.gds` file by the same distance.
+- **Outline:** LibreLane refuses macros without a boundary for placement and routing in the `.gds` file (`Failed to extract PR boundary`). If the cell has none, a rectangle with the size of the LEF is added (layer 235/4, 0/0 or 189/4). All other records of a `.gds` layout stay as they are.
+- If the macro would replace its own layout by one that was changed like this, there is an error.
+- **`.lib`:** there are no timing arcs. Nothing is known about them, and arcs that are made up would make timing reports look better than they are. OpenSTA and OpenROAD accept that, and there is a warning if a pin is a digital output. Analog pins are `inout` with `is_analog`, and `USE ANALOG` in the LEF.
+- The nominal voltage is `vdd_v` of the project, or that of the PDK (1.8 V, 3.3 V, 1.2 V).
+- **`.bb.v`:** supply pins are inside of `USE_POWER_PINS`. The pins `a[0]`, `a[1]` become a bus.
+- **Again:** `.lib` and `.bb.v` have a checksum in the first line. If someone has changed them, the old version is kept as `.bak`, with a warning.
+- `power` has the first power and the first ground pin. Others are listed in a warning, and need `PDN_MACRO_CONNECTIONS` or `PDN_TCL`.
+- **Small macros and the power grid:** straps have to cross the supply pins, and these have to be high enough for a via. In `sky130A` with straps of 1.6 µm on `met5`, pins of 1 µm on `met4` got no vias, and pins of 2 µm did. A macro of 32 µm also needs `PDN_HPITCH` and `PDN_HOFFSET` in `extra_json` that fit to the position of its pins. Otherwise, LibreLane stops with `PDN-0233` or `PSM-0069`.
+- Cells inside of different macros can have the same name, such as `nfet$1` from KLayout. Give them a prefix before two such macros are used in the same design.
+- Checked from end to end: a counter with the amplifier above as a macro, whose supply pins were made 2 µm high, got through LibreLane to GDSII with no violations in routing, no antenna violations and a clean LVS.
+
+### 6.6 Preflight for LibreLane
+- The check applies to digital and mixed-signal projects.
+- **The value of the quick fix is an object** and no JSON text, because `extra_json` is a `key_value_map`, and the UI stores it as an object. If a project has it as text, the value is text as well. The backend now accepts both.
+- If `extra_json` cannot be read, the warning has no quick fix, because it would delete the setting.
+- With the macro of §6.5 and without the setting, LibreLane does stop in `KLayout.Render`.
+
+### 6.7 Command line
+`openhighway analog verify|pex|package <project> <layout>` does the same as the endpoints. `verify` ends with exit code 1 if a check fails.
