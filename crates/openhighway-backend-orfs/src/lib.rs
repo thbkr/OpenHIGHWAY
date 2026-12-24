@@ -18,6 +18,7 @@ use std::collections::BTreeMap;
 mod config;
 mod exec;
 mod floorplan;
+mod power;
 mod reports;
 
 pub struct OrfsBackend;

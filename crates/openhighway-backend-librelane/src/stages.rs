@@ -12,6 +12,8 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::config::ToolSettings;
+use crate::floorplan::PIN_ORDER_CFG;
+use crate::power::PDN_MACROS_TCL;
 
 pub(crate) struct Stage {
     pub(crate) id: &'static str,
@@ -57,6 +59,8 @@ pub(crate) const STAGES: [Stage; 6] = [
             "PL_MACRO_HALO",
             "FP_MACRO_HORIZONTAL_HALO",
             "FP_MACRO_VERTICAL_HALO",
+            "PDN_MACRO_CONNECTIONS",
+            "PDN_CFG",
         ],
     },
     Stage {
@@ -148,12 +152,12 @@ pub(crate) fn nodes() -> Vec<FlowNode> {
     STAGES.iter().enumerate().map(node).collect()
 }
 
-/// Everything that the result of each stage depends on, in the order of the stages. `pin_order` is the
-/// content of the file for the I/O pins, and `sources` are the checksums of the source files.
+/// Everything that the result of each stage depends on, in the order of the stages. `files` are the
+/// generated ones, and `sources` are the checksums of the source files.
 pub(crate) fn inputs(
     project: &ProjectManifest,
     config: &Value,
-    pin_order: Option<&str>,
+    files: &BTreeMap<String, String>,
     tools: &ToolSettings,
     sources: Vec<String>,
 ) -> Vec<Value> {
@@ -179,14 +183,16 @@ pub(crate) fn inputs(
         for key in stage.settings {
             inputs["config"][key] = config[key].clone();
         }
-        match stage.id {
-            "floorplan" if config["MACROS"].is_object() => {
-                inputs["config"]["MACROS"] = config["MACROS"].clone();
-            }
-            "place" if pin_order.is_some() => {
-                inputs["pin_order"] = json!(pin_order);
-            }
-            _ => {}
+        let file = match stage.id {
+            "floorplan" => Some(("power_grid", PDN_MACROS_TCL)),
+            "place" => Some(("pin_order", PIN_ORDER_CFG)),
+            _ => None,
+        };
+        if let Some((key, content)) = file.and_then(|(key, name)| Some((key, files.get(name)?))) {
+            inputs[key] = json!(content);
+        }
+        if stage.id == "floorplan" && config["MACROS"].is_object() {
+            inputs["config"]["MACROS"] = config["MACROS"].clone();
         }
         inputs.clone()
     });

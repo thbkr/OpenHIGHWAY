@@ -12,6 +12,7 @@ use super::area::{Area, contains, die_size};
 use super::lef::macro_size;
 use super::pins::{Pattern, groups, spacing_problem};
 use super::placement::{Orientation, instance_problem, is_macro_name, is_safe_path};
+use super::power::{has_own_connections, pin_problem, supply_pins};
 
 /// Coordinates that differ by less are the same. Databases have a resolution of 1 nm or more.
 const TOLERANCE_UM: f64 = 1e-4;
@@ -192,6 +193,7 @@ pub fn validate_floorplan(
         );
         issues.warning("high_macro_coverage", None, message);
     }
+    check_power(project, &mut issues);
     check_pins(project, &mut issues);
 
     let is_error = |issue: &FloorplanIssue| issue.severity == DiagnosticSeverity::Error;
@@ -330,6 +332,43 @@ fn check_overlaps(placed: &[Placed], issues: &mut Issues) {
 fn overlap(a: Area, b: Area) -> bool {
     let along = |i: usize| a[i].max(b[i]) + TOLERANCE_UM < a[i + 2].min(b[i + 2]);
     along(0) && along(1)
+}
+
+/// Without a connection of its supply pins, a macro gets no power, or the power grid is not even made.
+fn check_power(project: &ProjectManifest, issues: &mut Issues) {
+    if has_own_connections(project) {
+        return;
+    }
+    let plan = project.floorplan.as_ref();
+    let placements = plan.map_or(&[][..], |plan| &plan.macro_placements);
+    let setting = match project.backend_id.as_str() {
+        "librelane" => "PDN_MACRO_CONNECTIONS",
+        _ => "PDN_TCL",
+    };
+    for reference in &project.macros {
+        let name = reference.name.as_str();
+        if let Some(problem) = pin_problem(reference) {
+            issues.error("invalid_power_pin", None, sentence(&problem));
+        }
+        // One of them is enough to find the macro.
+        let placed = placements.iter().find(|p| p.macro_name == name);
+        let is_intended = reference.power.as_ref().is_some_and(|p| !p.connect_pdn);
+        if let Some(placed) = placed
+            && !is_intended
+            && supply_pins(reference).is_none()
+        {
+            let message = format!(
+                "The power and ground pins of the macro '{name}' are not known, so it is not connected to the \
+                 power grid. Set them in the macro library, or '{setting}' in the additional settings, before \
+                 running the floorplan"
+            );
+            issues.warning(
+                "macro_missing_power_pins",
+                Some(&placed.instance_name),
+                message,
+            );
+        }
+    }
 }
 
 fn check_pins(project: &ProjectManifest, issues: &mut Issues) {

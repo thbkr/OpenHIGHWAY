@@ -15,6 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::OrfsBackend;
 use crate::config::{CONFIG_MK, flow_home, input_files};
 use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_PLACEMENT_TCL};
+use crate::power::PDN_MACROS_TCL;
 use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT};
 
 /// Locates ORFS wherever the runtime executes. `$1` is the configured ORFS location (may be empty).
@@ -243,10 +244,12 @@ impl ExecutableBackend for OrfsBackend {
         if had_config {
             // ORFS does not track changed variables and would keep serving the old results.
             // Cleaning precedes writing, so an interrupted clean is repeated on the next run.
-            let is_late = |name: &str| [MACRO_PLACEMENT_TCL, IO_CONSTRAINTS_TCL].contains(&name);
+            let is_late = |name: &str| {
+                [MACRO_PLACEMENT_TCL, IO_CONSTRAINTS_TCL, PDN_MACROS_TCL].contains(&name)
+            };
             let (text, goals) = if outdated.iter().all(|(name, ..)| is_late(name)) {
                 (
-                    "Placement of macros or pins changed, discarding previous results except for synthesis",
+                    "Placement of macros or pins, or the power of macros changed, discarding previous results except for synthesis",
                     &CLEAN_LAYOUT[..],
                 )
             } else {

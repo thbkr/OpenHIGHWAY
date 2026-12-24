@@ -6,13 +6,15 @@ use openhighway_core::{
 };
 use openhighway_executor::ExecContext;
 
+mod power;
 mod settings;
 
 pub use openhighway_viz_core::{
-    Area, DieSize, EdgePins, Orientation, PlacedMacro, edge_pins, macro_references, other_pins,
-    placed_macros,
+    Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins, macro_references,
+    other_pins, placed_macros, powered_macros,
 };
 pub use openhighway_workspace::{is_plain_path, is_systemverilog, is_verilog_header};
+pub use power::{FIND_INSTANCES, GridStyle, MACRO_GRID, macro_grids};
 pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
 
 /// Makes slang read all files as one, like the other tools do. Otherwise, macros of a listed header

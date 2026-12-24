@@ -1,6 +1,6 @@
 use openhighway_core::{
     CoreError, DiagnosticSeverity, FloorplanPlan, FloorplanValidationResponse, IoPinGroup,
-    MacroInstancePlacement, MacroReference, PinEdge, ProjectManifest,
+    MacroInstancePlacement, MacroPowerConfig, MacroReference, PinEdge, ProjectManifest,
 };
 use openhighway_workspace::Workspace;
 use serde_json::json;
@@ -97,7 +97,15 @@ fn reference(name: &str) -> MacroReference {
         lib_path: Some(format!("ip/{name}.lib")),
         origin_um: None,
         orientation: None,
-        power: None,
+        power: Some(power("vdd", "gnd")),
+    }
+}
+
+fn power(vdd_pin: &str, gnd_pin: &str) -> MacroPowerConfig {
+    MacroPowerConfig {
+        vdd_pin: vdd_pin.into(),
+        gnd_pin: gnd_pin.into(),
+        connect_pdn: true,
     }
 }
 
@@ -176,11 +184,63 @@ fn reads_a_macro() {
             ("vdd", Some("INOUT"), None, None),
         ]
     );
+    assert_eq!(info.power_pins, ["vdd"]);
+    assert_eq!(info.ground_pins, [""; 0]);
 
     // Named otherwise than what is in it.
     std::fs::write(dir.0.join("ip/lib.LEF"), SRAM).unwrap();
     let info = inspect_macro_lef(&dir.workspace(), "ip/lib.LEF").unwrap();
     assert_eq!(info.macro_name, "other");
+}
+
+#[test]
+fn finds_supply_pins() {
+    let supplies = |pins: &[(&str, &str)]| {
+        let pins = pins.iter();
+        let pins = pins.map(|(name, text)| format!("  PIN {name}\n    {text}\n  END {name}\n"));
+        let pins: String = pins.collect();
+        let text = format!("MACRO a\n  SIZE 1 BY 2 ;\n{pins}END a\n");
+        let info = lef::find_macro(&text, "a.lef", "a").unwrap();
+        (info.power_pins, info.ground_pins)
+    };
+    let check = |pins: &[(&str, &str)], power: &[&str], ground: &[&str]| {
+        let found = supplies(pins);
+        assert_eq!(found.0, power, "{pins:?}");
+        assert_eq!(found.1, ground, "{pins:?}");
+    };
+    // Whatever their names are, in the order of the file.
+    let shape = "PORT\n LAYER m4 ;\n RECT 0 0 1 1 ;\n END\n USE power ;";
+    check(
+        &[
+            ("clk", "USE CLOCK ;"),
+            ("VSS!", "DIRECTION INOUT ; USE GROUND ;"),
+            ("VDDARRAY!", "USE POWER ; DIRECTION INOUT ;"),
+            ("VDD!", shape),
+            // Not one of them, as the file tells which are.
+            ("VPWR", "DIRECTION INPUT ;"),
+        ],
+        &["VDDARRAY!", "VDD!"],
+        &["VSS!"],
+    );
+    // By name, if the file does not tell. The first ones are the most usual.
+    let pins = ["a", "vssd1", "VDDX", "vdd", "vgnd", "Vccd1"];
+    check(
+        &pins.map(|pin| (pin, "DIRECTION INOUT ;")),
+        &["Vccd1", "vdd"],
+        &["vssd1", "vgnd"],
+    );
+    check(
+        &[("VSSE", ""), ("VDDCE", ""), ("VDD", "USE SIGNAL ;")],
+        &["VDD", "VDDCE"],
+        &["VSSE"],
+    );
+    // Only one of the two is told.
+    check(
+        &[("vccd1", "USE POWER ;"), ("VDD", ""), ("vssd1", "")],
+        &["vccd1"],
+        &["vssd1"],
+    );
+    check(&[("VSS", "USE POWER ;"), ("a", "")], &["VSS"], &[]);
 }
 
 #[test]
@@ -449,4 +509,119 @@ fn placements_for_scripts_are_checked() {
     }
     assert!(refused(&|p| p.macros[0].gds_path = "a/../../b".into()));
     assert!(refused(&|p| p.macros[0].lib_path = Some("*.lib".into())));
+}
+
+#[test]
+fn warns_about_macros_without_power() {
+    let dir = Dir::new("power");
+    let mut project = project(vec![
+        placement("u_a", 10.0, 10.0, "N"),
+        placement("u_b", 10.0, 80.0, "N"),
+    ]);
+    let check = |project: &ProjectManifest| validate_floorplan(&dir.workspace(), project);
+    let warning = [("macro_missing_power_pins", Some("u_a"))];
+    assert_eq!(codes(&check(&project)), []);
+
+    project.macros[0].power = None;
+    // Not placed, so there is nothing to connect.
+    for extension in ["lef", "gds", "lib"] {
+        let text = SRAM.replace("sram_1k", "rom");
+        std::fs::write(dir.0.join(format!("ip/rom.{extension}")), text).unwrap();
+    }
+    project.macros.push(reference("rom"));
+    project.macros[1].power = None;
+    let response = check(&project);
+    assert_eq!(codes(&response), warning);
+    assert!(response.valid);
+    assert_eq!(response.issues[0].severity, DiagnosticSeverity::Warning);
+    let message = &response.issues[0].message;
+    assert!(message.contains("'sram_1k'") && message.contains("'PDN_TCL'"));
+    project.backend_id = "librelane".into();
+    let message = check(&project).issues.remove(0).message;
+    assert!(message.contains("'PDN_MACRO_CONNECTIONS'"), "{message}");
+
+    for (backend, key, setting) in [
+        ("orfs", "extra_mk_vars", "PDN_TCL"),
+        ("librelane", "extra_json", "PDN_MACRO_CONNECTIONS"),
+        ("librelane", "extra_json", "FP_PDN_MACRO_HOOKS"),
+    ] {
+        project.backend_id = backend.into();
+        project
+            .config
+            .insert(key.into(), json!({ setting: "own.tcl" }));
+        assert_eq!(codes(&check(&project)), [], "{setting}");
+        // Left from another backend.
+        project.backend_id = if backend == "orfs" {
+            "librelane"
+        } else {
+            "orfs"
+        }
+        .into();
+        assert_eq!(codes(&check(&project)), warning, "{setting}");
+        project.backend_id = backend.into();
+        project.config.insert(key.into(), json!({ "OTHER": "1" }));
+        assert_eq!(codes(&check(&project)), warning, "{setting}");
+    }
+
+    let mut check_power = |vdd: &str, gnd: &str, connect_pdn| {
+        project.macros[0].power = Some(MacroPowerConfig {
+            connect_pdn,
+            ..power(vdd, gnd)
+        });
+        let response = check(&project);
+        let codes = response.issues.into_iter().map(|issue| issue.code);
+        let codes: Vec<String> = codes.collect();
+        (response.valid, codes.join(" "))
+    };
+    assert_eq!(check_power("VDD!", "VSS!", true), (true, "".into()));
+    assert_eq!(check_power(" vccd1 ", "vssd1", true), (true, "".into()));
+    for (vdd, gnd) in [("", ""), ("vccd1", " "), ("", "vssd1")] {
+        let missing = (true, "macro_missing_power_pins".into());
+        assert_eq!(check_power(vdd, gnd, true), missing);
+        // On purpose.
+        assert_eq!(check_power(vdd, gnd, false), (true, "".into()));
+    }
+    for (vdd, gnd) in [("vdd", "vdd"), ("v dd", "gnd"), ("vdd", "[exit]")] {
+        let invalid = (false, "invalid_power_pin".into());
+        assert_eq!(check_power(vdd, gnd, true), invalid);
+    }
+}
+
+#[test]
+fn power_pins_for_scripts_are_checked() {
+    let mut project = project(vec![
+        placement("u_a", 10.0, 10.0, "N"),
+        placement("g[1].u_b", 10.0, 80.0, "N"),
+    ]);
+    project.macros[0].power = Some(power(" VDD! ", "VSS!"));
+    project.macros.push(reference("rom"));
+    project.macros[1].power = None;
+    project.macros.push(reference("pll"));
+    let found = powered_macros(&project).unwrap();
+    let names: Vec<&str> = found.iter().map(|m| m.reference.name.as_str()).collect();
+    assert_eq!(names, ["sram_1k", "pll"]);
+    assert_eq!(found[0].power_pins, ["VDD!", "VDDARRAY!"]);
+    assert_eq!(found[0].ground_pin, "VSS!");
+    assert_eq!(found[0].instances, ["u_a", "g[1].u_b"]);
+    assert_eq!(found[1].power_pins, ["vdd"]);
+    project.macros[0].power = Some(power("VDDARRAY!", "VSS!"));
+    let found = powered_macros(&project).unwrap();
+    assert_eq!(found[0].power_pins, ["VDDARRAY!", "VDD!"]);
+    assert!(found[1].instances.is_empty());
+
+    for bad in [
+        "a b", "a;b", "[exec]", "$x", "$(shell)", "a\nb", "a}", "{a", "a\"", "a\\", "a#", ".*",
+        "a|b", "-net", "1", "a[0]", "`a`", "\u{e9}",
+    ] {
+        for power in [power(bad, "gnd"), power("vdd", bad)] {
+            project.macros[0].power = Some(power);
+            let error = powered_macros(&project).unwrap_err();
+            assert!(matches!(error, CoreError::Config(_)), "{bad}: {error}");
+        }
+    }
+    project.macros[0].power = Some(power("a;b", "gnd"));
+    project
+        .config
+        .insert("extra_mk_vars".into(), json!({ "PDN_TCL": "own.tcl" }));
+    assert!(powered_macros(&project).unwrap().is_empty());
 }

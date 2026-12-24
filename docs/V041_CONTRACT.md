@@ -75,3 +75,43 @@ Shared Rust types live in `crates/openhighway-core/src/v041.rs` (+ additive `#[s
 - **Claude (`feat/v041-polish-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`, `.github/workflows/release.yml`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v041.rs`.
 - **GPT (`feat/v041-polish-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
 - **Language Policy:** Write ALL commit messages, PR titles/descriptions, documentation updates, and code comments strictly in **English**.
+
+---
+
+## 5. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above.
+
+### Supply nets
+- **ORFS:** the nets of `sky130hd` and `sky130hs` are `VDD` and `VSS`, not `VPWR` and `VGND`. Only the pins of the cells have those names. A connection to `VPWR` creates a second net that is connected to nothing. `pdn_macros.tcl` therefore looks in the design: it takes `VPWR`/`VGND` if these are supply nets, and `VDD`/`VSS` otherwise.
+- **LibreLane:** the nets of `ihp-sg13g2` are `VPWR` and `VGND`, not `VDD` and `VSS`. If `extra_json` has `VDD_NETS`/`GND_NETS` or `VDD_PIN`/`GND_PIN`, the first name there counts.
+
+### Which macros are connected
+- A macro is connected if both pins in `power` are set and `connect_pdn` is not `false`. Nothing is generated if `extra_mk_vars` (ORFS) has `PDN_TCL`, or if `extra_json` (LibreLane) has `PDN_MACRO_CONNECTIONS` or its old name `FP_PDN_MACRO_HOOKS`.
+- Pin names may have letters, digits, `_` and `!`. For anything else, `generate_config` fails, and the validator reports the error `invalid_power_pin`, as it does if both pins are the same.
+- The memories of IHP have two power pins for the same net. If `vdd_pin` is one of `VDD!` and `VDDARRAY!`, the other one is connected as well.
+- `macro_missing_power_pins` is reported once for each macro, with the name of its first instance. Macros with `connect_pdn: false` do not get it.
+- ORFS connects all instances of a macro. LibreLane connects those in the floorplan, or uses `.*` if there are none. The pattern for `g_bank[1].u_ram` also matches the name in the database, which has backslashes before the brackets.
+
+### ORFS: `pdn_macros.tcl`
+1. It connects the pins. This has to come first: `PDN-0217` means that the grid for macros in the platform is missing, because no macro was connected when it was defined.
+2. It runs the PDN script of the platform, which it finds in `config.mk` of the platform, so the straps of the cells stay as they are.
+3. It defines a grid for each macro and orientation. Which layers are connected follows from the pin shapes. This replaces the grid of the platform for macros, which `gf180` and `ihp-sg13g2` do not have. For platforms that are not known, only the first two steps are done.
+4. After the grid was made, it checks whether all supply pins are reached, and logs a warning if not. The stage does not fail then.
+- The memories of `gf180` have pins at their edges, so they get straps of their own above them. Those of `ihp-sg13g2` get straps on Metal5 between their pins and TopMetal1.
+- For `ihp-sg13g2`, the timing libraries of macros are now in `ADDITIONAL_TYP_LIBS`. The platform ignores `ADDITIONAL_LIBS`, so that memories had no timing, and the flow ended in the check of the clock tree stage.
+
+### LibreLane
+- `PDN_MACRO_CONNECTIONS` is enough for `sky130A`. The grid of LibreLane for macros only connects the two layers with straps, and the memories of `gf180mcu*` and `ihp-*` have their pins below. For these, there is also `"PDN_CFG": "dir::pdn_macros.tcl"`, which runs the PDN script of LibreLane and adds grids like those for ORFS. It stays away if `extra_json` has `PDN_CFG`.
+- Changed connections keep the synthesis.
+
+### Known limits
+- **Turned memories of sky130:** if `sky130_sram_*` is turned by 90°, its pins on met4 run along the straps on met5. OpenROAD cannot connect them, and the power grid fails with `PDN-0233`. The log tells to turn the macro.
+- **Turned small macros of `nangate45` and `asap7`:** the example memories are so small that a strap may miss them. The check above warns about it.
+- **LibreLane 3.1.0.dev8 with memories of `sky130A` and `gf180mcuD`:** the flow gets through the power grid, routing and the IR drop report, and then stops in `KLayout.Render`. This has nothing to do with power: Magic writes a GDSII file with several top cells. `"PRIMARY_GDSII_STREAMOUT_TOOL": "klayout"` in `extra_json` avoids it, and is already the default for `ihp-sg13g2`.
+
+### Native `slang`
+- If the bundled program does not work, for example because the system is too old for it, the next one is tried: `tool_root`, then `PATH`, then the container. `engine` is `slang_native` for all programs on this computer.
+- Release packages have slang 12.3, built from source by `.github/actions/slang`. It is only built again if a file there changes. The source is the package on PyPI, which is a copy of the repository and has a fixed checksum.
+- The program is next to `openhighway-server` in the archives, and in the resource directory of the application in installers. Its licenses are in `slang-LICENSE.txt` beside it.
+- `bundle.resources` is only set by the release workflow. `tauri.conf.json` does not mention slang, so other builds do not need it.

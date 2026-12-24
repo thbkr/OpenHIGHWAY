@@ -13,6 +13,7 @@ use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
 use crate::floorplan::{self, PIN_ORDER_CFG};
+use crate::power::{self, PDN_MACROS_TCL};
 
 pub(crate) const CONFIG_JSON: &str = "config.json";
 
@@ -30,7 +31,7 @@ pub(crate) fn generate(
 ) -> Result<GeneratedConfigBundle> {
     let settings = Settings::new(project, schema);
     // Not part of the file, but mistakes should surface here instead of in the middle of a run.
-    tool_settings(project, schema)?;
+    let tools = tool_settings(project, schema)?;
 
     let design = &project.top_module;
     check(design, "top module", is_identifier)?;
@@ -141,6 +142,8 @@ pub(crate) fn generate(
     }
 
     let pin_order = floorplan::add(project, &mut config)?;
+    let library = tools.std_cell_library.as_deref();
+    let power_grid = power::add(project, library, &extra, &mut config)?;
 
     config.extend(extra);
 
@@ -148,6 +151,7 @@ pub(crate) fn generate(
     text.push('\n');
     let mut files = BTreeMap::from([(CONFIG_JSON.into(), text)]);
     files.extend(pin_order.map(|text| (PIN_ORDER_CFG.into(), text)));
+    files.extend(power_grid.map(|text| (PDN_MACROS_TCL.into(), text)));
     Ok(GeneratedConfigBundle { files })
 }
 

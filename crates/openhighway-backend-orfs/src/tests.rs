@@ -235,6 +235,133 @@ fn an_empty_floorplan_changes_nothing() {
     assert_eq!(files, generate(|_| {}).unwrap());
 }
 
+/// A project with one macro that is not in the floorplan.
+fn with_power(edit: impl FnOnce(&mut ProjectManifest)) -> Result<BTreeMap<String, String>> {
+    let ram = json!({
+        "name": "ram", "lef_path": "ip/ram.lef", "gds_path": "ip/ram.gds", "lib_path": "ip/ram.lib",
+        "power": { "vdd_pin": "vccd1", "gnd_pin": "vssd1" },
+    });
+    generate(|p| {
+        p.macros = vec![serde_json::from_value(ram).unwrap()];
+        edit(p);
+    })
+}
+
+#[test]
+fn macros_are_connected_to_the_power_grid() {
+    let files = with_power(|_| {}).unwrap();
+    let line = "\nexport PDN_TCL := $(dir $(lastword $(MAKEFILE_LIST)))pdn_macros.tcl\n";
+    assert!(files["config.mk"].contains(line), "{}", files["config.mk"]);
+    let script = &files["pdn_macros.tcl"];
+    let position = |text: &str| {
+        let position = script.find(text);
+        position.unwrap_or_else(|| panic!("{text}: {script}"))
+    };
+    // The platform needs the connections, and its grid is the base of those of the macros.
+    let steps = [
+        "\nset power_net [openhighway_net POWER {VPWR VDD}]\n",
+        "\nset ground_net [openhighway_net GROUND {VGND VSS}]\n",
+        "\nforeach instance [openhighway_instances {ram}] {\n",
+        "add_global_connection -net $power_net -inst_pattern $pattern -pin_pattern {^vccd1$} -power\n",
+        "add_global_connection -net $ground_net -inst_pattern $pattern -pin_pattern {^vssd1$} -ground\n",
+        "\nglobal_connect\n",
+        "\nsource [openhighway_platform_grid]\n",
+        "\nopenhighway_macro_grid {ram} {vccd1} {vssd1} {met4 met5} {} {2.0 2.0 2.0 2.0}\n",
+    ];
+    let positions = steps.map(position);
+    assert!(positions.is_sorted(), "{positions:?}: {script}");
+
+    // The memories of IHP have two pins for the same net, and the platform its own name for libraries.
+    let files = with_power(|p| {
+        p.pdk = "ihp-sg13g2".into();
+        let power = p.macros[0].power.as_mut().unwrap();
+        (power.vdd_pin, power.gnd_pin) = ("VDD!".into(), " VSS! ".into());
+    });
+    let files = files.unwrap();
+    let script = &files["pdn_macros.tcl"];
+    for text in [
+        "-pin_pattern {^VDD!$} -power",
+        "-pin_pattern {^VDDARRAY!$} -power",
+        "-pin_pattern {^VSS!$} -ground",
+        "\nopenhighway_macro_grid {ram} {VDD! VDDARRAY!} {VSS!} {TopMetal1 TopMetal2} {Metal5 2.0 15.0} ",
+    ] {
+        assert!(script.contains(text), "{text}: {script}");
+    }
+    let mk = &files["config.mk"];
+    assert!(
+        mk.contains("\nexport ADDITIONAL_TYP_LIBS = ip/ram.lib\n"),
+        "{mk}"
+    );
+
+    // Layers of other platforms are not known.
+    let files = with_power(|p| p.pdk = "own_platform".into()).unwrap();
+    let script = &files["pdn_macros.tcl"];
+    assert!(script.contains("\nsource [openhighway_platform_grid]\n"));
+    assert!(!script.contains("openhighway_macro_grid"), "{script}");
+}
+
+#[test]
+fn a_power_grid_is_only_generated_if_it_is_needed() {
+    let is_generated = |edit: &dyn Fn(&mut ProjectManifest)| {
+        let files = with_power(edit).unwrap();
+        let is_generated = files.contains_key("pdn_macros.tcl");
+        let mk = &files["config.mk"];
+        assert_eq!(mk.contains("pdn_macros.tcl"), is_generated, "{mk}");
+        is_generated
+    };
+    let power = |vdd_pin: &str, connect_pdn: bool| {
+        let power = json!({ "vdd_pin": vdd_pin, "gnd_pin": "VSS", "connect_pdn": connect_pdn });
+        serde_json::from_value(power).unwrap()
+    };
+    assert!(is_generated(&|_| {}));
+    assert!(is_generated(
+        &|p| p.macros[0].power = Some(power("VDD", true))
+    ));
+    assert!(!is_generated(&|p| p.macros[0].power = None));
+    assert!(!is_generated(
+        &|p| p.macros[0].power = Some(power("VDD", false))
+    ));
+    assert!(!is_generated(
+        &|p| p.macros[0].power = Some(power(" ", true))
+    ));
+    let own = json!({ "PDN_TCL": "scripts/pdn.tcl" });
+    let files = with_power(|p| {
+        p.config.insert("extra_mk_vars".into(), own);
+    });
+    let files = files.unwrap();
+    assert!(!files.contains_key("pdn_macros.tcl"));
+    assert!(files["config.mk"].contains("PDN_TCL = scripts/pdn.tcl\n"));
+}
+
+#[test]
+fn rejects_unsafe_power_pins() {
+    for pin in [
+        "VDD} ; exec rm {b",
+        "[exec id]",
+        "$(shell id)",
+        "VDD\nVSS",
+        "VDD VSS",
+        ".*",
+        "-power",
+    ] {
+        for is_power in [true, false] {
+            let error = with_power(|p| {
+                let power = p.macros[0].power.as_mut().unwrap();
+                let name = if is_power {
+                    &mut power.vdd_pin
+                } else {
+                    &mut power.gnd_pin
+                };
+                *name = pin.into();
+            });
+            assert!(
+                matches!(error, Err(CoreError::Config(_))),
+                "{pin}: {error:?}"
+            );
+        }
+    }
+}
+
 #[test]
 fn rejects_unsafe_floorplans() {
     for (path, value) in [
