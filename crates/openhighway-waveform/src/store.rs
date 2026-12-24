@@ -1,18 +1,26 @@
 use openhighway_core::{
     CoreError, DEMO_WAVEFORM_ID, Result, WaveformArtifact, WaveformEdgeRequest,
-    WaveformEdgeResponse, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
+    WaveformEdgeResponse, WaveformInfo, WaveformOverlayRequest, WaveformOverlayResponse,
+    WaveformQueryRequest, WaveformQueryResponse,
 };
 use openhighway_workspace::Workspace;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, RwLock};
 use std::time::SystemTime;
 
 use crate::discover::discover_waveforms;
 use crate::document::{Document, format_of, lock};
+use crate::overlay::overlay;
 
-/// Waveforms can take gigabytes, so only a few stay loaded.
+/// Waveforms can take gigabytes, so only a few of the large ones stay loaded.
 const OPEN_DOCUMENTS: usize = 4;
+/// Files of the corners of a circuit are looked at together, and would be loaded again and again. As
+/// many stay loaded as have this size altogether, ...
+const SMALL_BYTES: u64 = 256 << 20;
+/// ... but not more than this.
+const MAX_OPEN_DOCUMENTS: usize = 256;
 
 static DEMO: LazyLock<Arc<Document>> = LazyLock::new(|| Arc::new(Document::demo()));
 
@@ -27,8 +35,16 @@ pub struct WaveformStore {
 
 struct Entry {
     path: PathBuf,
+    /// Size of the file when it was opened last.
+    bytes: AtomicU64,
     /// Locked while loading, so simultaneous requests for a document load it once.
     loaded: Mutex<Option<(FileStamp, Arc<Document>)>>,
+}
+
+impl Entry {
+    fn size(&self) -> u64 {
+        self.bytes.load(Ordering::Relaxed)
+    }
 }
 
 /// Changes when the file is replaced, e.g. by another simulation.
@@ -69,13 +85,19 @@ impl WaveformStore {
         self.open(&req.document_id)?.query(req)
     }
 
+    /// Analog signals of several files on common axes, each reduced like by [`Self::query`]. Gains in
+    /// decibel come with the stability that they show if the file also has the phase.
+    pub fn overlay(&self, req: &WaveformOverlayRequest) -> Result<WaveformOverlayResponse> {
+        overlay(self, req)
+    }
+
     /// The closest transition of a signal before or after a position, wherever it is.
     pub fn find_edge(&self, req: &WaveformEdgeRequest) -> Result<WaveformEdgeResponse> {
         self.open(&req.document_id)?.edge(req)
     }
 
     /// Returns the document in its current state, loading it if necessary.
-    fn open(&self, document_id: &str) -> Result<Arc<Document>> {
+    pub(crate) fn open(&self, document_id: &str) -> Result<Arc<Document>> {
         if document_id == DEMO_WAVEFORM_ID {
             return Ok(Arc::clone(&DEMO));
         }
@@ -92,7 +114,7 @@ impl WaveformStore {
         }
         let stamp = (metadata.modified().ok(), metadata.len());
 
-        let entry = self.entry(path);
+        let entry = self.entry(path, metadata.len());
         let mut loaded = lock(&entry.loaded);
         if let Some((_, document)) = loaded.as_ref().filter(|(s, _)| *s == stamp) {
             return Ok(Arc::clone(document));
@@ -104,21 +126,43 @@ impl WaveformStore {
         Ok(document)
     }
 
-    fn entry(&self, path: PathBuf) -> Arc<Entry> {
+    fn entry(&self, path: PathBuf, bytes: u64) -> Arc<Entry> {
         let mut documents = lock(&self.documents);
         let entry = match documents.iter().position(|e| e.path == path) {
             Some(i) => documents.remove(i).expect("position is valid"),
-            None => {
-                if documents.len() == OPEN_DOCUMENTS {
-                    documents.pop_front();
-                }
-                Arc::new(Entry {
-                    path,
-                    loaded: Mutex::default(),
-                })
-            }
+            None => Arc::new(Entry {
+                path,
+                bytes: AtomicU64::default(),
+                loaded: Mutex::default(),
+            }),
         };
+        entry.bytes.store(bytes, Ordering::Relaxed);
         documents.push_back(Arc::clone(&entry));
+        let mut total: u64 = documents.iter().map(|e| e.size()).sum();
+        while documents.len() > OPEN_DOCUMENTS
+            && (total > SMALL_BYTES || documents.len() > MAX_OPEN_DOCUMENTS)
+        {
+            total -= documents.pop_front().map_or(0, |e| e.size());
+        }
         entry
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn small_documents_stay_loaded_together() {
+        let store = WaveformStore::new(".".into());
+        let open = |count: usize, bytes: u64| {
+            for i in 0..count {
+                store.entry(format!("{bytes}/{i}.raw").into(), bytes);
+            }
+            lock(&store.documents).len()
+        };
+        assert_eq!(open(40, 1 << 20), 40);
+        assert_eq!(open(3, 1 << 30), OPEN_DOCUMENTS);
+        assert_eq!(open(MAX_OPEN_DOCUMENTS + 9, 1), MAX_OPEN_DOCUMENTS);
     }
 }

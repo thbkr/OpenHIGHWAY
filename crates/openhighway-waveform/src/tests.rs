@@ -14,10 +14,10 @@ const FIXTURES: [&str; 5] = [
     "nested.raw",
 ];
 
-struct TestWorkspace(PathBuf);
+pub(crate) struct TestWorkspace(PathBuf);
 
 impl TestWorkspace {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let dir =
             std::env::temp_dir().join(format!("openhighway-wave-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -29,13 +29,13 @@ impl TestWorkspace {
         Self(dir)
     }
 
-    fn write(&self, path: &str, content: impl AsRef<[u8]>) {
+    pub(crate) fn write(&self, path: &str, content: impl AsRef<[u8]>) {
         let path = self.0.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
 
-    fn store(&self) -> WaveformStore {
+    pub(crate) fn store(&self) -> WaveformStore {
         WaveformStore::new(self.0.clone())
     }
 }
@@ -96,7 +96,7 @@ fn signal<'a>(info: &'a WaveformInfo, id: &str) -> &'a WaveformSignalInfo {
     found.unwrap_or_else(|| panic!("no '{id}' in {:#?}", info.signals))
 }
 
-fn close(a: f64, b: f64) -> bool {
+pub(crate) fn close(a: f64, b: f64) -> bool {
     (a - b).abs() <= 1e-9 * a.abs().max(b.abs()).max(1.0)
 }
 
@@ -603,8 +603,16 @@ fn discovers_waveforms_of_the_project_and_the_workspace() {
         .open(ws.0.join("sub/samples.csv"));
     let later = SystemTime::now() + Duration::from_secs(5);
     latest.unwrap().set_modified(later).unwrap();
+    // However many trials there are, they never displace the others.
+    let trial = format!("{work}/mc_1/trial_1/tran.raw");
+    ws.write(&trial, std::fs::read(ws.0.join("mixed.raw")).unwrap());
+    let last = std::fs::File::options().write(true).open(ws.0.join(&trial));
+    last.unwrap()
+        .set_modified(later + Duration::from_secs(5))
+        .unwrap();
 
-    let found = ws.store().list("p1").unwrap();
+    let mut found = ws.store().list("p1").unwrap();
+    assert_eq!(found.pop().unwrap().path, trial);
     assert_eq!(found[0].path, "sub/samples.csv");
     assert_eq!(
         (found[0].format, found[0].size_bytes),

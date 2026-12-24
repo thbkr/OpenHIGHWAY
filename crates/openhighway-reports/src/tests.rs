@@ -651,3 +651,202 @@ fn cells_have_categories() {
         }
     }
 }
+
+mod devices {
+    use super::*;
+    use openhighway_core::{
+        AnalogDeviceType as Type, AnalogOpReportRequest, CoreError, DeviceOpEntry,
+        OperatingRegion as Region,
+    };
+
+    /// Filtered output of ngspice 47 for an amplifier with models of three PDKs.
+    const SKY130: &str = include_str!("fixtures/devices_op_sky130A.txt");
+    const GF180: &str = include_str!("fixtures/devices_op_gf180mcuD.txt");
+    const SG13G2: &str = include_str!("fixtures/devices_op_ihp-sg13g2.txt");
+
+    fn device<'a>(table: &'a DeviceTable, instance: &str) -> &'a DeviceOpEntry {
+        let mut devices = table.devices.iter();
+        let found = devices.find(|d| d.instance.contains(instance));
+        found.unwrap_or_else(|| panic!("no {instance} in {:#?}", table.devices))
+    }
+
+    fn near(value: Option<f64>, expected: f64) {
+        let value = value.unwrap();
+        let tolerance = 1e-3 * expected.abs();
+        assert!(
+            (value - expected).abs() <= tolerance,
+            "{value} != {expected}"
+        );
+    }
+
+    #[test]
+    fn transistors_of_all_pdks_are_understood() {
+        let table = parse_device_table(SKY130);
+        assert_eq!(
+            (table.supply_v, table.temperature_c),
+            (Some(1.8), Some(25.0))
+        );
+        near(table.total_power_mw, 0.04);
+        assert_eq!(table.devices.len(), 6);
+        assert_eq!(
+            table.devices[0].instance,
+            "m.x1.xm1.msky130_fd_pr__nfet_01v8"
+        );
+        let m4 = device(&table, "xm4");
+        assert_eq!(m4.model, "sky130_fd_pr__pfet_01v8");
+        assert_eq!(
+            (m4.device_type, m4.region),
+            (Type::Pmos, Region::Saturation)
+        );
+        near(m4.id_ua, 9.00285);
+        near(m4.vov_v, 1.0588 - 0.985373);
+        near(m4.headroom_v, 0.90216 - 0.12028);
+        near(m4.gm_us, 121.399);
+        near(m4.gm_id, 121.399 / 9.00285);
+        near(m4.ro_kohm, 1e3 / 0.941561);
+        near(m4.cgg_ff, 24.1113);
+
+        let table = parse_device_table(GF180);
+        assert_eq!(table.devices.len(), 6);
+        let m6 = device(&table, "xm6");
+        assert_eq!(
+            (m6.model.as_str(), m6.device_type),
+            ("nfet_03v3", Type::Nmos)
+        );
+        assert_eq!(device(&table, "xm3").device_type, Type::Pmos);
+        near(m6.vth_v, 0.713113);
+
+        // Resistors are compiled models like the transistors, but are none.
+        let table = parse_device_table(SG13G2);
+        assert_eq!(table.devices.len(), 7);
+        let m3 = device(&table, "xm3");
+        assert_eq!(
+            (m3.device_type, m3.region),
+            (Type::Pmos, Region::Saturation)
+        );
+        near(m3.vdsat_v, 0.147764);
+        let q1 = device(&table, "xq1");
+        assert_eq!(
+            (q1.model.as_str(), q1.device_type),
+            ("npn13g2_nx_vbic", Type::Npn)
+        );
+        assert_eq!(q1.region, Region::ForwardActive);
+        near(q1.id_ua, 688.996);
+        near(q1.vgs_v, 0.839085);
+        near(q1.vds_v, 1.039896);
+        // Its output conductance is negative.
+        assert_eq!((q1.ro_kohm, q1.headroom_v), (None, None));
+        assert_eq!(table.non_saturated(), 0);
+    }
+
+    fn mosfet(name: &str, model: &str, [id, vgs, vds, vth, vdsat]: [f64; 5]) -> String {
+        format!(
+            "{name}:\n    model              = {model}\n    id                 = {id:e}\n    \
+             vgs                = {vgs}\n    vds                = {vds}\n    \
+             vth                = {vth}\n    vdsat              = {vdsat}\n"
+        )
+    }
+
+    #[test]
+    fn regions_follow_from_voltages_and_currents() {
+        let region = |values: [f64; 5]| {
+            let table = parse_device_table(&mosfet("m1", "nch.3", values));
+            assert_eq!(table.devices[0].model, "nch");
+            table.devices[0].region
+        };
+        assert_eq!(region([1e-5, 0.8, 0.5, 0.6, 0.2]), Region::Saturation);
+        assert_eq!(region([1e-5, 0.8, 0.2, 0.6, 0.2]), Region::Saturation);
+        assert_eq!(region([1e-5, 0.8, 0.1, 0.6, 0.2]), Region::Linear);
+        assert_eq!(region([1e-7, 0.55, 0.5, 0.6, 0.1]), Region::Subthreshold);
+        assert_eq!(region([1e-10, 0.3, 0.5, 0.6, 0.1]), Region::Subthreshold);
+        assert_eq!(region([9e-11, 0.3, 0.5, 0.6, 0.1]), Region::Cutoff);
+        assert_eq!(region([9e-13, 0.8, 0.0, 0.6, 0.2]), Region::Cutoff);
+        // Reverse operation, as in a transmission gate: what is called the drain is the source.
+        assert_eq!(region([2e-4, 0.5, -0.2, 0.6, 0.1]), Region::Saturation);
+        let incomplete = parse_device_table("m1:\n    id = 1e-6\n    vds = 1\n");
+        assert_eq!(incomplete.devices[0].region, Region::Unknown);
+
+        let bipolar = |ic: f64, vbe: f64, vbc: f64| {
+            let text = format!(
+                "q1:\n    model = my_pnp\n    ic = {ic}\n    vbe = {vbe}\n    vbc = {vbc}\n"
+            );
+            let device = parse_device_table(&text).devices.remove(0);
+            assert_eq!(device.device_type, Type::Pnp);
+            (device.region, device.id_ua.unwrap().signum())
+        };
+        assert_eq!(bipolar(-1e-6, 0.6, -1.2), (Region::ForwardActive, 1.0));
+        assert_eq!(bipolar(-1e-6, 0.7, 0.6), (Region::Saturation, 1.0));
+        assert_eq!(bipolar(1e-6, -0.5, 0.6), (Region::Reverse, -1.0));
+        assert_eq!(bipolar(-1e-15, 0.0, -1.0).0, Region::Cutoff);
+    }
+
+    #[test]
+    fn simple_models_of_the_user_are_understood() {
+        // Level 1 models have a parameter of another name, with the sign of the type.
+        let text = "model drv pmos\nm.x1.m2:\n    model              = x1:drv\n    \
+             id                 = 4e-06\n    vgs                = 0.9\n    \
+             vds                = 0.8\n    von                = -0.5\n    \
+             vdsat              = -0.4\nd1:\n    model              = dd\n    \
+             vd                 = 0.6\n    id                 = 0.0001\n";
+        let table = parse_device_table(text);
+        let (m2, d1) = (device(&table, "m2"), device(&table, "d1"));
+        assert_eq!(
+            (m2.device_type, m2.region),
+            (Type::Pmos, Region::Saturation)
+        );
+        near(m2.vth_v, 0.5);
+        near(m2.vov_v, 0.4);
+        near(m2.headroom_v, 0.4);
+        assert_eq!(d1.device_type, Type::Diode);
+        near(d1.vds_v, 0.6);
+        assert_eq!(table.total_power_mw, None);
+        let empty = parse_device_table("");
+        assert!(empty.devices.is_empty() && empty.supply_v.is_none());
+    }
+
+    #[test]
+    fn reports_name_corners_and_problems() {
+        let ws = Fixture::new("op");
+        let report = |corner: Option<&str>| {
+            let request = AnalogOpReportRequest {
+                project_id: "p".into(),
+                corner: corner.map(String::from),
+            };
+            analog_op_report(&ws.0, &request)
+        };
+        assert!(matches!(report(None), Err(CoreError::NotFound(_))));
+        let mut weak = String::from("supply_v = 1.62\n");
+        weak += &mosfet("m.xm1.m0", "nfet", [1e-5, 0.8, 0.168, 0.6, 0.2]);
+        weak += &mosfet("m.xm2.m0", "nfet", [1e-5, 0.8, 0.22, 0.6, 0.2]);
+        weak += &mosfet("m.xm3.m0", "pfet", [0.0, 0.0, 0.5, 0.6, 0.1]);
+        weak += &mosfet("m.xm4.m0", "pfet", [1e-5, 0.8, 0.26, 0.6, 0.2]);
+        for i in 5..15 {
+            weak += &mosfet(&format!("m.xm{i}.m0"), "nfet", [1e-8, 0.5, 0.3, 0.6, 0.1]);
+        }
+        ws.file("sim_ss_125c/devices_op.txt", &weak, 0);
+        ws.file("sim_ff_m40c/ngspice.log", "", 0);
+        // Without the typical corner, the first one is shown.
+        assert_eq!(report(None).unwrap().corner, "ss_125c");
+        ws.file("sim_tt_25c/devices_op.txt", SKY130, 0);
+        let typical = report(None).unwrap();
+        assert_eq!(typical.corner, "tt_25c");
+        assert_eq!(typical.available_corners, ["ss_125c", "tt_25c"]);
+        assert_eq!(typical.supply_v, Some(1.8));
+        assert!(typical.warnings.is_empty(), "{:?}", typical.warnings);
+
+        let weak = report(Some("ss_125c")).unwrap();
+        assert_eq!(weak.devices[9].instance, "m.xm10.m0");
+        assert_eq!(
+            weak.warnings[0],
+            "1 MOSFET in the linear region, with the headroom to saturation: m.xm1.m0 (-32 mV)."
+        );
+        assert_eq!(weak.warnings[1], "1 MOSFET switched off: m.xm3.m0.");
+        assert!(weak.warnings[2].starts_with("10 MOSFETs below the threshold"));
+        assert!(weak.warnings[2].ends_with("m.xm12.m0 (200 mV), and 2 more."));
+        assert!(weak.warnings[3].ends_with(": m.xm2.m0 (20 mV)."));
+        assert_eq!(weak.warnings.len(), 4);
+        for corner in ["ff_m40c", "../sim_tt_25c", ""] {
+            assert!(matches!(report(Some(corner)), Err(CoreError::NotFound(_))));
+        }
+    }
+}

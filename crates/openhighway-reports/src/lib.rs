@@ -3,10 +3,12 @@
 //!
 //! - [`design_report`]: finds the latest reports of ORFS or LibreLane, and sums them up.
 //! - [`netlist_summary`]: tells what the netlist after synthesis consists of.
+//! - [`analog_op_report`]: the operating point of every transistor of an analog circuit.
 //! - [`key_reports`]: the files that are worth keeping of a run.
 //! - [`sta`]: parsers for the output of OpenSTA.
 //! - [`yosys`]: a parser for the output of the Yosys command `stat`.
 
+mod devices;
 mod librelane;
 mod netlist;
 mod orfs;
@@ -24,6 +26,9 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use devices::{
+    DEVICE_PARAMETERS, DEVICE_TABLE, DeviceTable, analog_op_report, parse_device_table,
+};
 pub use netlist::netlist_summary;
 pub use openhighway_rtl::platform_time_unit_ns;
 pub use orfs::{TIMING_REPORT as ORFS_TIMING_REPORT, stage_reports as orfs_stage_reports};

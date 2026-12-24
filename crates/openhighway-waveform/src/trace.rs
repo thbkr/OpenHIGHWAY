@@ -290,6 +290,24 @@ impl AnalogTrace {
         Some((self.x[i], self.y[i].to_string()))
     }
 
+    pub(crate) fn x(&self) -> &[f64] {
+        &self.x
+    }
+
+    pub(crate) fn y(&self) -> &[f64] {
+        &self.y
+    }
+
+    /// Value at a position, on the line between two samples. NaN outside of them.
+    pub(crate) fn value_at(&self, x: f64) -> f64 {
+        let i = first(0..self.x.len(), |i| self.x[i] >= x);
+        match self.x.get(i) {
+            Some(sample) if *sample == x => self.y[i],
+            Some(_) if i > 0 => self.between(i, x),
+            _ => f64::NAN,
+        }
+    }
+
     /// Value on the line between sample `i - 1` and sample `i`.
     fn between(&self, i: usize, x: f64) -> f64 {
         let (x0, x1) = (self.x[i - 1], self.x[i]);
