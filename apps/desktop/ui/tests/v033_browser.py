@@ -30,6 +30,7 @@ responses = {
     "/api/backends": [dict(id="orfs", supported_domains=["digital"], supported_pdks=["sky130hd"]),
                       dict(id="spice", supported_domains=["analog"], supported_pdks=["sky130A"])],
     "/api/project/recent": [recent],
+    "/api/project/save": dict(path=recent["path"], updated_at=stamp),
     "/api/project/create": dict(path="designs/aer.ohw", project=project, runs=[]),
     "/api/project/open": dict(path=recent["path"], project=project, runs=runs),
     "/api/doctor": dict(ready=True, target_kind="local", checks=[]),
@@ -75,7 +76,7 @@ def check_width(page):
     for width in (900, 1280, 1600):
         page.set_viewport_size(dict(width=width, height=850))
         overflow = page.evaluate("""() => [...document.querySelectorAll(
-            'dialog[open],.manager,.workspace,.panel,.sources aside,.netlist,.layout-tab,.table-wrap,.testbenches,.sim-extras,.folder-preview'
+            'dialog[open],.manager,.workspace,.panel,.sources aside,.netlist,.layout-tab,.table-wrap,.testbenches,.sim-extras,.folder-preview,.sim-setup,.sim-console,.sim-runner,.wave-controls,.wave-grid,.wave-scroll,.signal-tree,.scope-list,.signal-list,.trace-actions,.lint-results,.lvs-results,.dash-head,.source-tools,.navigator h3'
         )].filter(el => el.clientWidth && el.scrollWidth > el.clientWidth)
           .map(el => [el.className,el.scrollWidth-el.clientWidth])""")
         assert not overflow, (width, overflow)
@@ -180,7 +181,7 @@ def exercise(page, url):
     check_width(page)
     click("Close")
     click("Waveforms")
-    click("Run RTL Sim")
+    click("Configure")
     expect(modal.locator(".testbenches > div").first).to_contain_text("→ aer_frontend_a1")
     expect(modal.locator(".testbenches > div").last).to_contain_text("legacy")
     expect(modal).to_contain_text("$dumpfile")

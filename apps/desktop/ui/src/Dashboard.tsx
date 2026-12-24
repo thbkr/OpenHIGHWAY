@@ -1,3 +1,4 @@
+import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
 import {
   Activity,
@@ -317,6 +318,7 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
 }
 
 export function Dashboard({
+  lvs, lvsEnabled,
   client,
   open,
   analog,
@@ -329,7 +331,8 @@ export function Dashboard({
   selected,
   selectRun,
   live,
-}: {
+}: Pick<Verification, "lvs"> & {
+  lvsEnabled: boolean;
   client: OpenHighwayClient;
   documentId: string;
   open: (path?: string) => void;
@@ -349,6 +352,8 @@ export function Dashboard({
     revision={reportRevision} live={live} back={() => showReport(false)} />;
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
+  const latest = !selected || selected.run_id === runs.at(-1)?.run_id;
+  const result = latest ? lvs?.result : undefined;
   const data = metrics?.digital ?? {};
   const corners = metrics?.analog_corners ?? [];
   const signoff = metrics?.extra.signoff as Signoff | undefined;
@@ -387,12 +392,19 @@ export function Dashboard({
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
           <div className="checks">
-            {checks.map(([label, key]) => (
+            {checks.map(([label, key]) => key === "lvs_errors" && result ?
+              <span key={key} title={result.detail} className={!result.supported ? "muted" : result.passed ? "green" : "red"}>
+                LVS {result.supported ? result.error_count : "N/A"}
+              </span> : (
               <span key={key} className={data[key] === 0 ? "green" : data[key] == null ? "amber" : "red"}>
                 {data[key] == null ? null : data[key] === 0 ? <Check /> : <CircleX />} {label}{" "}
                 {fmt(data[key], 0)}
               </span>
             ))}
+            {lvs && <button disabled={!lvsEnabled} title="Check the latest 6_final.gds"
+              onClick={() => { if (!latest) selectRun(undefined); void lvs.run(); }}>
+              {lvs.busy ? "Checking…" : "Run LVS"}
+            </button>}
           </div>
         )}
       </div>
@@ -401,6 +413,7 @@ export function Dashboard({
       ) : (
         <>
           <div className="digital-summary">
+            {latest && <LvsPanel lvs={lvs} />}
             <Summary data={data} />
             {signoff && <SignoffChecks data={signoff} />}
           </div>

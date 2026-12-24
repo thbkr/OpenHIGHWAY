@@ -1,3 +1,4 @@
+import { LintPanel, type Verification } from "./Verification";
 import { useEffect, useRef, useState } from "react";
 import { EditorState } from "@codemirror/state";
 import {
@@ -50,7 +51,7 @@ const colors = syntaxHighlighting(
   ]),
 );
 
-export type SourceLocation = { path: string; line?: number | null };
+export type SourceLocation = { path: string; line?: number | null; column?: number | null };
 type Buffer = { location?: SourceLocation; path: string; saved: string; text: string };
 type Action = "Add Sim Files" | "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
@@ -87,7 +88,9 @@ function Editor({ location, path, text, edit }: { location?: SourceLocation; pat
     const view = editor.current;
     if (!view || !location) return;
     const line = Math.max(1, Math.min(location.line ?? 1, view.state.doc.lines));
-    view.dispatch({ selection: { anchor: view.state.doc.line(line).from }, scrollIntoView: true });
+    const { from, to } = view.state.doc.line(line);
+    const anchor = Math.min(to, from + Math.max(0, (location.column ?? 1) - 1));
+    view.dispatch({ selection: { anchor }, scrollIntoView: true });
     view.focus();
   }, [location]);
   return <div ref={ref} className="cm-host" />;
@@ -99,7 +102,7 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: {
+export default function Sources({ lint, location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
   location?: SourceLocation;
   client: OpenHighwayClient;
   active: boolean;
@@ -333,7 +336,10 @@ export default function Sources({ location, client, active, project, apply, clea
     action === "Save File As" ? buffer?.path : dir ? dir + "/" : workspace ? "" : root;
   return (
     <div className="sources">
-      <SourceTools sourceDir={root + "sources"} {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
+      <div className="source-header">
+        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
+        <LintPanel lint={lint} />
+      </div>
       <aside>
         <details open className="compile-order">
           <summary><ChevronDown />Design Sources <small>({sources.length})</small></summary>

@@ -269,6 +269,13 @@ export abstract class MockWorkspace implements WorkspaceClient {
   async listRuns(projectId: string) {
     return structuredClone(this.history.filter((run) => run.project_id === projectId));
   }
+  protected recordLvs(projectId: string, count: number) {
+    const latest = this.history.filter(run => run.project_id === projectId).at(-1);
+    if (!latest) return;
+    this.history = this.history.map(run => run !== latest ? run : {
+      ...run, metrics: { ...run.metrics, digital: { ...run.metrics.digital, lvs_errors: count } },
+    });
+  }
   protected recordRun(record: RunRecord) {
     this.history.push(record);
     if (record.succeeded) this.seedCheckpoints(record.project_id, record.backend_id);

@@ -1,0 +1,82 @@
+import type { WaveformInfo, WaveformSignalInfo as Signal } from "./contracts/protocol";
+import type { Camera } from "./waveformCanvas";
+
+export function constant(signal: Signal) {
+  return signal.kind === "other" || /_pkg(?:\.|$)/i.test(signal.scope);
+}
+
+export function initialSignals(signals: Signal[], top: string) {
+  const eligible = signals.filter(signal => !constant(signal));
+  const scopes = [...new Set(eligible.map(s => s.scope))];
+  const dut = scopes.find(scope => /(?:^|\.)(?:u_?)?dut(?:_|$)/i.test(scope.split(".").at(-1)!))
+    ?? scopes.find(scope => scope.split(".").at(-1) === top);
+  const primary = dut ?? scopes.find(s => /(^|\.)tb[_\w]*$/i.test(s)) ?? scopes[0] ?? "";
+  const rank = (signal: Signal) => {
+    const preferred = signal.scope === primary ? 0 : primary.startsWith(signal.scope + ".") ? 1 : 2;
+    const clock = /^(?:i_)?(?:clk|clock)(?:_i)?$/i.test(signal.name);
+    const reset = /^(?:i_)?(?:rst|reset)(?:_?n)?(?:_i)?$/i.test(signal.name);
+    return (clock ? 0 : reset ? 3 : 6) + preferred;
+  };
+  return { primary, ids: eligible.sort((a, b) => rank(a) - rank(b)).slice(0, 6).map(s => s.id) };
+}
+
+export type Scope = { path: string; children: Map<string, Scope>; signals: Signal[] };
+export function hierarchy(signals: Signal[], hide: boolean) {
+  const scopes = new Map<string, Scope>();
+  const root = new Map<string, Scope>();
+  for (const signal of signals) {
+    if (hide && constant(signal)) continue;
+    let children = root;
+    let path = "";
+    for (const part of signal.scope.split(".")) {
+      path = path ? path + "." + part : part;
+      if (!children.has(part)) {
+        const scope = { path, children: new Map(), signals: [] };
+        children.set(part, scope);
+        scopes.set(path, scope);
+      }
+      children = children.get(part)!.children;
+    }
+    scopes.get(path)!.signals.push(signal);
+  }
+  return { root, scopes };
+}
+
+export function bounds(info: WaveformInfo): [number, number] {
+  const [a, b] = info.x_bounds;
+  return info.x_is_log ? [Math.log(a), Math.log(b)] : [a, b];
+}
+
+export function clampRange(info: WaveformInfo, start: number, span: number): Camera["range"] {
+  const [min, max] = bounds(info);
+  const size = Math.min(max - min, Math.max((max - min) * 1e-8, span));
+  const left = Math.max(min, Math.min(start, max - size));
+  return [left, left + size];
+}
+
+export function cameraFor(info: WaveformInfo, previous?: Camera): Camera {
+  const [a, b] = bounds(info);
+  const at = (ratio: number) => info.x_is_log ? Math.exp(a + (b - a) * ratio) : a + (b - a) * ratio;
+  if (!previous) return { range: [a, b], cursors: [at(.25), at(.75)], secondary: false };
+  const clip = (x: number) => Math.max(info.x_bounds[0], Math.min(x, info.x_bounds[1]));
+  return { range: clampRange(info, previous.range[0], previous.range[1] - previous.range[0]),
+    cursors: [clip(previous.cursors[0]), clip(previous.cursors[1])], secondary: previous.secondary };
+}
+
+export function jumpToEdge(info: WaveformInfo, camera: Camera, x: number) {
+  const [a, b] = camera.range;
+  const projected = info.x_is_log ? Math.log(x) : x;
+  camera.cursors[camera.secondary ? 1 : 0] = x;
+  if (projected < a || projected > b) camera.range = clampRange(info, projected - (b - a) / 2, b - a);
+}
+
+export function zoom(info: WaveformInfo, camera: Camera, command: "in" | "out" | "ab" | "fit") {
+  if (command === "fit") return bounds(info);
+  if (command === "ab") {
+    const [a, b] = camera.cursors.map(v => info.x_is_log ? Math.log(v) : v);
+    return clampRange(info, Math.min(a, b), Math.abs(a - b));
+  }
+  const [left, right] = camera.range;
+  const span = (right - left) * (command === "in" ? .5 : 2);
+  return clampRange(info, (left + right - span) / 2, span);
+}

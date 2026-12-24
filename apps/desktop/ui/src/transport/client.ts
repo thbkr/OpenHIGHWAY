@@ -18,6 +18,7 @@ import type {
   ProjectManifest,
   ViewportRequest,
   WaveformArtifact, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
+  CancelSimResponse, WaveformEdgeRequest, WaveformEdgeResponse, RtlLintRequest, RtlLintResponse, RunLvsRequest, LvsResult,
   RtlSimRequest, RtlSimResult, SweepRecord, SweepRequest,
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse,
   DesignReport, RtlScanRequest, RtlScanReport, ImportFilelistRequest, ImportFilelistResponse,
@@ -59,6 +60,10 @@ export interface OpenHighwayClient extends WorkspaceClient {
   listWaveforms(projectId: string): Promise<WaveformArtifact[]>;
   describeWaveform(documentId: string): Promise<WaveformInfo>;
   queryWaveform(req: WaveformQueryRequest): Promise<WaveformQueryResponse>;
+  cancelRtlSim(projectId: string): Promise<CancelSimResponse>;
+  findWaveformEdge(req: WaveformEdgeRequest): Promise<WaveformEdgeResponse>;
+  lintRtlProject(req: RtlLintRequest): Promise<RtlLintResponse>;
+  runPostLvs(req: RunLvsRequest): Promise<LvsResult>;
   runRtlSim(req: RtlSimRequest): Promise<RtlSimResult>;
   runSweep(req: SweepRequest): Promise<{ sweep_id: string }>;
   cancelSweep(sweepId: string): Promise<{ cancelled: boolean }>;
@@ -244,6 +249,18 @@ class TauriTransport implements OpenHighwayClient {
   }
   queryWaveform(req: WaveformQueryRequest) {
     return invoke<WaveformQueryResponse>("query_waveform", { req });
+  }
+  cancelRtlSim(projectId: string) {
+    return invoke<CancelSimResponse>("cancel_rtl_sim", { projectId });
+  }
+  findWaveformEdge(req: WaveformEdgeRequest) {
+    return invoke<WaveformEdgeResponse>("find_waveform_edge", { req });
+  }
+  lintRtlProject(req: RtlLintRequest) {
+    return invoke<RtlLintResponse>("lint_rtl_project", { req });
+  }
+  runPostLvs(req: RunLvsRequest) {
+    return invoke<LvsResult>("run_post_lvs", { req });
   }
   runRtlSim(req: RtlSimRequest) {
     return invoke<RtlSimResult>("run_rtl_sim", { req });
@@ -447,6 +464,18 @@ class HttpTransport implements OpenHighwayClient {
   }
   queryWaveform(req: WaveformQueryRequest) {
     return this.json<WaveformQueryResponse>("/api/waveform/query", "POST", req);
+  }
+  cancelRtlSim(projectId: string) {
+    return this.json<CancelSimResponse>("/api/sim/cancel/" + encodeURIComponent(projectId), "POST");
+  }
+  findWaveformEdge(req: WaveformEdgeRequest) {
+    return this.json<WaveformEdgeResponse>("/api/waves/edge", "POST", req);
+  }
+  lintRtlProject(req: RtlLintRequest) {
+    return this.json<RtlLintResponse>("/api/rtl/lint", "POST", req);
+  }
+  runPostLvs(req: RunLvsRequest) {
+    return this.json<LvsResult>("/api/signoff/lvs", "POST", req);
   }
   runRtlSim(req: RtlSimRequest) {
     return this.json<RtlSimResult>("/api/sim/rtl", "POST", req);
