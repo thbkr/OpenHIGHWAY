@@ -185,3 +185,46 @@ Every project created via `create_project` owns a clean, user-chosen folder (`de
 ## 8. Ownership Boundaries (`AGENTS.md`)
 - **Claude (`feat/v033-ux-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v033.rs`.
 - **GPT (`feat/v033-ux-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
+
+---
+
+## 9. Implementation Notes (Backend)
+
+### Projects
+- The slug has lower-case letters, digits and `_`. The project id is `<slug>-<time>`, so it differs even if a project is created again with the same name.
+- `create_project` never replaces a file. It answers `409` if `<slug>.ohw` exists, or if an imported file would replace one with other content. Everything is checked before the first file is written. An import path that does not exist is a `404`.
+- Imported files are put directly into `sources/`, `sim/` and `constraints/`. Sub-directories are kept if two files have the same name (also if they only differ in case), if a source includes a file with a directory in front, or if the directory is named like `legacy` or `old`.
+- A design file named like something old (`legacy`, `old`, `stub`, `deprecated`, `bak`) is copied but not listed in `source_files` if other imported files define all of its modules. With both, no tool compiles the design.
+- `.h` and `.inc` files in imported folders are only taken if a source mentions them. A file that the user has chosen by itself is always copied to `sources/`, but only listed if it is a source.
+- With `copy_sources = false`, files in the workspace are referenced in place. In the application, design sources from elsewhere are referenced by absolute path if the target is `Local`. Everything else is copied, because containers, SSH hosts and simulations only see the workspace.
+- In HTTP mode, import paths have to be in the workspace of the server.
+- Analog projects take netlists and schematics (`.spice`, `.sp`, `.cir`, `.sch`, ...) as sources. `top_module` is the name of the subcircuit if there is only one.
+
+### Logs and outputs
+- `logs/` and `outputs/` are in the workspace root. In the application, that is the directory of the project. The HTTP server has one workspace for all projects, so there they are next to the project directories. In both cases the paths in `project` are relative to the workspace root.
+- Every run has its own `outputs/<run_id>/`. There is no `latest/`. It has the results of the stages that succeeded in this run: GDS, latest DEF, and reports. Points of a sweep have logs but no outputs.
+- Next to a DEF there may be a file `<name>.def.cells` with the sizes of the cells. The viewer needs it.
+- Nothing deletes old logs and outputs, also not `clean_project_work` with `keep_history = false`.
+- Logs of simulations are in `logs/sim-<time>-<n>.*`. They are not in the list of runs.
+- `get_run_logs` answers with at most 200,000 lines, the latest ones. A log that cannot be written is reported once in the log of the run, and does not stop it.
+
+### Testbenches
+- `detected_plusargs` are names without `+`. `RtlSimRequest.plusargs` needs the `+`, e.g. `+DUMP_VCD` or `+N_CYCLES=5`.
+- `recommended_sources` is empty for a testbench that needs no other file. It is `project.source_files` only if modules are missing and there is no DUT.
+- If several files define a module, the one in `project.source_files` and the one without a name like `legacy` are preferred. Headers are in the list as well, so that the simulator finds their directories.
+- All testbenches in the workspace are listed, also those of other projects. Those in `project.sim_files` come first within their group.
+
+### Netlist and layout databases
+- Current ORFS versions call the netlist `1_2_yosys.v`, and older ones `1_synth.v`. Both are read.
+- `ports` come from the netlist, so parameters are already applied.
+- Inverters are in the category `buffer`, as in the table above. Latches are `sequential`, and clock gates are not.
+- `odb-cache/` has `<stem>.def` for ORFS and `<step>-<stem>.def` for LibreLane, whose databases all have the same name. The cache is made again if the `.odb` changes. `clean_project_work` deletes it, and answers `409` during an extraction.
+- A database with an empty die is refused with `400` as well, whatever its name.
+- An extraction needs a target with OpenROAD. For a LibreLane project, that is `hpretl/iic-osic-tools`.
+
+### Synthesis metrics
+- `instance_count` is that of the synthesis only until later stages report theirs, which include fill and tap cells. `sequential_count` and `synth_area_um2` stay.
+
+### Windows and Doctor
+- The programs that `open_external_viewer` and `reveal_in_file_manager` start are not hidden. A test looks for other processes that are started without `hide_console_window`.
+- The checks of the Environment Doctor are in `openhighway-executor`, because they use the runtimes. `docker_sim_image` only appears if the Docker daemon answers.

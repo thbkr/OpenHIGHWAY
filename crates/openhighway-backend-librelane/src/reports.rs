@@ -3,6 +3,7 @@
 
 use openhighway_backend_common::{MAX_DRC_MARKERS, OVERLAY_MARKERS_KEY, drc_markers, numbers};
 use openhighway_core::{CoreError, DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
+use openhighway_reports::yosys;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,6 +14,8 @@ pub(crate) const METRICS: &str = "metrics.json";
 const MAGIC_DRC: [&str; 2] = ["drc.magic.rpt", "drc_violations.magic.rpt"];
 const KLAYOUT_DRC: [&str; 2] = ["drc.klayout.lyrdb", "drc_violations.klayout.xml"];
 const LVS: &str = "lvs.netgen.rpt";
+/// Written by Yosys. Unlike the metrics, it names the cells.
+const SYNTH_STAT: &str = "stat.rpt";
 
 /// `RunMetrics::extra` key holding the result of each signoff check. `DigitalMetrics` only has
 /// room for one number of DRC violations.
@@ -22,7 +25,10 @@ const MAX_LVS_MISMATCHES: usize = 20;
 
 /// Names of the reports that [`run_metrics`] understands.
 pub(crate) fn report_files(design: &str) -> Vec<String> {
-    let fixed = MAGIC_DRC.iter().chain(&KLAYOUT_DRC).chain([&LVS]);
+    let fixed = MAGIC_DRC
+        .iter()
+        .chain(&KLAYOUT_DRC)
+        .chain([&LVS, &SYNTH_STAT]);
     let mut names: Vec<String> = fixed.map(|name| name.to_string()).collect();
     names.push(route_drc(design));
     names
@@ -89,6 +95,14 @@ pub(crate) fn run_metrics(reports: &BTreeMap<String, String>) -> Result<RunMetri
     });
 
     let mut digital = digital_metrics(&metrics, config["CLOCK_PERIOD"].as_f64());
+    if let Some(stat) = reports.get(SYNTH_STAT)
+        && let Some(design) = yosys::parse(stat).design(None)
+    {
+        // The metrics have the area after the latest stage, with buffers and fill cells.
+        digital.synth_area_um2 = design.area_um2.or(digital.synth_area_um2);
+        digital.instance_count.get_or_insert(design.count);
+        digital.sequential_count = digital.sequential_count.or(design.sequential_count);
+    }
     // The tools check overlapping sets of rules, so a sum would count violations repeatedly.
     digital.drc_violations = [route_drc_count, magic_count, klayout_count]
         .into_iter()
@@ -128,10 +142,13 @@ fn digital_metrics(metrics: &Value, clock_period_ns: Option<f64>) -> DigitalMetr
     DigitalMetrics {
         die_area_um2: number("design__die__area"),
         core_area_um2: number("design__core__area"),
-        synth_area_um2: None,
+        // Until there is a floorplan, all cells are those of the synthesis.
+        synth_area_um2: number("design__instance__area__stdcell")
+            .or_else(|| number("design__instance__area"))
+            .filter(|area| *area > 0.0 && number("design__die__area").is_none()),
         utilization_pct: number("design__instance__utilization").map(|u| u * 100.0),
         instance_count: count("design__instance__count"),
-        sequential_count: None,
+        sequential_count: count("design__instance__count__seq"),
         total_wirelength_um: number("route__wirelength"),
         wns_ns,
         tns_ns: slack("timing__setup__tns"),

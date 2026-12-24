@@ -1,12 +1,12 @@
 //! Finds the top module of a design, and what is of interest about it.
 
-use openhighway_core::RtlParameterInfo;
+use openhighway_core::{NetlistPortInfo, RtlParameterInfo};
 use std::collections::{HashMap, HashSet};
 
 use crate::classify::File;
 use crate::expr::Scope;
-use crate::lexer::join;
-use crate::source::{Direction, Module, Source};
+use crate::lexer::{join, without_comments};
+use crate::source::{Direction, Module, Port, Source};
 
 /// A module with the file it is in.
 #[derive(Clone, Copy)]
@@ -110,8 +110,46 @@ pub(crate) fn parameters(module: &Module) -> Vec<RtlParameterInfo> {
     parameters.collect()
 }
 
+/// The ports of a module in files that are given by path and text. Empty if there is no such
+/// module. A width that cannot be told counts as one.
+pub fn module_ports(files: &[(String, String)], module: &str) -> Vec<NetlistPortInfo> {
+    let texts = files.iter().map(|(_, text)| without_comments(text));
+    let texts: Vec<String> = texts.collect();
+    let files = files.iter().zip(&texts);
+    let files: Vec<File> = files
+        .map(|((path, _), text)| File::new(path, text))
+        .collect();
+    let files: Vec<&File> = files.iter().collect();
+    let Some(top) = find_module(&files, module) else {
+        return vec![];
+    };
+    let widths = port_widths(top, &files, &HashMap::new());
+    let ports = widths.into_iter().map(|(port, width)| NetlistPortInfo {
+        name: port.name.into(),
+        direction: match port.direction {
+            Some(Direction::Input) => "input",
+            Some(Direction::Output) => "output",
+            _ => "inout",
+        }
+        .into(),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+    });
+    ports.collect()
+}
+
 /// Number of bits of all ports. Those whose size cannot be told count as one.
 pub(crate) fn io_pins(top: Top, files: &[&File], overrides: &HashMap<String, i64>) -> u32 {
+    let widths = port_widths(top, files, overrides).into_iter();
+    let pins = widths.fold(0u64, |sum, (_, width)| sum.saturating_add(width));
+    u32::try_from(pins).unwrap_or(u32::MAX)
+}
+
+/// The ports with a direction, and their number of bits.
+fn port_widths<'s, 'a>(
+    top: Top<'s, 'a>,
+    files: &[&File],
+    overrides: &HashMap<String, i64>,
+) -> Vec<(&'s Port<'a>, u64)> {
     let packages = files.iter().flat_map(|f| &f.source.packages);
     let packages = packages
         .map(|(name, declarations)| (*name, declarations))
@@ -121,7 +159,9 @@ pub(crate) fn io_pins(top: Top, files: &[&File], overrides: &HashMap<String, i64
     let (module, file) = (&top.module.declarations, &top.source.declarations);
     let scope = Scope::new(module, file, &packages, &defines, overrides);
     let ports = top.module.ports.iter().filter(|p| p.direction.is_some());
-    let widths = ports.map(|port| scope.width(&port.data_type, &port.unpacked).unwrap_or(1));
-    let pins = widths.fold(0u64, u64::saturating_add);
-    u32::try_from(pins).unwrap_or(u32::MAX)
+    let widths = ports.map(|port| {
+        let width = scope.width(&port.data_type, &port.unpacked);
+        (port, width.unwrap_or(1))
+    });
+    widths.collect()
 }

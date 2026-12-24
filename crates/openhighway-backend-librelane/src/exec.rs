@@ -283,12 +283,15 @@ impl LibreLaneBackend {
         };
         let mut warnings = exit_code != 0;
 
+        // Only to have a copy.
+        let _ = ctx.fetch_artifact(&path).await;
         let mut raw = BTreeMap::from([(METRICS.to_string(), metrics)]);
         for path in find_reports(ctx, &run_dir).await? {
             match ctx.runtime.read_text_file(&path).await {
                 Ok(text) => {
                     let name = path.rsplit('/').next().unwrap_or(&path);
                     raw.insert(name.into(), text);
+                    let _ = ctx.fetch_artifact(&path).await;
                 }
                 Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
                 Err(e) => {

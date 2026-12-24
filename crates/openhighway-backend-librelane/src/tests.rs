@@ -304,6 +304,24 @@ fn parses_metrics_of_a_real_run() {
 }
 
 #[test]
+fn synthesis_tells_the_area_and_the_flip_flops() {
+    let stat = include_str!("../../openhighway-reports/src/fixtures/librelane_stat_keep.rpt");
+    let numbers = |files: &[(&str, &str)]| {
+        let m = parse(files).digital.unwrap();
+        (m.synth_area_um2, m.instance_count, m.sequential_count)
+    };
+    let after = r#"{"design__instance__count": 403, "design__instance__area": 4141.47}"#;
+    let known = (Some(4141.472), Some(403), Some(54));
+    let files = [("metrics.json", after), ("stat.rpt", stat)];
+    assert_eq!(numbers(&files), known);
+    assert_eq!(numbers(&files[..1]), (Some(4141.47), Some(403), None));
+    // Later, the metrics are those of the layout.
+    let files = [("metrics.json", METRICS), ("stat.rpt", stat)];
+    assert_eq!(numbers(&files), (Some(4141.472), Some(87), Some(54)));
+    assert_eq!(numbers(&files[..1]).0, None);
+}
+
+#[test]
 fn accepts_infinity_as_python_writes_it() {
     let text = r#"{"timing__setup__ws": Infinity, "timing__hold__ws": -Infinity, "power__total": NaN,
         "note \" Infinity": "NaN", "design__instance__count": 3}"#;

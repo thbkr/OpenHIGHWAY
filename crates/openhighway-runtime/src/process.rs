@@ -10,7 +10,7 @@ use tokio::process::{Child, Command};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::ExecOutput;
+use crate::{ExecOutput, hide_console_window};
 
 /// How long a cancelled process tree gets to exit after SIGTERM before SIGKILL.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
@@ -37,6 +37,7 @@ impl StreamedProcess {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        hide_console_window(cmd.as_std_mut());
         #[cfg(unix)]
         cmd.process_group(0);
 

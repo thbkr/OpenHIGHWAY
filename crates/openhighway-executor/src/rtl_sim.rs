@@ -4,10 +4,13 @@
 //! Simulations run in the workspace root, like the flows, so that `$readmemh` finds the same files
 //! in both.
 
+use chrono::{DateTime, Utc};
 use openhighway_core::{
-    CoreError, ExecutionTargetConfig, LogLine, Result, RtlSimRequest, RtlSimResult, RtlSimulator,
+    CoreError, ExecutionTargetConfig, LogLine, LogSeverity, Result, RtlSimRequest, RtlSimResult,
+    RtlSimulator,
 };
 use openhighway_rtl::lexer::{is_identifier, tokens, without_comments};
+use openhighway_rtl::testbench_top;
 use openhighway_runtime::{DockerImageFamily, ExecRequest, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{
     Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
@@ -154,8 +157,14 @@ impl Simulation {
         }
         let given = || std::iter::once(testbench).chain(&request.extra_sources);
         // Constraints and other files of the flow are of no use here.
-        let design = request.project.source_files.iter();
-        let design = design.filter(|f| is_verilog(f) || is_verilog_header(f));
+        let design = match &request.source_files_override {
+            // Also if there are none, for testbenches that need nothing else.
+            Some(files) => files,
+            None => &request.project.source_files,
+        };
+        let design = design
+            .iter()
+            .filter(|f| is_verilog(f) || is_verilog_header(f));
         let mut files: Vec<String> = Vec::new();
         for file in design.chain(&request.extra_sources) {
             if !is_plain_path(file) || file.is_empty() {
@@ -274,7 +283,7 @@ impl Simulation {
         let code = without_comments(&inspected.testbench);
         let top = match self.request.top_module.as_deref().map(str::trim) {
             Some(top) if !top.is_empty() => top.to_string(),
-            _ => find_top(&code).ok_or_else(|| {
+            _ => testbench_top(&code).ok_or_else(|| {
                 CoreError::Config(format!(
                     "'{}' has no module to simulate",
                     self.request.testbench_file
@@ -551,45 +560,26 @@ fn uses_systemverilog(code: &str) -> bool {
     tokens.iter().any(|t| ["package", "import"].contains(t)) || tokens.windows(2).any(is_assertion)
 }
 
-/// The module of a testbench that no other one in the file uses. Among several, one without ports
-/// is preferred, then one that is named like a testbench, then the last one.
-fn find_top(code: &str) -> Option<String> {
-    let tokens = tokens(code);
-    let mut modules: Vec<(&str, usize)> = Vec::new();
-    for (i, token) in tokens.iter().enumerate() {
-        if *token == "module" {
-            let mut names =
-                (i + 1..tokens.len()).filter(|j| !["automatic", "static"].contains(&tokens[*j]));
-            if let Some(name) = names.next().filter(|j| is_identifier(tokens[*j])) {
-                modules.push((tokens[name], name));
-            }
-        }
-    }
-    // Instances look like `name instance (` or `name #(`. Hierarchical names and `$dumpvars(0, name)`
-    // are no uses, neither is `endmodule : name`.
-    let is_used = |name: &str, at: usize| {
-        tokens.iter().enumerate().any(|(i, token)| {
-            let next = tokens.get(i + 1);
-            *token == name
-                && i != at
-                && next.is_some_and(|next| *next == "#" || is_identifier(next))
-                && i.checked_sub(1)
-                    .is_none_or(|before| ![":", "::"].contains(&tokens[before]))
-        })
-    };
-    let has_ports = |at: usize| match tokens.get(at + 1..) {
-        Some(["(", ")", ..] | [";", ..]) => false,
-        // Parameters are usual for testbenches as well.
-        Some(["#", ..]) => false,
-        _ => true,
-    };
-    let looks_like_testbench = |name: &str| {
-        let name = name.to_ascii_lowercase();
-        name.contains("tb") || name.contains("test") || name.contains("bench")
-    };
-    let unused = modules.iter().filter(|(name, at)| !is_used(name, *at));
-    let best = unused.max_by_key(|(name, at)| (!has_ports(*at), looks_like_testbench(name), *at));
-    best.map(|(name, _)| name.to_string())
+/// What a simulation printed, in the form of the log of a run.
+pub(crate) fn log_lines(result: &RtlSimResult, started_at: DateTime<Utc>) -> Vec<LogLine> {
+    let error = result.error.as_deref().unwrap_or_default();
+    let parts = [
+        (LogSeverity::Info, result.simulator_used.as_str()),
+        (LogSeverity::Stdout, &result.stdout),
+        (LogSeverity::Stderr, &result.stderr),
+        (LogSeverity::Error, error),
+    ];
+    let lines = parts
+        .into_iter()
+        .flat_map(|(severity, text)| text.lines().map(move |line| (severity, line)));
+    let lines = (1..).zip(lines).map(|(seq, (severity, text))| LogLine {
+        seq,
+        timestamp: started_at,
+        node_id: Some("rtl_sim".into()),
+        severity,
+        text: text.into(),
+    });
+    lines.collect()
 }
 
 #[cfg(test)]
@@ -598,7 +588,7 @@ mod tests {
 
     #[test]
     fn finds_the_testbench_module() {
-        let top = |code: &str| find_top(&without_comments(code));
+        let top = |code: &str| testbench_top(&without_comments(code));
         let simple = "// module fake;\n`timescale 1ns/1ps\nmodule tb; dut u_dut(); endmodule";
         assert_eq!(top(simple).as_deref(), Some("tb"));
         let several = "module dut(input a); endmodule : dut\n\
@@ -612,6 +602,40 @@ mod tests {
         );
         assert_eq!(top("package p; endpackage"), None);
         assert_eq!(top("module"), None);
+    }
+
+    #[test]
+    fn sources_can_be_replaced_for_a_simulation() {
+        let root = std::env::temp_dir().join(format!("openhighway-sim-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for file in ["tb.v", "helper.v"] {
+            std::fs::write(root.join(file), "").unwrap();
+        }
+        let files = |sources: Option<&[&str]>| {
+            let request = serde_json::json!({
+                "project": {
+                    "id": "p", "name": "p", "domain": "digital", "pdk": "x", "backend_id": "orfs",
+                    "top_module": "a", "source_files": ["stub.v", "a.v", "a.sdc"], "macros": [],
+                    "target": {"kind": "local"}, "config": {},
+                    "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+                },
+                "testbench_file": "tb.v",
+                "simulator": "auto",
+                "extra_sources": ["helper.v"],
+                "source_files_override": sources,
+            });
+            let request = serde_json::from_value(request).unwrap();
+            Simulation::new(request, root.clone()).unwrap().files
+        };
+        assert_eq!(files(None), ["stub.v", "a.v", "helper.v", "tb.v"]);
+        let chosen = ["p_pkg.sv", "a.v", "helper.v", "tb.v", "a.v"];
+        assert_eq!(
+            files(Some(&chosen)),
+            ["p_pkg.sv", "a.v", "helper.v", "tb.v"]
+        );
+        // The testbench needs nothing else.
+        assert_eq!(files(Some(&[])), ["helper.v", "tb.v"]);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

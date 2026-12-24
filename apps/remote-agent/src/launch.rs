@@ -2,6 +2,7 @@
 
 use openhighway_core::{CoreError, Result};
 use openhighway_runtime::agent_protocol::{ExecCommand, LaunchOptions};
+use openhighway_runtime::hide_console_window;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
@@ -162,7 +163,9 @@ fn job_name() -> String {
 }
 
 async fn output_of(program: &str, args: &[String]) -> Result<String> {
-    let output = Command::new(program)
+    let mut command = Command::new(program);
+    hide_console_window(command.as_std_mut());
+    let output = command
         .args(args)
         .stdin(Stdio::null())
         .kill_on_drop(true)

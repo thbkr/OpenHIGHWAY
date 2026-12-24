@@ -5,6 +5,8 @@
 //!   imports files.
 //! - [`load_runs`], [`append_run`]: the persistent run history of a project.
 //! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
+//! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
+//! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
 //! - [`open_viewer`], [`reveal`]: start external viewers for results, and the file manager.
@@ -12,9 +14,12 @@
 mod atomic;
 mod checkpoints;
 mod clean;
+mod create;
 mod files;
 mod history;
 mod import;
+mod logs;
+mod outputs;
 mod paths;
 mod projects;
 mod recent;
@@ -25,11 +30,14 @@ mod viewer;
 
 pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
+pub use create::RtlScanner;
 pub use files::Workspace;
 pub use history::{append_run, load_runs};
+pub use logs::{LOGS_DIR, RunLog, load_run_log};
+pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
-    is_plain_path, is_systemverilog, is_verilog, is_verilog_header, portable as portable_path,
-    work_dir,
+    is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
+    portable as portable_path, work_dir,
 };
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use reveal::reveal;

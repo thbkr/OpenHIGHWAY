@@ -1,6 +1,7 @@
 use openhighway_core::{
-    CoreError, ExternalViewerKind, ImportFilesRequest, ImportFilesResponse, ProjectManifest,
-    Result, RunMetrics, RunRecord,
+    CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig, ExternalViewerKind,
+    ImportFilesRequest, ImportFilesResponse, LogLine, LogSeverity, ProjectManifest, Result,
+    RunMetrics, RunRecord,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -790,4 +791,116 @@ fn explorer_gets_usual_paths() {
     ] {
         assert_eq!(reveal::explorer_path(path), expected);
     }
+}
+
+fn line(seq: u64, node: Option<&str>, text: &str) -> LogLine {
+    LogLine {
+        seq,
+        timestamp: "2026-01-02T03:04:05Z".parse().unwrap(),
+        node_id: node.map(String::from),
+        severity: LogSeverity::Stdout,
+        text: text.into(),
+    }
+}
+
+#[test]
+fn logs_are_kept_for_people_and_for_the_application() {
+    let fixture = Fixture::new();
+    let load = |id: &str| load_run_log(&fixture.root, id);
+    assert!(load("run-1").unwrap().is_empty());
+
+    let log = RunLog::create(&fixture.root, "run-1").unwrap();
+    log.append(&[line(2, Some("synth"), "ä \"b\""), line(3, None, "done")])
+        .unwrap();
+    // Nodes that run in parallel may write in any order. The log can be read all the time.
+    log.append(&[line(1, Some("synth"), "first")]).unwrap();
+    let texts: Vec<String> = load("run-1").unwrap().into_iter().map(|l| l.text).collect();
+    assert_eq!(texts, ["first", "ä \"b\"", "done"]);
+    let shown = std::fs::read_to_string(fixture.root.join("logs/run-1.log")).unwrap();
+    assert_eq!(
+        shown,
+        "[03:04:05] [synth] [stdout] ä \"b\"\n[03:04:05] [run] [stdout] done\n[03:04:05] [synth] [stdout] first\n"
+    );
+
+    // The application may have been stopped in the middle of a line.
+    let file = fixture.root.join("logs/run-1.jsonl");
+    let mut text = std::fs::read_to_string(&file).unwrap();
+    text.push_str("{\"seq\": 4, \"time");
+    std::fs::write(&file, text).unwrap();
+    assert_eq!(load("run-1").unwrap().len(), 3);
+    // Only the last lines of very long logs are returned.
+    let lines = crate::logs::load(&fixture.root, "run-1", 2).unwrap();
+    assert_eq!(lines.len(), 3);
+    assert!(lines[0].text.contains("1 earlier lines"), "{lines:?}");
+
+    for wrong in ["", "../run-1", "a/b", "..", ".hidden", "a\\b", "C:x"] {
+        assert!(matches!(load(wrong), Err(CoreError::Config(_))), "{wrong}");
+        assert!(RunLog::create(&fixture.root, wrong).is_err());
+    }
+}
+
+#[test]
+fn logs_and_outputs_stay_when_results_are_deleted() {
+    let fixture = Fixture::new();
+    let work = work_dir("chip");
+    for file in ["runs.json", "sweeps.json", "results/a.gds"] {
+        fixture.put(&format!("{work}/{file}"), "[]");
+    }
+    fixture.put("outputs/run-1/a.gds", "gds");
+    let log = RunLog::create(&fixture.root, "run-1").unwrap();
+    log.append(&[line(1, None, "x")]).unwrap();
+    clean_work_dir(&fixture.root, "chip", true).unwrap();
+    assert!(!fixture.root.join(&work).join("results").exists());
+    assert!(fixture.root.join(&work).join("runs.json").is_file());
+    assert!(fixture.root.join(&work).join("sweeps.json").is_file());
+    assert_eq!(load_run_log(&fixture.root, "run-1").unwrap().len(), 1);
+    assert!(fixture.root.join("outputs/run-1/a.gds").is_file());
+}
+
+fn new_project(destination: &Path, imports: &[&str]) -> CreateProjectRequest {
+    CreateProjectRequest {
+        name: "Amp".into(),
+        destination_dir: destination.to_str().unwrap().into(),
+        domain: DesignDomain::Analog,
+        backend_id: "spice".into(),
+        pdk: "sky130A".into(),
+        top_module: None,
+        clock_port: None,
+        target: None,
+        import_paths: imports.iter().map(|p| p.to_string()).collect(),
+        copy_sources: true,
+    }
+}
+
+#[test]
+fn circuits_become_projects_that_keep_their_workspace() {
+    let fixture = Fixture::new();
+    fixture.put("a/amp.spice", "* amp\n.SUBCKT amp in out\n.ends\n");
+    fixture.put("a/readme.md", "x");
+    let source = fixture.root.join("a");
+    let destination = fixture.base.join("amp");
+    let request = new_project(&destination, &[source.to_str().unwrap()]);
+    let store = fixture.store(ProjectScope::AnyLocation);
+    let scan = |_: &[(String, String)], _: Option<&str>| unreachable!("there is no RTL");
+    // The directory of these tests is a temporary one.
+    let created = store.create_project(&request, &scan);
+    assert!(matches!(created, Err(CoreError::Config(_))));
+    assert!(!destination.exists());
+    let opened = store.create_project_outside(&request, &scan, &[]).unwrap();
+    assert_eq!(opened.project.source_files, ["sources/amp.spice"]);
+    assert_eq!(opened.project.top_module, "amp");
+    assert_eq!(
+        matches!(opened.project.target, ExecutionTargetConfig::Local { .. }),
+        !cfg!(windows)
+    );
+
+    // An empty project fits to every workspace, but belongs to its own.
+    let above = fixture.store(ProjectScope::AnyLocation);
+    let inner = fixture.root.join("inner");
+    let empty = above
+        .create_project_outside(&new_project(&inner, &[]), &scan, &[])
+        .unwrap();
+    let store = fixture.store(ProjectScope::AnyLocation);
+    store.open(&empty.path).unwrap();
+    assert_eq!(store.workspace_root(), inner);
 }

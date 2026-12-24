@@ -3,7 +3,7 @@
 
 use openhighway_backend_common::{OVERLAY_MARKERS_KEY, drc_markers};
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
-use openhighway_reports::{sta, time_unit_ns};
+use openhighway_reports::{sta, time_unit_ns, yosys};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -13,6 +13,8 @@ pub(crate) const METADATA: &str = "metadata.json";
 const METADATA_GOLDEN: &str = "metadata-base-ok.json";
 pub(crate) const FINISH_RPT: &str = "6_finish.rpt";
 pub(crate) const ROUTE_DRC_RPT: &str = "5_route_drc.rpt";
+/// Written by Yosys. Unlike the metadata, it names the cells.
+pub(crate) const SYNTH_STAT: &str = "synth_stat.txt";
 /// `6_final.def`, or only the component lines of interest from it.
 pub(crate) const FINAL_DEF: &str = "6_final.def";
 
@@ -50,6 +52,13 @@ pub(crate) fn run_metrics(
         .as_ref()
         .map(|m| digital_metrics(m, last_node, time_unit_ns))
         .unwrap_or_default();
+    if let Some(stat) = reports.get(SYNTH_STAT)
+        && let Some(design) = yosys::parse(stat).design(None)
+    {
+        digital.synth_area_um2 = digital.synth_area_um2.or(design.area_um2);
+        digital.instance_count.get_or_insert(design.count);
+        digital.sequential_count = digital.sequential_count.or(design.sequential_count);
+    }
 
     let mut markers = Vec::new();
     if let Some(report) = reports.get(ROUTE_DRC_RPT) {
@@ -103,15 +112,28 @@ fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> Digi
             .map(|s| s * time_unit_ns)
     };
     let count = |suffix| latest(suffix).map(|n| n as u64);
+    // Only the cells themselves. Later stages add buffers and fill cells.
+    let synth_area = |suffix: &str| {
+        let area = metadata.get(format!("synth__design__instance__area{suffix}"));
+        area.and_then(Value::as_f64).filter(|a| *a > 0.0)
+    };
 
     DigitalMetrics {
         die_area_um2: area("design__die__area"),
         core_area_um2: area("design__core__area"),
-        synth_area_um2: None,
+        synth_area_um2: synth_area("__stdcell")
+            .or_else(|| synth_area(""))
+            // Of versions that do not tell the stage.
+            .or_else(|| {
+                let area = metadata.get("design__instance__area");
+                area.and_then(Value::as_f64).filter(|a| *a > 0.0)
+            }),
         utilization_pct: latest("design__instance__utilization")
             .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
-        instance_count: count("design__instance__count"),
-        sequential_count: None,
+        instance_count: count("design__instance__count")
+            .or_else(|| count("design__instance__count__stdcell")),
+        sequential_count: count("design__instance__count__seq")
+            .or_else(|| count("design__instance__count__class__sequential_cell")),
         total_wirelength_um: latest("route__wirelength"),
         wns_ns: slack("timing__setup__ws"),
         tns_ns: slack("timing__setup__tns"),

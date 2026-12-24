@@ -739,3 +739,87 @@ async fn results_are_reported_and_cleaned() {
     assert!(!work.exists());
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn a_project_is_created_and_inspected() {
+    let root = new_workspace("server-create");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    std::fs::create_dir_all(root.join("ip")).unwrap();
+    let counter = "module counter(input clk, output [3:0] q); endmodule";
+    std::fs::write(root.join("ip/counter.v"), counter).unwrap();
+    let bench = "module tb; reg clk; counter dut(.clk(clk)); endmodule";
+    std::fs::write(root.join("ip/tb.v"), bench).unwrap();
+
+    let mut request = json!({
+        "name": "My Counter", "destination_dir": "projects/one", "domain": "digital",
+        "backend_id": "orfs", "pdk": "sky130hd", "import_paths": ["ip"],
+    });
+    let create = "/api/project/create";
+    let (status, opened) = post_json(&app, create, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{opened}");
+    let project = &opened["project"];
+    let source = "projects/one/sources/counter.v";
+    assert_eq!(project["source_files"], json!([source]));
+    assert!(root.join(source).exists());
+    let (status, _) = post_json(&app, create, request.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for (field, value, expected) in [
+        ("backend_id", "none", 404),
+        ("destination_dir", "../elsewhere", 400),
+    ] {
+        let mut wrong = request.clone();
+        wrong["name"] = json!("other");
+        wrong[field] = json!(value);
+        let (status, reply) = post_json(&app, create, wrong).await;
+        assert_eq!(status.as_u16(), expected, "{reply}");
+    }
+    request["name"] = json!("other");
+    request["import_paths"] = json!(["none"]);
+    let (status, _) = post_json(&app, create, request).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let inspect = json!({ "project": project });
+    let (status, inspected) = post_json(&app, "/api/sim/inspect", inspect).await;
+    assert_eq!(status, StatusCode::OK, "{inspected}");
+    let bench = &inspected["testbenches"][0];
+    assert_eq!(bench["target_dut"], "counter");
+    assert_eq!(bench["recommended_sources"], json!([source]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn logs_netlists_and_databases_are_served() {
+    let root = new_workspace("server-netlist");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    let (status, logs) = call(&app, "GET", "/api/runs/p1/run-1/logs", None).await;
+    assert_eq!((status, logs), (StatusCode::OK, json!([])));
+    let line = json!({
+        "seq": 1, "timestamp": "2026-01-01T00:00:00Z", "node_id": "synth",
+        "severity": "stdout", "text": "hello",
+    });
+    std::fs::create_dir_all(root.join("logs")).unwrap();
+    std::fs::write(root.join("logs/run-1.jsonl"), format!("{line}\n")).unwrap();
+    let (_, logs) = call(&app, "GET", "/api/runs/p1/run-1/logs", None).await;
+    assert_eq!(logs, json!([line]));
+    let (status, _) = call(&app, "GET", "/api/runs/p1/..%2Frun-1/logs", None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, netlist) = call(&app, "GET", "/api/project/p1/netlist", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(netlist["total_instances"], 0);
+    assert_eq!(netlist["cell_types"], json!([]));
+
+    std::fs::write(root.join("1_synth.odb"), "").unwrap();
+    for (path, expected) in [("1_synth.odb", 400), ("none.odb", 404), ("../a.odb", 400)] {
+        let request = json!({ "project": project(), "odb_path": path });
+        let (status, reply) = post_json(&app, "/api/viz/extract-odb", request).await;
+        assert_eq!(status.as_u16(), expected, "{path}: {reply}");
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

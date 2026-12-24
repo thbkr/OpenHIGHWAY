@@ -15,19 +15,21 @@ use crate::projects::ProjectScope;
 const MAX_FILES: usize = 10_000;
 const MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-struct Planned {
-    origin: Arc<Dir>,
+pub(crate) struct Planned {
+    pub(crate) origin: Arc<Dir>,
     /// Relative to `origin`.
-    source: PathBuf,
+    pub(crate) source: PathBuf,
     /// Relative to the workspace.
-    target: PathBuf,
+    pub(crate) target: PathBuf,
 }
 
 #[derive(Default)]
-struct Plan {
-    files: Vec<Planned>,
+pub(crate) struct Plan {
+    pub(crate) files: Vec<Planned>,
     bytes: u64,
     skipped: Vec<String>,
+    /// Tells by its name whether a file is needed. All are if there is none.
+    pub(crate) filter: Option<fn(&str) -> bool>,
 }
 
 impl Plan {
@@ -36,7 +38,13 @@ impl Plan {
     }
 
     /// Adds a file, or everything in a directory. `shown` is what the user calls it.
-    fn add(&mut self, origin: &Arc<Dir>, source: PathBuf, target: PathBuf, shown: &Path) {
+    pub(crate) fn add(
+        &mut self,
+        origin: &Arc<Dir>,
+        source: PathBuf,
+        target: PathBuf,
+        shown: &Path,
+    ) {
         // Links were resolved for what the user has chosen. Inside directories, they may lead
         // anywhere.
         let metadata = match origin.symlink_metadata(&source) {
@@ -44,6 +52,10 @@ impl Plan {
             Err(e) => return self.skip(shown, e),
         };
         if metadata.is_file() {
+            let name = source.file_name().unwrap_or_default().to_string_lossy();
+            if self.filter.is_some_and(|is_needed| !is_needed(&name)) {
+                return;
+            }
             self.bytes += metadata.len();
             self.files.push(Planned {
                 origin: Arc::clone(origin),
@@ -83,17 +95,43 @@ impl Plan {
     fn is_too_large(&self) -> bool {
         self.files.len() > MAX_FILES || self.bytes > MAX_BYTES
     }
+
+    pub(crate) fn check_size(&self) -> Result<()> {
+        if !self.is_too_large() {
+            return Ok(());
+        }
+        Err(CoreError::Config(format!(
+            "more than {MAX_FILES} files or {} GiB would be copied; choose fewer directories",
+            MAX_BYTES >> 30
+        )))
+    }
 }
 
 /// A file or directory to copy, with links resolved.
-struct Source {
-    origin: Arc<Dir>,
-    path: PathBuf,
+pub(crate) struct Source {
+    pub(crate) origin: Arc<Dir>,
+    pub(crate) path: PathBuf,
     /// Location on this computer.
-    real: PathBuf,
+    pub(crate) real: PathBuf,
 }
 
-fn resolve(workspace: &Workspace, scope: ProjectScope, path: &str) -> Result<Source> {
+/// Something anywhere on this computer.
+pub(crate) fn resolve_absolute(path: &str) -> Result<Source> {
+    let real = Path::new(path).canonicalize().map_err(failed(path))?;
+    let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
+        return Err(CoreError::Config(format!(
+            "'{path}' is a whole file system, which cannot be imported"
+        )));
+    };
+    let origin = Dir::open_ambient_dir(parent, ambient_authority());
+    Ok(Source {
+        origin: Arc::new(origin.map_err(failed(path))?),
+        path: name.into(),
+        real,
+    })
+}
+
+pub(crate) fn resolve(workspace: &Workspace, scope: ProjectScope, path: &str) -> Result<Source> {
     match workspace.entry_path(path) {
         Ok(_) => {
             let real = workspace.locate(path)?;
@@ -105,30 +143,19 @@ fn resolve(workspace: &Workspace, scope: ProjectScope, path: &str) -> Result<Sou
             })
         }
         Err(_) if scope == ProjectScope::AnyLocation && Path::new(path).is_absolute() => {
-            let real = Path::new(path).canonicalize().map_err(failed(path))?;
-            let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
-                return Err(CoreError::Config(format!(
-                    "'{path}' is a whole file system, which cannot be imported"
-                )));
-            };
-            let origin = Dir::open_ambient_dir(parent, ambient_authority());
-            Ok(Source {
-                origin: Arc::new(origin.map_err(failed(path))?),
-                path: name.into(),
-                real,
-            })
+            resolve_absolute(path)
         }
         Err(e) => Err(e),
     }
 }
 
-enum Copied {
+pub(crate) enum Copied {
     Yes,
     /// There already is another file.
     Occupied,
 }
 
-fn same_content(mut a: File, mut b: File) -> io::Result<bool> {
+pub(crate) fn same_content(mut a: File, mut b: File) -> io::Result<bool> {
     if a.metadata()?.len() != b.metadata()?.len() {
         return Ok(false);
     }
@@ -148,7 +175,7 @@ fn same_content(mut a: File, mut b: File) -> io::Result<bool> {
     }
 }
 
-fn copy(workspace: &Workspace, file: &Planned) -> io::Result<Copied> {
+pub(crate) fn copy(workspace: &Workspace, file: &Planned) -> io::Result<Copied> {
     let dir = &workspace.dir;
     let mut source = file.origin.open(&file.source)?;
     if let Some(parent) = file.target.parent().filter(|p| !p.as_os_str().is_empty()) {
@@ -221,12 +248,7 @@ pub(crate) fn import_files(
             target_dir.join(name)
         };
         plan.add(&source.origin, source.path, target, shown);
-        if plan.is_too_large() {
-            return Err(CoreError::Config(format!(
-                "more than {MAX_FILES} files or {} GiB would be copied; choose fewer directories",
-                MAX_BYTES >> 30
-            )));
-        }
+        plan.check_size()?;
     }
 
     let mut response = ImportFilesResponse {

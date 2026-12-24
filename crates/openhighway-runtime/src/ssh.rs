@@ -19,7 +19,7 @@ use crate::agent_protocol::{
     AgentRequest, AgentResponse, ExecCommand, LaunchOptions, PROTOCOL_VERSION, check_relative_path,
     hash_file,
 };
-use crate::{ExecOutput, ExecRequest, ExecutionRuntime};
+use crate::{ExecOutput, ExecRequest, ExecutionRuntime, hide_console_window};
 
 /// Login and agent start, including slow shell profiles on busy servers.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -107,6 +107,7 @@ impl SshRemoteRuntime {
             )));
         }
         let mut cmd = Command::new(&self.ssh_bin);
+        hide_console_window(cmd.as_std_mut());
         cmd.arg("-T");
         let mut options = vec![
             // There is no terminal to ask for passwords or host key confirmations.

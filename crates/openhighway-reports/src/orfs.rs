@@ -1,7 +1,7 @@
 //! Reports of ORFS: `reports/<platform>/<design>/<variant>/6_finish.rpt`
 
 use openhighway_core::{DesignReport, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::{Found, critical_paths, directories, modified, name, platform_time_unit_ns, read};
@@ -11,7 +11,7 @@ use crate::{sta, time_unit_ns, yosys};
 /// path of each kind.
 pub const TIMING_REPORT: &str = "6_openhighway_timing.rpt";
 const FINISH_REPORT: &str = "6_finish.rpt";
-const SYNTH_STAT: &str = "synth_stat.txt";
+pub(crate) const SYNTH_STAT: &str = "synth_stat.txt";
 
 /// Reports by stage, in the order of the flow. The most accurate one of a stage comes first.
 const STAGES: [(&str, &[&str]); 6] = [
@@ -36,8 +36,9 @@ pub fn stage_reports(stage: &str) -> &'static [&'static str] {
     stage.map_or(&[], |(_, reports)| reports)
 }
 
-pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
-    let mut latest: Option<(SystemTime, std::path::PathBuf, String)> = None;
+/// Directory with the latest reports, their age, and the platform.
+fn latest(work: &Path) -> Result<Option<(SystemTime, PathBuf, String)>> {
+    let mut latest: Option<(SystemTime, PathBuf, String)> = None;
     for platform in directories(&work.join("reports"))? {
         for design in directories(&platform)? {
             for variant in directories(&design)? {
@@ -52,10 +53,31 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
             }
         }
     }
-    Ok(latest.map(|(modified, dir, platform)| Found {
+    Ok(latest)
+}
+
+pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
+    Ok(latest(work)?.map(|(modified, dir, platform)| Found {
         modified,
         report: read_report(&dir, &platform),
     }))
+}
+
+/// Reports of some stages that are worth keeping.
+pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>> {
+    let Some((_, dir, _)) = latest(work)? else {
+        return Ok(vec![]);
+    };
+    let mut names = vec!["metadata.json"];
+    for (stage, files) in STAGES {
+        if nodes.iter().any(|node| node == stage) {
+            names.extend(files);
+        }
+        if stage == "route" && nodes.iter().any(|node| node == stage) {
+            names.push("5_route_drc.rpt");
+        }
+    }
+    Ok(names.into_iter().map(|name| dir.join(name)).collect())
 }
 
 fn read_report(dir: &Path, platform: &str) -> DesignReport {

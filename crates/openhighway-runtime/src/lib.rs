@@ -13,10 +13,12 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 pub mod agent_protocol;
+mod console;
 mod docker;
 mod process;
 mod ssh;
 
+pub use console::hide_console_window;
 pub use docker::{CONTAINER_WORKSPACE, DockerImageFamily, DockerRuntime};
 use process::StreamedProcess;
 pub use ssh::{SshRemoteRuntime, SshTarget};

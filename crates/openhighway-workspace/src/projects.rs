@@ -9,6 +9,7 @@ use openhighway_core::{
 use std::path::{Path, PathBuf};
 use std::sync::{PoisonError, RwLock};
 
+use crate::create::is_project_dir;
 use crate::files::{Workspace, failed};
 use crate::import::import_files;
 use crate::recent::RecentProjects;
@@ -32,7 +33,7 @@ pub enum ProjectScope {
 /// Opens, saves and creates project files.
 #[derive(Debug)]
 pub struct ProjectStore {
-    scope: ProjectScope,
+    pub(crate) scope: ProjectScope,
     root: RwLock<PathBuf>,
     recent: RecentProjects,
 }
@@ -119,7 +120,7 @@ impl ProjectStore {
         import_files(&self.workspace()?, self.scope, request)
     }
 
-    fn enter(&self, root: PathBuf) {
+    pub(crate) fn enter(&self, root: PathBuf) {
         *self.root.write().unwrap_or_else(PoisonError::into_inner) = root;
     }
 
@@ -249,7 +250,7 @@ impl ProjectStore {
         }
     }
 
-    fn opened(&self, path: String, project: ProjectManifest) -> Result<OpenedProject> {
+    pub(crate) fn opened(&self, path: String, project: ProjectManifest) -> Result<OpenedProject> {
         self.remember(&path, &project);
         Ok(OpenedProject {
             // A damaged history must not keep anyone from working on the project. `append_run`
@@ -277,8 +278,9 @@ impl ProjectStore {
     }
 
     /// Finds the directory that the source paths of a project refer to. The file does not tell,
-    /// so take the first of these where all sources exist: the current workspace if the file is
-    /// inside, the one it was last used with, the directory of the file, and those above it.
+    /// so take the first of these where all sources exist: the directory of the file if it was
+    /// made for a project, the current workspace if the file is inside, the one it was last used
+    /// with, the directory of the file, and those above it.
     fn workspace_for(&self, file: &Path, path: &str, project: &ProjectManifest) -> PathBuf {
         let own_dir = file.parent().unwrap_or(file);
         let has_sources = |root: &Path| {
@@ -287,8 +289,10 @@ impl ProjectStore {
         };
         let current = self.workspace_root();
         let current = file.starts_with(&current).then_some(current);
-        let mut candidates = current
+        let is_project_dir = is_project_dir(own_dir).then(|| own_dir.into());
+        let mut candidates = is_project_dir
             .into_iter()
+            .chain(current)
             .chain(self.recent.workspace_of(path))
             .chain(own_dir.ancestors().map(PathBuf::from));
         candidates

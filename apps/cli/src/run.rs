@@ -166,8 +166,10 @@ pub(crate) fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
         let count = |n: Option<u64>| n.map(|n| n as f64);
         let rows = [
             ("Die area", m.die_area_um2, "um²"),
+            ("Synthesis area", m.synth_area_um2, "um²"),
             ("Utilization", m.utilization_pct, "%"),
             ("Instances", count(m.instance_count), ""),
+            ("Flip-flops", count(m.sequential_count), ""),
             ("Setup WNS", m.wns_ns, "ns"),
             ("Setup TNS", m.tns_ns, "ns"),
             ("Hold WNS", m.hold_wns_ns, "ns"),

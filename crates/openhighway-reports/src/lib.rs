@@ -2,10 +2,13 @@
 //! project, for every front end:
 //!
 //! - [`design_report`]: finds the latest reports of ORFS or LibreLane, and sums them up.
+//! - [`netlist_summary`]: tells what the netlist after synthesis consists of.
+//! - [`key_reports`]: the files that are worth keeping of a run.
 //! - [`sta`]: parsers for the output of OpenSTA.
 //! - [`yosys`]: a parser for the output of the Yosys command `stat`.
 
 mod librelane;
+mod netlist;
 mod orfs;
 pub mod sta;
 mod units;
@@ -20,6 +23,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+pub use netlist::netlist_summary;
 pub use orfs::{TIMING_REPORT as ORFS_TIMING_REPORT, stage_reports as orfs_stage_reports};
 pub use units::{platform_time_unit_ns, time_unit_ns};
 
@@ -37,6 +41,16 @@ pub fn design_report(workspace_root: &Path, project_id: &str) -> Result<DesignRe
         project_id: project_id.into(),
         ..report
     })
+}
+
+/// Metrics and reports of the given stages that people want to keep, if the backend has any. Some
+/// may not exist.
+pub fn key_reports(work: &Path, backend_id: &str, nodes: &[String]) -> Result<Vec<PathBuf>> {
+    match backend_id {
+        "orfs" => orfs::key_reports(work, nodes),
+        "librelane" => librelane::key_reports(work, nodes),
+        _ => Ok(vec![]),
+    }
 }
 
 /// What a backend left.

@@ -12,6 +12,16 @@ pub(crate) struct Preprocessed<'a> {
     pub(crate) defines: HashMap<&'a str, Vec<&'a str>>,
     /// Files named by `include`, as they are written.
     pub(crate) includes: Vec<&'a str>,
+    /// Macros that are used, whether they are defined here or not.
+    pub(crate) macros: HashSet<&'a str>,
+}
+
+/// Which tools the code is read for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum View {
+    /// `SYNTHESIS` is defined, as in all synthesis tools.
+    Synthesis,
+    Simulation,
 }
 
 /// One `ifdef` that has not ended yet.
@@ -23,10 +33,13 @@ struct Condition {
     done: bool,
 }
 
-/// `code` is without comments. `SYNTHESIS` is defined, as in all synthesis tools.
-pub(crate) fn preprocess(code: &str) -> Preprocessed<'_> {
+/// `code` is without comments.
+pub(crate) fn preprocess(code: &str, view: View) -> Preprocessed<'_> {
     let mut result = Preprocessed::default();
-    let mut defined: HashSet<&str> = HashSet::from(["SYNTHESIS"]);
+    let mut defined: HashSet<&str> = HashSet::new();
+    if view == View::Synthesis {
+        defined.insert("SYNTHESIS");
+    }
     let mut conditions: Vec<Condition> = Vec::new();
     let mut rest = code;
     loop {
@@ -107,6 +120,7 @@ pub(crate) fn preprocess(code: &str) -> Preprocessed<'_> {
             _ => {
                 if active {
                     result.tokens.push("`");
+                    result.macros.insert(directive);
                 }
                 continue;
             }

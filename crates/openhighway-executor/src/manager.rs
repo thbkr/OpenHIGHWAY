@@ -1,10 +1,11 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig, ProjectManifest,
-    Result, RtlSimRequest, RtlSimResult, RunRecord, SweepRecord, SweepRequest,
+    AppEvent, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig,
+    ExtractOdbDefRequest, ExtractOdbDefResponse, ProjectManifest, Result, RtlSimRequest,
+    RtlSimResult, RunRecord, SweepRecord, SweepRequest,
 };
-use openhighway_runtime::{ExecutionRuntime, build_runtime};
-use openhighway_workspace::{append_run, clean_work_dir};
+use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
+use openhighway_workspace::{RunLog, append_run, clean_work_dir};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,6 +16,7 @@ use tokio_util::task::TaskTracker;
 use crate::ExecutableBackend;
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
+use crate::odb::Extraction;
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, plan_waves};
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
@@ -42,6 +44,10 @@ pub struct RunManager {
     sweeps: ActiveSweeps,
     /// Projects with a running RTL simulation.
     simulating: Projects,
+    /// Projects with a database that is being read.
+    extracting: Projects,
+    /// OpenROAD needs much memory, so databases are read one after the other.
+    extraction: tokio::sync::Mutex<()>,
     /// Projects whose results are being deleted.
     pub(crate) cleaning: Projects,
     /// Cancelled on shutdown.
@@ -76,6 +82,8 @@ impl RunManager {
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
             simulating: Projects::default(),
+            extracting: Projects::default(),
+            extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
             stopping: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -179,6 +187,7 @@ impl RunManager {
             graph,
             waves,
             target_node_id,
+            saves_outputs: true,
         };
 
         let active = Arc::clone(&self.active);
@@ -297,7 +306,53 @@ impl RunManager {
             projects: Arc::clone(&self.simulating),
             project_id,
         };
-        simulation.run(&self.stopping, rtl_sim::timeout()).await
+        let started_at = Utc::now();
+        let result = simulation.run(&self.stopping, rtl_sim::timeout()).await?;
+        let (root, lines) = (
+            self.workspace_root(),
+            rtl_sim::log_lines(&result, started_at),
+        );
+        // Nice to have, so a failure does not matter.
+        let saved = tokio::task::spawn_blocking(move || {
+            RunLog::create(&root, &new_id("sim"))?.append(&lines)
+        });
+        let _ = saved.await;
+        Ok(result)
+    }
+
+    /// Makes a DEF of an OpenROAD database, unless there is one that is up to date. Dropping the
+    /// future stops OpenROAD.
+    pub async fn extract_odb_def(
+        &self,
+        request: ExtractOdbDefRequest,
+    ) -> Result<ExtractOdbDefResponse> {
+        let project = &request.project;
+        let project_id = project.id.clone();
+        let images = match self.backend(&project.backend_id) {
+            Ok(backend) => backend.docker_images(),
+            Err(_) => DockerImageFamily::EDA,
+        };
+        let extraction = Extraction::new(request.clone(), self.workspace_root())?;
+        if let Some(def_path) = extraction.existing() {
+            return Ok(ExtractOdbDefResponse { def_path });
+        }
+        let _turn = self.extraction.lock().await;
+        let _extracting = {
+            let mut extracting = lock(&self.extracting);
+            self.require_not_cleaning(&project_id)?;
+            extracting.insert(project_id.clone());
+            Claim {
+                projects: Arc::clone(&self.extracting),
+                project_id,
+            }
+        };
+        // Whoever had the turn before may have wanted the same.
+        let extraction = Extraction::new(request, self.workspace_root())?;
+        let def_path = match extraction.existing() {
+            Some(def_path) => def_path,
+            None => extraction.run(images, self.stopping.child_token()).await?,
+        };
+        Ok(ExtractOdbDefResponse { def_path })
     }
 
     /// Must be called with the lock of what is about to start, which [`Self::clean_project`] also
@@ -322,12 +377,15 @@ impl RunManager {
             let active = lock(&self.active);
             let sweeps = lock(&self.sweeps);
             let simulating = lock(&self.simulating);
+            let extracting = lock(&self.extracting);
             let running = if active.values().any(|r| r.project_id == project_id) {
                 Some("run")
             } else if sweeps.values().any(|s| s.record.project_id == project_id) {
                 Some("sweep")
             } else if simulating.contains(&project_id) {
                 Some("simulation")
+            } else if extracting.contains(&project_id) {
+                Some("extraction of a layout")
             } else {
                 None
             };

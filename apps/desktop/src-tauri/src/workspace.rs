@@ -28,7 +28,7 @@ impl DesktopState {
     }
 
     /// Opening a project may change the workspace, which everything else has to follow.
-    fn entered(&self, opened: CoreResult<OpenedProject>) -> Answer<OpenedProject> {
+    pub(crate) fn entered(&self, opened: CoreResult<OpenedProject>) -> Answer<OpenedProject> {
         if opened.is_ok() {
             let root = self.projects.workspace_root();
             self.runs.set_workspace_root(root.clone());
