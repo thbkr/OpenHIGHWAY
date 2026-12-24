@@ -318,7 +318,7 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
 }
 
 export function Dashboard({
-  lvs, lvsEnabled,
+  lvs, lvsEnabled, lvsProgress,
   client,
   open,
   analog,
@@ -333,6 +333,7 @@ export function Dashboard({
   live,
 }: Pick<Verification, "lvs"> & {
   lvsEnabled: boolean;
+  lvsProgress?: string;
   client: OpenHighwayClient;
   documentId: string;
   open: (path?: string) => void;
@@ -401,9 +402,11 @@ export function Dashboard({
                 {fmt(data[key], 0)}
               </span>
             ))}
-            {lvs && <button disabled={!lvsEnabled} title="Check the latest 6_final.gds"
+            {lvs?.busy ? <button className="red" disabled={lvs.cancelling} onClick={lvs.cancel}>
+              {lvs.cancelling ? "Cancelling…" : "Cancel LVS"}
+            </button> : lvs && <button disabled={!lvsEnabled} title="Check the latest 6_final.gds"
               onClick={() => { if (!latest) selectRun(undefined); void lvs.run(); }}>
-              {lvs.busy ? "Checking…" : "Run LVS"}
+              Run LVS
             </button>}
           </div>
         )}
@@ -413,6 +416,9 @@ export function Dashboard({
       ) : (
         <>
           <div className="digital-summary">
+            {lvs?.busy && <div role="status" className="lvs-progress">
+              <progress aria-label="LVS in progress" /> {lvsProgress || "Starting LVS…"}
+            </div>}
             {latest && <LvsPanel lvs={lvs} />}
             <Summary data={data} />
             {signoff && <SignoffChecks data={signoff} />}

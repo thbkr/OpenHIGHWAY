@@ -326,6 +326,7 @@ export function mountCanvas(canvas: HTMLCanvasElement, client: OpenHighwayClient
   function cancel() { drag = undefined; }
   const observer = new ResizeObserver(resize);
   observer.observe(scroll);
+  observer.observe(canvas);
   scroll.addEventListener("scroll", repaint);
   canvas.addEventListener("wheel", wheel, { passive: false });
   canvas.addEventListener("pointerdown", down);

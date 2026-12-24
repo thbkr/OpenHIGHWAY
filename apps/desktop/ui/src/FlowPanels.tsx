@@ -2,7 +2,7 @@ import type { Verification } from "./Verification";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  ArrowDownToLine,
+  ArrowDownToLine, Maximize2, Minimize2, ExternalLink, PanelLeftClose,
   Stethoscope,
   Ban,
   ChevronDown,
@@ -53,7 +53,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
-  lint, locked,
+  lint, locked, collapse,
   nodes,
   selected,
   select,
@@ -63,6 +63,7 @@ export function Navigator({
   open,
 }: Selection & Pick<Verification, "lint"> & {
   locked: boolean;
+  collapse: () => void;
   start: (id: string) => void;
   checkpoints: StageCheckpoint[];
   open: (path: string) => void;
@@ -81,8 +82,9 @@ export function Navigator({
   return (
     <aside className="navigator">
       <h3>
-        <Workflow /> Flow Navigator
+        <Workflow /> <span>Flow Navigator</span>
         {lint && <button className="push purple" disabled={locked} onClick={lint.run}>{lint.busy ? "Linting…" : "Lint RTL"}</button>}
+        <button title="Collapse Flow Navigator" aria-label="Collapse Flow Navigator" onClick={collapse}><PanelLeftClose /></button>
       </h3>
       <div className="stages">
         {groups.map((group) => (
@@ -148,8 +150,10 @@ export function Navigator({
 
 const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts", "Diagnostics"] as const;
 const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox, Stethoscope];
-type DockProps = Selection & { archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+type DockProps = Selection & {
+  pop?: () => void; maximize: () => void; maximized: boolean;
+  archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
+export function Dock({ pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -233,9 +237,15 @@ export function Dock({ archivedId, loading, diagnostics, count, logs, clear, nod
             </button>
           </>
         )}
+        {pop && <>
+          <button title="Pop out Logs" aria-label="Pop out Logs" onClick={pop}><ExternalLink /></button>
+          <button title={maximized ? "Restore dock" : "Maximize dock"} onClick={maximize}>
+            {maximized ? <Minimize2 /> : <Maximize2 />}
+          </button>
         <button title={collapsed ? "Expand console" : "Collapse console"} onClick={toggle}>
           {collapsed ? <ChevronUp /> : <ChevronDown />}
         </button>
+        </>}
       </div>
       {!collapsed && tab === 4 && diagnostics}
       {!collapsed && tab !== 4 && (

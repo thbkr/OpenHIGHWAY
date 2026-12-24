@@ -1,3 +1,4 @@
+import { Splitter } from "./Splitter";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
 import type { ProjectManifest, ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
@@ -487,11 +488,12 @@ function ExtractedLayout({ client, project, odb_path }: {
 }
 
 export function Layout({
-  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project,
+  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument,
 }: DocumentProps & {
   checkpoints: StageCheckpoint[];
   checkpointError: string;
   artifact?: string;
+  onDocument: (path: string) => void;
   refresh: () => void;
   project: ProjectManifest;
 }) {
@@ -515,6 +517,7 @@ export function Layout({
   function open(id: string) {
     setInspect(false);
     select(id);
+    onDocument(id);
     setPath(id === demo ? "" : id);
     setRevision((n) => n + 1);
     setMessage("");
@@ -570,7 +573,10 @@ export function Layout({
         </form>
         <div className="strip viewer-actions">
           <button className="purple" aria-pressed={inspect || synth}
-            onClick={() => synth ? open(result === documentId ? "" : result) : setInspect(!inspect)}>
+            onClick={() => {
+              if (synth) open(result === documentId ? "" : result);
+              else { setInspect(!inspect); onDocument(inspect ? documentId : "1_synth"); }
+            }}>
             Netlist Inspector
           </button>
           {viewers.map(([viewer, name]) => (
@@ -651,7 +657,9 @@ function Viewer({
           <button aria-pressed={!!ruler} title="Ruler (R)" onClick={() => setRuler(n => n ? 0 : 1)}>
             <Ruler /> Ruler
           </button>
-          {!!ruler && <button onClick={() => setRuler(n => n + 1)}>Clear</button>}
+          {/* Keep the toolbar height constant when the ruler toggles in a narrow pane. */}
+          <button style={{ visibility: ruler ? "visible" : "hidden" }} disabled={!ruler}
+            onClick={() => setRuler(n => n + 1)}>Clear</button>
           <button
             aria-label="Zoom out"
             onClick={() => move({ ...camera, zoom: Math.max(0.25, camera.zoom / 1.5) })}
@@ -689,6 +697,7 @@ function Viewer({
           </code>
         </div>
       </div>
+      <Splitter pane="layers" />
       <div className="layers">
         <h3>
           <Layers /> Layers <small>{layers.length - hidden.size}/{layers.length}</small>

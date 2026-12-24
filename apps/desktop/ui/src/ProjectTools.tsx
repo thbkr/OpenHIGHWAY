@@ -68,6 +68,7 @@ type Props = {
   path: string;
   dirty: boolean;
   cleaned: () => void;
+  resetLayout: () => void;
   sweepActive: boolean;
   preflight: () => void;
   saved: (value: SaveProjectResponse) => void;
@@ -282,6 +283,7 @@ export function ProjectTools(props: Props) {
         </button>
         <div id="file-menu" className="file-menu panel" popover="auto" ref={menu} onClick={() => menu.current?.hidePopover()}>
           <small>{path || "No project file linked"}</small>
+          <button onClick={props.resetLayout}>Reset Layout</button>
           <fieldset disabled={locked}>
             <button onClick={() => setPanel("Create New Project")}><FilePlus2 />Create New Project</button>
             <button onClick={openWithPicker}><FolderOpen />Open…</button>

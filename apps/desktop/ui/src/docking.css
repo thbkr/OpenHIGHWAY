@@ -1,0 +1,196 @@
+/* The top-level tracks stay independent of the nested pane scroll areas. */
+.workbench {
+  --nav-size: var(--pane-navigator, 246px);
+  --log-size: var(--pane-dock, 189px);
+  --nav-handle: 6px;
+  --log-handle: 6px;
+  min-width: 0;
+  grid-template:
+    "top top top" 68px
+    "nav grip main" minmax(0,1fr)
+    "bar bar bar" var(--log-handle)
+    "dock dock dock" var(--log-size)
+    "footer footer footer" 26px / var(--nav-size) var(--nav-handle) minmax(0,1fr);
+}
+.workbench[data-nav-hidden=true] { --nav-size: 34px; --nav-handle: 0px }
+.workbench[data-dock=collapsed] { --log-size: 41px; --log-handle: 0px }
+.workbench[data-dock=maximized] { --log-size: 70vh; --log-handle: 0px }
+.restore-nav { grid-area: nav; background: var(--panel); color: var(--accent); align-items: start; padding-top: 12px }
+.navigator { container-type: inline-size; min-width: 0; overflow: auto }
+.navigator h3 { gap: 5px; padding-inline: 8px; font-size: 12px }
+.navigator h3 button { padding: 4px 5px }
+.navigator h3 button:last-child { padding: 4px; border: 0 }
+.navigator h3 button:last-child svg { color: var(--muted) }
+.stages { min-height: 65px; flex: 1 1 0; padding-bottom: 16px; overscroll-behavior: contain }
+.stages summary { white-space: normal; overflow-wrap: anywhere; min-height: 32px; height: auto }
+.progress { flex: none; margin: 5px 12px 12px; padding-top: 10px }
+@container (width < 231px) {
+  .navigator h3 > svg { display: none }
+  .navigator h3 { font-size: 11px; padding-inline: 5px }
+  .navigator h3 button { padding: 4px 2px; font-size: 11px }
+  .stage { padding-inline: 5px; gap: 4px }
+  .stage-files { margin-left: 14px }
+  .progress { font-size: 11px; margin-inline: 8px }
+}
+.splitter { background: #20242e; cursor: col-resize; touch-action: none; user-select: none; position: relative; min-width: 0; min-height: 0; z-index: 3 }
+.splitter::after { content: ""; position: absolute; inset: 0; transition: background-color .1s }
+.splitter:is(:hover,:focus-visible,[data-dragging])::after { background: var(--accent) }
+.splitter[aria-orientation=horizontal] { cursor: row-resize }
+.resize-navigator { grid-area: grip }
+.resize-dock { grid-area: bar }
+.panes { flex: 1; display: grid; min-height: 0; grid-template: minmax(0,1fr) / minmax(0,1fr) }
+.panes[data-split=true] { grid-template-columns: var(--pane-split, 49%) 6px minmax(0,1fr) }
+.resize-split { grid-area: 1 / 2; background: #414356 }
+.workspace { grid-row: 1; min-width: 0; container-type: inline-size }
+nav { flex-wrap: wrap; height: auto; min-height: 41px; overflow: visible; padding-right: 6px; row-gap: 2px }
+nav button { font-size: 12px; padding: 0 10px; border: 0; height: 39px }
+.tab-pair { display: flex; border-right: 1px solid var(--line) }
+.tab-pair > button:first-child { padding-right: 5px }
+.tab-pair .pop { padding: 0 7px; color: #8792aa }
+.tab-pair .pop svg { width: 12px; height: 12px }
+.tab-pair:has([aria-pressed=true]) .pop { background-color: #242235; box-shadow: inset 0 -2px var(--accent); color: #bbacff }
+nav select { font-size: 12px; padding: 4px; max-width: 140px }
+nav .split-toggle { color: #c4b7ff; margin-inline: auto 3px }
+.dock { container-type: inline-size }
+.dock-head { min-width: 0; flex-wrap: wrap; height: auto; min-height: 40px; overflow: visible; row-gap: 0 }
+.dock-head button { height: 39px }
+.dock-head .search { min-width: 65px; flex-shrink: 1 }
+.dock-head .filter { max-width: 130px; overflow-wrap: anywhere; white-space: normal }
+.log span { max-width: 25% }
+@container (width < 1120px) {
+  .dock-head button, .dock-head button:nth-child(-n+5) { padding-inline: 5px; gap: 4px; font-size: 11.5px }
+  .dock-head .search { width: 100px }
+  .dock-head .archive-id { max-width: 64px }
+}
+@container (width < 950px) {
+  .dock-head button:nth-child(-n+5) svg { display: none }
+  .dock-head button { padding-inline: 4px }
+}
+@media (max-width: 1020px) {
+  .tab-pair button:first-child > svg, nav .split-toggle svg { display: none }
+  nav button { font-size: 11px; padding-inline: 6px }
+  .tab-pair .pop { padding-inline: 4px }
+  footer { gap: 7px; padding-inline: 7px }
+  footer span { min-width: 0; overflow-wrap: anywhere }
+}
+@media (max-width: 840px) {
+  header { flex-wrap: wrap; align-content: center; row-gap: 3px; white-space: normal }
+  header fieldset { flex-basis: 60%; order: 4 }
+  header .actions button { height: 26px }
+  header .brand, footer span:last-child { display: none }
+  header .file-button, header .doctor-button { padding: 4px }
+  .file-menu { left: 5px }
+}
+.detached { height: 100dvh; display: flex; flex-direction: column; min-width: 0 }
+.detached > main, .detached > .dock { flex: 1; min-height: 0 }
+.panel-bar { display: flex; align-items: center; gap: 14px; padding: 8px 14px; border-bottom: 1px solid var(--line); background: var(--panel); flex: none }
+.panel-bar span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; border-radius: 4px; padding: 4px 8px; background: #2c2843; color: #c7baff }
+.panel-bar button { padding: 5px 9px; border: 1px solid #45415d; border-radius: 5px; font-size: 12px }
+.lvs-progress { display: flex; gap: 10px; align-items: center; font-size: 12px; color: var(--mint); overflow-wrap: anywhere }
+.lvs-progress progress { width: 80px }
+
+/* Narrow columns stack inner panes and retain independent row splitters. */
+.sources { grid-template-columns: var(--pane-sources, 265px) 6px minmax(0,1fr); min-height: 275px }
+.config { grid-template-columns: var(--pane-config, 44%) 6px minmax(0,1fr); min-height: 240px }
+.layout { grid-template-columns: minmax(0,1fr) 6px var(--pane-layers, 224px); min-height: 245px }
+.wave-grid { grid-template-columns: var(--pane-browser, 180px) 6px minmax(0,1fr) }
+.signal-tree { grid-template-rows: var(--pane-hierarchy, 35%) 6px minmax(0,1fr); min-height: 0 }
+.wave-sheet { --gutter: var(--pane-gutter, 39%) }
+.resize-gutter { position: absolute; inset: 0 auto 0 calc(var(--gutter) - 3px); width: 6px; background: #303544 }
+.wave-scroll { container-type: inline-size }
+@container (width < 355px) {
+  .wave-columns { grid-template-columns: minmax(85px, 2fr) repeat(2,minmax(0,1fr)) }
+  .trace-actions { margin-top: 0; flex-wrap: wrap }
+  .trace-actions select { width: 49px; font-size: 9px }
+  .trace-actions button { width: 13px }
+}
+.sources[data-stacked], .config[data-stacked], .layout[data-stacked], .wave-grid[data-stacked] {
+  min-height: 520px;
+  grid-template-columns: minmax(0,1fr);
+}
+.sources[data-stacked] { grid-template-rows: auto var(--pane-sources) 6px minmax(0,1fr); min-height: 720px }
+.config[data-stacked] { grid-template-rows: var(--pane-config) 6px minmax(0,1fr) }
+.layout[data-stacked] { grid-template-rows: minmax(0,1fr) 6px var(--pane-layers) }
+.wave-grid[data-stacked] { grid-template-rows: max(234px,var(--pane-browser)) 6px minmax(0,1fr); min-height: 580px }
+.layout-tab { grid-template-rows: auto minmax(245px, 1fr) }
+.layout-tab:has(.layout[data-stacked]) { grid-template-rows: auto minmax(520px,1fr) }
+.workspace :is(.strip,.tree-tools,.order-tools,.layer-presets,.checks,.sweep-axes > div) { flex-wrap: wrap }
+.viewport > .strip { flex: none }
+.layers { min-width: 0; padding-inline: 8px }
+.layers h3, .layers form, .layers label { flex-wrap: wrap }
+.layers form input { flex: 1; width: 45px }
+.layers code { min-width: 0 }
+.config .field { grid-template-columns: minmax(0,38%) minmax(0,62%) }
+.config .field > *, .config label, .config select, .config input { min-width: 0; max-width: 100% }
+.config .strip { overflow-wrap: anywhere }
+.config > div:first-child { container-type: inline-size }
+@container (width < 360px) {
+  .config .field { grid-template-columns: minmax(0,1fr); gap: 6px }
+  .config fieldset section { padding: 12px }
+}
+.sources aside summary { white-space: normal; height: auto; min-height: 32px }
+.editor .strip { flex-shrink: 0 }
+.source-tools { padding-inline: 8px }
+.sweep form { flex: none }
+.sweep .strip > * { max-width: 100% }
+@container (width < 800px) {
+  .sweep-results { grid-template-columns: 100%; grid-template-rows: 320px 300px; flex: none }
+  .sweep .strip, .dashboard { padding-inline: 8px }
+  .dashboard .metrics, .netlist .metrics { grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px }
+  .metric { padding-inline: 8px; overflow-wrap: anywhere }
+  .metric strong { font-size: 16px; white-space: normal }
+  .dash-head, .checks { gap: 6px }
+  .viewer-actions button, .source-tools button { padding-inline: 5px; font-size: 11px }
+  .panel-title { height: auto; min-height: 40px; flex-wrap: wrap; gap: 6px; padding: 6px }
+  .trend button { margin-left: 0; font-size: 10px }
+  .document-picker { gap: 4px; padding-inline: 6px }
+  .document-picker > svg { display: none }
+  .document-picker select { max-width: 46% }
+  .viewport .strip { gap: 4px; padding-inline: 6px }
+  .viewport .strip button { padding-inline: 5px }
+  .comparison table, .report table { table-layout: fixed; white-space: normal; overflow-wrap: anywhere }
+  .comparison :is(th,td), .report :is(th,td) { padding: 3px; font-size: 10px }
+}
+@container (width < 590px) {
+  .dashboard:not(.compact,.analog) { grid-template-rows: auto auto 385px minmax(165px,1fr) }
+  .charts { grid-template-columns: minmax(0,1fr); grid-template-rows: 210px 165px }
+  .dashboard, .netlist { --gap: 8px; font-size: 11px }
+  .trend .panel-title { gap: 5px }
+  .dashboard .selector, .dashboard .selector select { max-width: 100% }
+  .document-picker input { flex-basis: 120px }
+  .waveforms form.strip input { flex-basis: 90px }
+  .waveforms .strip { gap: 4px; padding-inline: 6px }
+  .waveforms .sim-runner select:first-child { max-width: 50% }
+  .sim-runner .actions { margin: 0 }
+  .source-tools .lucide { display: none }
+  .waveforms .wave-controls code { margin: 0 }
+  .comparison .panel-title { gap: 7px }
+  .comparison table, .comparison tbody, .comparison thead { display: block }
+  .comparison tr { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)) }
+  .comparison th:first-child, .comparison th:nth-child(2) { width: auto }
+  .comparison td, .comparison th { text-align: left }
+}
+.plot .plot-point { max-width: 64px }
+.viewport { container-type: inline-size }
+@container (width < 460px) {
+  .viewport > .strip:first-child { gap: 4px; padding-inline: 5px }
+  .viewport > .strip:first-child button { padding: 4px; font-size: 11px }
+  .viewport > .strip:first-child :is(strong,small) { max-width: 23%; font-size: 11px }
+  .viewport > .strip:first-child button[title="Ruler (R)"] svg { display: none }
+}
+
+/* Leave room for the last signoff row on laptop displays. Longer graphs scroll within .stages. */
+.navigator { container-type: size }
+@container (height < 565px) {
+  .stages { padding: 2px 6px 8px }
+  .stages details { margin: 0 0 3px }
+  .stages summary { min-height: 22px }
+  .stage { min-height: 26px; padding-block: 3px }
+  .stage-files { margin-block: 0 2px }
+  .stage-files button { padding-block: 0 }
+  .progress { padding-top: 6px; margin-block: 3px 8px }
+  .progress .segments { margin: 6px 0 }
+}
+@container (height < 245px) {
+  .progress div:last-child { display: none }
+}

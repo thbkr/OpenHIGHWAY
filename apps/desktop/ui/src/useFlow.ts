@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppEvent,
   FlowGraph,
@@ -54,6 +54,7 @@ function update(session: Session, event: AppEvent, now: string): Session {
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
   initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session) {
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
+  const [lvsLogs, setLvsLogs] = useState<LogLine[]>();
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState(initialRuns);
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
@@ -62,6 +63,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const [logRevision, reload] = useState(0);
   const [archive, setArchive] = useState<{ key: string; lines: LogLine[]; error?: string }>();
   function selectRun(runId?: string) {
+    setLvsLogs(undefined);
     setReview(runId);
     reload(n => n + 1);
   }
@@ -73,7 +75,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   useEffect(() => {
     setError("");
     function simulationLog(event: AppEvent) {
-      if (event.event !== "log_batch" || event.run_id !== "sim-" + project.id) return false;
+      if (event.event !== "log_batch") return false;
+      if (event.run_id === "lvs-" + project.id) {
+        setLvsLogs(lines => [...(lines ?? []), ...event.lines]);
+        return true;
+      }
+      if (event.run_id !== "sim-" + project.id) return false;
       simStream.current?.(event.lines);
       return true;
     }
@@ -114,6 +121,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         if (event.event === "run_started") {
           if (event.graph.id !== graph.id || event.graph.backend_id !== graph.backend_id) return;
           setStarting(false);
+          setLvsLogs(undefined);
           setReview(undefined);
         }
         if (event.event === "run_finished") {
@@ -179,7 +187,8 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
   }
 
-  const runs = history.filter((r) => r.project_id === project.id && r.backend_id === project.backend_id);
+  const runs = useMemo(() => history.filter(r => r.project_id === project.id && r.backend_id === project.backend_id),
+    [history, project.id, project.backend_id]);
   const selected = runs.find((r) => r.run_id === review) ?? (session.active ? undefined : runs.at(-1));
   // Keep archived logs separate so a late response cannot replace the live stream.
   const showSession = !review && (sampleSession || session.runId === selected?.run_id);
@@ -198,6 +207,11 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   return {
     ...session,
     simStream,
+    review,
+    reviewing: !!review,
+    setHistory,
+    lvsLogs,
+    setLvsLogs,
     recordLvs(count: number) {
       const latest = runs.at(-1);
       setHistory(prev => prev.map(run => run !== latest ? run : {

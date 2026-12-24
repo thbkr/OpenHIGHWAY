@@ -1,3 +1,4 @@
+import { Splitter } from "./Splitter";
 import { useState } from "react";
 import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
 import type { ConfigField, ConfigSchema, GeneratedConfigBundle, ProjectManifest } from "./contracts/protocol";
@@ -230,6 +231,7 @@ export function Config({
           ))}
         </fieldset>
       </div>
+      <Splitter pane="config" />
       <div className="preview">
         <div className="strip">
           Generated files <small className="push">{pending ? "Updating…" : "Read only"}</small>
