@@ -151,6 +151,7 @@ pub(crate) fn create(
         top_module: template.top_module.into(),
         source_files: template.sources.iter().map(|(p, _)| inside(p)).collect(),
         sim_files: vec![],
+        sim_profiles: vec![],
         target: ExecutionTargetConfig::Docker {
             image: template.docker_image.into(),
             mounts: vec![],

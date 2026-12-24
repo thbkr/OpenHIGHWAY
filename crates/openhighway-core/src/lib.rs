@@ -17,6 +17,7 @@ pub mod schema;
 pub mod v03;
 pub mod v032;
 pub mod v033;
+pub mod v034;
 pub mod workspace;
 
 pub use backend::*;
@@ -29,4 +30,5 @@ pub use schema::*;
 pub use v03::*;
 pub use v032::*;
 pub use v033::*;
+pub use v034::*;
 pub use workspace::*;

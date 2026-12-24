@@ -532,6 +532,7 @@ fn project(backend_id: &str, sources: &[&str], config: Value) -> ProjectManifest
         top_module: "chip_top".into(),
         source_files: sources.iter().map(|s| s.to_string()).collect(),
         sim_files: vec![],
+        sim_profiles: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         config,
         macros: vec![],

@@ -114,6 +114,7 @@ fn request(simulator: RtlSimulator) -> RtlSimRequest {
             top_module: "dut".into(),
             source_files: vec!["rtl/dut.v".into(), "constraint.sdc".into()],
             sim_files: vec![],
+            sim_profiles: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
             macros: vec![],
@@ -126,6 +127,9 @@ fn request(simulator: RtlSimulator) -> RtlSimRequest {
         extra_sources: vec![],
         plusargs: vec![],
         source_files_override: None,
+        sim_mode: Default::default(),
+        build_profile: Default::default(),
+        clean_build: false,
     }
 }
 

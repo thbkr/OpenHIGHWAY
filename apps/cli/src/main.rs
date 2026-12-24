@@ -297,6 +297,9 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                 extra_sources,
                 plusargs,
                 source_files_override: None,
+                sim_mode: Default::default(),
+                build_profile: Default::default(),
+                clean_build: false,
             };
             let runs = run_manager(workspace.root()?);
             return sim::simulate(&runs, request).await;

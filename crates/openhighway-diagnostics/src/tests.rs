@@ -20,6 +20,7 @@ fn request(backend: &str, logs: &[&str]) -> AnalyzeDiagnosticsRequest {
                 "tb/ota.spice".into(),
             ],
             sim_files: vec![],
+            sim_profiles: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
             macros: vec![],

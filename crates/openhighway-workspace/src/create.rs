@@ -531,6 +531,7 @@ impl ProjectStore {
             top_module: top_module.unwrap_or_default(),
             source_files: paths(&findings.source_files),
             sim_files: paths(&findings.sim_files),
+            sim_profiles: vec![],
             target,
             config: configuration(request, clock_port, sdc)?,
             macros: vec![],

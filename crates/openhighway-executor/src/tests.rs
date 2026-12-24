@@ -194,6 +194,7 @@ pub(crate) fn project(actions: &[(&str, &str)]) -> ProjectManifest {
         top_module: "top".into(),
         source_files: vec![],
         sim_files: vec![],
+        sim_profiles: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         config: actions
             .iter()

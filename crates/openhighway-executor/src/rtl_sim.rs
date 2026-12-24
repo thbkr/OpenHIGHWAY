@@ -221,6 +221,8 @@ impl Simulation {
             stdout: String::new(),
             stderr: String::new(),
             error: None,
+            cache_hit: false,
+            sim_mode_used: self.request.sim_mode,
         };
         match self.attempt(cancel, timeout, &mut result).await {
             Ok(()) => {}

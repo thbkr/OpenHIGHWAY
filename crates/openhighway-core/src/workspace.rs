@@ -147,6 +147,7 @@ mod tests {
             top_module: "counter".into(),
             source_files: vec!["rtl/counter.v".into()],
             sim_files: vec![],
+            sim_profiles: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
             macros: vec![],

@@ -110,6 +110,7 @@ export interface ProjectManifest {
   top_module: string;
   source_files: string[];
   sim_files?: string[];
+  sim_profiles?: SimProfile[];
   target: ExecutionTargetConfig;
   config: Record<string, unknown>;
   macros: MacroReference[];
@@ -460,6 +461,9 @@ export interface RtlSimRequest {
   extra_sources: string[];
   plusargs?: string[];
   source_files_override?: string[] | null;
+  sim_mode?: SimMode;
+  build_profile?: SimBuildProfile;
+  clean_build?: boolean;
 }
 
 export interface RtlSimResult {
@@ -470,6 +474,8 @@ export interface RtlSimResult {
   stdout: string;
   stderr: string;
   error?: string | null;
+  cache_hit?: boolean;
+  sim_mode_used?: SimMode;
 }
 
 export interface SweepAxis {
@@ -744,4 +750,88 @@ export interface ExtractOdbDefRequest {
 
 export interface ExtractOdbDefResponse {
   def_path: string;
+}
+
+// --- v0.3.4 Contracts (crates/openhighway-core/src/v034.rs) ---
+
+export type SimMode = "rtl" | "post_synth" | "post_pnr";
+export type SimBuildProfile = "fast_debug" | "fast_run";
+
+export interface SimProfile {
+  testbench_file: string;
+  top_module?: string | null;
+  simulator: RtlSimulator;
+  sim_mode?: SimMode;
+  build_profile?: SimBuildProfile;
+  plusargs?: string[];
+  source_files_override?: string[] | null;
+  extra_sources?: string[];
+}
+
+export interface CancelSimResponse {
+  cancelled: boolean;
+}
+
+export interface RtlLintRequest {
+  project: ProjectManifest;
+  files?: string[];
+}
+
+export interface RtlLintIssue {
+  severity: DiagnosticSeverity;
+  code: string;
+  file_path?: string | null;
+  line?: number | null;
+  column?: number | null;
+  message: string;
+  snippet?: string | null;
+}
+
+export interface RtlLintResponse {
+  tool_used: string;
+  duration_ms: number;
+  passed: boolean;
+  error_count: number;
+  warning_count: number;
+  issues: RtlLintIssue[];
+  raw_output: string;
+}
+
+export interface RunLvsRequest {
+  project: ProjectManifest;
+  gds_path?: string | null;
+  netlist_path?: string | null;
+}
+
+export interface LvsMismatch {
+  kind: string;
+  summary: string;
+}
+
+export interface LvsResult {
+  supported: boolean;
+  passed: boolean;
+  pdk_mapped?: string | null;
+  error_count: number;
+  matched_nets?: number | null;
+  matched_devices?: number | null;
+  mismatches: LvsMismatch[];
+  report_path?: string | null;
+  duration_ms: number;
+  detail: string;
+}
+
+export type EdgeDirection = "prev" | "next";
+
+export interface WaveformEdgeRequest {
+  document_id: string;
+  signal_id: string;
+  from_x: number;
+  direction: EdgeDirection;
+}
+
+export interface WaveformEdgeResponse {
+  found: boolean;
+  x?: number | null;
+  value?: string | null;
 }

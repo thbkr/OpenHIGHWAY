@@ -44,6 +44,9 @@ pub struct ProjectManifest {
     /// Simulation-only files (testbenches, assertions, scoreboards) kept separate from synthesis sources.
     #[serde(default)]
     pub sim_files: Vec<String>,
+    /// Saved per-testbench simulation profiles persisted in `.ohw` for 1-click Re-run.
+    #[serde(default)]
+    pub sim_profiles: Vec<crate::SimProfile>,
     pub target: ExecutionTargetConfig,
     /// Backend-specific typed configuration values (transformed into config.mk / config.json / spice deck).
     pub config: ConfigValues,

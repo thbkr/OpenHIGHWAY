@@ -179,6 +179,15 @@ pub struct RtlSimRequest {
     /// (prevents duplicate-module errors with unit testbenches or stubs).
     #[serde(default)]
     pub source_files_override: Option<Vec<String>>,
+    /// Abstraction level to simulate (`rtl`, `post_synth`, or `post_pnr`).
+    #[serde(default)]
+    pub sim_mode: crate::SimMode,
+    /// Compiler optimization profile (`fast_debug` vs `fast_run`).
+    #[serde(default)]
+    pub build_profile: crate::SimBuildProfile,
+    /// Force clean rebuild ignoring cached Verilator object directory.
+    #[serde(default)]
+    pub clean_build: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,6 +200,12 @@ pub struct RtlSimResult {
     pub stdout: String,
     pub stderr: String,
     pub error: Option<String>,
+    /// True if a cached compiled binary was reused (skipping recompilation).
+    #[serde(default)]
+    pub cache_hit: bool,
+    /// Abstraction level actually simulated.
+    #[serde(default)]
+    pub sim_mode_used: crate::SimMode,
 }
 
 // --- 2. Parameter Sweep & Pareto Front Explorer ---

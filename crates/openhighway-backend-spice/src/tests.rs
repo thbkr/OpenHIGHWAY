@@ -21,6 +21,7 @@ fn sample_project() -> ProjectManifest {
         top_module: "opamp_top".into(),
         source_files: vec!["spice/opamp_top.spice".into()],
         sim_files: vec![],
+        sim_profiles: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         // The UI sends form values as text.
         config: BTreeMap::from([
