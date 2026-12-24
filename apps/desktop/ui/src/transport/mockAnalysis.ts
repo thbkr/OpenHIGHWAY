@@ -48,7 +48,9 @@ export abstract class MockAnalysis extends MockWorkspace {
     });
   }
   async describeWaveform(documentId: string) {
-    if (documentId !== "demo_waveform") await this.readWorkspaceFile(documentId);
+    // Detached mock windows can reconstruct a generated regression trace from its ID alone.
+    const regression = /^\.openhighway-work\/[^/]+\/regressions\/[a-f0-9-]{36}\/tb_\d+\.vcd$/.test(documentId);
+    if (!regression && documentId !== "demo_waveform") await this.readWorkspaceFile(documentId);
     return describe(documentId);
   }
   async queryWaveform(req: WaveformQueryRequest) {
@@ -147,7 +149,7 @@ export abstract class MockAnalysis extends MockWorkspace {
     }
   }
 
-  private async simulate(req: RtlSimRequest, signal: AbortSignal): Promise<RtlSimResult> {
+  protected async simulate(req: RtlSimRequest, signal: AbortSignal, output?: string): Promise<RtlSimResult> {
     const { simulator, testbench_file, extra_sources, plusargs = [], project } = req;
     const top = req.top_module?.trim() ?? "";
     const { topError, argsError } = simulationErrors(req);
@@ -181,7 +183,7 @@ export abstract class MockAnalysis extends MockWorkspace {
       if (!checkpoints.some(cp => sim_mode_used === "post_synth" ? cp.node_id === "synth" : cp.gds_path))
         return { ...base, succeeded: false, error: "Generate the requested gate netlist before simulation." };
     }
-    this.listeners.forEach(listener => listener({ event: "log_batch", run_id: "sim-" + project.id, lines: [
+    if (!output) this.listeners.forEach(listener => listener({ event: "log_batch", run_id: "sim-" + project.id, lines: [
       { node_id: "sim", seq: 1, timestamp: new Date().toISOString(), severity: "stdout",
         text: (cache_hit ? "Cached build" : "Compiling") + " · " + testbench_file },
     ] }));
@@ -191,7 +193,7 @@ export abstract class MockAnalysis extends MockWorkspace {
     });
     if (signal.aborted) return { ...base, succeeded: false, error: "Simulation cancelled." };
     this.builds.set(project.id, [...builds.filter(k => k !== key), key].slice(-8));
-    const waveform_path = ".openhighway-work/" + project.id + "/simulation.vcd";
+    const waveform_path = output ?? ".openhighway-work/" + project.id + "/simulation.vcd";
     await this.writeWorkspaceFile(waveform_path, "$timescale 1ns $end\n", true);
     const stdout = [
       "Simulated testbench " + testbench_file,

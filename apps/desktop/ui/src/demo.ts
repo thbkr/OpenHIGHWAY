@@ -26,7 +26,8 @@ function project(top: string, name: string, files: string[], backend: string): P
 }
 
 export const projects = [
-  project("picorv32", "PicoRV32", ["rtl/picorv32.v", "rtl/registers.sv"], "orfs"),
+  { ...project("picorv32", "PicoRV32", ["rtl/picorv32.v", "rtl/registers.sv"], "orfs"),
+    sim_files: ["sim/tb_picorv32.sv", "sim/tb_reset.sv", "sim/assertions_a.sv"] },
   project("counter", "Counter", ["rtl/counter.v"], "librelane"),
   project("opamp_top", "Two-stage OpAmp", ["spice/opamp_top.spice"], "spice"),
 ];

@@ -1,3 +1,5 @@
+import { DigitalTable } from "./DigitalTable";
+import { FormalLec, SignoffTables, Tapeout, type DigitalProps } from "./DigitalSignoff";
 import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
@@ -330,15 +332,14 @@ export function Dashboard({
   open,
   analog,
   documentId,
-  projectName,
-  projectId,
+  project, locked, lec, progress, command, openReport,
   reportRevision,
   runs,
   metrics,
   selected,
   selectRun,
   live,
-}: Pick<Verification, "lvs"> & {
+}: Pick<Verification, "lvs"> & DigitalProps & {
   physical?: React.ReactNode;
   lvsEnabled: boolean;
   lvsProgress?: string;
@@ -346,8 +347,6 @@ export function Dashboard({
   documentId: string;
   open: (path?: string) => void;
   analog: boolean;
-  projectName: string;
-  projectId: string;
   reportRevision: number;
   runs: RunRecord[];
   metrics?: RunMetrics;
@@ -355,9 +354,11 @@ export function Dashboard({
   selectRun: (id?: string) => void;
   live: boolean;
 }) {
+  const { name: projectName, id: projectId } = project;
+  const digital = project.domain !== "analog";
   const [pvt, setPvt] = useState(analog);
   const [details, showReport] = useState(false);
-  if (details && !analog) return <ReportPanel client={client} projectId={projectId}
+  if (details && digital) return <ReportPanel client={client} projectId={projectId}
     revision={reportRevision} live={live} back={() => showReport(false)} />;
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
@@ -395,9 +396,10 @@ export function Dashboard({
           </select>
           <ChevronDown />
         </label>
-        {!analog && <button className="report-link" onClick={() => showReport(true)}>
+        {digital && <button className="report-link" onClick={() => showReport(true)}>
           <FileChartColumn />Design Report
         </button>}
+        {digital && <Tapeout {...{ project, client, locked }} />}
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
           <div className="checks">
@@ -420,7 +422,10 @@ export function Dashboard({
         )}
       </div>
       {analog ? (
-        summary && <CornerOverview summary={summary} />
+        <>
+          {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
+          {summary && <CornerOverview summary={summary} />}
+        </>
       ) : (
         <>
           <div className="digital-summary">
@@ -428,6 +433,7 @@ export function Dashboard({
               <progress aria-label="LVS in progress" /> {lvsProgress || "Starting LVS…"}
             </div>}
             {latest && <LvsPanel lvs={lvs} />}
+            {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
             <Summary data={data} />
             {signoff && <SignoffChecks data={signoff} />}
           </div>
@@ -561,6 +567,7 @@ function ReportPanel({ client, projectId, revision, live, back }: {
     return () => { active = false; };
   }, [client, projectId, revision, live, retry]);
 
+  const hasCorners = report?.critical_paths.some(p => !!p.corner);
   const power = report?.power;
   const parts = [
     ["Internal", power?.internal_mw, "var(--accent)"],
@@ -595,6 +602,7 @@ function ReportPanel({ client, projectId, revision, live, back }: {
           </div>
         </> : <p>No power report available.</p>}
       </section>
+      <SignoffTables report={report} />
       <section className="panel">
         <div className="panel-title">
           <h3>Critical Timing Paths</h3>
@@ -603,20 +611,15 @@ function ReportPanel({ client, projectId, revision, live, back }: {
             <option value={0}>All</option>
           </select></label>
         </div>
-        {report.critical_paths.length ? <div className="table-wrap">
-          <table><thead><tr>
-            <th>Rank</th><th>Type</th><th>Startpoint → Endpoint</th><th>Slack (ns)</th>
-            <th>Arrival (ns)</th><th>Required (ns)</th><th>Logic levels</th>
-          </tr></thead>
-          <tbody>{report.critical_paths.slice(0, limit || undefined).map((p, i) =>
-            <tr key={i}>
-              <td>#{p.rank}</td><td className="path-type">{p.path_type}</td>
-              <td className="path-name">{p.startpoint} → {p.endpoint}</td>
-              <td className={p.slack_ns < 0 ? "red" : "green"}>{fmt(p.slack_ns, 3, true)}</td>
-              <td>{fmt(p.arrival_ns, 3)}</td><td>{fmt(p.required_ns, 3)}</td><td>{p.logic_levels ?? "—"}</td>
-            </tr>)}</tbody>
-          </table>
-        </div> : <p>No timing paths available.</p>}
+        {report.critical_paths.length ? <DigitalTable title="Critical Timing Paths"
+          columns={["Rank", ...(hasCorners ? ["Corner"] : []), "Type", "Startpoint → Endpoint", "Slack (ns)",
+            "Arrival (ns)", "Required (ns)", "Logic levels"]}
+          rows={report.critical_paths.slice(0, limit || undefined).map(p => [
+            "#" + p.rank, ...(hasCorners ? [p.corner || "—"] : []), <span className="path-type">{p.path_type}</span>,
+            <code className="path-name">{p.startpoint} → {p.endpoint}</code>,
+            <span className={p.slack_ns < 0 ? "red" : "green"}>{fmt(p.slack_ns, 3, true)}</span>,
+            fmt(p.arrival_ns, 3), fmt(p.required_ns, 3), p.logic_levels,
+          ])} /> : <p>No timing paths available.</p>}
       </section>
       <section className="panel">
         <h3 className="panel-title">Hierarchy Area Breakdown</h3>

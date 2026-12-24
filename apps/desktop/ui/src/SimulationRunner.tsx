@@ -1,3 +1,4 @@
+import { Regression, type RegressionProps } from "./Regression";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Play, RotateCw, Settings, Square } from "lucide-react";
 import type { LogLine, ProjectManifest, RtlSimResult, SimProfile, TestbenchInfo } from "./contracts/protocol";
@@ -33,7 +34,10 @@ function Console({ text, files, jump }: Pick<RunnerProps, "jump"> & { text: stri
   return <pre className="sim-console" role="log" ref={element}>{parts}{text.slice(offset) || (!text && "Ready for simulation.")}</pre>;
 }
 
-export function SimulationRunner({ client, project, locked, busyChanged, stream, save, jump, open, active }: RunnerProps & {
+export function SimulationRunner({ client, project, locked, busyChanged, stream, save, jump, open, active,
+  suite, toggle, regressions, merge, connected }: RunnerProps & RegressionProps & {
+  suite: boolean;
+  toggle: () => void;
   active: boolean;
   open: (id: string, bench: string) => void;
 }) {
@@ -189,10 +193,12 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
       {modePicker}{plusargs}
       <div className="actions">{action(true)}</div>
       <button onClick={() => configure(true)}><Settings />Configure</button>
+      <button aria-pressed={suite} className="purple" onClick={toggle}>Regression &amp; Coverage</button>
       {status}
       {running && <small className="sim-progress" role="status">{logs.trim().split("\n").at(-1) || "Running simulation…"}</small>}
       {!config && (error || invalid) && <small className="red" role="alert">{error || invalid}</small>}
     </div>
+    <Regression {...{ suite, client, project, locked, jump, benches, loading, open, regressions, merge, connected }} />
     {config && active && <Modal title="Configure Simulation" close={() => configure(false)}>
       <div className="sim-setup">
         <fieldset disabled={running || loading} className="sim-inputs">

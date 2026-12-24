@@ -20,7 +20,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type {
-  ConfigSchema, DetachedPanelKind,
+  ConfigSchema, DetachedPanelKind, LecTargetStage,
   FlowGraph,
   GeneratedConfigBundle,
   ProjectManifest, RtlScanReport,
@@ -35,7 +35,6 @@ import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
 import type { SourceLocation } from "./Sources";
 import { hasFinalGds, useVerification } from "./Verification";
-import { Waveforms } from "./Waveforms";
 import { Sweep } from "./Sweep";
 import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
@@ -44,6 +43,7 @@ import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
 import { parseProject } from "./projectFile";
+import { useLec } from "./useLec";
 import { useSignoff } from "./useSignoff";
 import { useFlow } from "./useFlow";
 import { PanelBar } from "./PanelBar";
@@ -55,7 +55,9 @@ import "./style.css";
 import "./docking.css";
 import "./analog.css";
 import "./physical.css";
+import "./digital.css";
 
+const Waveforms = lazy(async () => ({ default: (await import("./Waveforms")).Waveforms }));
 const MonteCarlo = lazy(async () => ({ default: (await import("./MonteCarlo")).MonteCarlo }));
 const AnalogSignoff = lazy(() => import("./AnalogSignoff"));
 
@@ -259,6 +261,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
+  const lec = useLec(client, manifest, opened + ":" + cleanRevision);
+  const lecState = remote?.lec ?? lec.state;
   const physical = useSignoff(client, project, opened + ":" + cleanRevision, change);
   const signoff = remote?.physical ?? physical.state;
   const flow = useFlow(client, project, current ? plan.graph : undefined, initial.runs,
@@ -272,13 +276,21 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     goTo({ ...location });
     setTab("Sources");
   }
+  function beginVerification() {
+    select(undefined);
+    collapse(false);
+    flow.setVerificationLogs([]);
+  }
+  function runLec(stage: LecTargetStage | "cancel") {
+    if (stage !== "cancel") {
+      if (locked) return;
+      beginVerification();
+    }
+    void lec.command(stage);
+  }
   const verification = useVerification(client, manifest, opened + ":" + cleanRevision,
-    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"), () => {
-      select(undefined);
-      collapse(false);
-      flow.setLvsLogs([]);
-    });
-  const locked = !!signoff.active || remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
+    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"), beginVerification);
+  const locked = !!lecState.active || !!signoff.active || remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const metrics = remote?.active ? remote.metrics : flow.metrics;
   const documentId = layoutDocument(metrics, sample);
@@ -291,24 +303,24 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }, [remote, current, plan, flow.nodes, checkpoints, flow.selected, flow.runs, flow.running, flow.reviewing, flow.runId, sample]);
   const selected = nodes.find(n => n.id === stage);
   const lvsBusy = !!verification.lvs?.busy;
-  const lvsMode = !!flow.lvsLogs;
-  const dockLogs = flow.lvsLogs ?? flow.logs;
+  const verificationMode = !!flow.verificationLogs;
+  const dockLogs = flow.verificationLogs ?? flow.logs;
   const context = useMemo<Context>(() => ({
     project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
-    physical: physical.state, lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
+    lec: lec.state, physical: physical.state, lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
   }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
-    nodes, flow.metrics, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
-  const link = usePanelLink(!!detached, context, dockLogs, lvsMode, receive, dispatch);
+    nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
+  const link = usePanelLink(!!detached, context, dockLogs, verificationMode, receive, dispatch);
   const displayLogs = link.remote?.lines ?? dockLogs;
-  const liveLvs = link.remote?.lvs ?? lvsMode;
+  const liveVerification = link.remote?.verification ?? verificationMode;
   const lvs = remote && verification.lvs ? {
     ...verification.lvs, busy: remote.lvsBusy, result: remote.lvs, error: remote.lvsError ?? "",
     run: async () => link.send({ type: "runLvs" }), cancel: async () => link.send({ type: "cancelLvs" }),
   } : verification.lvs;
   useEffect(() => {
-    if (liveLvs) { setStage(undefined); collapse(false); }
-  }, [liveLvs]);
+    if (liveVerification) { setStage(undefined); collapse(false); }
+  }, [liveVerification]);
 
   function receive(value: Context) {
     if (value.project.id !== project.id) {
@@ -353,6 +365,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         }
         break;
       case "review": selectRun(action.id); break;
+      case "lec": runLec(action.stage); break;
       case "physical": if (!locked || action.command.kind === "cancel") void physical.run(action.command); break;
       case "runLvs": if (!locked) void verification.lvs?.run(); break;
       case "cancelLvs": void verification.lvs?.cancel(); break;
@@ -362,7 +375,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
   function clearLogs() {
     if (link.remote) link.send({ type: "clear" });
-    else if (flow.lvsLogs) flow.setLvsLogs([]);
+    else if (flow.verificationLogs) flow.setVerificationLogs([]);
     else flow.clear();
   }
   function selectRun(id?: string) {
@@ -461,7 +474,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setProfileUpdate(undefined);
     if (!detached) setTab("PPA & Timing");
     setWaveform(undefined);
-    flow.setLvsLogs(undefined);
+    flow.setVerificationLogs(undefined);
     collapse(false);
     setSourceDirty(false);
     setProjectError("");
@@ -642,9 +655,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         <ProjectTools resetLayout={reset} backends={backends}
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
-          sweepActive={[...flow.sweeps, ...flow.mcRuns].some(s => !s.completed && !s.cancelled)}
+          sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
           cleaned={() => {
             setArtifact(undefined);
+            flow.resetRegressions();
             bumpCleanRevision(n => n + 1);
             reloadCheckpoints(n => n + 1);
             setLayoutRevision(n => n + 1);
@@ -804,17 +818,19 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           {right && <Splitter pane="split" />}
           {visible("PPA & Timing") && <div {...pane("PPA & Timing")}>
             <Dashboard
+              project={manifest} locked={locked} lec={lecState}
+              command={stage => detached && remote ? link.send({ type: "lec", stage }) : runLec(stage)}
+              progress={liveVerification ? displayLogs.at(-1)?.text : undefined}
+              openReport={path => jump({ path, generated: true })}
               physical={project.backend_id === "spice" && <Suspense fallback="Loading signoff…">
                 <AnalogSignoff client={client} project={project} update={change} locked={locked}
                   runs={remote?.runs ?? flow.runs} state={signoff} open={path => jump({ path, generated: true })}
                   run={command => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command)} />
               </Suspense>}
-              lvs={lvs} lvsProgress={liveLvs ? displayLogs.at(-1)?.text : undefined}
+              lvs={lvs} lvsProgress={liveVerification ? displayLogs.at(-1)?.text : undefined}
               lvsEnabled={!locked && hasFinalGds(checkpoints, documentId)}
               key={opened + project.id + project.backend_id}
               documentId={documentId}
-              projectName={project.name}
-              projectId={project.id}
               reportRevision={cleanRevision}
               runs={flow.runs}
               metrics={metrics}
@@ -828,13 +844,16 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           </div>}
           {(visible("Waveforms") || showWaves) && (
             <div {...pane("Waveforms")}>
-              <Waveforms sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
-                doc={waveform} onDocument={doc => {
-                  setWaveform(doc);
-                  if (detached) link.send({ type: "waveforms", doc });
-                }}
-                project={manifest} client={client} locked={locked} stream={flow.simStream}
-                jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
+              <Suspense fallback="Opening waveforms…">
+                <Waveforms regressions={flow.regressions} merge={flow.mergeRegressionRuns} connected={flow.connected}
+                  sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
+                  doc={waveform} onDocument={doc => {
+                    setWaveform(doc);
+                    if (detached) link.send({ type: "waveforms", doc });
+                  }}
+                  project={manifest} client={client} locked={locked} stream={flow.simStream}
+                  jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
+              </Suspense>
             </div>
           )}
           {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
@@ -916,14 +935,14 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           </div>}
         </div>
       </main>}
-      {(!detached || detached === "logs") && <Dock key={opened + ":" + flow.logRevision + ":" + liveLvs + ":" + !!lvs?.busy}
+      {(!detached || detached === "logs") && <Dock key={opened + ":" + flow.logRevision + ":" + liveVerification + ":" + !!lvs?.busy + ":" + !!lecState.active}
         pop={detached ? undefined : () => pop("logs")}
         maximized={maximized} maximize={() => { collapse(false); maximize(!maximized); }}
         {...selection}
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
-        archivedId={liveLvs ? undefined : flow.archivedId}
-        loading={!liveLvs && !link.remote && flow.loadingLogs}
+        archivedId={liveVerification ? undefined : flow.archivedId}
+        loading={!liveVerification && !link.remote && flow.loadingLogs}
         logs={displayLogs}
         clear={clearLogs}
         collapsed={collapsed}

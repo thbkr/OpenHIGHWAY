@@ -1,0 +1,159 @@
+import { useState } from "react";
+import { FileArchive, FolderOpen, Play, ShieldCheck, Square } from "lucide-react";
+import type { DesignReport, LecTargetStage, ProjectManifest, TapeoutExportResponse } from "./contracts/protocol";
+import type { OpenHighwayClient } from "./transport/client";
+import type { LecState } from "./useLec";
+import { Badge, DigitalTable } from "./DigitalTable";
+import { Modal } from "./Modal";
+
+export type DigitalProps = {
+  project: ProjectManifest;
+  locked: boolean;
+  lec: LecState;
+  progress?: string;
+  command: (stage: LecTargetStage | "cancel") => void;
+  openReport: (path: string) => void;
+};
+
+const stages = { post_synth: "Post-Synthesis", post_pnr: "Post-PnR" };
+
+export function FormalLec({ lec, progress, locked, command, openReport }: Omit<DigitalProps, "project">) {
+  const { result, active, cancelling, error } = lec;
+  const [target, select] = useState<LecTargetStage>();
+  const stage = active ?? target ?? result?.target_stage ?? "post_synth";
+  return <section className="panel lec" aria-label="Formal LEC">
+    <div className="digital-row">
+      <h3><ShieldCheck className="purple" />Formal LEC</h3>
+      <small>RTL vs. gate netlist</small>
+      <select className="push" aria-label="LEC stage" value={stage} disabled={!!active}
+        onChange={e => select(e.target.value as LecTargetStage)}>
+        {Object.entries(stages).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
+      </select>
+      {active ? <button className="cancel" disabled={cancelling} onClick={() => command("cancel")}>
+        <Square />{cancelling ? "Cancelling…" : "Cancel"}
+      </button> : <button className="report-link" disabled={locked} onClick={() => command(stage)}><Play />Run LEC</button>}
+    </div>
+    {active && <div className="digital-row" role="status"><progress aria-label="LEC in progress" />{progress || "Starting LEC…"}</div>}
+    {error && <div role="alert" className="error">{error}</div>}
+    {result && <>
+      <div className="digital-row">
+        <Badge status={result.passed ? "Pass" : "Fail"} />
+        <code className="digital-badge purple">{result.engine}</code>
+        <small title={result.netlist_path}>{stages[result.target_stage]} · {result.duration_ms} ms</small>
+        <span>{result.checked_points} checked</span>
+        <span className={result.unproven_points ? "red" : "green"}>{result.unproven_points} unproven</span>
+        {result.report_path && <button className="purple push" onClick={() => openReport(result.report_path!)}>Open LEC Report</button>}
+      </div>
+      <small>{result.detail}</small>
+      {!!result.mismatches?.length && <DigitalTable title="LEC mismatches" columns={["Signal", "Reason"]}
+        rows={result.mismatches.map(m => [m.signal, m.reason])} />}
+    </>}
+  </section>;
+}
+
+const num = (value?: number | null) => value == null ? "—" : value.toLocaleString("en-US", { maximumSignificantDigits: 5 });
+const pair = (a?: number | null, b?: number | null) => num(a) + " / " + num(b);
+
+export function SignoffTables({ report }: { report: DesignReport }) {
+  const { sta_corners: corners, ir_drop: nets } = report;
+  return <>
+    <section className="panel">
+      <h3 className="panel-title">Multi-Corner STA</h3>
+      {corners?.length ? <DigitalTable title="Multi-Corner STA"
+        columns={["Corner", "Status", "Setup WNS/TNS (ns)", "Hold WNS/TNS (ns)", "Max Slew/Cap violations", "Power (mW)"]}
+        rows={corners.map(c => [c.corner_name, <Badge status={c.passed ? "Pass" : "Fail"} />,
+          pair(c.setup_wns_ns, c.setup_tns_ns), pair(c.hold_wns_ns, c.hold_tns_ns),
+          pair(c.max_slew_violations, c.max_cap_violations), num(c.total_power_mw)])} />
+        : <p>No timing corners reported.</p>}
+    </section>
+    <section className="panel">
+      <h3 className="panel-title">Static IR Drop (PSM)<small className="push">Limit ≤ 5%</small></h3>
+      {nets?.length ? <DigitalTable title="Static IR Drop (PSM)"
+        columns={["Net", "Corner", "Supply (V)", "Worst Drop (mV)", "Avg Drop (mV)", "Drop %", "Status"]}
+        rows={nets.map(n => [n.net_name, n.corner_name, num(n.supply_v), num(n.worst_drop_mv), num(n.avg_drop_mv),
+          n.drop_pct == null ? "—" : num(n.drop_pct) + "%",
+          <Badge status={n.drop_pct == null ? "missing" : n.drop_pct <= 5 ? "Pass" : "Fail"} />])} />
+        : <p>No power grid report available.</p>}
+    </section>
+  </>;
+}
+
+const options = [
+  ["include_netlists", "Include Netlists & Parasitics"],
+  ["include_reports", "Include Signoff Reports"],
+  ["include_sources", "Include Frozen Sources"],
+] as const;
+
+function digest(hash: string) {
+  return <code title={hash}>{hash.slice(0, 12)}…</code>;
+}
+
+export function Tapeout({ project, client, locked }: Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
+  const [shown, show] = useState(false);
+  const [result, setResult] = useState<TapeoutExportResponse>();
+  const [busy, setBusy] = useState(false);
+  const [error, fail] = useState("");
+  const [revealed, setRevealed] = useState(false);
+  function close() {
+    show(false);
+    setResult(undefined);
+    setRevealed(false);
+    fail("");
+  }
+  async function submit(form: FormData) {
+    setBusy(true);
+    fail("");
+    try {
+      const output_path = String(form.get("output_path")).trim() || undefined;
+      if (output_path && !output_path.endsWith(".zip")) throw new Error("Output path must end in .zip.");
+      setResult(await client.exportTapeoutPackage({ project, output_path, include_netlists: form.has("include_netlists"),
+        include_reports: form.has("include_reports"), include_sources: form.has("include_sources") }));
+    } catch (e) { fail(String(e)); }
+    finally { setBusy(false); }
+  }
+  async function reveal(path: string) {
+    fail("");
+    try {
+      if (!(await client.revealInFileManager(path)).revealed) throw new Error("Could not reveal the archive.");
+      setRevealed(true);
+    } catch (e) { fail(String(e)); }
+  }
+  return <>
+    <button className="report-link" disabled={locked} onClick={() => show(true)}><FileArchive />Export Tapeout ZIP</button>
+    {shown && <Modal title="Tapeout package" close={close} busy={busy}>
+      <div className="tapeout">
+        {!result ? <form onSubmit={e => { e.preventDefault(); void submit(new FormData(e.currentTarget)); }}>
+          <small>{project.top_module} · {project.pdk} · Final GDSII required</small>
+          <fieldset disabled={busy}>
+            {options.map(([name, label]) => <label className="inline-check" key={name}>
+              <input type="checkbox" name={name} defaultChecked />{label}
+            </label>)}
+          </fieldset>
+          <label>Output path (optional)<input name="output_path" placeholder="Use default ZIP path" disabled={busy} /></label>
+          <div className="actions"><button className="primary" disabled={busy || locked}>
+            <FileArchive />{busy ? "Exporting…" : "Export Tapeout ZIP"}
+          </button></div>
+        </form> : <>
+          <h3 role="status" className={result.ready_for_tapeout ? "green" : "red"}>
+            {result.ready_for_tapeout ? "Ready for Tapeout" : "Signoff Issues Found"}
+          </h3>
+          <div><code>{result.zip_path}</code>
+            <small>{result.size_bytes.toLocaleString()} bytes · SHA-256</small><code>{result.archive_sha256}</code>
+          </div>
+          <div className="digital-row">
+            <button className="report-link" onClick={() => reveal(result.zip_path)}><FolderOpen />Reveal ZIP in File Manager</button>
+            {revealed && <small role="status">{client.mode === "mock" ? "Mock reveal complete" : "Revealed"}</small>}
+          </div>
+          {result.warnings?.map((w, i) => <small className="amber" key={i}>{w}</small>)}
+          <h3>Signoff Checklist</h3>
+          <DigitalTable title="Signoff Checklist" columns={["Check", "Status", "Detail"]}
+            rows={result.checklist.map(c => [c.name, <Badge status={c.status} />, c.detail])} />
+          <h3>Archived files <small>{result.files.length}</small></h3>
+          <DigitalTable title="Archived files" columns={["File", "Bytes", "SHA-256"]}
+            rows={result.files.map(f => [f.archive_path, f.size_bytes.toLocaleString(), digest(f.sha256)])} />
+        </>}
+        {error && <div className="error" role="alert">{error}</div>}
+      </div>
+    </Modal>}
+  </>;
+}

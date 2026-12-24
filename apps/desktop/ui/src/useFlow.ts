@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { mergeRegressions } from "./regressionModel";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   AppEvent,
   FlowGraph,
@@ -7,6 +8,7 @@ import type {
   ProjectManifest,
   RunMetrics,
   RunRecord,
+  RegressionRecord,
   MonteCarloRecord,
   SweepRecord,
 } from "./contracts/protocol";
@@ -65,8 +67,18 @@ function update(session: Session, event: AppEvent, now: string): Session {
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
   initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session,
   onPhysicalLog?: (kind: "verify" | "pex", text?: string) => void) {
+  const [regressions, setRegressions] = useState<RegressionRecord[]>([]);
+  const regressionProject = useRef(project.id);
+  useEffect(() => {
+    regressionProject.current = project.id;
+    setRegressions([]);
+  }, [project.id]);
+  const mergeRegressionRuns = useCallback((records: RegressionRecord[]) => {
+    if (regressionProject.current !== project.id) return;
+    setRegressions(prev => mergeRegressions(prev, records.filter(r => r.project_id === project.id)));
+  }, [project.id]);
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
-  const [lvsLogs, setLvsLogs] = useState<LogLine[]>();
+  const [verificationLogs, setVerificationLogs] = useState<LogLine[]>();
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState(initialRuns);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloRecord[]>([]);
@@ -80,7 +92,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const [logRevision, reload] = useState(0);
   const [archive, setArchive] = useState<{ key: string; lines: LogLine[]; error?: string }>();
   function selectRun(runId?: string) {
-    setLvsLogs(undefined);
+    setVerificationLogs(undefined);
     setReview(runId);
     reload(n => n + 1);
   }
@@ -92,6 +104,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   useEffect(() => {
     setError("");
     function handleAuxiliaryEvent(event: AppEvent) {
+      if (event.event === "regression_updated") {
+        if (event.run.project_id === project.id) mergeRegressionRuns([event.run]);
+        return true;
+      }
       if (event.event === "monte_carlo_updated") {
         if (event.run.project_id === project.id) mergeRuns([event.run]);
         return true;
@@ -103,8 +119,8 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
           return true;
         }
       }
-      if (event.run_id === "lvs-" + project.id) {
-        setLvsLogs(lines => [...(lines ?? []), ...event.lines]);
+      if (event.run_id === "lec-" + project.id || event.run_id === "lvs-" + project.id) {
+        setVerificationLogs(lines => [...(lines ?? []), ...event.lines]);
         return true;
       }
       if (event.run_id !== "sim-" + project.id) return false;
@@ -148,7 +164,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         if (event.event === "run_started") {
           if (event.graph.id !== graph.id || event.graph.backend_id !== graph.backend_id) return;
           setStarting(false);
-          setLvsLogs(undefined);
+          setVerificationLogs(undefined);
           setReview(undefined);
         }
         if (event.event === "run_finished") {
@@ -185,7 +201,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, project, sampleSession, onPhysicalLog]);
+  }, [client, graph, project, sampleSession, onPhysicalLog, mergeRegressionRuns]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
@@ -240,12 +256,15 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const loaded = archive?.key === key ? archive : undefined;
   return {
     ...session,
+    regressions,
+    mergeRegressionRuns,
+    resetRegressions: () => setRegressions([]),
     simStream,
     review,
     reviewing: !!review,
     setHistory,
-    lvsLogs,
-    setLvsLogs,
+    verificationLogs,
+    setVerificationLogs,
     recordLvs(count: number) {
       const latest = runs.at(-1);
       setHistory(prev => prev.map(run => run !== latest ? run : {
