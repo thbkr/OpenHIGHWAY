@@ -1,13 +1,19 @@
 //! What the flow backends have in common: reading project settings, and turning results of the
 //! tools into markers and layouts for the viewer.
 
-use openhighway_core::{CoreError, LogSeverity, OverlayKind, OverlayMarker, Result, RunMetrics};
+use openhighway_core::{
+    CoreError, LogSeverity, OverlayKind, OverlayMarker, ProjectManifest, Result, RunMetrics,
+};
 use openhighway_executor::ExecContext;
 
 mod settings;
 
+pub use openhighway_viz_core::{
+    Area, DieSize, EdgePins, Orientation, PlacedMacro, edge_pins, macro_references, other_pins,
+    placed_macros,
+};
 pub use openhighway_workspace::{is_plain_path, is_systemverilog, is_verilog_header};
-pub use settings::{Area, Floorplan, Settings, check, is_identifier, is_name_char, work_dir};
+pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
 
 /// Makes slang read all files as one, like the other tools do. Otherwise, macros of a listed header
 /// are unknown to the files after it, and a package in it is defined again where it is included.
@@ -41,6 +47,17 @@ pub fn include_dirs(sources: &[String]) -> Vec<String> {
         }
     }
     dirs
+}
+
+/// Files of the macros that the tools read.
+pub fn macro_files(project: &ProjectManifest) -> Vec<String> {
+    let files = project.macros.iter().flat_map(|reference| {
+        let library = reference.lib_path.as_ref();
+        [&reference.lef_path, &reference.gds_path]
+            .into_iter()
+            .chain(library)
+    });
+    files.filter(|file| !file.is_empty()).cloned().collect()
 }
 
 /// Brings the final layout and its markers to the local workspace, where the viewer opens them.

@@ -131,6 +131,102 @@ fn explicit_areas_replace_the_utilization() {
     }
 }
 
+/// A memory in a generate block and pins, as the floorplan editor saves them.
+fn floorplanned() -> ProjectManifest {
+    let mut project = sample_project();
+    let ram = json!({
+        "name": "ram", "lef_path": "ip/ram.lef", "gds_path": "ip/ram.gds", "lib_path": "ip/ram.lib",
+    });
+    project.macros = vec![serde_json::from_value(ram).unwrap()];
+    let plan = json!({
+        "die_area_um": [0, 0, 400, 300],
+        "macro_placements": [
+            { "instance_name": "g_bank[1].u_ram", "macro_name": "ram", "x_um": 20, "y_um": 30.5,
+              "orientation": "FS", "halo_um": [5, 6, 10, 2] },
+        ],
+        "io_pin_groups": [
+            { "edge": "south", "patterns": ["clk", "rst_n"] },
+            { "edge": "west", "patterns": ["data_*"], "spacing_multiplier": 2.0 },
+        ],
+    });
+    project.floorplan = Some(serde_json::from_value(plan).unwrap());
+    project
+}
+
+#[test]
+fn a_floorplan_places_macros_and_pins() {
+    let backend = LibreLaneBackend::new();
+    let project = floorplanned();
+    let files = backend.generate_config(&project).unwrap().files;
+    let config: Value = serde_json::from_str(&files["config.json"]).unwrap();
+    assert_eq!(
+        config["MACROS"],
+        json!({ "ram": {
+            "gds": ["ip/ram.gds"],
+            "lef": ["ip/ram.lef"],
+            "lib": { "*": ["ip/ram.lib"] },
+            "instances": {
+                "g_bank[1].u_ram": { "location": [20.0, 30.5], "orientation": "FS" },
+            },
+        }})
+    );
+    assert_eq!(config["DIE_AREA"], json!([0.0, 0.0, 400.0, 300.0]));
+    assert_eq!(config["FP_SIZING"], "absolute");
+    // The larger one of opposite sides.
+    assert_eq!(config["PL_MACRO_HALO"], "10 6");
+    assert_eq!(config["FP_MACRO_HORIZONTAL_HALO"], 10.0);
+    assert_eq!(config["FP_MACRO_VERTICAL_HALO"], 6.0);
+    assert_eq!(config["FP_PIN_ORDER_CFG"], "dir::pin_order.cfg");
+    let order = &files["pin_order.cfg"];
+    let sections: Vec<&str> = order.split("\n\n").collect();
+    // A name stands for all bits of the port.
+    assert_eq!(sections[0], "#S\nclk(\\[\\d+\\])?\nrst_n(\\[\\d+\\])?");
+    assert_eq!(sections[1], "#W\n@min_distance=1.36\ndata_.*");
+    // LibreLane needs a place for the other ports as well.
+    assert!(sections[2].starts_with("#N\n(?!"), "{order}");
+
+    let mut project = floorplanned();
+    project.macros[0].gds_path = String::new();
+    assert!(backend.generate_config(&project).is_err());
+}
+
+#[test]
+fn moving_a_macro_keeps_the_synthesis() {
+    let inputs = |edit: fn(&mut ProjectManifest)| {
+        let mut project = floorplanned();
+        edit(&mut project);
+        let files = LibreLaneBackend::new()
+            .generate_config(&project)
+            .unwrap()
+            .files;
+        let config: Value = serde_json::from_str(&files["config.json"]).unwrap();
+        let order = files.get("pin_order.cfg").map(String::as_str);
+        crate::stages::inputs(&project, &config, order, &Default::default(), vec![])
+    };
+    let before = inputs(|_| {});
+    // The first stage that has to run again.
+    let first = |edit| {
+        let after = inputs(edit);
+        before.iter().zip(&after).position(|(a, b)| a != b)
+    };
+    let stage = |id: &str| crate::stages::STAGES.iter().position(|s| s.id == id);
+    assert_eq!(first(|_| {}), None);
+    assert_eq!(
+        first(|p| p.floorplan.as_mut().unwrap().macro_placements[0].x_um = 40.0),
+        stage("floorplan")
+    );
+    assert_eq!(
+        first(|p| p.floorplan.as_mut().unwrap().io_pin_groups[0]
+            .patterns
+            .reverse()),
+        stage("place")
+    );
+    assert_eq!(
+        first(|p| p.macros[0].lib_path = Some("ip/fast.lib".into())),
+        stage("synth")
+    );
+}
+
 fn with_settings(settings: Value) -> Result<Value> {
     generate(|p| p.config.extend(settings.as_object().unwrap().clone()))
 }

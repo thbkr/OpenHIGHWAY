@@ -28,6 +28,7 @@ mod launch;
 mod rtl;
 mod v033;
 mod v034;
+mod v040;
 mod windows;
 mod workspace;
 
@@ -325,6 +326,11 @@ fn main() {
             v034::lint_rtl_project,
             v034::run_post_lvs,
             v034::cancel_post_lvs,
+            v040::inspect_macro_lef,
+            v040::validate_floorplan,
+            v040::generate_starter_sdc,
+            v040::deep_scan_rtl,
+            v040::check_external_viewers,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,

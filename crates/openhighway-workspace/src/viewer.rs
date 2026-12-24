@@ -1,6 +1,7 @@
-//! Starts external viewers on this computer.
+//! Finds and starts external viewers on this computer.
 
-use openhighway_core::{CoreError, ExternalViewerKind, Result};
+use openhighway_core::{CoreError, ExternalViewerKind, ExternalViewerStatus, Result};
+use openhighway_runtime::find_program;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -17,8 +18,10 @@ const OPEN_DATABASE_FILE: &str = ".openhighway-work/open_database.tcl";
 
 struct Viewer {
     name: &'static str,
-    /// Tried in this order. The last ones are where installers put them outside of `PATH`.
+    /// Names of the command, tried in this order.
     programs: &'static [&'static str],
+    /// Where installers put it outside of `PATH`, on any system.
+    locations: &'static [&'static str],
     extensions: &'static [&'static str],
     install_hint: &'static str,
 }
@@ -28,14 +31,22 @@ fn viewer(kind: ExternalViewerKind) -> Viewer {
         ExternalViewerKind::OpenRoadGui => Viewer {
             name: "OpenROAD",
             programs: &["openroad"],
+            locations: &[],
             extensions: &["odb"],
             install_hint: "https://openroad.readthedocs.io",
         },
         ExternalViewerKind::KLayout => Viewer {
             name: "KLayout",
-            programs: &[
-                "klayout",
-                "klayout_app",
+            // On Windows, the plain name is the variant for the console.
+            programs: if cfg!(windows) {
+                &["klayout_app", "klayout"]
+            } else {
+                &["klayout", "klayout_app"]
+            },
+            locations: &[
+                r"%APPDATA%\KLayout\klayout_app.exe",
+                r"%ProgramFiles%\KLayout\klayout_app.exe",
+                r"%ProgramFiles(x86)%\KLayout\klayout_app.exe",
                 "/Applications/klayout.app/Contents/MacOS/klayout",
                 "/Applications/KLayout/klayout.app/Contents/MacOS/klayout",
             ],
@@ -45,15 +56,76 @@ fn viewer(kind: ExternalViewerKind) -> Viewer {
         ExternalViewerKind::Surfer => Viewer {
             name: "Surfer",
             programs: &["surfer"],
+            locations: &[
+                r"%USERPROFILE%\.cargo\bin\surfer.exe",
+                r"%ProgramFiles%\Surfer\surfer.exe",
+                "/Applications/Surfer.app/Contents/MacOS/surfer",
+                "%HOME%/.cargo/bin/surfer",
+            ],
             extensions: &["vcd", "fst", "ghw"],
             install_hint: "https://surfer-project.org",
         },
         ExternalViewerKind::Xschem => Viewer {
             name: "Xschem",
             programs: &["xschem"],
+            locations: &[
+                r"%ProgramFiles%\XSCHEM\bin\Xschem.exe",
+                r"%ProgramFiles(x86)%\XSCHEM\bin\Xschem.exe",
+            ],
             extensions: &["sch", "sym"],
             install_hint: "https://xschem.sourceforge.io",
         },
+    }
+}
+
+impl Viewer {
+    fn find(&self) -> Option<PathBuf> {
+        let mut names = self.programs.iter();
+        names
+            .find_map(|name| find_program(name, &[]))
+            .or_else(|| find_program(self.programs[0], self.locations))
+    }
+}
+
+/// Looks for all viewers on this computer, without starting any.
+pub fn external_viewers() -> Vec<ExternalViewerStatus> {
+    let kinds = [
+        ExternalViewerKind::OpenRoadGui,
+        ExternalViewerKind::KLayout,
+        ExternalViewerKind::Surfer,
+        ExternalViewerKind::Xschem,
+    ];
+    let status = |kind| status(kind, viewer(kind).find(), cfg!(windows));
+    kinds.into_iter().map(status).collect()
+}
+
+pub(crate) fn status(
+    kind: ExternalViewerKind,
+    path: Option<PathBuf>,
+    is_windows: bool,
+) -> ExternalViewerStatus {
+    let Viewer {
+        name, install_hint, ..
+    } = viewer(kind);
+    let hint = match (&path, kind) {
+        (Some(path), _) => format!("{name} is installed at {}", path.display()),
+        (None, ExternalViewerKind::OpenRoadGui) if is_windows => {
+            "OpenROAD runs inside Docker \u{2014} use built-in Layout Viewer or Netlist Inspector"
+                .into()
+        }
+        (None, ExternalViewerKind::OpenRoadGui) => format!(
+            "OpenROAD is not installed on this computer. Use the built-in Layout Viewer or Netlist Inspector, \
+             or install it ({install_hint})"
+        ),
+        (None, _) => format!(
+            "{name} is not installed on this computer, or not on PATH. Install it from {install_hint}"
+        ),
+    };
+    ExternalViewerStatus {
+        viewer: kind,
+        available: path.is_some(),
+        path: path.map(|path| path.to_string_lossy().into_owned()),
+        hint,
     }
 }
 
@@ -166,8 +238,10 @@ pub(crate) fn plan(
         }
         _ => vec![path.into_os_string()],
     };
+    // Without the program, starting it fails with a message that tells how to install it.
+    let program = viewer.find();
     Ok(ViewerLaunch {
-        programs: viewer.programs.iter().map(PathBuf::from).collect(),
+        programs: vec![program.unwrap_or_else(|| viewer.programs[0].into())],
         args,
         env,
     })

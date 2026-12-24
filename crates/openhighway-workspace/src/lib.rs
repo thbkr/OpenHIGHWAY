@@ -10,6 +10,7 @@
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
 //! - [`open_viewer`], [`reveal`]: start external viewers for results, and the file manager.
+//! - [`external_viewers`]: which viewers are installed.
 
 mod atomic;
 mod checkpoints;
@@ -43,7 +44,7 @@ pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use reveal::reveal;
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
-pub use viewer::open_viewer;
+pub use viewer::{external_viewers, open_viewer};
 
 #[cfg(test)]
 mod tests;

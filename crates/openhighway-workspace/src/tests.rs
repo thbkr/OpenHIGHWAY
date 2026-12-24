@@ -634,6 +634,30 @@ fn viewers_that_fail_to_start_are_reported() {
     assert!(failed.to_string().contains("closed at once"), "{failed}");
 }
 
+#[test]
+fn viewers_are_looked_up_without_starting_them() {
+    use ExternalViewerKind::*;
+    let all = external_viewers();
+    let kinds: Vec<_> = all.iter().map(|status| status.viewer).collect();
+    assert_eq!(kinds, [OpenRoadGui, KLayout, Surfer, Xschem]);
+    for status in all {
+        assert_eq!(status.available, status.path.is_some());
+        assert!(!status.hint.is_empty());
+    }
+
+    let hint = |kind, is_windows| viewer::status(kind, None, is_windows).hint;
+    assert_eq!(
+        hint(OpenRoadGui, true),
+        "OpenROAD runs inside Docker \u{2014} use built-in Layout Viewer or Netlist Inspector"
+    );
+    assert!(hint(OpenRoadGui, false).contains("not installed on this computer"));
+    assert!(hint(KLayout, true).contains("https://www.klayout.de"));
+    let found = viewer::status(Surfer, Some("/opt/surfer".into()), false);
+    assert!(found.available);
+    assert_eq!(found.path.as_deref(), Some("/opt/surfer"));
+    assert!(found.hint.contains("/opt/surfer"));
+}
+
 fn import(store: &ProjectStore, sources: &[&str], target_dir: &str) -> Result<ImportFilesResponse> {
     store.import_files(&ImportFilesRequest {
         source_paths: sources.iter().map(|s| s.to_string()).collect(),

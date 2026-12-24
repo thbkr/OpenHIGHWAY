@@ -11,7 +11,7 @@ use openhighway_core::{
     CoreError, Result, WorkspaceEntry, WorkspaceFileContent, WriteFileResponse,
 };
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::path::{Component, Path, PathBuf};
 
 use crate::atomic;
@@ -189,6 +189,20 @@ impl Workspace {
         let (bytes, _) = self.read_bytes(&self.entry_path(path)?, path)?;
         Ok(String::from_utf8(bytes)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
+    }
+
+    /// The first bytes of a file that is too large to be read as a whole.
+    pub fn read_start(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
+        let relative = self.entry_path(path)?;
+        let metadata = self.dir.metadata(&relative).map_err(failed(path))?;
+        if !metadata.is_file() {
+            return Err(CoreError::Config(format!("'{path}' is not a file")));
+        }
+        let file = self.dir.open(&relative).map_err(failed(path))?;
+        let mut bytes = Vec::new();
+        let read = file.take(max_bytes).read_to_end(&mut bytes);
+        read.map_err(failed(path))?;
+        Ok(bytes)
     }
 
     fn read_bytes(&self, relative: &Path, path: &str) -> Result<(Vec<u8>, Metadata)> {

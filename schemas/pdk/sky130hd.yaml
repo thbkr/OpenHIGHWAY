@@ -39,4 +39,32 @@ layers:
     color_hex: "#A0AAB9"
     opacity: 0.35
     visible_by_default: true
+# Other names of this PDK, such as those in LibreLane.
+aliases: [sky130hs, sky130A, sky130B]
+# What the cells are for, in the netlist inspector: sequential, macro, buffer, other, or combinational.
+# Patterns are for whole names, without regard to case. `*` is any text, and `?` one character. The
+# first category in the order above that matches counts. Cells without a pattern are told by their name.
+cell_categories:
+  sequential:
+    - "sky130_fd_sc_*__df*"
+    - "sky130_fd_sc_*__sdf*"
+    - "sky130_fd_sc_*__edf*"
+    - "sky130_fd_sc_*__sedf*"
+    - "sky130_fd_sc_*__dlr*"
+    - "sky130_fd_sc_*__dlx*"
+  macro:
+    - "sky130_sram_*"
+    - "sram_*_sky130*"
+  buffer:
+    - "sky130_fd_sc_*__buf*"
+    - "sky130_fd_sc_*__clkbuf*"
+    - "sky130_fd_sc_*__clkdlybuf*"
+    - "sky130_fd_sc_*__dlygate*"
+    - "sky130_fd_sc_*__dlymetal*"
+    - "sky130_fd_sc_*__inv*"
+    - "sky130_fd_sc_*__clkinv*"
+    - "sky130_fd_sc_*__probe*"
+  combinational:
+    - "sky130_fd_sc_*__dlclk*"
+    - "sky130_fd_sc_*__sdlclk*"
 extra: {}

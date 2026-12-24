@@ -95,16 +95,16 @@ fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlSc
     }
     let named = top_module.and_then(|name| top::find_module(&design, name));
     let found = named.or_else(|| top::find_top(&design));
+    let detected_clocks = found.map(|top| top::clock_ports(top.module));
+    let detected_clocks = detected_clocks.unwrap_or_default();
     RtlScanReport {
         rtl_files: design.iter().map(|f| f.path.to_string()).collect(),
         package_files: names(&packages),
         testbench_files: names(&of_kind.clone()(Kind::Testbench).collect::<Vec<_>>()),
         sim_helper_files: names(&of_kind(Kind::Helper).collect::<Vec<_>>()),
         suggested_top_module: found.map(|top| top.module.name.into()),
-        suggested_clock_port: found
-            .and_then(|top| top::clock_port(top.module))
-            .map(String::from),
-        detected_clocks: vec![],
+        suggested_clock_port: detected_clocks.first().cloned(),
+        detected_clocks,
         top_parameters: found
             .map(|top| top::parameters(top.module))
             .unwrap_or_default(),

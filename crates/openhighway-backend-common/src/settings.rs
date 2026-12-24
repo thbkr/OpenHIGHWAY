@@ -1,23 +1,13 @@
 //! Project settings as sent by the generated forms, and checks for values that end up in scripts.
 
 use openhighway_core::{ConfigFieldType, ConfigSchema, CoreError, ProjectManifest, Result};
+use openhighway_viz_core::{DieSize, die_size};
 use openhighway_workspace::is_plain_path;
 use serde_json::{Map, Value};
 
 /// Run directory of a project, relative to the workspace root.
 pub fn work_dir(project: &ProjectManifest) -> String {
     openhighway_workspace::work_dir(&project.id)
-}
-
-/// A rectangle in µm: left, bottom, right, top.
-pub type Area = [f64; 4];
-
-/// An explicitly given size of the chip.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct Floorplan {
-    pub die: Area,
-    /// Inside of the die.
-    pub core: Option<Area>,
 }
 
 /// Reads configured values, falling back to the defaults of the schema.
@@ -112,26 +102,14 @@ impl<'a> Settings<'a> {
         }
     }
 
-    /// Die and core area, for settings that may be left blank.
-    pub fn floorplan(&self, die_key: &str, core_key: &str) -> Result<Option<Floorplan>> {
-        let area = |key| {
-            let text = self.optional_text(key)?;
-            text.map(|text| parse_area(key, &text)).transpose()
-        };
-        match (area(die_key)?, area(core_key)?) {
-            (None, None) => Ok(None),
-            (None, Some(_)) => Err(CoreError::Config(format!(
-                "'{core_key}' needs '{die_key}' to be set as well"
-            ))),
-            (Some(die), Some(core))
-                if core[0] < die[0] || core[1] < die[1] || core[2] > die[2] || core[3] > die[3] =>
-            {
-                Err(CoreError::Config(format!(
-                    "'{core_key}' must be inside of '{die_key}'"
-                )))
-            }
-            (Some(die), core) => Ok(Some(Floorplan { die, core })),
-        }
+    /// Die and core area, for settings that may be left blank. The floorplan of the project fills in.
+    pub fn die_size(&self, die_key: &str, core_key: &str) -> Result<Option<DieSize>> {
+        let (die, core) = (self.optional_text(die_key)?, self.optional_text(core_key)?);
+        die_size(
+            (die_key, die.as_deref()),
+            (core_key, core.as_deref()),
+            self.project.floorplan.as_ref(),
+        )
     }
 
     /// Like [`Self::optional_number`], for settings that count something.
@@ -231,23 +209,6 @@ impl<'a> Settings<'a> {
     }
 }
 
-/// Reads `x0 y0 x1 y1`.
-fn parse_area(key: &str, text: &str) -> Result<Area> {
-    let numbers = text.split_whitespace().map(|n| n.parse().ok());
-    let numbers: Option<Vec<f64>> = numbers.collect();
-    match numbers.as_deref() {
-        Some(&[x0, y0, x1, y1])
-            if x0 >= 0.0 && y0 >= 0.0 && x0 < x1 && y0 < y1 && x1.is_finite() && y1.is_finite() =>
-        {
-            // Turns -0 into 0.
-            Ok([x0 + 0.0, y0 + 0.0, x1, y1])
-        }
-        _ => Err(CoreError::Config(format!(
-            "'{key}' must be 'x0 y0 x1 y1' in um with 0 <= x0 < x1 and 0 <= y0 < y1, got '{text}'"
-        ))),
-    }
-}
-
 /// Fails with a configuration error naming the setting, unless the value is valid.
 pub fn check(value: &str, what: &str, valid: impl Fn(&str) -> bool) -> Result<()> {
     if !value.is_empty() && valid(value) {
@@ -282,35 +243,4 @@ fn is_sdc_file(path: &str) -> bool {
         && is_plain_path(path)
         && !path.starts_with('/')
         && !path.split('/').any(|part| part == "..")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn areas_are_four_ordered_numbers() {
-        let area = |text| parse_area("die_area", text);
-        assert_eq!(area("0 0 800 800").unwrap(), [0.0, 0.0, 800.0, 800.0]);
-        assert_eq!(area("-0 .5\t1e2 7").unwrap(), [0.0, 0.5, 100.0, 7.0]);
-        assert!(area("-0 0 1 1").unwrap()[0].is_sign_positive());
-        for wrong in [
-            "",
-            "0 0 800",
-            "0 0 800 800 800",
-            "0,0,800,800",
-            "0 0 800 x",
-            "-1 0 800 800",
-            "0 -1 800 800",
-            "800 0 800 800",
-            "0 9 800 8",
-            "0 0 inf 800",
-            "0 0 800 1e999",
-            "nan 0 800 800",
-            "0 0 800 nan",
-        ] {
-            let message = area(wrong).unwrap_err().to_string();
-            assert!(message.contains("'die_area' must be"), "{wrong}: {message}");
-        }
-    }
 }

@@ -1,0 +1,399 @@
+//! Reads what the floorplan editor shows of a macro from its LEF file.
+
+use openhighway_core::{CoreError, MacroLefInfo, MacroPinGeometry, Result};
+use openhighway_workspace::Workspace;
+use std::iter::Peekable;
+
+use super::Area;
+
+/// Size, class and pins of the macro in a LEF file of the workspace. If there are several, it is the
+/// one that has the name of the file, or else the first one.
+pub fn inspect_macro_lef(workspace: &Workspace, lef_path: &str) -> Result<MacroLefInfo> {
+    let path = workspace.relative_path(lef_path)?;
+    let (stem, extension) = path.rsplit_once('.').unwrap_or((&path, ""));
+    if !extension.eq_ignore_ascii_case("lef") {
+        return Err(CoreError::Config(format!("'{path}' is not a .lef file")));
+    }
+    let name = stem.rsplit('/').next().unwrap_or(stem);
+    find_macro(&read(workspace, &path)?, &path, name)
+}
+
+/// Memories have a shape for every wire, so their files can have many megabytes.
+const MAX_BYTES: u64 = 256 * 1024 * 1024;
+/// Has the size of the first macro, unless there is an unusual amount of text before it.
+const START_BYTES: u64 = 64 * 1024;
+
+fn read(workspace: &Workspace, path: &str) -> Result<String> {
+    let bytes = workspace.read_start(path, MAX_BYTES + 1)?;
+    if bytes.len() as u64 > MAX_BYTES {
+        let limit = MAX_BYTES / (1024 * 1024);
+        return Err(CoreError::Config(format!(
+            "'{path}' has more than {limit} MiB"
+        )));
+    }
+    Ok(text(bytes))
+}
+
+/// Comments in other encodings do not matter.
+fn text(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// The macro with a name, or else the first one.
+pub(super) fn find_macro(text: &str, path: &str, name: &str) -> Result<MacroLefInfo> {
+    let invalid = |problem| CoreError::Config(format!("'{path}' {problem}"));
+    let mut reader = Reader::new(text);
+    let mut first = None;
+    while let Some(found) = reader.next_macro().map_err(invalid)? {
+        if found.macro_name == name {
+            first = Some(found);
+            break;
+        }
+        first.get_or_insert(found);
+    }
+    let mut found =
+        first.ok_or_else(|| invalid("has no MACRO, so it is not the LEF of one".into()))?;
+    found.lef_path = path.into();
+    Ok(found)
+}
+
+/// Name, width and height of the macro in a file that has a name, or else of the first one. Reads
+/// only the start of the file if that is enough.
+pub(super) fn macro_size(
+    workspace: &Workspace,
+    path: &str,
+    name: &str,
+) -> Result<(String, [f64; 2])> {
+    let mut start = workspace.read_start(path, START_BYTES)?;
+    // The last line may be incomplete.
+    start.truncate(start.iter().rposition(|b| *b == b'\n').unwrap_or(0));
+    if let Ok(Some((found, size))) = Reader::new(&text(start)).first_size()
+        && found == name
+    {
+        return Ok((name.into(), size));
+    }
+    let found = find_macro(&read(workspace, path)?, path, name)?;
+    Ok((found.macro_name, [found.width_um, found.height_um]))
+}
+
+type Parsed<T> = std::result::Result<T, String>;
+
+/// Words and semicolons, without comments, and the line of each.
+struct Tokens<'a> {
+    lines: std::iter::Enumerate<std::str::Lines<'a>>,
+    rest: &'a str,
+    line: usize,
+}
+
+impl<'a> Iterator for Tokens<'a> {
+    type Item = (usize, &'a str);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            self.rest = self.rest.trim_start();
+            if self.rest.is_empty() || self.rest.starts_with('#') {
+                let (index, line) = self.lines.next()?;
+                (self.line, self.rest) = (index + 1, line);
+                continue;
+            }
+            let end = match self.rest.strip_prefix('"') {
+                Some(quoted) => quoted.find('"').map_or(self.rest.len(), |i| i + 2),
+                None if self.rest.starts_with(';') => 1,
+                // Some generators leave out the space in front of it.
+                None => {
+                    let ends = |c: char| c.is_whitespace() || c == ';';
+                    self.rest.find(ends).unwrap_or(self.rest.len())
+                }
+            };
+            let (token, rest) = self.rest.split_at(end);
+            self.rest = rest;
+            return Some((self.line, token));
+        }
+    }
+}
+
+struct Reader<'a> {
+    tokens: Peekable<Tokens<'a>>,
+}
+
+impl<'a> Reader<'a> {
+    fn new(text: &'a str) -> Self {
+        let tokens = Tokens {
+            lines: text.lines().enumerate(),
+            rest: "",
+            line: 0,
+        };
+        Self {
+            tokens: tokens.peekable(),
+        }
+    }
+
+    /// The first word of a statement or block.
+    fn keyword(&mut self) -> Option<(usize, String)> {
+        let (line, word) = self.tokens.next()?;
+        Some((line, word.to_ascii_uppercase()))
+    }
+
+    fn word(&mut self, line: usize) -> Parsed<&'a str> {
+        match self.tokens.next() {
+            Some((_, word)) if word != ";" => Ok(word),
+            _ => Err(format!("has an incomplete statement in line {line}")),
+        }
+    }
+
+    /// The rest of a statement, up to its semicolon.
+    fn statement(&mut self) -> Vec<&'a str> {
+        let words = self.tokens.by_ref().map(|(_, word)| word);
+        words.take_while(|word| *word != ";").collect()
+    }
+
+    fn next_macro(&mut self) -> Parsed<Option<MacroLefInfo>> {
+        let line = self.skip_to_macro();
+        line.map(|line| self.read_macro(line)).transpose()
+    }
+
+    /// Name and size of the first macro. None if the size does not come before the pins.
+    fn first_size(&mut self) -> Parsed<Option<(&'a str, [f64; 2])>> {
+        let Some(line) = self.skip_to_macro() else {
+            return Ok(None);
+        };
+        let name = self.word(line)?;
+        while let Some((line, keyword)) = self.keyword() {
+            match keyword.as_str() {
+                "SIZE" => return self.size(line).map(|size| Some((name, size))),
+                "PIN" | "OBS" | "DENSITY" | "END" => break,
+                _ => _ = self.statement(),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Returns the line of the next macro, after its keyword.
+    fn skip_to_macro(&mut self) -> Option<usize> {
+        while let Some((line, keyword)) = self.keyword() {
+            match keyword.as_str() {
+                "MACRO" => return Some(line),
+                // Blocks with a syntax of their own, in which `MACRO` means something else.
+                "PROPERTYDEFINITIONS" => {
+                    while let Some((_, word)) = self.tokens.next() {
+                        if word == "END" {
+                            self.tokens.next();
+                            break;
+                        }
+                    }
+                }
+                "BEGINEXT" => {
+                    self.tokens.by_ref().find(|(_, word)| *word == "ENDEXT");
+                }
+                // The name of a layer, via, site or library, or nothing.
+                "END" => {
+                    self.tokens.next();
+                }
+                // Blocks such as `LAYER met1` begin without a semicolon, so this takes their first
+                // statement as well.
+                _ => {
+                    self.tokens.by_ref().find(|(_, word)| *word == ";");
+                }
+            }
+        }
+        None
+    }
+
+    /// `width BY height ;`
+    fn size(&mut self, line: usize) -> Parsed<[f64; 2]> {
+        let words = self.statement();
+        let sides = match words[..] {
+            [width, by, height] if by.eq_ignore_ascii_case("BY") => {
+                numbers(&[width, height], line)?
+            }
+            _ => return Err(format!("needs 'SIZE width BY height ;' in line {line}")),
+        };
+        if sides.iter().all(|side| *side > 0.0) {
+            Ok(sides)
+        } else {
+            Err(format!("has a macro without an area in line {line}"))
+        }
+    }
+
+    fn read_macro(&mut self, line: usize) -> Parsed<MacroLefInfo> {
+        let name = self.word(line)?;
+        let (mut size, mut origin, mut class_name) = (None, [0.0; 2], None);
+        let mut pins = Vec::new();
+        loop {
+            let (line, keyword) = self
+                .keyword()
+                .ok_or_else(|| format!("ends within the macro '{name}'"))?;
+            match keyword.as_str() {
+                "END" => {
+                    let end = self.word(line)?;
+                    if end != name {
+                        return Err(format!(
+                            "has 'END {end}' instead of 'END {name}' in line {line}"
+                        ));
+                    }
+                    break;
+                }
+                "CLASS" => class_name = Some(self.statement().join(" ")),
+                "ORIGIN" => origin = numbers(&self.statement(), line)?,
+                "SIZE" => size = Some(self.size(line)?),
+                "PIN" => pins.push(self.read_pin(line)?),
+                // They end with a plain `END`.
+                "OBS" | "DENSITY" => {
+                    self.shapes(&keyword)?;
+                }
+                _ => {
+                    self.statement();
+                }
+            }
+        }
+        let [width_um, height_um]: [f64; 2] =
+            size.ok_or_else(|| format!("does not tell the SIZE of the macro '{name}'"))?;
+        // Shapes are relative to the origin, which is not always the lower-left corner.
+        for bounds in pins.iter_mut().filter_map(|pin| pin.bounds_um.as_mut()) {
+            for (i, side) in bounds.iter_mut().enumerate() {
+                *side = rounded(*side + origin[i % 2]);
+            }
+        }
+        Ok(MacroLefInfo {
+            lef_path: String::new(),
+            macro_name: name.into(),
+            width_um,
+            height_um,
+            class_name: class_name.filter(|class: &String| !class.is_empty()),
+            pins,
+        })
+    }
+
+    fn read_pin(&mut self, line: usize) -> Parsed<MacroPinGeometry> {
+        let mut pin = MacroPinGeometry {
+            name: self.word(line)?.into(),
+            direction: None,
+            layer: None,
+            bounds_um: None,
+        };
+        loop {
+            let (line, keyword) = self
+                .keyword()
+                .ok_or_else(|| format!("ends within the pin '{}'", pin.name))?;
+            match keyword.as_str() {
+                "END" => {
+                    let end = self.word(line)?;
+                    if end != pin.name {
+                        return Err(format!(
+                            "has 'END {end}' instead of 'END {}' in line {line}",
+                            pin.name
+                        ));
+                    }
+                    return Ok(pin);
+                }
+                // `OUTPUT TRISTATE` has two words.
+                "DIRECTION" => pin.direction = Some(self.statement().join(" ").to_uppercase()),
+                "PORT" => {
+                    let (layer, bounds) = self.shapes(&keyword)?;
+                    pin.layer = pin.layer.or(layer);
+                    pin.bounds_um = join(pin.bounds_um, bounds);
+                }
+                _ => {
+                    self.statement();
+                }
+            }
+        }
+    }
+
+    /// Reads a block of shapes: the first layer that has some, and the bounds of all.
+    fn shapes(&mut self, block: &str) -> Parsed<(Option<String>, Option<Area>)> {
+        let (mut current, mut layer, mut bounds) = (None, None, None);
+        loop {
+            let (line, keyword) = self
+                .keyword()
+                .ok_or_else(|| format!("ends within {block}"))?;
+            let shape = match keyword.as_str() {
+                "END" => return Ok((layer, bounds)),
+                "LAYER" => {
+                    current = self.statement().first().copied();
+                    continue;
+                }
+                // `RECT` in this block has another meaning.
+                _ if block != "PORT" => {
+                    self.statement();
+                    continue;
+                }
+                "RECT" => rectangle(&self.statement(), line)?,
+                "POLYGON" => polygon(&self.statement(), line)?,
+                _ => {
+                    self.statement();
+                    continue;
+                }
+            };
+            if layer.is_none() {
+                layer = current.map(String::from);
+            }
+            bounds = join(bounds, Some(shape));
+        }
+    }
+}
+
+/// `[MASK n] x0 y0 x1 y1`, or `ITERATE x0 y0 x1 y1 DO columns BY rows STEP dx dy`.
+fn rectangle(words: &[&str], line: usize) -> Parsed<Area> {
+    let words = without_mask(words);
+    let (words, repeated) = match words {
+        [first, rest @ ..] if first.eq_ignore_ascii_case("ITERATE") => (rest, true),
+        _ => (words, false),
+    };
+    let corners: Vec<&str> = words.iter().copied().take(4).collect();
+    let [x0, y0, x1, y1] = numbers(&corners, line)?;
+    let mut area = [x0.min(x1), y0.min(y1), x0.max(x1), y0.max(y1)];
+    if repeated && let [_, columns, _, rows, _, dx, dy] = words[4..] {
+        let [columns, rows, dx, dy] = numbers(&[columns, rows, dx, dy], line)?;
+        area[2] += (columns - 1.0).max(0.0) * dx;
+        area[3] += (rows - 1.0).max(0.0) * dy;
+    }
+    Ok(area)
+}
+
+fn polygon(words: &[&str], line: usize) -> Parsed<Area> {
+    let words = without_mask(words);
+    if words.len() < 6 || !words.len().is_multiple_of(2) {
+        return Err(format!("has an incomplete polygon in line {line}"));
+    }
+    let mut bounds = None;
+    for point in words.chunks(2) {
+        let [x, y] = numbers(point, line)?;
+        bounds = join(bounds, Some([x, y, x, y]));
+    }
+    Ok(bounds.expect("there are points"))
+}
+
+fn without_mask<'a, 'b>(words: &'a [&'b str]) -> &'a [&'b str] {
+    match words {
+        [mask, _, rest @ ..] if mask.eq_ignore_ascii_case("MASK") => rest,
+        _ => words,
+    }
+}
+
+fn numbers<const N: usize>(words: &[&str], line: usize) -> Parsed<[f64; N]> {
+    let number = |word: &&str| word.parse().ok().filter(|n: &f64| n.is_finite());
+    let numbers: Option<Vec<f64>> = words.iter().map(number).collect();
+    let numbers = numbers.and_then(|numbers| numbers.try_into().ok());
+    numbers.ok_or_else(|| {
+        let words = words.join(" ");
+        format!("needs {N} numbers instead of '{words}' in line {line}")
+    })
+}
+
+fn join(a: Option<Area>, b: Option<Area>) -> Option<Area> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some([
+            a[0].min(b[0]),
+            a[1].min(b[1]),
+            a[2].max(b[2]),
+            a[3].max(b[3]),
+        ]),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Without the noise of floating point numbers.
+fn rounded(number: f64) -> f64 {
+    (number * 1e6).round() / 1e6
+}

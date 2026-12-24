@@ -63,43 +63,65 @@ pub(crate) fn find_top<'s, 'a>(files: &[&'s File<'a>]) -> Option<Top<'s, 'a>> {
     unused.rev().max_by_key(rank).copied()
 }
 
-/// An input that is named like a clock. Several are ranked by how usual their names are.
-pub(crate) fn clock_port<'a>(module: &Module<'a>) -> Option<&'a str> {
-    let rank = |name: &str| {
-        let name = name.to_ascii_lowercase();
-        let parts: Vec<&str> = name.split('_').collect();
-        // Enables, selections and the like.
-        const OTHER: [&str; 14] = [
-            "en", "ena", "enable", "sel", "select", "gate", "gating", "div", "ok", "valid", "req",
-            "ack", "mode", "rst",
-        ];
-        if parts.iter().any(|part| OTHER.contains(part)) {
-            return None;
-        }
-        let is_clock = |part: &str| part == "clk" || part == "clock";
-        match name.as_str() {
-            "clk" => Some(0),
-            "clock" => Some(1),
-            "clk_i" | "i_clk" | "clock_i" | "i_clock" => Some(2),
-            _ if parts.last().is_some_and(|part| is_clock(part)) => Some(3),
-            _ if parts.iter().any(|part| is_clock(part)) => Some(4),
-            // `aclk`, `clkin`, `clk0`
-            _ if parts
-                .iter()
-                .any(|p| p.ends_with("clk") || p.starts_with("clk")) =>
-            {
-                Some(5)
-            }
-            _ => None,
-        }
-    };
+/// Inputs of one bit that are named like clocks, the most usual names first.
+pub(crate) fn clock_ports(module: &Module) -> Vec<String> {
     let inputs = module.ports.iter().filter(|port| {
         port.direction == Some(Direction::Input)
             && port.unpacked.is_empty()
             && !port.data_type.contains(&"[")
     });
-    let ranked = inputs.filter_map(|port| Some((rank(port.name)?, port.name)));
-    ranked.min_by_key(|(rank, _)| *rank).map(|(_, name)| name)
+    clock_names(inputs.map(|port| port.name))
+}
+
+/// The names that look like those of clocks, the most usual ones first.
+pub fn clock_names<'a>(names: impl Iterator<Item = &'a str>) -> Vec<String> {
+    let mut ranked: Vec<(u8, &str)> = names.filter_map(|n| Some((clock_rank(n)?, n))).collect();
+    ranked.sort_by_key(|(rank, _)| *rank);
+    let names: Vec<&str> = ranked.into_iter().map(|(_, name)| name).collect();
+    // The second half of a differential clock is no clock of its own.
+    let is_negative = |name: &str| {
+        let positive = [("_n", "_p"), ("_N", "_P"), ("_ni", "_pi")];
+        positive.iter().any(|(negative, positive)| {
+            let base = name.strip_suffix(negative);
+            base.is_some_and(|base| names.contains(&format!("{base}{positive}").as_str()))
+        })
+    };
+    let clocks = names.iter().filter(|name| !is_negative(name));
+    clocks.map(|name| name.to_string()).collect()
+}
+
+/// How usual a name is for a clock, or None if it is not one.
+fn clock_rank(name: &str) -> Option<u8> {
+    let name = name.to_ascii_lowercase();
+    let parts: Vec<&str> = name.split('_').collect();
+    // Enables, selections, resets, results of a PLL and the like.
+    const OTHER: [&str; 41] = [
+        "en", "ena", "enable", "sel", "select", "gate", "gating", "div", "ok", "valid", "req",
+        "ack", "mode", "rst", "rstn", "reset", "resetn", "dis", "disable", "stop", "bypass",
+        "ratio", "rate", "freq", "cnt", "count", "lock", "locked", "ready", "good", "stable",
+        "status", "err", "error", "fail", "detect", "phase", "cfg", "config", "data", "polarity",
+    ];
+    if parts.iter().any(|part| OTHER.contains(part)) {
+        return None;
+    }
+    let is_clock = |part: &str| part == "clk" || part == "clock";
+    match name.as_str() {
+        "clk" => Some(0),
+        "clock" => Some(1),
+        "clk_i" | "i_clk" | "clock_i" | "i_clock" => Some(2),
+        _ if parts.last().is_some_and(|part| is_clock(part)) => Some(3),
+        _ if parts.iter().any(|part| is_clock(part)) => Some(4),
+        // `aclk`, `clkin`, `clk0`
+        _ if parts
+            .iter()
+            .any(|p| p.ends_with("clk") || p.starts_with("clk")) =>
+        {
+            Some(5)
+        }
+        // JTAG and SPI.
+        _ if parts.iter().any(|part| ["tck", "sck"].contains(part)) => Some(6),
+        _ => None,
+    }
 }
 
 pub(crate) fn parameters(module: &Module) -> Vec<RtlParameterInfo> {

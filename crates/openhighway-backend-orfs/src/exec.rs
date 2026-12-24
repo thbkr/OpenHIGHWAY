@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
 use crate::config::{CONFIG_MK, flow_home, input_files};
+use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_PLACEMENT_TCL};
 use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT};
 
 /// Locates ORFS wherever the runtime executes. `$1` is the configured ORFS location (may be empty).
@@ -104,6 +105,15 @@ const STAGE_RESULTS: [(&str, &str); 5] = [
     ("finish", "6_final"),
 ];
 
+/// Removes the results of all stages after synthesis.
+const CLEAN_LAYOUT: [&str; 5] = [
+    "clean_floorplan",
+    "clean_place",
+    "clean_cts",
+    "clean_route",
+    "clean_finish",
+];
+
 /// Arguments for `sh` to run a script after [`FIND_ORFS`].
 fn script_args(ctx: &ExecContext, script: &str, args: Vec<String>) -> Vec<String> {
     let project = &ctx.project;
@@ -132,11 +142,11 @@ fn make_args(ctx: &ExecContext, goals: &[&str]) -> Vec<String> {
     script_args(ctx, RUN_MAKE, args)
 }
 
-async fn make(ctx: &ExecContext, goal: &str) -> Result<()> {
-    let dir = work_dir(&ctx.project);
+async fn make(ctx: &ExecContext, goals: &[&str]) -> Result<()> {
+    let (dir, goal) = (work_dir(&ctx.project), goals.join(" "));
     let command = format!("make DESIGN_CONFIG=./{dir}/{CONFIG_MK} WORK_HOME=./{dir} {goal}");
     ctx.log(LogSeverity::Info, format!("$ {command}")).await;
-    let args = make_args(ctx, &[goal]);
+    let args = make_args(ctx, goals);
     match ctx.exec("sh", args, BTreeMap::new()).await? {
         ExecOutput { exit_code: 0 } => Ok(()),
         ExecOutput { exit_code } => Err(CoreError::Backend {
@@ -206,7 +216,7 @@ impl ExecutableBackend for OrfsBackend {
         tool_checks()
     }
 
-    /// Writes `config.mk` and `constraint.sdc` into the run directory of the project.
+    /// Writes `config.mk` and the files it refers to into the run directory of the project.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
         let inputs = input_files(&ctx.project, &self.config_schema())?;
         let uploaded = ctx.runtime.sync_inputs(&inputs).await?;
@@ -224,7 +234,7 @@ impl ExecutableBackend for OrfsBackend {
             had_config |= name == CONFIG_MK && existing.is_some();
             // Unchanged files are left alone: make compares the timestamp of the SDC file.
             if existing.as_deref() != Some(content.as_str()) {
-                outdated.push((path, content));
+                outdated.push((name, path, content));
             }
         }
         if outdated.is_empty() {
@@ -233,14 +243,22 @@ impl ExecutableBackend for OrfsBackend {
         if had_config {
             // ORFS does not track changed variables and would keep serving the old results.
             // Cleaning precedes writing, so an interrupted clean is repeated on the next run.
-            ctx.log(
-                LogSeverity::Info,
-                "Configuration changed, discarding previous results",
-            )
-            .await;
-            make(ctx, "clean_all").await?;
+            let is_late = |name: &str| [MACRO_PLACEMENT_TCL, IO_CONSTRAINTS_TCL].contains(&name);
+            let (text, goals) = if outdated.iter().all(|(name, ..)| is_late(name)) {
+                (
+                    "Placement of macros or pins changed, discarding previous results except for synthesis",
+                    &CLEAN_LAYOUT[..],
+                )
+            } else {
+                (
+                    "Configuration changed, discarding previous results",
+                    &["clean_all"][..],
+                )
+            };
+            ctx.log(LogSeverity::Info, text).await;
+            make(ctx, goals).await?;
         }
-        for (path, content) in outdated {
+        for (_, path, content) in outdated {
             ctx.runtime.write_text_file(&path, &content).await?;
             ctx.log(LogSeverity::Info, format!("Wrote {path}")).await;
         }
@@ -255,7 +273,7 @@ impl ExecutableBackend for OrfsBackend {
             .ok_or_else(|| {
                 CoreError::InvalidGraph(format!("node '{}' has no make_target", node.id))
             })?;
-        make(ctx, goal).await?;
+        make(ctx, &[goal]).await?;
         let mut warnings = false;
         match export_def(ctx, &node.id).await {
             Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),

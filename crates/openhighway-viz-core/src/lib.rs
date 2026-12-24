@@ -2,10 +2,13 @@
 //!
 //! Layout files are parsed, spatially indexed (an R-tree per cell of the hierarchy), and LOD-culled
 //! in Rust here — independent of whether the final pixels are drawn by `wgpu` (dGPU/iGPU) or `rayon` (CPU).
+//!
+//! It also reads macros and checks floorplans, for the editor and for the flow backends.
 
 mod color;
 mod def;
 mod document;
+mod floorplan;
 mod gds;
 mod geometry;
 mod hierarchy;
@@ -17,6 +20,10 @@ mod store;
 
 pub use color::{RgbaColor, default_layer_color};
 pub use document::{LayerInfo, LayoutDocument, LayoutInfo};
+pub use floorplan::{
+    Area, DieSize, EdgePins, Orientation, PlacedMacro, check_area, die_size, edge_pins,
+    inspect_macro_lef, macro_references, other_pins, placed_macros, validate_floorplan,
+};
 pub use overlay::{ProjectedOverlay, markers_path};
 pub use scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};
 pub use store::{DEMO_DOCUMENT_ID, LayoutStore};

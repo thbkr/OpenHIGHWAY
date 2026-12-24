@@ -3,6 +3,7 @@
 //! - [`scan`]: sorts the files of a workspace into design and testbench, and finds the top module.
 //! - [`import_filelist`]: reads the `.f` files that simulators and synthesis tools use.
 //! - [`preflight`]: checks a project before its flow is run.
+//! - [`generate_starter_sdc`]: writes constraints for all clocks of a project.
 //! - [`create_project`]: creates a project from sources that it sorts itself.
 //! - [`inspect_testbenches`]: finds testbenches, and the files needed to run them.
 //! - [`gate_level_sources`]: finds what a testbench needs besides the netlist of its design.
@@ -19,6 +20,7 @@ pub mod lexer;
 mod preflight;
 mod preprocess;
 mod scan;
+mod sdc;
 mod selection;
 mod source;
 mod top;
@@ -28,10 +30,13 @@ pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
 pub use preflight::preflight;
 pub use scan::{scan, scan_files};
+pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
 pub use selection::{defines_module, gate_level_sources, packages_first};
-pub use top::module_ports;
+pub use top::{clock_names, module_ports};
 
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
 mod v033_tests;
+#[cfg(test)]
+mod v040_tests;
