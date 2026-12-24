@@ -896,3 +896,80 @@ async fn edges_lint_lvs_and_cancellation_are_served() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn floorplans_constraints_scans_and_viewers_are_served() {
+    let root = new_workspace("server-floorplan");
+    let app = app_in(
+        root.clone(),
+        [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
+    );
+    let lef = "MACRO ram\n  CLASS BLOCK ;\n  SIZE 100 BY 50 ;\n  PIN clk\n    DIRECTION INPUT ;\n    \
+               PORT\n      LAYER met3 ;\n      RECT 0 10 1 11 ;\n    END\n  END clk\nEND ram\n";
+    let rtl = "module counter(input clk, input spi_clk, output [3:0] q);\nendmodule\n";
+    for (file, text) in [("ram.lef", lef), ("ram.gds", ""), ("counter.v", rtl)] {
+        std::fs::write(root.join(file), text).unwrap();
+    }
+
+    let uri = "/api/floorplan/inspect-lef";
+    let (status, info) = post_json(&app, uri, json!({ "lef_path": "ram.lef" })).await;
+    assert_eq!(status, StatusCode::OK, "{info}");
+    assert_eq!(info["macro_name"], "ram");
+    assert_eq!(
+        (&info["width_um"], &info["height_um"]),
+        (&json!(100.0), &json!(50.0))
+    );
+    assert_eq!(info["pins"][0]["bounds_um"], json!([0.0, 10.0, 1.0, 11.0]));
+    for (path, expected) in [("../ram.lef", 400), ("none.lef", 404), ("counter.v", 400)] {
+        let (status, reply) = post_json(&app, uri, json!({ "lef_path": path })).await;
+        assert_eq!(status.as_u16(), expected, "{path}: {reply}");
+    }
+
+    let mut project = project();
+    project["macros"] = json!([{ "name": "ram", "lef_path": "ram.lef", "gds_path": "ram.gds" }]);
+    project["floorplan"] = json!({
+        "die_area_um": [0, 0, 300, 200],
+        "macro_placements": [
+            { "instance_name": "u_ram", "macro_name": "ram", "x_um": 20, "y_um": 20 },
+            { "instance_name": "u_rom", "macro_name": "ram", "x_um": 250, "y_um": 20 },
+        ],
+    });
+    let uri = "/api/floorplan/validate";
+    let (status, checked) = post_json(&app, uri, json!({ "project": project })).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["valid"], json!(false));
+    let issue = &checked["issues"][0];
+    assert_eq!(issue["code"], "macro_out_of_bounds", "{checked}");
+    assert_eq!(issue["instance_name"], "u_rom");
+    assert_eq!(checked["macro_area_um2"], 10000.0);
+
+    let uri = "/api/rtl/generate-sdc";
+    let (status, sdc) = post_json(&app, uri, json!({ "project": project })).await;
+    assert_eq!(status, StatusCode::OK, "{sdc}");
+    assert_eq!(sdc["path"], "constraints/counter.sdc");
+    assert_eq!(sdc["clock_ports"], json!(["clk", "spi_clk"]));
+    let written = std::fs::read_to_string(root.join("constraints/counter.sdc")).unwrap();
+    assert_eq!(sdc["content"], written);
+    let request = json!({ "project": project, "output_path": "../counter.sdc" });
+    let (status, _) = post_json(&app, uri, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // With or without a compiler on this computer.
+    let uri = "/api/rtl/deep-scan";
+    let (status, scan) = post_json(&app, uri, json!({ "project": project })).await;
+    assert_eq!(status, StatusCode::OK, "{scan}");
+    assert_eq!(scan["report"]["estimated_io_pins"], 6);
+    assert_eq!(scan["report"]["detected_clocks"], json!(["clk", "spi_clk"]));
+    let is_estimate = scan["engine"] == "rust_fallback";
+    assert_eq!(is_estimate, scan["warnings"] != json!([]), "{scan}");
+    project["source_files"] = json!(["none.v"]);
+    let (status, _) = post_json(&app, uri, json!({ "project": project })).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (status, viewers) = call(&app, "GET", "/api/viewers/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    let names = viewers.as_array().unwrap().iter().map(|v| &v["viewer"]);
+    let expected = ["open_road_gui", "k_layout", "surfer", "xschem"];
+    assert!(names.eq(expected.iter()), "{viewers}");
+    std::fs::remove_dir_all(root).unwrap();
+}

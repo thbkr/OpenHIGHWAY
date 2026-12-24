@@ -10,6 +10,7 @@
 mod librelane;
 mod netlist;
 mod orfs;
+mod pdk_cells;
 pub mod sta;
 mod units;
 pub mod yosys;
@@ -24,8 +25,9 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 pub use netlist::netlist_summary;
+pub use openhighway_rtl::platform_time_unit_ns;
 pub use orfs::{TIMING_REPORT as ORFS_TIMING_REPORT, stage_reports as orfs_stage_reports};
-pub use units::{platform_time_unit_ns, time_unit_ns};
+pub use units::time_unit_ns;
 
 pub const MAX_SETUP_PATHS: usize = 10;
 pub const MAX_HOLD_PATHS: usize = 5;

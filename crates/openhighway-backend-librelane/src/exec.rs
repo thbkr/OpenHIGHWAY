@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 
 use crate::LibreLaneBackend;
 use crate::config::{CONFIG_JSON, input_files, tool_settings};
+use crate::floorplan::PIN_ORDER_CFG;
 use crate::reports::{self, METRICS};
 use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
@@ -186,7 +187,7 @@ impl ExecutableBackend for LibreLaneBackend {
         ]
     }
 
-    /// Writes `config.json` into the run directory of the project, and finds out which stages of
+    /// Writes `config.json` and the files it refers to into the run directory of the project, and finds out which stages of
     /// an earlier run are still valid.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
         let project = &ctx.project;
@@ -213,6 +214,7 @@ impl ExecutableBackend for LibreLaneBackend {
         let inputs = stages::inputs(
             project,
             &config,
+            files.get(PIN_ORDER_CFG).map(String::as_str),
             &tool_settings(project, &self.config_schema())?,
             marked(&lines, SOURCE).map(String::from).collect(),
         );

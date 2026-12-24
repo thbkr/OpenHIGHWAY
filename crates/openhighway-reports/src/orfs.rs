@@ -11,6 +11,8 @@ use crate::{sta, time_unit_ns, yosys};
 /// path of each kind.
 pub const TIMING_REPORT: &str = "6_openhighway_timing.rpt";
 const FINISH_REPORT: &str = "6_finish.rpt";
+/// Metrics of all stages, collected after the last one.
+pub(crate) const METADATA: &str = "metadata.json";
 pub(crate) const SYNTH_STAT: &str = "synth_stat.txt";
 
 /// Reports by stage, in the order of the flow. The most accurate one of a stage comes first.
@@ -68,7 +70,7 @@ pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>>
     let Some((_, dir, _)) = latest(work)? else {
         return Ok(vec![]);
     };
-    let mut names = vec!["metadata.json"];
+    let mut names = vec![METADATA];
     for (stage, files) in STAGES {
         if nodes.iter().any(|node| node == stage) {
             names.extend(files);
@@ -100,7 +102,7 @@ fn read_report(dir: &Path, platform: &str) -> DesignReport {
     };
     report.stage = Some(stage.into());
 
-    let metadata = read(&dir.join("metadata.json"));
+    let metadata = read(&dir.join(METADATA));
     let metadata = metadata.and_then(|text| serde_json::from_str(&text).ok());
     let unit = metadata.map_or_else(|| platform_time_unit_ns(platform), |m| time_unit_ns(&m));
     let mut paths = Vec::new();

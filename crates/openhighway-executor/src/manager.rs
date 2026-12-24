@@ -1,9 +1,9 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DoctorReport,
-    ExecutionTargetConfig, ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, ProjectManifest,
-    Result, RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
-    SweepRecord, SweepRequest,
+    AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
+    DeepScanResponse, DoctorReport, ExecutionTargetConfig, ExtractOdbDefRequest,
+    ExtractOdbDefResponse, LvsResult, ProjectManifest, Result, RtlLintRequest, RtlLintResponse,
+    RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{append_run, clean_work_dir, load_runs, set_lvs_errors};
@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
+use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
 use crate::lint::Lint;
@@ -394,6 +395,19 @@ impl RunManager {
         let root = self.workspace_root();
         let lint = blocking(move || Lint::new(request, root)).await?;
         lint.run(&self.stopping.child_token()).await
+    }
+
+    /// Finds the exact pins, parameters, modules and clocks of a project with the compiler slang, or
+    /// estimates them if there is none. Results are kept until the design changes. Dropping the
+    /// future stops it.
+    pub async fn deep_scan_rtl(&self, request: DeepScanRequest) -> Result<DeepScanResponse> {
+        let root = self.workspace_root();
+        let prepare = move || {
+            let native = native_slang(&request.project.target);
+            Ok((DeepScan::new(request, root)?, native))
+        };
+        let (scan, native) = blocking(prepare).await?;
+        scan.run(native, &self.stopping.child_token()).await
     }
 
     /// Compares the final layout of a project to its netlist with Magic and Netgen. Mismatches are

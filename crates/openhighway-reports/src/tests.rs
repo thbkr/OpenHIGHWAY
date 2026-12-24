@@ -469,6 +469,52 @@ fn summarizes_the_netlist_of_orfs() {
 }
 
 #[test]
+fn prefers_what_the_libraries_say_about_cells() {
+    let ws = Fixture::new("netlist-sequential");
+    let dir = "reports/sky130hd/demo_top/base";
+    ws.file(&format!("{dir}/synth_stat.txt"), ORFS_STAT, 90);
+    let sequential = || {
+        let summary = netlist_summary(&ws.0, "p").unwrap();
+        assert_eq!(
+            summary.sequential_count + summary.combinational_count,
+            summary.total_instances
+        );
+        summary.sequential_count
+    };
+    assert_eq!(sequential(), 88);
+    let metadata = format!("{dir}/metadata.json");
+    let class = r#""finish__design__instance__count__class__sequential_cell": 90"#;
+    ws.file(&metadata, &format!("{{{class}}}"), 80);
+    assert_eq!(sequential(), 90);
+    let exact = format!(r#"{{{class}, "design__instance__count__seq": 91}}"#);
+    ws.file(&metadata, &exact, 80);
+    assert_eq!(sequential(), 91);
+    // Of a netlist before this one.
+    ws.file(&metadata, &exact, 100);
+    assert_eq!(sequential(), 88);
+
+    // A company library with names that say nothing.
+    let stat = "=== top ===\n   Number of cells:   6\n     ACME_Q17   4\n     ACME_Z3   2\n";
+    ws.file("reports/acme5/top/base/synth_stat.txt", stat, 50);
+    assert_eq!(sequential(), 0);
+    let descriptor = |categories: &str| {
+        let text = format!("id: acme5\nlayers: []\ncell_categories:\n  {categories}\n");
+        let path = ws.0.join("schemas/pdk/acme5.yaml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    descriptor("sequential: [acme_q*]\n  buffer: ['ACME_Z?']");
+    assert_eq!(sequential(), 4);
+    let summary = netlist_summary(&ws.0, "p").unwrap();
+    let cells = summary.cell_types.iter();
+    let cells: Vec<_> = cells.map(|c| (&*c.cell_name, &*c.category)).collect();
+    assert_eq!(cells, [("ACME_Q17", "sequential"), ("ACME_Z3", "buffer")]);
+    descriptor("flipflops: [acme_q*]");
+    let error = netlist_summary(&ws.0, "p").unwrap_err().to_string();
+    assert!(error.contains("schemas/pdk/acme5.yaml"), "{error}");
+}
+
+#[test]
 fn summarizes_the_netlist_of_librelane() {
     let ws = Fixture::new("netlist-librelane");
     let step = "runs/openhighway/06-yosys-synthesis";
@@ -487,6 +533,14 @@ fn summarizes_the_netlist_of_librelane() {
         (403, 54)
     );
     assert_eq!(summary.cell_area_um2, Some(4141.472));
+    let state = r#"{"metrics": {"design__instance__count__class:sequential_cell": 53}}"#;
+    ws.file(
+        "runs/openhighway/13-openroad-floorplan/state_out.json",
+        state,
+        40,
+    );
+    let counted = netlist_summary(&ws.0, "p").unwrap();
+    assert_eq!(counted.sequential_count, 53);
     let total: u64 = summary.cell_types.iter().map(|c| c.count).sum();
     assert_eq!(total, 403);
     // In both modules.

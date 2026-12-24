@@ -128,3 +128,64 @@ Shared Rust types live in `crates/openhighway-core/src/v040.rs` (+ additive `#[s
 - **Claude (`feat/v040-floorplan-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`, `schemas/pdk/*.yaml`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v040.rs`.
 - **GPT (`feat/v040-floorplan-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
 - **Language Policy:** Write ALL commit messages, PR titles/descriptions, documentation updates, and code comments strictly in **English**.
+
+---
+
+## 7. Implementation Notes (Backend)
+
+What the types do not tell.
+
+### Floorplan validation
+- `DIE_AREA`/`CORE_AREA` in `project.config` win over `floorplan.die_area_um`/`core_area_um`. If both are set and differ, there is the warning `die_area_conflict`. The core area of the plan only counts together with the die area that it belongs to. Without a core area, macros are checked against the die, and `core_area_um2` is the area of the die.
+- `[x_um, y_um]` is the lower-left corner of the macro **after** turning it. `halo_um` is `[left, bottom, right, top]` of the die, and does not turn with the macro.
+- A macro inside of the halo of another one is a `macro_overlap`. Halos may overlap each other. Every overlap is reported twice, once for each instance, so that both can be marked.
+- Codes beyond those in §1.2. Errors: `invalid_die_area`, `duplicate_instance`, `invalid_instance_name`, `invalid_halo`, `invalid_macro_name`, `duplicate_macro`, `invalid_macro_lef`, `invalid_pin_spacing` and `invalid_pin_pattern`. Warnings: `missing_die_area`, `die_area_conflict` and `macro_name_mismatch`.
+- `missing_macro_file` is only a warning if the GDS path is empty, or if the path is absolute, such as a file of a PDK in a container, which cannot be checked from here.
+- `MacroReference.name` has to be the name of the module in the RTL, which is the name after `MACRO` in the LEF. If a LEF has several macros, `inspect_macro_lef` returns the one that is named like the file, or else the first one.
+- `generate_config` rejects what the validator calls an error if it could not be written safely, such as special characters in names. It does not check whether macros overlap.
+
+### Pin patterns
+- They are for whole names, and one of: a port (`data` stands for all of its bits), a bit or a range (`data[3]`, `data[7:0]`, `data[*]`), a glob (`data_*`), or else a regular expression (`data_[io]`).
+- A port that matches several patterns goes to the most specific one, and among equals to the first one. Ports without a pattern may be placed anywhere (ORFS), or go to the first free edge in the order south, north, west, east (LibreLane).
+
+### ORFS files
+- `macro_placement.tcl` has the names that OpenROAD uses for orientations (`N` is `R0`, `FN` is `MY`, `FS` is `MX`, and so on). OpenROAD snaps macros to the routing tracks, so they may end up a few nanometers away.
+- Instances in other modules or generate blocks may be written as in RTL (`g_bank[0].u_ram`) or with slashes (`u_bank/u_ram`). The script looks for the name that synthesis has given them.
+- Macros that are not in `macro_placements` are placed by OpenROAD.
+- `spacing_multiplier` is a multiple of the default distance of two tracks. OpenROAD has one distance for all edges, so the largest one counts.
+- Moving macros or pins keeps the synthesis. Only the stages from the floorplan on run again.
+
+### LibreLane files
+- The configuration has `"FP_PIN_ORDER_CFG": "dir::pin_order.cfg"`, since a path without `dir::` would be relative to the project. The distance is `@min_distance`, because LibreLane takes `#@min_distance` for the name of an edge.
+- LibreLane has one halo for all macros. The largest one counts, as `PL_MACRO_HALO` and, for LibreLane 3, as `FP_MACRO_HORIZONTAL_HALO` and `FP_MACRO_VERTICAL_HALO`.
+- `ERRORS_ON_UNMATCHED_IO` is `none`, and the last section of `pin_order.cfg` has a pattern for all other ports: `io_place.py` of LibreLane 3.1 crashes if a port has no edge.
+- Every macro needs a GDS file, and an instance in RTL needs a module. Add a file with an empty `(* blackbox *)` module to the sources if there is no Verilog view.
+
+### What the user still has to do for macros
+- **Connecting the power of macros is not generated.** Whether the power grid of the platform fits depends on the macro. For ORFS, set `PDN_TCL` in `extra_mk_vars`. For LibreLane, set `PDN_MACRO_CONNECTIONS` in `extra_json`, and the straps if they do not cross the macro. Otherwise, the flow may end in the power grid (`PDN-0217`) or in the IR drop report.
+
+### Starter SDC
+- **Overwriting:** if the file exists with another content, it is first renamed to `<path>.bak`, or `.bak2` and so on. Nothing is lost if an edited file is generated again. The same content is not written again.
+- `output_path` must end with `.sdc` and have no spaces or special characters. Everything else fails with `400`.
+- Times are in the unit of the libraries, which is ps for `asap7`. The period is `default_period_ns`, or that of the project, or 10 ns, for every clock.
+- `set_clock_groups` is a comment: until it is enabled, paths between the clocks are checked like all others.
+- `multiple_clocks_without_sdc` also stays away if `SDC_FILE` is in `extra_mk_vars` or `PNR_SDC_FILE` is in `extra_json`.
+
+### Deep Scan
+- `rtl_files`, `package_files`, `testbench_files` and `sim_helper_files` come from the Rust scan with every engine.
+- `engine` is `slang_native` for a `slang` next to the application, in `tool_root` of a local target, or on `PATH`. It is `slang_docker` for the execution target, **also over SSH**. A cached result has the engine that made it, and `duration_ms` of the lookup.
+- `openroad/orfs` has slang only as a plugin of Yosys, which cannot read designs with macros that have no Verilog. Projects with that image use `hpretl/iic-osic-tools` for the scan if it is installed, and the Rust fallback otherwise.
+- Results of a design with errors are returned with a warning, but not cached. Neither is the Rust fallback, so that a newly installed slang is used at once. If slang does not get as far as the top module, the result is the Rust fallback with the message of slang.
+- Files that are only named by `` `include `` count for the hash as well. If a source is only on the SSH server, nothing is cached.
+- `default_value` is the evaluated value (`32` for `` `BUS_W(4) ``). For parameters in `verilog_top_params`, it is the text in the source, because slang only tells the new value. `estimated_io_pins` is for the values of the project.
+- Ports that are interfaces are not counted, and there is a warning that lists them. Modules without a definition, such as memories, are not an error.
+- slang writes all of the design before it is read. A small design takes about 10 ms, or 0.5 to 1 s in a container. CVA6 with 166 files takes 4.5 s, and 50 ms from the cache.
+
+### Cell classification
+- `NetlistSummary.sequential_count` is, in this order: `design__instance__count__seq` or the sequential class in `metadata.json` (ORFS) or `state_out.json` (LibreLane), if that is newer than the netlist; or the number of cells with the category `sequential`. The first one is only there after later stages have run, so the number may change slightly between them.
+- `cell_categories` in `schemas/pdk/*.yaml` has lists of patterns for `sequential`, `macro`, `buffer`, `other` and `combinational`. `*` is any text, `?` is one character, and case does not matter. The first category in this order counts. Cells without a pattern are classified by their name as before.
+- **Custom PDKs:** the application reads `schemas/pdk/*.yaml` in the workspace first, and then the included ones. `id` or one of the `aliases` has to be the PDK of the project. A file that is not valid makes the netlist summary fail with a message that names it.
+
+### Docker, SSH and viewers
+- Programs are looked for on `PATH`, then on the current `Path` in the registry (machine, then user), and then at the known locations. The registry is read with the Win32 API, so no process is started. On macOS, the directories of Homebrew take the place of the registry.
+- `check_external_viewers` returns all four viewers in the order of `ExternalViewerKind`, and starts nothing. `open_external_viewer` uses the same search. The server answers for its own computer.

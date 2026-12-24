@@ -163,6 +163,112 @@ fn explicit_areas_replace_the_utilization() {
 }
 
 /// Settings as sent by the form.
+/// Two memories and pins, as the floorplan editor saves them.
+fn with_floorplan(edit: impl FnOnce(&mut Value)) -> Result<BTreeMap<String, String>> {
+    let mut plan = json!({
+        "die_area_um": [0, 0, 400, 300],
+        "core_area_um": [10, 10, 390, 290],
+        "macro_placements": [
+            { "instance_name": "u_ram0", "macro_name": "ram", "x_um": 20, "y_um": 30.5,
+              "orientation": "N", "halo_um": [5, 5, 10, 5] },
+            { "instance_name": "g_bank[1].u_ram", "macro_name": "ram", "x_um": 200, "y_um": 30,
+              "orientation": "FN" },
+        ],
+        "io_pin_groups": [
+            { "edge": "north", "patterns": ["clk", "rst_n"] },
+            { "edge": "west", "patterns": ["data_*"], "spacing_multiplier": 2.0 },
+        ],
+    });
+    edit(&mut plan);
+    let plan = serde_json::from_value(plan).unwrap();
+    let ram = json!({
+        "name": "ram", "lef_path": "ip/ram.lef", "gds_path": "ip/ram.gds", "lib_path": "ip/ram.lib",
+    });
+    generate(|p| {
+        p.macros = vec![serde_json::from_value(ram).unwrap()];
+        p.floorplan = Some(plan);
+    })
+}
+
+#[test]
+fn a_floorplan_places_macros_and_pins() {
+    let files = with_floorplan(|_| {}).unwrap();
+    let mk = &files["config.mk"];
+    for line in [
+        "export ADDITIONAL_LEFS = ip/ram.lef",
+        "export ADDITIONAL_GDS = ip/ram.gds",
+        "export ADDITIONAL_LIBS = ip/ram.lib",
+        "export DIE_AREA  = 0 0 400 300",
+        "export CORE_AREA = 10 10 390 290",
+        "export MACRO_PLACEMENT_TCL := $(dir $(lastword $(MAKEFILE_LIST)))macro_placement.tcl",
+        "export IO_CONSTRAINTS := $(dir $(lastword $(MAKEFILE_LIST)))io_constraints.tcl",
+        "export PLACE_PINS_ARGS = -min_distance_in_tracks -min_distance 4",
+    ] {
+        let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(mk.lines().any(|l| words(l) == words(line)), "{line}: {mk}");
+    }
+    assert!(!mk.contains("CORE_UTILIZATION"), "{mk}");
+    let macros = &files["macro_placement.tcl"];
+    // Brackets would run a command if they were not in braces.
+    for line in [
+        "place_macro -macro_name u_ram0 -location {20 30.5} -orientation R0",
+        "openhighway_halo u_ram0 {5 5 10 5}",
+        "place_macro -macro_name [openhighway_macro {g_bank[1].u_ram}] -location {200 30} -orientation MY",
+    ] {
+        assert!(macros.lines().any(|l| l == line), "{line}: {macros}");
+    }
+    let pins = &files["io_constraints.tcl"];
+    // A name stands for all bits of the port.
+    assert!(
+        pins.contains("openhighway_pins top {\n  {clk(\\[\\d+\\])?}\n  {rst_n(\\[\\d+\\])?}\n}\n"),
+        "{pins}"
+    );
+    assert!(
+        pins.contains("openhighway_pins left {\n  {data_.*}\n}\n"),
+        "{pins}"
+    );
+}
+
+#[test]
+fn an_empty_floorplan_changes_nothing() {
+    let files = generate(|p| p.floorplan = Some(Default::default())).unwrap();
+    assert_eq!(files, generate(|_| {}).unwrap());
+}
+
+#[test]
+fn rejects_unsafe_floorplans() {
+    for (path, value) in [
+        (
+            "/macro_placements/0/instance_name",
+            json!("a} ; exec rm {b"),
+        ),
+        ("/macro_placements/0/instance_name", json!("$(shell id)")),
+        ("/macro_placements/0/macro_name", json!("other")),
+        ("/macro_placements/0/orientation", json!("R45")),
+        ("/macro_placements/0/halo_um", json!([-1, 0, 0, 0])),
+        ("/io_pin_groups/0/patterns/0", json!("a} ; exec rm {b")),
+        ("/io_pin_groups/0/patterns/0", json!("(")),
+        ("/die_area_um", json!([0, 0, 0, 0])),
+    ] {
+        let edit = |plan: &mut Value| *plan.pointer_mut(path).unwrap() = value.clone();
+        let error = with_floorplan(edit);
+        assert!(
+            matches!(error, Err(CoreError::Config(_))),
+            "{path} {value}: {error:?}"
+        );
+    }
+    for path in ["/etc/a b.lef", "../ram.lef", "ip/$(shell id).lef"] {
+        let error = generate(|p| {
+            let ram = json!({ "name": "ram", "lef_path": path, "gds_path": "" });
+            p.macros = vec![serde_json::from_value(ram).unwrap()];
+        });
+        assert!(
+            matches!(error, Err(CoreError::Config(_))),
+            "{path}: {error:?}"
+        );
+    }
+}
+
 fn config_mk(pdk: &str, settings: Value) -> Result<String> {
     let files = generate(|p| {
         p.pdk = pdk.into();

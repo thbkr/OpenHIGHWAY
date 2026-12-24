@@ -5,12 +5,14 @@
 
 use openhighway_backend_common::{
     Area, SLANG_SINGLE_UNIT, Settings, check, include_dirs, is_identifier, is_name_char,
-    is_plain_path, is_systemverilog,
+    is_plain_path, is_systemverilog, macro_files,
 };
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
 use openhighway_reports::platform_time_unit_ns;
 use serde_json::Value;
 use std::collections::BTreeMap;
+
+use crate::floorplan;
 
 /// Makefile variables that cannot be set by the user. With the first ones, the results would not be
 /// found where they are expected. The others decide what `make` executes.
@@ -116,15 +118,15 @@ pub(crate) fn generate(
     let aspect_ratio = settings.optional_number("core_aspect_ratio")?;
     let margin = settings.optional_number("core_margin")?;
     // ORFS accepts only one way to give the size.
-    let size = match settings.floorplan("die_area", "core_area")? {
-        Some(floorplan) => {
-            let core = match floorplan.core {
+    let size = match settings.die_size("die_area", "core_area")? {
+        Some(size) => {
+            let core = match size.core {
                 Some(core) => core,
-                None => default_core(pdk, floorplan.die)?,
+                None => default_core(pdk, size.die)?,
             };
             format!(
                 "export DIE_AREA         = {}\nexport CORE_AREA        = {}",
-                corners(floorplan.die),
+                corners(size.die),
                 corners(core)
             )
         }
@@ -139,6 +141,7 @@ pub(crate) fn generate(
             size
         }
     };
+    let floorplan = floorplan::generate(project)?;
     let tuning = tuning(&settings, pdk)?;
     let extra = extra_variables(&settings)?;
 
@@ -151,13 +154,17 @@ pub(crate) fn generate(
          {frontend}\
          {sdc_file}\n\n\
          {size}\n\
+         {macros}\
          export PLACE_DENSITY    = {density:.2}\n\
          export ABC_AREA         = {abc_area}\n\
          {tuning}{extra}",
         verilog = project.source_files.join(" \\\n    "),
+        macros = floorplan.variables,
     );
 
     let mut files = BTreeMap::from([(CONFIG_MK.into(), config_mk)]);
+    let scripts = floorplan.scripts.into_iter();
+    files.extend(scripts.map(|(name, script)| (name.into(), script)));
     if custom_sdc.is_some() {
         return Ok(GeneratedConfigBundle { files });
     }
@@ -263,9 +270,10 @@ fn is_plain_value_char(c: char) -> bool {
     c.is_ascii_alphanumeric() || " _-+.,:/=@%{}*?~^".contains(c)
 }
 
-/// Files the flow reads: the sources, and constraints written by the user.
+/// Files the flow reads: the sources, macros, and constraints written by the user.
 pub(crate) fn input_files(project: &ProjectManifest, schema: &ConfigSchema) -> Result<Vec<String>> {
     let mut files = project.source_files.clone();
+    files.extend(macro_files(project));
     files.extend(Settings::new(project, schema).optional_sdc_file("custom_sdc_file")?);
     Ok(files)
 }

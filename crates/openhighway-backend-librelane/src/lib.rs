@@ -14,6 +14,7 @@ use std::collections::BTreeMap;
 
 mod config;
 mod exec;
+mod floorplan;
 mod reports;
 mod stages;
 

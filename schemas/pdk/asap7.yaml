@@ -25,4 +25,20 @@ layers:
     color_hex: "#52D69E"
     opacity: 0.80
     visible_by_default: true
+# What the cells are for, in the netlist inspector. See `sky130hd.yaml` for the rules.
+cell_categories:
+  sequential:
+    - "DFF*_ASAP7_*"
+    - "SDF*_ASAP7_*"
+    - "DHL*_ASAP7_*"
+    - "DLL*_ASAP7_*"
+  macro:
+    - "fakeram*"
+  buffer:
+    - "BUF*_ASAP7_*"
+    - "HB*_ASAP7_*"
+    - "INV*_ASAP7_*"
+    - "CKINVDC*_ASAP7_*"
+  combinational:
+    - "ICG*_ASAP7_*"
 extra: {}

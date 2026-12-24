@@ -1,11 +1,7 @@
 //! Time unit of the reports of ORFS.
 
+use openhighway_rtl::platform_time_unit_ns;
 use serde_json::Value;
-
-/// ASAP7 libraries use picoseconds, those of the other platforms nanoseconds.
-pub fn platform_time_unit_ns(platform: &str) -> f64 {
-    if platform == "asap7" { 1e-3 } else { 1.0 }
-}
 
 /// Recorded in `metadata.json` by recent ORFS versions, otherwise implied by the platform.
 pub fn time_unit_ns(metadata: &Value) -> f64 {

@@ -377,7 +377,7 @@ fn chooses_the_clock() {
     let clock = |ports: &str| {
         let code = format!("module m({ports}); endmodule");
         let file = File::new("m.sv", &code);
-        top::clock_port(&file.source.modules[0]).map(String::from)
+        top::clock_ports(&file.source.modules[0]).into_iter().next()
     };
     for (ports, expected) in [
         ("input core_clk, input clk", Some("clk")),

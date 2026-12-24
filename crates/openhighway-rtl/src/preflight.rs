@@ -20,6 +20,8 @@ struct Keys {
     clock_port: &'static str,
     die_area: &'static str,
     constraints: &'static [&'static str],
+    /// Name of the constraint file among the further settings.
+    extra_constraints: &'static str,
     /// Overrides of parameters.
     parameters: Option<&'static str>,
     /// Further settings by the names of the tools.
@@ -32,6 +34,7 @@ fn keys(backend_id: &str) -> Option<Keys> {
             clock_port: "clock_port",
             die_area: "die_area",
             constraints: &["custom_sdc_file"],
+            extra_constraints: "SDC_FILE",
             parameters: Some("verilog_top_params"),
             extra: "extra_mk_vars",
         }),
@@ -39,6 +42,7 @@ fn keys(backend_id: &str) -> Option<Keys> {
             clock_port: "CLOCK_PORT",
             die_area: "DIE_AREA",
             constraints: &["PNR_SDC_FILE"],
+            extra_constraints: "PNR_SDC_FILE",
             parameters: None,
             extra: "extra_json",
         }),
@@ -70,7 +74,7 @@ impl Checks {
 }
 
 /// Text of a setting. Forms send numbers as text as well.
-fn text(project: &ProjectManifest, key: &str) -> String {
+pub(crate) fn text(project: &ProjectManifest, key: &str) -> String {
     match project.config.get(key) {
         None | Some(Value::Null) => String::new(),
         Some(Value::String(text)) => text.trim().into(),
@@ -238,13 +242,26 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
         if !(has_constraints && project.backend_id == "orfs") {
             check_clock(project, keys.clock_port, found.module, &mut checks);
         }
+        let extra = |name| project.config.get(keys.extra).and_then(|v| v.get(name));
+        let clocks = top::clock_ports(found.module);
+        if clocks.len() > 1 && !has_constraints && extra(keys.extra_constraints).is_none() {
+            let detail = format!(
+                "Detected clocks: {}. Single-clock auto-generated SDC only constrains one clock; generate a multi-clock SDC file to define periods and async clock groups.",
+                clocks.join(", ")
+            );
+            checks.add(
+                Warning,
+                "multiple_clocks_without_sdc",
+                "Multiple clock inputs detected without a custom SDC file",
+                detail,
+            );
+        }
         let overrides = overrides(project, keys.parameters);
         let pins = top::io_pins(found, &design, &overrides);
-        let extra = project
-            .config
-            .get(keys.extra)
-            .and_then(|v| v.get("DIE_AREA"));
-        let has_area = !text(project, keys.die_area).is_empty() || extra.is_some();
+        let plan = project.floorplan.as_ref();
+        let has_area = !text(project, keys.die_area).is_empty()
+            || extra("DIE_AREA").is_some()
+            || plan.is_some_and(|plan| plan.die_area_um.is_some());
         if pins >= MANY_PINS && !has_area {
             let detail = format!(
                 "'{name}' has about {pins} pins, but no die area is set ({}). The area that is calculated from the cells may have too little room for them.",
@@ -324,7 +341,8 @@ fn check_clock(
         title,
         detail,
     );
-    issue.quick_fix = top::clock_port(module).map(|port| QuickFix {
+    let port = top::clock_ports(module).into_iter().next();
+    issue.quick_fix = port.map(|port| QuickFix {
         id: "use-clock-port".into(),
         label: format!("Use '{port}' as the clock"),
         description: format!("Sets {key} to '{port}'."),

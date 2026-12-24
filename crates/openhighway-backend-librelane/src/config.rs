@@ -12,6 +12,8 @@ use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
 
+use crate::floorplan::{self, PIN_ORDER_CFG};
+
 pub(crate) const CONFIG_JSON: &str = "config.json";
 
 /// Where to find LibreLane and the PDK on the machine that runs the flow.
@@ -128,23 +130,25 @@ pub(crate) fn generate(
             config.insert(key.into(), json!(choice));
         }
     }
-    if let Some(floorplan) = settings.floorplan("DIE_AREA", "CORE_AREA")? {
+    if let Some(size) = settings.die_size("DIE_AREA", "CORE_AREA")? {
         config.remove("FP_CORE_UTIL");
         config.remove("FP_ASPECT_RATIO");
         config.insert("FP_SIZING".into(), json!("absolute"));
-        config.insert("DIE_AREA".into(), json!(floorplan.die));
-        if let Some(core) = floorplan.core {
+        config.insert("DIE_AREA".into(), json!(size.die));
+        if let Some(core) = size.core {
             config.insert("CORE_AREA".into(), json!(core));
         }
     }
+
+    let pin_order = floorplan::add(project, &mut config)?;
 
     config.extend(extra);
 
     let mut text = serde_json::to_string_pretty(&Value::Object(config))?;
     text.push('\n');
-    Ok(GeneratedConfigBundle {
-        files: BTreeMap::from([(CONFIG_JSON.into(), text)]),
-    })
+    let mut files = BTreeMap::from([(CONFIG_JSON.into(), text)]);
+    files.extend(pin_order.map(|text| (PIN_ORDER_CFG.into(), text)));
+    Ok(GeneratedConfigBundle { files })
 }
 
 /// `flatten`, `deferred_flatten` or `keep`.
@@ -215,6 +219,7 @@ pub(crate) fn input_files(config: &Value) -> Vec<String> {
     let sources = config["VERILOG_FILES"].as_array().into_iter().flatten();
     let constraints = [&config["PNR_SDC_FILE"], &config["SIGNOFF_SDC_FILE"]];
     let files = sources.chain(constraints).filter_map(Value::as_str);
+    let files = files.chain(floorplan::macro_files(config));
     // Others refer to variables or directories of LibreLane.
     let files = files.filter(|file| is_plain_path(file));
     files.map(String::from).collect()

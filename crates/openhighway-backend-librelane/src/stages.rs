@@ -54,6 +54,9 @@ pub(crate) const STAGES: [Stage; 6] = [
             "CORE_AREA",
             "RT_MIN_LAYER",
             "RT_MAX_LAYER",
+            "PL_MACRO_HALO",
+            "FP_MACRO_HORIZONTAL_HALO",
+            "FP_MACRO_VERTICAL_HALO",
         ],
     },
     Stage {
@@ -64,7 +67,12 @@ pub(crate) const STAGES: [Stage; 6] = [
         from: Some("OpenROAD.GlobalPlacementSkipIO"),
         to: Some("OpenROAD.DetailedPlacement"),
         outputs: &[ArtifactKind::Def, ArtifactKind::Odb],
-        settings: &["PL_TARGET_DENSITY_PCT", "GRT_ADJUSTMENT"],
+        settings: &[
+            "PL_TARGET_DENSITY_PCT",
+            "GRT_ADJUSTMENT",
+            "FP_PIN_ORDER_CFG",
+            "ERRORS_ON_UNMATCHED_IO",
+        ],
     },
     Stage {
         id: "cts",
@@ -140,11 +148,12 @@ pub(crate) fn nodes() -> Vec<FlowNode> {
     STAGES.iter().enumerate().map(node).collect()
 }
 
-/// Everything that the result of each stage depends on, in the order of the stages. `sources` are
-/// the checksums of the source files.
+/// Everything that the result of each stage depends on, in the order of the stages. `pin_order` is the
+/// content of the file for the I/O pins, and `sources` are the checksums of the source files.
 pub(crate) fn inputs(
     project: &ProjectManifest,
     config: &Value,
+    pin_order: Option<&str>,
     tools: &ToolSettings,
     sources: Vec<String>,
 ) -> Vec<Value> {
@@ -152,6 +161,12 @@ pub(crate) fn inputs(
     for key in STAGES.iter().flat_map(|stage| stage.settings) {
         // Not known to the stages before.
         known.as_object_mut().and_then(|known| known.remove(*key));
+    }
+    // Synthesis needs the files of the macros, but not their places.
+    let macros = known.get_mut("MACROS").and_then(Value::as_object_mut);
+    let macros = macros.into_iter().flatten();
+    for files in macros.filter_map(|(_, files)| files.as_object_mut()) {
+        files.remove("instances");
     }
     let mut inputs = json!({
         "config": known,
@@ -163,6 +178,15 @@ pub(crate) fn inputs(
     let stages = STAGES.iter().map(|stage| {
         for key in stage.settings {
             inputs["config"][key] = config[key].clone();
+        }
+        match stage.id {
+            "floorplan" if config["MACROS"].is_object() => {
+                inputs["config"]["MACROS"] = config["MACROS"].clone();
+            }
+            "place" if pin_order.is_some() => {
+                inputs["pin_order"] = json!(pin_order);
+            }
+            _ => {}
         }
         inputs.clone()
     });
