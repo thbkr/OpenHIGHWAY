@@ -159,7 +159,7 @@ mod tests {
     #[test]
     fn sim_mode_and_build_profile_defaults_roundtrip() {
         let json = r#"{
-            "testbench_file": "sim/tb_aer_frontend_a1.sv",
+            "testbench_file": "sim/tb_frontend_core.sv",
             "simulator": "auto"
         }"#;
         let profile: SimProfile = serde_json::from_str(json).unwrap();

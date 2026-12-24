@@ -141,8 +141,8 @@ mod tests {
     #[test]
     fn create_project_defaults_copy_sources_to_true() {
         let json = r#"{
-            "name": "AER_YAHO",
-            "destination_dir": "designs/aer",
+            "name": "MyChip",
+            "destination_dir": "designs/mychip",
             "domain": "digital",
             "backend_id": "orfs",
             "pdk": "sky130hd"
@@ -156,9 +156,9 @@ mod tests {
     #[test]
     fn netlist_summary_roundtrips_json() {
         let summary = NetlistSummary {
-            project_id: "aer".into(),
+            project_id: "mychip".into(),
             stage: Some("synth".into()),
-            top_module: "aer_top".into(),
+            top_module: "soc_top".into(),
             total_instances: 1240,
             sequential_count: 512,
             combinational_count: 728,

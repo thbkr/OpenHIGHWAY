@@ -28,10 +28,10 @@ def verification(page, url):
     lint = dict(tool_used="Verilator", duration_ms=400, error_count=0, warning_count=1, passed=True,
                 issues=[dict(code="WIDTH", severity="warning", file_path=sources[2], line=105, column=2, message="Bad width")])
     lvs = dict(supported=True, passed=False, error_count=2, mismatches=[dict(kind="pin", summary="pin mismatch")],
-               report_path="outputs/lvs/aer_lvs.rpt", duration_ms=20, detail="Mismatched pins")
+               report_path="outputs/lvs/soc_lvs.rpt", duration_ms=20, detail="Mismatched pins")
     responses.update({"/api/waveform/info": info, "/api/sim/rtl": sim, "/api/rtl/lint": lint,
                       "/api/signoff/lvs": lvs, "/api/sim/inspect": dict(testbenches=[legacy, bench])})
-    responses["/api/project/aer/checkpoints"].append(dict(node_id="finish", label="Final", gds_path="outputs/6_final.gds"))
+    responses["/api/project/mychip/checkpoints"].append(dict(node_id="finish", label="Final", gds_path="outputs/6_final.gds"))
     sockets, held = [], []
     hold = False
 
@@ -45,7 +45,7 @@ def verification(page, url):
         if path == "/api/sim/rtl" and hold:
             held.append(route)
             return
-        if path == "/api/sim/cancel/aer":
+        if path == "/api/sim/cancel/mychip":
             held.pop().fulfill(json=dict(sim, succeeded=False, waveform_path=None, error="Cancelled"))
             return route.fulfill(json=dict(cancelled=True))
         if path in ("/api/waveform/query", "/api/waves/edge"):
@@ -165,12 +165,12 @@ def verification(page, url):
     hold = True
     click("Re-run")
     expect(bar.get_by_text("Cancel")).to_be_visible()
-    sockets[-1].send(json.dumps(dict(event="log_batch", run_id="sim-aer", lines=[dict(text="Compiling", node_id="sim")])))
+    sockets[-1].send(json.dumps(dict(event="log_batch", run_id="sim-mychip", lines=[dict(text="Compiling", node_id="sim")])))
     expect(bar).to_contain_text("Compiling")
     bar.get_by_text("Cancel", exact=True).click()
     expect(modal.locator(".sim-console")).to_contain_text("Cancelled")
     hold = False
-    sim.update(succeeded=False, stderr="%Error: /work/sources/aer_frontend_a1.sv:44:2: syntax error")
+    sim.update(succeeded=False, stderr="%Error: /work/sources/frontend_core.sv:44:2: syntax error")
     click("Run simulation")
     modal.locator(".sim-console button").click()
     expect(page.locator(".cm-activeLine")).to_have_text("// line 44")

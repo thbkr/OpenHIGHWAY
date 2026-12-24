@@ -29,7 +29,7 @@ pub enum DetachedPanelKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OpenDetachedWindowRequest {
     pub panel: DetachedPanelKind,
-    /// Native window title (e.g. `"Layout — AER_YAHO — OpenHIGHWAY"`).
+    /// Native window title (e.g. `"Layout — MyChip — OpenHIGHWAY"`).
     pub title: String,
     #[serde(default)]
     pub project_id: Option<String>,
@@ -60,9 +60,9 @@ mod tests {
     fn detached_window_contract_roundtrips_json() {
         let req = OpenDetachedWindowRequest {
             panel: DetachedPanelKind::Waveforms,
-            title: "Waveforms — AER_YAHO".into(),
-            project_id: Some("aer-1".into()),
-            project_path: Some("aer/aer.ohw".into()),
+            title: "Waveforms — MyChip".into(),
+            project_id: Some("mychip-1".into()),
+            project_path: Some("mychip/mychip.ohw".into()),
             document_id: Some("outputs/sim.vcd".into()),
             width: Some(1180.0),
             height: Some(780.0),

@@ -53,15 +53,15 @@ test("all detached routes render compact standalone panel headers and scoped win
   for (const [panel, name] of Object.entries(panelNames)) {
     const route = readWindow("?detached=" + panel + "&projectPath=a%20b.ohw&doc=chip%2B1.def&projectId=p");
     assert.deepEqual(route, { panel, path: "a b.ohw", doc: "chip+1.def", projectId: "p" });
-    const html = renderToStaticMarkup(createElement(PanelBar, { panel, name: "AER", connected: true }));
+    const html = renderToStaticMarkup(createElement(PanelBar, { panel, name: "MyChip", connected: true }));
     assert.ok(html.includes(name.replace("&", "&amp;")));
-    assert.match(html, /AER.*Connected.*Dock back/);
+    assert.match(html, /MyChip.*Connected.*Dock back/);
     assert.doesNotMatch(html, /Flow Navigator|<header/);
-    assert.equal(windowTitle("AER", true, panel), name + " — AER");
+    assert.equal(windowTitle("MyChip", true, panel), name + " — MyChip");
   }
   assert.equal(readWindow("?detached=constructor"), undefined);
-  assert.equal(windowTitle("AER", true), "AER* — OpenHIGHWAY");
-  assert.equal(windowTitle("AER", false), "AER — OpenHIGHWAY");
+  assert.equal(windowTitle("MyChip", true), "MyChip* — OpenHIGHWAY");
+  assert.equal(windowTitle("MyChip", false), "MyChip — OpenHIGHWAY");
 });
 
 test("sync sends only appended logs and restarts at zero for a different run or a clear", () => {
@@ -79,9 +79,9 @@ test("reopened stages respect checkpoint dependencies and partial or failed run 
   const completed = (run, latest) => hydrateStages(nodes, checkpoints, run, latest)
     .filter(n => n.status === "succeeded").map(n => n.id);
   assert.deepEqual(completed(), ["synth", "place"]);
-  assert.deepEqual(completed({ label: "AER (to synth)", succeeded: true }, false), ["synth"]);
-  assert.deepEqual(completed({ label: "AER", succeeded: true }), nodes.map(n => n.id));
-  assert.deepEqual(completed({ label: "AER", succeeded: false }, false), []);
+  assert.deepEqual(completed({ label: "MyChip (to synth)", succeeded: true }, false), ["synth"]);
+  assert.deepEqual(completed({ label: "MyChip", succeeded: true }), nodes.map(n => n.id));
+  assert.deepEqual(completed({ label: "MyChip", succeeded: false }, false), []);
   assert.equal(nodes[0].status, "pending");
 });
 
@@ -97,7 +97,7 @@ test("HTTP, Mock and Tauri open panels, set titles and cancel LVS with contract 
   globalThis.document = {};
   globalThis.window = { open: (...args) => { calls.push(args); return {}; } };
   t.after(() => { delete globalThis.window; delete globalThis.document; });
-  const req = { panel: "layout", title: "Layout — AER", project_id: "a/b", project_path: "dir/a & b.ohw", document_id: "x#y.gds" };
+  const req = { panel: "layout", title: "Layout — MyChip", project_id: "a/b", project_path: "dir/a & b.ohw", document_id: "x#y.gds" };
   for (const client of [mock, http]) {
     assert.equal((await client.openDetachedWindow(req)).label, "panel-layout");
     const [url, name, features] = calls.pop();

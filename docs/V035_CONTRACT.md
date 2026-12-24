@@ -87,7 +87,7 @@ On Windows Docker Desktop, `openroad/orfs` runs as `root` (uid `0`, creating dir
    - When reopening a saved `.ohw` project (or selecting a past `RunRecord`), hydrate `Flow Navigator` stage statuses from existing `StageCheckpoint`s and the selected `RunRecord` (`succeeded` / completed stages show green checkmarks instead of resetting to `0 / 6` pending!).
 6. **Live LVS Progress & Cancel + Dynamic Window Title:**
    - While `Run LVS` is executing, show a live progress indicator + **`Cancel LVS`** button calling `cancelPostLvs(project.id)`, and stream `lvs-<project_id>` `LogBatch` events into the bottom `Logs` dock!
-   - Keep window title synced dynamically via `setWindowTitle`: e.g. `AER_YAHO — OpenHIGHWAY` (or `AER_YAHO* — OpenHIGHWAY` when unsaved, and `Layout — AER_YAHO` in detached windows).
+   - Keep window title synced dynamically via `setWindowTitle`: e.g. `MyChip — OpenHIGHWAY` (or `MyChip* — OpenHIGHWAY` when unsaved, and `Layout — MyChip` in detached windows).
 7. **Preserve Existing Performance Invariants:**
    - Keep `Layout.tsx`'s 0ms offscreen canvas reprojection pan/zoom, non-dropping render pump, interactive LOD, and zero-extra-render Ruler (`R`) intact (ensuring `ResizeObserver` smoothly re-renders when dragging the `Layers` splitter or resizing a detached `Layout` window!).
 

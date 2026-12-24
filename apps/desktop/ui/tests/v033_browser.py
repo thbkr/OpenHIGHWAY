@@ -10,17 +10,17 @@ from urllib.parse import urlsplit, parse_qs
 from playwright.sync_api import sync_playwright, expect
 
 stamp = "2026-06-01T00:00:00Z"
-sources = ["sources/types_pkg.sv", "sources/legacy_stub.v", "sources/aer_frontend_a1.sv"]
-tb = "sim/tb_aer_frontend_a1.sv"
+sources = ["sources/types_pkg.sv", "sources/legacy_stub.v", "sources/frontend_core.sv"]
+tb = "sim/tb_frontend_core.sv"
 helper = "sim/scoreboard.sv"
-project = dict(id="aer", name="AER", backend_id="orfs", domain="digital", pdk="sky130hd",
-               top_module="aer_frontend_a1", config=dict(custom_sdc_file="user.sdc"), target=dict(kind="local"),
+project = dict(id="mychip", name="MyChip", backend_id="orfs", domain="digital", pdk="sky130hd",
+               top_module="frontend_core", config=dict(custom_sdc_file="user.sdc"), target=dict(kind="local"),
                source_files=sources, sim_files=[tb, helper], macros=[], created_at=stamp, updated_at=stamp)
-recent = dict(path="designs/aer.ohw", name="AER", backend_id="orfs", pdk="sky130hd", opened_at=stamp)
-runs = [dict(run_id=f"r{i}", label=f"Synthesis {i}", project_id="aer", backend_id="orfs", pdk="sky130hd",
+recent = dict(path="designs/mychip.ohw", name="MyChip", backend_id="orfs", pdk="sky130hd", opened_at=stamp)
+runs = [dict(run_id=f"r{i}", label=f"Synthesis {i}", project_id="mychip", backend_id="orfs", pdk="sky130hd",
              started_at=stamp, succeeded=True, metrics=dict(extra={}, analog_corners=[], digital=dict(
                  synth_area_um2=523.75, instance_count=300+i, sequential_count=12))) for i in [1, 2]]
-bench = dict(path=tb, top_module="tb_aer", target_dut="aer_frontend_a1", is_legacy=False, has_dumpfile=True,
+bench = dict(path=tb, top_module="tb_soc", target_dut="frontend_core", is_legacy=False, has_dumpfile=True,
              recommended_sources=[sources[0], sources[2]], recommended_helpers=[helper], detected_plusargs=["TRACE"])
 folders = ["sources", "sim", "constraints", "outputs", "logs"]
 files = sources + [tb, helper, "constraints/board.xdc"]
@@ -31,25 +31,25 @@ responses = {
                       dict(id="spice", supported_domains=["analog"], supported_pdks=["sky130A"])],
     "/api/project/recent": [recent],
     "/api/project/save": dict(path=recent["path"], updated_at=stamp),
-    "/api/project/create": dict(path="designs/aer.ohw", project=project, runs=[]),
+    "/api/project/create": dict(path="designs/mychip.ohw", project=project, runs=[]),
     "/api/project/open": dict(path=recent["path"], project=project, runs=runs),
     "/api/doctor": dict(ready=True, target_kind="local", checks=[]),
     "/api/schema/orfs": dict(backend_id="orfs", sections=[]),
     "/api/config/preview": dict(files={}),
-    "/api/flow/plan": dict(id="aer", backend_id="orfs", nodes=[
+    "/api/flow/plan": dict(id="mychip", backend_id="orfs", nodes=[
         dict(id=s[2:], group="Design", label=s, status="pending", produced_artifacts=[]) for s in stages]),
-    "/api/sweeps/aer": [],
+    "/api/sweeps/mychip": [],
     "/api/diagnostics/analyze": dict(diagnostics=[]),
-    "/api/project/aer/checkpoints": [dict(node_id=s[2:], label=s, odb_path=s + ".odb",
+    "/api/project/mychip/checkpoints": [dict(node_id=s[2:], label=s, odb_path=s + ".odb",
                                           def_path="3_place.def" if s == "3_place" else None) for s in stages],
-    "/api/project/aer/netlist": dict(project_id="aer", total_instances=302, sequential_count=12,
-        combinational_count=290, cell_area_um2=523.75, top_module="aer_frontend_a1",
+    "/api/project/mychip/netlist": dict(project_id="mychip", total_instances=302, sequential_count=12,
+        combinational_count=290, cell_area_um2=523.75, top_module="frontend_core",
         cell_types=[dict(cell_name="sky130_fd_sc_hd__dfxtp_1", category="sequential", count=12)],
         modules=[dict(module_name="u_core", instance_count=302)], ports=[dict(name="data", direction="input", width=8)]),
     "/api/viz/extract-odb": dict(def_path="cache/2_floorplan.def"),
     "/api/files/tree": [dict(name=p.split("/")[-1], path=p, is_dir=p in folders) for p in folders + files],
     "/api/files/read": dict(path=sources[0], content="package types_pkg; endpackage"),
-    "/api/waveforms/aer": [],
+    "/api/waveforms/mychip": [],
     "/api/sim/inspect": dict(testbenches=[dict(bench, path="legacy/tb_old.sv", is_legacy=True, detected_plusargs=[]), bench]),
     "/api/sim/rtl": dict(succeeded=True, waveform_path=None),
 }
@@ -63,7 +63,7 @@ def serve(route):
     if path.endswith("/logs"):
         return route.fulfill(json=[dict(timestamp=stamp, seq=1, severity="info", text="Restored " + path.split("/")[-2])])
     if path == "/api/viz/document":
-        return route.fulfill(json=dict(document_id=parse_qs(url.query)["id"][0], top_cell="aer", bounds_um=[0, 0, 200, 200],
+        return route.fulfill(json=dict(document_id=parse_qs(url.query)["id"][0], top_cell="mychip", bounds_um=[0, 0, 200, 200],
                                        layers=[], overlay_markers=0))
     route.fulfill(json=responses[path])
 
@@ -150,7 +150,7 @@ def exercise(page, url):
     click("Close")
     click("Create New Project")
     modal = page.get_by_role("dialog")
-    modal.get_by_label("Project name").fill("My AER")
+    modal.get_by_label("Project name").fill("My Chip")
     modal.get_by_label("Destination directory").fill("designs/" + "long_path" * 16)
     check_width(page)
     modal.get_by_label("Destination directory").fill("designs")
@@ -159,9 +159,9 @@ def exercise(page, url):
     modal.get_by_label("Domain").select_option("digital")
     modal.locator("textarea").fill("rtl\ntb")
     expect(modal.get_by_label("Copy sources into project")).to_be_checked()
-    expect(modal).to_contain_text("designs/my_aer.ohw")
+    expect(modal).to_contain_text("designs/my_chip.ohw")
     click("Create & Open")
-    expect(page.get_by_label("Project", exact=True)).to_have_value("aer")
+    expect(page.get_by_label("Project", exact=True)).to_have_value("mychip")
     assert bodies("project/create")[0]["import_paths"] == ["rtl", "tb"]
     expect(page.locator(".comparison")).to_contain_text("Completed runs")
     assert "PicoRV32" not in page.locator("body").text_content()
@@ -182,7 +182,7 @@ def exercise(page, url):
     click("Close")
     click("Waveforms")
     click("Configure")
-    expect(modal.locator(".testbenches > div").first).to_contain_text("→ aer_frontend_a1")
+    expect(modal.locator(".testbenches > div").first).to_contain_text("→ frontend_core")
     expect(modal.locator(".testbenches > div").last).to_contain_text("legacy")
     expect(modal).to_contain_text("$dumpfile")
     click("+TRACE")
@@ -258,7 +258,7 @@ def exercise_tauri(page, url):
         transformCallback() { return 1; },
         async invoke(cmd, args) {
           commands.push([cmd,args]);
-          if (cmd === "plugin:dialog|open") return args.options.multiple ? ["D:/rtl/design.v"] : "D:/projects/aer";
+          if (cmd === "plugin:dialog|open") return args.options.multiple ? ["D:/rtl/design.v"] : "D:/projects/mychip";
           return fixture[cmd] ?? null;
         }
       };
@@ -268,16 +268,16 @@ def exercise_tauri(page, url):
     page.get_by_text("Create New Project").click()
     modal = page.get_by_role("dialog")
     expect(modal.get_by_label("Execution target")).to_have_value("docker")
-    modal.get_by_label("Project name").fill("AER")
+    modal.get_by_label("Project name").fill("MyChip")
     modal.get_by_text("Browse…").click()
-    expect(modal).to_contain_text("D:/projects/aer/aer.ohw")
+    expect(modal).to_contain_text("D:/projects/mychip/mychip.ohw")
     modal.get_by_text("Add Files").click()
     modal.get_by_label("Copy sources into project").uncheck()
     check_width(page)
     modal.get_by_text("Create & Open").click()
-    expect(page.get_by_label("Project", exact=True)).to_have_value("aer")
+    expect(page.get_by_label("Project", exact=True)).to_have_value("mychip")
     req = page.evaluate("commands.find(([name]) => name === 'create_project')[1].req")
-    assert req["destination_dir"] == "D:/projects/aer" and req["import_paths"] == ["D:/rtl/design.v"]
+    assert req["destination_dir"] == "D:/projects/mychip" and req["import_paths"] == ["D:/rtl/design.v"]
     assert req["target"]["kind"] == "docker" and not req["copy_sources"]
     assert "demo" not in page.evaluate("JSON.stringify(commands)")
     print("Tauri IPC fixture passed, including Windows defaults and native picker arguments")

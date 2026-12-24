@@ -167,7 +167,7 @@ mod tests {
     #[test]
     fn design_report_and_rtl_scan_roundtrip_json() {
         let report = DesignReport {
-            project_id: "aer".into(),
+            project_id: "mychip".into(),
             backend_id: "orfs".into(),
             stage: Some("finish".into()),
             power: Some(PowerBreakdown {

@@ -171,7 +171,7 @@ Every project created via `create_project` owns a clean, user-chosen folder (`de
    - Plus a collapsible/tabbed **Project Folder Browser** (`sources/`, `sim/`, `constraints/`, `logs/`, `outputs/`) and `Reveal in Explorer/Finder`.
 4. **Redesigned `Run RTL Sim` Modal:**
    - Calls `inspectTestbenches({ project })` on open.
-   - Shows each Testbench with its **Target DUT badge** (`tb_aer_frontend_a1.sv → aer_frontend_a1`), `legacy` badge (muted & sorted last), `$dumpfile` badge, and clickable `detected_plusargs` chips.
+   - Shows each Testbench with its **Target DUT badge** (`tb_frontend_core.sv → frontend_core`), `legacy` badge (muted & sorted last), `$dumpfile` badge, and clickable `detected_plusargs` chips.
    - Displays an explicit **Compile Sources Checklist** (packages + DUT RTL + sim helpers) with checkboxes and a 1-click **"Auto-select DUT files"** button (populating `source_files_override` from `recommended_sources` and `extra_sources` from `recommended_helpers`), preventing accidental duplicate-module compilation!
 5. **Built-in Synthesis Netlist Inspector & `.odb` Handling in `Layout` Tab:**
    - Clicking `1_synth` checkpoint (or opening Netlist Inspector) fetches `getNetlistSummary(project.id)` and renders a built-in **Synthesis Netlist Inspector** directly inside OpenHIGHWAY (KPI summary: Total Instances, Sequential FFs, Combinational, Cell Area; Standard Cell Type breakdown bar/table; Module Hierarchy table; Top Ports table) — no broken "Open in OpenROAD GUI" dead-end!

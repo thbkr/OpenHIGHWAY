@@ -124,7 +124,7 @@ def exercise(page, url):
 
 
 def exercise_http(page, url):
-    runs[0]["label"] = "AER (to synth)"
+    runs[0]["label"] = "MyChip (to synth)"
     page.context.route("**/api/**", serve)
     sockets = []
     page.context.route_web_socket("**/api/events", lambda ws: sockets.append(ws))
@@ -132,7 +132,7 @@ def exercise_http(page, url):
     page.goto(url)
     page.locator(".recents button").click()
     expect(page.locator(".progress")).to_contain_text("3 / 3")
-    page.get_by_text("AER (to synth)", exact=True).click()
+    page.get_by_text("MyChip (to synth)", exact=True).click()
     expect(page.locator(".progress")).to_contain_text("1 / 3")
     logs = popup(page, "Logs")
     expect(logs.locator(".logs")).to_contain_text("Restored r1")

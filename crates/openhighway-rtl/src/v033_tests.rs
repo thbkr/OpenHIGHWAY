@@ -11,29 +11,29 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use super::*;
 
-const PKG: &str = "package aer_pkg; parameter int W = 8; endpackage\n";
-const FIFO: &str = "module aer_fifo import aer_pkg::*; (input clk, input [W-1:0] d, output [W-1:0] q);\nendmodule\n";
-const FRONTEND: &str = "module aer_frontend import aer_pkg::*; (input clk, output [W-1:0] q);\n  aer_fifo u_fifo (.clk(clk), .d('0), .q(q));\nendmodule\n";
-const TOP: &str = "`include \"defs.svh\"\nmodule aer_top (input logic clk, input logic rst_n, output logic [7:0] q);\n  aer_frontend u_front (.clk, .q);\n  other_ip #(.N(2)) u_ip ();\nendmodule\n";
-const STUB: &str = "module aer_frontend (input clk, output [7:0] q); endmodule\n";
+const PKG: &str = "package core_pkg; parameter int W = 8; endpackage\n";
+const FIFO: &str = "module core_fifo import core_pkg::*; (input clk, input [W-1:0] d, output [W-1:0] q);\nendmodule\n";
+const FRONTEND: &str = "module frontend_core import core_pkg::*; (input clk, output [W-1:0] q);\n  core_fifo u_fifo (.clk(clk), .d('0), .q(q));\nendmodule\n";
+const TOP: &str = "`include \"defs.svh\"\nmodule soc_top (input logic clk, input logic rst_n, output logic [7:0] q);\n  frontend_core u_front (.clk, .q);\n  other_ip #(.N(2)) u_ip ();\nendmodule\n";
+const STUB: &str = "module frontend_core (input clk, output [7:0] q); endmodule\n";
 const SCOREBOARD: &str =
-    "module aer_scoreboard (input clk, input [7:0] q);\n  initial $display(\"sb\");\nendmodule\n";
-const TB_FRONTEND: &str = "module tb_aer_frontend;\n  logic clk; logic [7:0] q; int n;\n  aer_frontend dut (.clk(clk), .q(q));\n  aer_scoreboard u_sb (.clk(clk), .q(q));\n  initial begin\n    if ($test$plusargs(\"DUMP_VCD\")) begin $dumpfile(\"a.vcd\"); $dumpvars; end\n    if (!$value$plusargs(\"N_CYCLES=%0d\", n)) n = 5;\n    if ($test$plusargs(\"DUMP_VCD\")) $display(n);\n    $finish;\n  end\nendmodule\n";
-const TB_TOP: &str = "module tb_aer_top;\n  logic clk, rst_n; logic [7:0] q;\n  aer_top dut (.*);\n  initial #10 $finish;\nendmodule\n";
-const TB_OLD: &str = "module tb_old; aer_top dut (); initial $finish; endmodule\n";
+    "module core_scoreboard (input clk, input [7:0] q);\n  initial $display(\"sb\");\nendmodule\n";
+const TB_FRONTEND: &str = "module tb_frontend_core;\n  logic clk; logic [7:0] q; int n;\n  frontend_core dut (.clk(clk), .q(q));\n  core_scoreboard u_sb (.clk(clk), .q(q));\n  initial begin\n    if ($test$plusargs(\"DUMP_VCD\")) begin $dumpfile(\"a.vcd\"); $dumpvars; end\n    if (!$value$plusargs(\"N_CYCLES=%0d\", n)) n = 5;\n    if ($test$plusargs(\"DUMP_VCD\")) $display(n);\n    $finish;\n  end\nendmodule\n";
+const TB_TOP: &str = "module tb_soc_top;\n  logic clk, rst_n; logic [7:0] q;\n  soc_top dut (.*);\n  initial #10 $finish;\nendmodule\n";
+const TB_OLD: &str = "module tb_old; soc_top dut (); initial $finish; endmodule\n";
 
 const DESIGN: [(&str, &str); 11] = [
     ("rtl/a_top.sv", TOP),
-    ("rtl/aer_fifo.sv", FIFO),
-    ("rtl/aer_frontend.sv", FRONTEND),
+    ("rtl/core_fifo.sv", FIFO),
+    ("rtl/frontend_core.sv", FRONTEND),
     ("rtl/defs.svh", "`define X 1\n"),
     ("rtl/legacy/a_stub.sv", STUB),
-    ("rtl/pkg/aer_pkg.sv", PKG),
-    ("tb/aer_scoreboard.sv", SCOREBOARD),
-    ("tb/legacy/tb_aer_stub.sv", TB_OLD),
-    ("tb/tb_aer_frontend.sv", TB_FRONTEND),
-    ("tb/tb_aer_top.sv", TB_TOP),
-    ("constraints/aer.sdc", "create_clock clk\n"),
+    ("rtl/pkg/core_pkg.sv", PKG),
+    ("tb/core_scoreboard.sv", SCOREBOARD),
+    ("tb/legacy/tb_soc_stub.sv", TB_OLD),
+    ("tb/tb_frontend_core.sv", TB_FRONTEND),
+    ("tb/tb_soc_top.sv", TB_TOP),
+    ("constraints/mychip.sdc", "create_clock clk\n"),
 ];
 
 /// Directory next to the test program. Projects cannot be created in one for temporary files.
@@ -97,7 +97,7 @@ impl Drop for Fixture {
 
 fn request(destination: &str, imports: &[&str]) -> CreateProjectRequest {
     CreateProjectRequest {
-        name: "AER Chip".into(),
+        name: "My Chip".into(),
         destination_dir: destination.into(),
         domain: DesignDomain::Digital,
         backend_id: "orfs".into(),
@@ -125,38 +125,38 @@ fn created_projects_have_a_directory_of_their_own() {
     fixture.put("rtl/notes.txt", "x");
     fixture.put("rtl/.git/config.v", "module hidden; endmodule");
     let opened = fixture
-        .create(&request("designs/aer", &["rtl", "tb", "constraints"]))
+        .create(&request("designs/mychip", &["rtl", "tb", "constraints"]))
         .unwrap();
     let project = &opened.project;
-    assert_eq!(opened.path, "designs/aer/aer_chip.ohw");
-    assert!(project.id.starts_with("aer_chip-"));
+    assert_eq!(opened.path, "designs/mychip/my_chip.ohw");
+    assert!(project.id.starts_with("my_chip-"));
     assert!(opened.runs.is_empty());
-    assert_eq!(project.top_module, "aer_top");
+    assert_eq!(project.top_module, "soc_top");
     assert_eq!(project.config["clock_port"], "clk");
-    let sdc = "designs/aer/constraints/aer.sdc";
+    let sdc = "designs/mychip/constraints/mychip.sdc";
     assert_eq!(project.config["custom_sdc_file"], sdc);
     assert_eq!(
         project.source_files,
         [
             "defs.svh",
-            "aer_pkg.sv",
+            "core_pkg.sv",
             "a_top.sv",
-            "aer_fifo.sv",
-            "aer_frontend.sv"
+            "core_fifo.sv",
+            "frontend_core.sv"
         ]
-        .map(|name| format!("designs/aer/sources/{name}"))
+        .map(|name| format!("designs/mychip/sources/{name}"))
     );
     assert_eq!(
         project.sim_files,
         [
-            "legacy/tb_aer_stub.sv",
-            "tb_aer_frontend.sv",
-            "tb_aer_top.sv",
-            "aer_scoreboard.sv"
+            "legacy/tb_soc_stub.sv",
+            "tb_frontend_core.sv",
+            "tb_soc_top.sv",
+            "core_scoreboard.sv"
         ]
-        .map(|name| format!("designs/aer/sim/{name}"))
+        .map(|name| format!("designs/mychip/sim/{name}"))
     );
-    let dir = fixture.root().join("designs/aer");
+    let dir = fixture.root().join("designs/mychip");
     for file in project.source_files.iter().chain(&project.sim_files) {
         assert!(fixture.root().join(file).is_file(), "{file}");
     }
@@ -166,7 +166,7 @@ fn created_projects_have_a_directory_of_their_own() {
     assert!(!dir.join("sources/notes.txt").exists());
 
     // Another one there would replace the first.
-    let again = fixture.create(&request("designs/aer", &[]));
+    let again = fixture.create(&request("designs/mychip", &[]));
     assert!(matches!(again, Err(CoreError::Conflict(_))));
     // Two projects never share their results.
     let other = fixture.create(&request("designs/other", &[])).unwrap();
@@ -178,12 +178,12 @@ fn created_projects_have_a_directory_of_their_own() {
 #[test]
 fn what_the_request_says_wins_over_what_is_detected() {
     let fixture = Fixture::new(&DESIGN);
-    let mut request = request("p", &["rtl/aer_fifo.sv", "rtl/a_top.sv"]);
+    let mut request = request("p", &["rtl/core_fifo.sv", "rtl/a_top.sv"]);
     request.backend_id = "librelane".into();
-    request.top_module = Some("aer_fifo".into());
+    request.top_module = Some("core_fifo".into());
     request.clock_port = Some("my_clk".into());
     let project = fixture.create(&request).unwrap().project;
-    assert_eq!(project.top_module, "aer_fifo");
+    assert_eq!(project.top_module, "core_fifo");
     assert_eq!(project.config["CLOCK_PORT"], "my_clk");
     assert!(!project.config.contains_key("PNR_SDC_FILE"));
 }
@@ -226,7 +226,7 @@ fn projects_never_replace_files() {
     ]);
     let created = fixture.create(&request("p", &["rtl"]));
     assert!(matches!(created, Err(CoreError::Conflict(_))));
-    assert!(!fixture.root().join("p/aer_chip.ohw").exists());
+    assert!(!fixture.root().join("p/my_chip.ohw").exists());
     let kept = std::fs::read_to_string(fixture.root().join("p/sources/a.v"));
     assert_eq!(kept.unwrap(), "module mine; endmodule");
     // Files that are in the project already stay where they are.
@@ -237,15 +237,15 @@ fn projects_never_replace_files() {
 #[test]
 fn sources_can_stay_where_they_are() {
     let fixture = Fixture::new(&DESIGN);
-    let mut request = request("p", &["rtl/pkg", "rtl/aer_fifo.sv", "tb/tb_aer_top.sv"]);
+    let mut request = request("p", &["rtl/pkg", "rtl/core_fifo.sv", "tb/tb_soc_top.sv"]);
     request.copy_sources = false;
     let project = fixture.create(&request).unwrap().project;
     assert_eq!(
         project.source_files,
-        ["rtl/pkg/aer_pkg.sv", "rtl/aer_fifo.sv"]
+        ["rtl/pkg/core_pkg.sv", "rtl/core_fifo.sv"]
     );
-    assert_eq!(project.sim_files, ["tb/tb_aer_top.sv"]);
-    assert!(!fixture.root().join("p/sources/aer_fifo.sv").exists());
+    assert_eq!(project.sim_files, ["tb/tb_soc_top.sv"]);
+    assert!(!fixture.root().join("p/sources/core_fifo.sv").exists());
 }
 
 #[test]
@@ -275,16 +275,16 @@ fn servers_only_create_projects_inside_their_workspace() {
 fn applications_create_projects_anywhere() {
     let fixture = Fixture::new(&DESIGN);
     let store = fixture.store(ProjectScope::AnyLocation);
-    let destination = fixture.base.join("my chips/aer");
+    let destination = fixture.base.join("my chips/mychip");
     let shown = destination.to_str().unwrap();
     let rtl = fixture.root().join("rtl");
-    let tb = fixture.root().join("tb/tb_aer_top.sv");
+    let tb = fixture.root().join("tb/tb_soc_top.sv");
     let imports = [rtl.to_str().unwrap(), tb.to_str().unwrap()];
     let opened = create_project(&store, &request(shown, &imports)).unwrap();
-    assert_eq!(Path::new(&opened.path), destination.join("aer_chip.ohw"));
+    assert_eq!(Path::new(&opened.path), destination.join("my_chip.ohw"));
     assert_eq!(store.workspace_root(), destination);
     assert_eq!(opened.project.source_files[0], "sources/defs.svh");
-    assert_eq!(opened.project.sim_files, ["sim/tb_aer_top.sv"]);
+    assert_eq!(opened.project.sim_files, ["sim/tb_soc_top.sv"]);
     assert_eq!(store.recent()[0].path, opened.path);
 
     // Without copies, a local flow reads the sources where they are. Simulations need theirs.
@@ -294,7 +294,7 @@ fn applications_create_projects_anywhere() {
     let opened = create_project(&store, &linked).unwrap();
     let source = rtl.join("defs.svh");
     assert_eq!(Path::new(&opened.project.source_files[0]), source);
-    assert_eq!(opened.project.sim_files, ["sim/tb_aer_top.sv"]);
+    assert_eq!(opened.project.sim_files, ["sim/tb_soc_top.sv"]);
     // A container does not see them.
     let destination = fixture.base.join("container");
     linked.destination_dir = destination.to_str().unwrap().into();
@@ -305,7 +305,7 @@ fn applications_create_projects_anywhere() {
     let opened = create_project(&store, &linked).unwrap();
     assert_eq!(opened.project.source_files[0], "sources/defs.svh");
 
-    let temporary = std::env::temp_dir().join("aer");
+    let temporary = std::env::temp_dir().join("mychip");
     for wrong in [
         temporary.to_str().unwrap(),
         "relative",
@@ -326,47 +326,47 @@ fn outside_file(rtl: &Path) -> &'static str {
 #[test]
 fn testbenches_come_with_the_files_they_need() {
     let fixture = Fixture::new(&DESIGN);
-    let found = fixture.inspect(&project(&[], "aer_top"));
+    let found = fixture.inspect(&project(&[], "soc_top"));
     let paths: Vec<&str> = found.iter().map(|t| t.path.as_str()).collect();
     assert_eq!(
         paths,
         [
-            "tb/tb_aer_top.sv",
-            "tb/tb_aer_frontend.sv",
-            "tb/legacy/tb_aer_stub.sv"
+            "tb/tb_soc_top.sv",
+            "tb/tb_frontend_core.sv",
+            "tb/legacy/tb_soc_stub.sv"
         ]
     );
     let [top, frontend, old] = &found[..] else {
         unreachable!()
     };
-    assert_eq!(top.target_dut.as_deref(), Some("aer_top"));
+    assert_eq!(top.target_dut.as_deref(), Some("soc_top"));
     assert_eq!(
         top.recommended_sources,
         [
             "rtl/defs.svh",
-            "rtl/pkg/aer_pkg.sv",
+            "rtl/pkg/core_pkg.sv",
             "rtl/a_top.sv",
-            "rtl/aer_frontend.sv",
-            "rtl/aer_fifo.sv"
+            "rtl/frontend_core.sv",
+            "rtl/core_fifo.sv"
         ]
     );
     assert!(top.recommended_helpers.is_empty() && !top.has_dumpfile);
 
-    assert_eq!(frontend.top_module.as_deref(), Some("tb_aer_frontend"));
-    assert_eq!(frontend.target_dut.as_deref(), Some("aer_frontend"));
+    assert_eq!(frontend.top_module.as_deref(), Some("tb_frontend_core"));
+    assert_eq!(frontend.target_dut.as_deref(), Some("frontend_core"));
     assert_eq!(
         frontend.instantiated_modules,
-        ["aer_frontend", "aer_scoreboard"]
+        ["frontend_core", "core_scoreboard"]
     );
     assert_eq!(
         frontend.recommended_sources,
         [
-            "rtl/pkg/aer_pkg.sv",
-            "rtl/aer_frontend.sv",
-            "rtl/aer_fifo.sv"
+            "rtl/pkg/core_pkg.sv",
+            "rtl/frontend_core.sv",
+            "rtl/core_fifo.sv"
         ]
     );
-    assert_eq!(frontend.recommended_helpers, ["tb/aer_scoreboard.sv"]);
+    assert_eq!(frontend.recommended_helpers, ["tb/core_scoreboard.sv"]);
     assert_eq!(frontend.detected_plusargs, ["DUMP_VCD", "N_CYCLES"]);
     assert!(frontend.has_dumpfile && !frontend.is_legacy);
     assert!(old.is_legacy);
@@ -375,9 +375,9 @@ fn testbenches_come_with_the_files_they_need() {
 #[test]
 fn testbenches_prefer_the_files_of_the_project() {
     let fixture = Fixture::new(&DESIGN);
-    let project = project(&["rtl/legacy/a_stub.sv"], "aer_frontend");
+    let project = project(&["rtl/legacy/a_stub.sv"], "frontend_core");
     let found = fixture.inspect(&project);
-    assert_eq!(found[0].path, "tb/tb_aer_frontend.sv");
+    assert_eq!(found[0].path, "tb/tb_frontend_core.sv");
     assert_eq!(found[0].recommended_sources, ["rtl/legacy/a_stub.sv"]);
 }
 
@@ -454,18 +454,18 @@ fn designs_are_found_inside_of_helpers_and_interfaces_are_added() {
 
 #[test]
 fn listed_simulation_files_are_testbenches_whatever_their_name() {
-    let run = "module run_all; aer_fifo f (); endmodule\n";
+    let run = "module run_all; core_fifo f (); endmodule\n";
     let fixture = Fixture::new(&[("rtl/f.sv", FIFO), ("rtl/run.sv", run), ("rtl/pkg.sv", PKG)]);
     assert!(
         fixture
-            .inspect(&project(&["rtl/f.sv"], "aer_fifo"))
+            .inspect(&project(&["rtl/f.sv"], "core_fifo"))
             .is_empty()
     );
-    let mut project = project(&["rtl/f.sv"], "aer_fifo");
+    let mut project = project(&["rtl/f.sv"], "core_fifo");
     project.sim_files = vec!["rtl/run.sv".into(), "gone.sv".into()];
     let found = fixture.inspect(&project);
     assert_eq!(found.len(), 1);
-    assert_eq!(found[0].target_dut.as_deref(), Some("aer_fifo"));
+    assert_eq!(found[0].target_dut.as_deref(), Some("core_fifo"));
     assert_eq!(found[0].recommended_sources, ["rtl/pkg.sv", "rtl/f.sv"]);
 
     let request = InspectTestbenchesRequest {
@@ -480,7 +480,7 @@ fn listed_simulation_files_are_testbenches_whatever_their_name() {
 #[test]
 fn ports_have_widths() {
     let files = [("p.sv", PKG), ("f.sv", FIFO)].map(|(p, t)| (p.to_string(), t.to_string()));
-    let ports = module_ports(&files, "aer_fifo");
+    let ports = module_ports(&files, "core_fifo");
     let ports: Vec<_> = ports
         .iter()
         .map(|p| (p.name.as_str(), p.direction.as_str(), p.width))
