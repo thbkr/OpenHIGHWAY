@@ -7,8 +7,14 @@ use std::collections::BTreeMap;
 pub struct DigitalMetrics {
     pub die_area_um2: Option<f64>,
     pub core_area_um2: Option<f64>,
+    /// Gate-level standard cell area reported right after Synthesis (Yosys stat) in µm².
+    #[serde(default)]
+    pub synth_area_um2: Option<f64>,
     pub utilization_pct: Option<f64>,
     pub instance_count: Option<u64>,
+    /// Number of sequential cells (flip-flops / latches) reported from Synthesis onward.
+    #[serde(default)]
+    pub sequential_count: Option<u64>,
     pub total_wirelength_um: Option<f64>,
     /// Worst Negative Slack (ns). Negative indicates setup violation.
     pub wns_ns: Option<f64>,

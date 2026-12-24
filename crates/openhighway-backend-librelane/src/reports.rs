@@ -128,8 +128,10 @@ fn digital_metrics(metrics: &Value, clock_period_ns: Option<f64>) -> DigitalMetr
     DigitalMetrics {
         die_area_um2: number("design__die__area"),
         core_area_um2: number("design__core__area"),
+        synth_area_um2: None,
         utilization_pct: number("design__instance__utilization").map(|u| u * 100.0),
         instance_count: count("design__instance__count"),
+        sequential_count: None,
         total_wirelength_um: number("route__wirelength"),
         wns_ns,
         tns_ns: slack("timing__setup__tns"),

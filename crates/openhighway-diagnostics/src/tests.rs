@@ -19,6 +19,7 @@ fn request(backend: &str, logs: &[&str]) -> AnalyzeDiagnosticsRequest {
                 "rtl/alu.sv".into(),
                 "tb/ota.spice".into(),
             ],
+            sim_files: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
             macros: vec![],

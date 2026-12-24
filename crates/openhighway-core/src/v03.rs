@@ -175,6 +175,10 @@ pub struct RtlSimRequest {
     /// Runtime simulator plusargs (e.g. "+DUMP_VCD", "+N_CYCLES=1000").
     #[serde(default)]
     pub plusargs: Vec<String>,
+    /// Optional explicit subset of design source files to compile instead of all `project.source_files`
+    /// (prevents duplicate-module errors with unit testbenches or stubs).
+    #[serde(default)]
+    pub source_files_override: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

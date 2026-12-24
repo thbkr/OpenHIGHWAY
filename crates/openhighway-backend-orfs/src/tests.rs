@@ -22,6 +22,7 @@ fn sample_project() -> ProjectManifest {
         backend_id: "orfs".into(),
         top_module: "counter".into(),
         source_files: vec!["src/counter.v".into()],
+        sim_files: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         config,
         macros: vec![],

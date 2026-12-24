@@ -193,6 +193,7 @@ fn project(actions: &[(&str, &str)]) -> ProjectManifest {
         backend_id: "fake".into(),
         top_module: "top".into(),
         source_files: vec![],
+        sim_files: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         config: actions
             .iter()

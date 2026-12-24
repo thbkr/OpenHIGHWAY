@@ -41,6 +41,9 @@ pub struct ProjectManifest {
     pub backend_id: String,
     pub top_module: String,
     pub source_files: Vec<String>,
+    /// Simulation-only files (testbenches, assertions, scoreboards) kept separate from synthesis sources.
+    #[serde(default)]
+    pub sim_files: Vec<String>,
     pub target: ExecutionTargetConfig,
     /// Backend-specific typed configuration values (transformed into config.mk / config.json / spice deck).
     pub config: ConfigValues,

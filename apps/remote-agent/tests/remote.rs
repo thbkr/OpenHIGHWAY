@@ -420,6 +420,7 @@ async fn orfs_flow_on_a_real_server() {
         pdk: "sky130hd".into(),
         backend_id: "orfs".into(),
         source_files: files[..1].to_vec(),
+        sim_files: vec![],
         config: BTreeMap::from([("flow_home".into(), "lab/fake-orfs".into())]),
         target,
         domain: DesignDomain::Digital,

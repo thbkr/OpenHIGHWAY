@@ -107,9 +107,11 @@ fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> Digi
     DigitalMetrics {
         die_area_um2: area("design__die__area"),
         core_area_um2: area("design__core__area"),
+        synth_area_um2: None,
         utilization_pct: latest("design__instance__utilization")
             .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
         instance_count: count("design__instance__count"),
+        sequential_count: None,
         total_wirelength_um: latest("route__wirelength"),
         wns_ns: slack("timing__setup__ws"),
         tns_ns: slack("timing__setup__tns"),

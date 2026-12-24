@@ -109,6 +109,7 @@ export interface ProjectManifest {
   backend_id: string;
   top_module: string;
   source_files: string[];
+  sim_files?: string[];
   target: ExecutionTargetConfig;
   config: Record<string, unknown>;
   macros: MacroReference[];
@@ -153,8 +154,10 @@ export interface FlowGraph {
 export interface DigitalMetrics {
   die_area_um2?: number | null;
   core_area_um2?: number | null;
+  synth_area_um2?: number | null;
   utilization_pct?: number | null;
   instance_count?: number | null;
+  sequential_count?: number | null;
   total_wirelength_um?: number | null;
   wns_ns?: number | null;
   tns_ns?: number | null;
@@ -456,6 +459,7 @@ export interface RtlSimRequest {
   simulator: RtlSimulator;
   extra_sources: string[];
   plusargs?: string[];
+  source_files_override?: string[] | null;
 }
 
 export interface RtlSimResult {
@@ -669,4 +673,75 @@ export interface CleanWorkResponse {
 export interface RevealPathResponse {
   revealed: boolean;
   path: string;
+}
+
+// --- v0.3.3 Contracts (crates/openhighway-core/src/v033.rs) ---
+
+export interface CreateProjectRequest {
+  name: string;
+  destination_dir: string;
+  domain: DesignDomain;
+  backend_id: string;
+  pdk: string;
+  top_module?: string | null;
+  clock_port?: string | null;
+  target?: ExecutionTargetConfig | null;
+  import_paths?: string[];
+  copy_sources?: boolean;
+}
+
+export interface InspectTestbenchesRequest {
+  project: ProjectManifest;
+  extra_paths?: string[];
+}
+
+export interface TestbenchInfo {
+  path: string;
+  top_module?: string | null;
+  target_dut?: string | null;
+  instantiated_modules: string[];
+  recommended_sources: string[];
+  recommended_helpers: string[];
+  is_legacy: boolean;
+  has_dumpfile: boolean;
+  detected_plusargs: string[];
+}
+
+export interface InspectTestbenchesResponse {
+  testbenches: TestbenchInfo[];
+}
+
+export interface CellTypeCount {
+  cell_name: string;
+  category: string;
+  count: number;
+  area_um2?: number | null;
+}
+
+export interface NetlistPortInfo {
+  name: string;
+  direction: string;
+  width: number;
+}
+
+export interface NetlistSummary {
+  project_id: string;
+  stage?: string | null;
+  top_module: string;
+  total_instances: number;
+  sequential_count: number;
+  combinational_count: number;
+  cell_area_um2?: number | null;
+  cell_types: CellTypeCount[];
+  modules: ModuleAreaEntry[];
+  ports: NetlistPortInfo[];
+}
+
+export interface ExtractOdbDefRequest {
+  project: ProjectManifest;
+  odb_path: string;
+}
+
+export interface ExtractOdbDefResponse {
+  def_path: string;
 }
