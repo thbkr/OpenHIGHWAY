@@ -1,6 +1,12 @@
 import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 
+export function ModalClose({ close, busy = false }: { close: () => void; busy?: boolean }) {
+  return <button type="button" className="push modal-close" disabled={busy} onClick={close} aria-label="Close">
+    <X size={16} strokeWidth={2} aria-hidden="true" />
+  </button>;
+}
+
 export function Modal({ title, close, children, busy = false }: {
   title: string;
   close: () => void;
@@ -18,7 +24,7 @@ export function Modal({ title, close, children, busy = false }: {
       e.preventDefault();
       if (!busy) close();
     }}>
-      <h2>{title}<button type="button" className="push" disabled={busy} onClick={close} aria-label="Close"><X /></button></h2>
+      <h2>{title}<ModalClose close={close} busy={busy} /></h2>
       {children}
     </dialog>
   );

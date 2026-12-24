@@ -1,23 +1,13 @@
+import { insetCore, parseRect } from "../floorplan";
 import { floorplanConfig } from "./mockFloorplan";
 import { libreSettings, orfsSettings } from "./mockProConfig";
 import type { GeneratedConfigBundle, ProjectManifest } from "../contracts/protocol";
 
-type Rect = [number, number, number, number];
-
-function area(input: unknown, label: string): Rect | undefined {
-  const raw = String(input ?? "").trim();
-  if (!raw) return;
-  const coords = raw.split(/\s+/).map(Number);
-  const [x0, y0, x1, y1] = coords;
-  if (coords.length !== 4 || !coords.every(Number.isFinite) || x1 <= x0 || y1 <= y0)
-    throw new Error(label + " requires x0 y0 x1 y1 in µm with positive width and height.");
-  return [x0, y0, x1, y1];
-}
-
-function inset([x0, y0, x1, y1]: Rect) {
-  // Mock margin: 5% of the shorter die dimension on all sides.
-  const gap = Math.min(x1 - x0, y1 - y0) * 0.05;
-  return [x0 + gap, y0 + gap, x1 - gap, y1 - gap].map(n => +n.toPrecision(12));
+function area(input: unknown, label: string) {
+  if (input == null || input === "") return;
+  const coords = parseRect(input);
+  if (!coords) throw new Error(label + " requires x0 y0 x1 y1 in µm with positive width and height.");
+  return coords;
 }
 
 export function mockDigitalConfig(project: ProjectManifest, config: ProjectManifest["config"]): GeneratedConfigBundle {
@@ -53,7 +43,7 @@ export function mockDigitalConfig(project: ProjectManifest, config: ProjectManif
   ];
   if (slang) lines.push("export SYNTH_HDL_FRONTEND = slang");
   if (die) {
-    lines.push("export DIE_AREA = " + die.join(" "), "export CORE_AREA = " + (core ?? inset(die)).join(" "));
+    lines.push("export DIE_AREA = " + die.join(" "), "export CORE_AREA = " + (core ?? insetCore(die)).join(" "));
   } else lines.push("export CORE_UTILIZATION = " + config.core_utilization);
   lines.push("export PLACE_DENSITY = " + config.place_density);
   lines.push(...orfsSettings(config, project.pdk, !!die));

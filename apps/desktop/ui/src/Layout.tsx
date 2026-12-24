@@ -616,7 +616,7 @@ export function Layout({
         {message && <div className="strip green" role="status">{message}</div>}
       </div>
       {editor ? (
-        <FloorplanEditor {...{ client, project, update, locked }} />
+        <FloorplanEditor {...{ client, project, update, locked }} documents={[physical, result, ...files.map(f => f.file)]} />
       ) : inspect ? (
         <NetlistInspector key={revision} client={client} projectId={project.id} />
       ) : /\.odb$/i.test(physical) ? (

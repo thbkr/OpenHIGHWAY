@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Box, Server } from "lucide-react";
+import { ModalClose } from "./Modal";
 import type { ExecutionTargetConfig } from "./contracts/protocol";
 
 export type ConfigurableTarget = Exclude<ExecutionTargetConfig, { kind: "local" }>;
@@ -53,6 +54,7 @@ export function TargetSettings({
           <>
             <h2 id="target-title">
               <Server /> Lab SSH Server
+              <ModalClose close={close} />
             </h2>
             <div className="ssh-address">
               <label>
@@ -104,6 +106,7 @@ export function TargetSettings({
           <>
             <h2 id="target-title">
               <Box /> Docker
+              <ModalClose close={close} />
             </h2>
             <label>
               Image

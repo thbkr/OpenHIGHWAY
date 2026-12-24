@@ -348,7 +348,16 @@ header .actions { order: 2; margin-left: 0 }
 .file-menu svg, .recents svg { color: var(--accent) }
 .modal { background: var(--panel); color: var(--text); padding: 20px; border-radius: 10px; width: min(520px, 94vw); max-height: 85dvh; border: 1px solid #424857; white-space: normal; overflow-wrap: anywhere; overflow-x: hidden; overflow-y: auto }
 .modal::backdrop { background: #050710b8 }
-.modal h2 { display: flex; align-items: center; margin-bottom: 18px }
+.modal h2 { display: flex; align-items: center; gap: 10px; margin-bottom: 18px }
+dialog h2 > button.modal-close {
+  display: grid; place-items: center; flex: none; width: 28px; height: 28px;
+  padding: 0; border: 0; border-radius: 5px; color: #c6ccda; background: transparent;
+}
+dialog h2 > button.modal-close:hover:enabled { color: white; background: #373e50 }
+dialog h2 > button.modal-close:disabled { color: var(--muted); opacity: 1 }
+dialog h2 > .modal-close > svg.lucide {
+  display: block; width: 16px; height: 16px; color: inherit; stroke: currentColor; stroke-width: 2;
+}
 .modal form, .modal label { display: grid; gap: 12px; min-width: 0 }
 .modal label { gap: 6px; color: #c6ccda; font-weight: 500 }
 .modal .actions { justify-content: flex-end; margin-top: 12px }
@@ -583,7 +592,7 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
   .dashboard:not(.analog) .dash-head > small { display: none }
   .dashboard:not(.analog) .dash-head { gap: 7px }
   .report-link svg { display: none }
-  .source-tools .lucide { display: none }
+  .source-tools > button > .lucide { display: none }
 }
 
 /* Project manager and project creation */
