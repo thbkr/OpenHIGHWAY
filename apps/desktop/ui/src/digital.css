@@ -1,0 +1,77 @@
+.digital-summary { grid-template-columns: minmax(0,1fr) }
+.lec, .tapeout, .regression {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.lec { padding: 10px 14px; gap: 8px }
+.lec select { padding: 5px 7px }
+.digital-row, .regression label, .uncovered { display: flex; gap: 9px; flex-wrap: wrap; align-items: center }
+.digital-row > *, .regression label > * { min-width: 0; max-width: 100% }
+.digital-row button, .digital-table button { white-space: normal; overflow-wrap: anywhere }
+.digital-row .cancel, .digital-row .primary { padding: 7px 10px; border-radius: 5px }
+.digital-row .cancel { color: var(--red) }
+.digital-row .primary { color: #151128; background: #ac95ff }
+.digital-row progress { accent-color: var(--accent) }
+.digital-badge {
+  display: inline-flex;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+}
+span.digital-badge { text-transform: capitalize }
+.digital-table { container-type: inline-size; max-height: 38vh }
+.digital-table table { table-layout: fixed; white-space: normal; overflow-wrap: anywhere }
+.digital-table :is(td,th) { padding: 7px 10px }
+.digital-table tr { cursor: default }
+.digital-table table[aria-label="File coverage"] th:first-child { width: 38% }
+.digital-table table[aria-label="Critical Timing Paths"] th:first-child { width: 7% }
+.digital-table table[aria-label="Critical Timing Paths"] th:nth-last-child(5) { width: 24% }
+.digital-table td:first-child { font: 11.5px var(--mono) }
+.digital-table button { font-size: 11.5px }
+@container (width < 680px) {
+  .digital-table :is(table,tbody) { display: block }
+  .digital-table thead { display: none }
+  .digital-table tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(120px,100%),1fr));
+    border-bottom: 1px solid #3c4252;
+    padding: 4px;
+  }
+  .digital-table tbody td { text-align: left; border: 0; height: auto; padding: 6px; font-size: 11.5px }
+  .digital-table td::before { display: block; content: attr(data-label); color: var(--muted); font: 11px Inter; margin-bottom: 4px }
+  .digital-table .push { margin: 0 }
+}
+.report table { overflow-wrap: anywhere }
+.report .digital-table .path-name { display: block; min-width: 0 }
+@container (width < 590px) {
+  .report { padding: 8px }
+  .report .path-name { min-width: 0 }
+  .report .area-share { flex-wrap: wrap; max-width: 100% }
+  .report .area-share progress { max-width: 100% }
+}
+.modal:has(.tapeout) { width: min(760px,94vw) }
+.tapeout h3[role=status] { padding: 12px; border-radius: 6px; background: #10131a; font-size: 15px }
+.tapeout .digital-table { max-height: none }
+.tapeout .digital-table :is(th,td):last-child { width: 43% }
+.tapeout .digital-table code { margin: 0 }
+.waveforms[data-suite=true] > :is(form.strip,.wave-controls,.wave-grid,.wave-help) { display: none }
+.sim-runner button[aria-pressed=true] { border-color: var(--accent); background: #322b4d }
+.regression { padding: 12px; overflow: auto; align-content: start; grid-auto-rows: max-content }
+.regression .panel > .digital-row, .regression p { margin: 12px }
+.regression input[type=number] { width: 64px }
+.tb-list, .coverage-bars { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(220px,100%),1fr)); gap: 8px; padding: 0 12px 12px }
+.tb-list { max-height: 25vh; overflow: auto; border-bottom: 1px solid var(--line) }
+.tb-list label { background: #12151c; padding: 8px; border-radius: 5px; cursor: pointer; display: grid; grid-template-columns: auto minmax(0,1fr) auto }
+.coverage-bars progress { width: 100%; accent-color: var(--mint) }
+.coverage-bars > div + div progress { accent-color: var(--accent) }
+.uncovered { gap: 4px; max-height: 120px; overflow: auto; justify-content: end }
+.uncovered button { font: 11px var(--mono); color: var(--amber); background: #403425; border-radius: 10px; padding: 3px 7px }
+@container (width < 680px) {
+  .uncovered { justify-content: start }
+  .tapeout .digital-table tbody td:last-child { width: auto }
+}

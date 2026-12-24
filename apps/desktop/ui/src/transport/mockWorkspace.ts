@@ -103,6 +103,7 @@ END ram_pdn`);
     this.put("rtl/defines.svh", "`define COUNTER_WIDTH 8\n");
     this.put("tb.sv", "module tb; initial $dumpfile(\"wave.vcd\"); endmodule\n");
     this.put("sim/tb_picorv32.sv", 'module tb_picorv32; picorv32 dut(); assertions_a check_a(); initial if ($test$plusargs("TRACE")) $dumpvars; endmodule');
+    this.put("sim/tb_reset.sv", "module tb_reset; picorv32 dut(); initial $dumpvars; endmodule");
     this.put("sim/legacy/tb_counter.v", "module tb_counter; counter dut(); endmodule");
     this.put("tran.csv", "time,v(in),v(out)\n");
     this.put("layouts/opamp_top.gds", "Mock GDSII");
@@ -246,16 +247,35 @@ END ram_pdn`);
     const backend_id = this.history.filter(r => r.project_id === project_id).at(-1)?.backend_id
       ?? projects.find(p => p.id === project_id)?.backend_id ?? "orfs";
     if (!this.checkpoints.has(project_id)) return { project_id, backend_id, critical_paths: [], hierarchy_area: [], power: null };
+    const slow = "max_ss_100C_1v60", fast = "min_ff_n40C_1v95", typical = "nom_tt_025C_1v80";
+    const clean = backend_id === "librelane";
+    const slack = clean ? 0.06 : -0.15;
     return {
+      sta_corners: [
+        { corner_name: slow, setup_wns_ns: slack, setup_tns_ns: clean ? 0 : -1.23, hold_wns_ns: 0.09,
+          hold_tns_ns: 0, max_slew_violations: clean ? 0 : 2, max_cap_violations: 0, total_power_mw: 10.6, passed: clean },
+        { corner_name: typical, setup_wns_ns: 0.22, setup_tns_ns: 0, hold_wns_ns: 0.052,
+          hold_tns_ns: 0, max_slew_violations: 0, max_cap_violations: 0, total_power_mw: 12.8, passed: true },
+        { corner_name: fast, setup_wns_ns: 0.54, setup_tns_ns: 0, hold_wns_ns: 0.034,
+          hold_tns_ns: 0, max_slew_violations: 0, max_cap_violations: 0, total_power_mw: 15.4, passed: true },
+      ],
+      ir_drop: [
+        { net_name: "VPWR", corner_name: slow, supply_v: 1.6, worst_drop_mv: clean ? 64 : 96,
+          avg_drop_mv: 23, drop_pct: clean ? 4 : 6, passed: clean },
+        { net_name: "VPWR", corner_name: typical, supply_v: 1.8, worst_drop_mv: 90,
+          avg_drop_mv: 14, drop_pct: 5, passed: true },
+        { net_name: "VGND", corner_name: typical, supply_v: 1.8, worst_drop_mv: 18,
+          avg_drop_mv: 6, drop_pct: 1, passed: true },
+      ],
       project_id, backend_id, stage: backend_id === "librelane" ? "signoff" : "finish",
       power: { internal_mw: 6.2, switching_mw: 5.9, leakage_mw: 0.7, total_mw: 12.8 },
       critical_paths: [
         { rank: 1, path_type: "setup", startpoint: "u_decode/rd_q", endpoint: "u_alu/sum_d",
-          slack_ns: -0.15, arrival_ns: 8.15, required_ns: 8, logic_levels: 12 },
+          corner: slow, slack_ns: slack, arrival_ns: 8 - slack, required_ns: 8, logic_levels: 12 },
         { rank: 2, path_type: "hold", startpoint: "u_fifo/ptr_q", endpoint: "u_fifo/valid_d",
-          slack_ns: 0.034, arrival_ns: 0.084, required_ns: 0.05, logic_levels: 2 },
+          corner: fast, slack_ns: 0.034, arrival_ns: 0.084, required_ns: 0.05, logic_levels: 2 },
         { rank: 3, path_type: "setup", startpoint: "u_alu/sum_q", endpoint: "u_regs/data_d",
-          slack_ns: 0.22, arrival_ns: 7.78, required_ns: 8, logic_levels: 9 },
+          corner: typical, slack_ns: 0.22, arrival_ns: 7.78, required_ns: 8, logic_levels: 9 },
       ],
       hierarchy_area: [
         { module_name: "u_regs", area_um2: 20240, area_pct: 50, instance_count: 820, sequential_count: 512 },

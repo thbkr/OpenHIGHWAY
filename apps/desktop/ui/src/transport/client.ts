@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  LecRequest, LecResult, RegressionRequest, RegressionRecord, TapeoutExportRequest, TapeoutExportResponse,
   AnalogVerifyRequest, AnalogVerifyResult, AnalogPexRequest, AnalogPexResult,
   PackageAnalogMacroRequest, PackageAnalogMacroResponse,
   AnalogOpReportRequest, AnalogOpReport, WaveformOverlayRequest, WaveformOverlayResponse,
@@ -61,6 +62,12 @@ export interface OpenHighwayClient extends WorkspaceClient {
   inspectTestbenches(req: InspectTestbenchesRequest): Promise<InspectTestbenchesResponse>;
   getNetlistSummary(projectId: string): Promise<NetlistSummary>;
   extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
+  runFormalLec(req: LecRequest): Promise<LecResult>;
+  cancelFormalLec(projectId: string): Promise<CancelLvsResponse>;
+  startRtlRegression(req: RegressionRequest): Promise<RegressionRecord>;
+  cancelRtlRegression(regId: string): Promise<RegressionRecord>;
+  listRtlRegressions(projectId: string): Promise<RegressionRecord[]>;
+  exportTapeoutPackage(req: TapeoutExportRequest): Promise<TapeoutExportResponse>;
   getDesignReport(projectId: string): Promise<DesignReport>;
   inspectMacroLef(req: InspectMacroLefRequest): Promise<MacroLefInfo>;
   validateFloorplan(req: FloorplanValidationRequest): Promise<FloorplanValidationResponse>;
@@ -250,6 +257,24 @@ class TauriTransport implements OpenHighwayClient {
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return invoke<ExtractOdbDefResponse>("extract_odb_def", { req });
+  }
+  runFormalLec(req: LecRequest) {
+    return invoke<LecResult>("run_formal_lec", { req });
+  }
+  cancelFormalLec(projectId: string) {
+    return invoke<CancelLvsResponse>("cancel_formal_lec", { project_id: projectId });
+  }
+  startRtlRegression(req: RegressionRequest) {
+    return invoke<RegressionRecord>("start_rtl_regression", { req });
+  }
+  cancelRtlRegression(regId: string) {
+    return invoke<RegressionRecord>("cancel_rtl_regression", { reg_id: regId });
+  }
+  listRtlRegressions(projectId: string) {
+    return invoke<RegressionRecord[]>("list_rtl_regressions", { project_id: projectId });
+  }
+  exportTapeoutPackage(req: TapeoutExportRequest) {
+    return invoke<TapeoutExportResponse>("export_tapeout_package", { req });
   }
   getDesignReport(projectId: string) {
     return invoke<DesignReport>("get_design_report", { projectId });
@@ -525,6 +550,24 @@ class HttpTransport implements OpenHighwayClient {
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return this.json<ExtractOdbDefResponse>("/api/viz/extract-odb", "POST", req);
+  }
+  runFormalLec(req: LecRequest) {
+    return this.json<LecResult>("/api/digital/lec", "POST", req);
+  }
+  cancelFormalLec(projectId: string) {
+    return this.json<CancelLvsResponse>("/api/digital/lec/cancel", "POST", { project_id: projectId });
+  }
+  startRtlRegression(req: RegressionRequest) {
+    return this.json<RegressionRecord>("/api/rtl/regression/start", "POST", req);
+  }
+  cancelRtlRegression(regId: string) {
+    return this.json<RegressionRecord>(`/api/rtl/regression/${encodeURIComponent(regId)}/cancel`, "POST");
+  }
+  listRtlRegressions(projectId: string) {
+    return this.json<RegressionRecord[]>(`/api/rtl/regression?project_id=${encodeURIComponent(projectId)}`);
+  }
+  exportTapeoutPackage(req: TapeoutExportRequest) {
+    return this.json<TapeoutExportResponse>("/api/digital/tapeout-export", "POST", req);
   }
   getDesignReport(projectId: string) {
     return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report");

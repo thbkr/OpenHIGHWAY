@@ -5,7 +5,7 @@ import { overlay } from "./mockWaveforms";
 import { topModuleError } from "../hdl";
 import { proControls } from "./mockProConfig";
 import { mockDigitalConfig } from "./mockDigitalConfig";
-import { MockAnalysis } from "./mockAnalysis";
+import { MockDigital } from "./mockDigital";
 import { simulate } from "./simulate";
 import type { OpenHighwayClient } from "./client";
 import type {
@@ -22,7 +22,7 @@ export { sampleSession } from "./simulate";
  * Standalone MockTransport so GPT can develop & iterate on the entire UI
  * without needing Docker, ORFS, or a running Rust backend.
  */
-export class MockTransport extends MockAnalysis implements OpenHighwayClient {
+export class MockTransport extends MockDigital implements OpenHighwayClient {
   mode = "mock" as const;
 
   private physical = new MockPhysical(this, event => this.listeners.forEach(f => f(event)));
@@ -298,7 +298,7 @@ export class MockTransport extends MockAnalysis implements OpenHighwayClient {
 
   async cleanProjectWork(projectId: string, keepHistory = true) {
     if (this.simulation?.projectId === projectId) throw new Error("Wait for the active flow to finish before cleaning.");
-    return this.cleanSweepWork(projectId, keepHistory);
+    return this.cleanDigitalWork(projectId, keepHistory);
   }
 
   async describeLayout(documentId: string): Promise<LayoutInfo> {
