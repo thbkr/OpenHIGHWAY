@@ -12,6 +12,7 @@ openhighway-executor.workspace = true
 openhighway-reports.workspace = true
 openhighway-runtime.workspace = true
 openhighway-waveform.workspace = true
+openhighway-workspace.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]

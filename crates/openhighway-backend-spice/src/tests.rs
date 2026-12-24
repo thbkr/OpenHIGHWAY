@@ -8,6 +8,8 @@ use openhighway_core::{CoreError, ExecutionTargetConfig};
 use openhighway_reports::DeviceTable;
 
 mod analog;
+#[cfg(unix)]
+mod post_layout;
 
 /// Log of ngspice 47 for the generated testbench with an amplifier in ihp-sg13g2.
 const LOG: &str = include_str!("fixtures/ngspice.log");

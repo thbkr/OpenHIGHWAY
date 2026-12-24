@@ -17,6 +17,7 @@ use std::collections::BTreeMap;
 mod config;
 mod exec;
 mod netlist;
+mod post_layout;
 mod results;
 mod setup;
 
@@ -27,6 +28,8 @@ pub(crate) const SUMMARIZE_NODE: &str = "summarize";
 
 /// `RunMetrics::extra` key holding the worst cases over all corners.
 pub const SUMMARY_KEY: &str = "corner_summary";
+/// `RunMetrics::extra` key telling what was simulated: the schematic, or the extracted layout.
+pub const SIM_VIEW_KEY: &str = "sim_view";
 
 pub struct SpiceBackend;
 

@@ -9,6 +9,7 @@ use openhighway_core::{
 use std::collections::BTreeMap;
 
 use crate::netlist::{Contents, EXPORTED, is_netlist, path_from, testbench};
+use crate::post_layout::{EXTRACTED, extracted_netlist};
 use crate::setup::Setup;
 
 pub(crate) const DECK: &str = "deck.spice";
@@ -136,6 +137,8 @@ pub(crate) struct Sweep {
     pub(crate) max_parallel: usize,
     pub(crate) ngspice_home: Option<String>,
     pub(crate) pdk_root: Option<String>,
+    /// Netlist that takes the place of the schematic of the circuit, relative to the workspace.
+    pub(crate) extracted: Option<String>,
 }
 
 impl Sweep {
@@ -198,6 +201,7 @@ impl Sweep {
             max_parallel: settings.number("max_parallel")? as usize,
             ngspice_home: settings.optional_text("ngspice_home")?,
             pdk_root: settings.optional_text("pdk_root")?,
+            extracted: extracted_netlist(project)?,
         })
     }
 
@@ -426,6 +430,9 @@ pub(crate) fn generate(
             .collect();
         if sources.clone().any(|path| path.ends_with(".sch")) {
             included.push(EXPORTED.into());
+        }
+        if sweep.extracted.is_some() {
+            included.insert(0, EXTRACTED.into());
         }
         let contents = Contents {
             has_devices: true,

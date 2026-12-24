@@ -1,6 +1,7 @@
 //! Looks into the netlists of a project and turns them into a testbench that ngspice can run.
 
 use openhighway_core::{CoreError, Result};
+use openhighway_executor::spice::statements;
 use std::collections::BTreeMap;
 
 use crate::setup::{RawFiles, STOP_ON_ERROR, Setup, dump_devices};
@@ -17,10 +18,13 @@ pub(crate) fn is_netlist(path: &str) -> bool {
     !path.ends_with(".sch") && !path.ends_with(".sym")
 }
 
-/// Path of a source file for a netlist in a directory, which is relative to the workspace.
+/// Path of a source file for a netlist in a directory. Both are relative to the workspace.
 pub(crate) fn path_from(dir: &str, source: &str) -> String {
     if source.starts_with('/') {
         return source.into();
+    }
+    if let Some(inside) = source.strip_prefix(dir).and_then(|s| s.strip_prefix('/')) {
+        return inside.into();
     }
     format!("{}{source}", "../".repeat(dir.split('/').count()))
 }
@@ -49,7 +53,8 @@ impl Contents {
     pub(crate) fn scan(&mut self, netlist: &str) {
         let mut in_control = false;
         let mut depth = 0u32;
-        for line in logical_lines(netlist) {
+        for statement in statements(netlist) {
+            let line = statement.text;
             let words: Vec<&str> = line.split_whitespace().collect();
             let card = words[0].to_ascii_lowercase();
             match card.as_str() {
@@ -95,29 +100,8 @@ impl Contents {
     }
 }
 
-fn unquoted(word: &str) -> &str {
+pub(crate) fn unquoted(word: &str) -> &str {
     word.trim_matches(['"', '\''])
-}
-
-/// Joins `+` continuation lines, and drops comments and empty lines.
-fn logical_lines(netlist: &str) -> Vec<String> {
-    let mut lines: Vec<String> = Vec::new();
-    for line in netlist.lines() {
-        let code = line.split(" $ ").next().unwrap_or_default();
-        let code = code.split(';').next().unwrap_or_default().trim();
-        if code.is_empty() || code.starts_with('*') {
-            continue;
-        }
-        match (code.strip_prefix('+'), lines.last_mut()) {
-            (Some(more), Some(last)) => {
-                last.push(' ');
-                last.push_str(more.trim());
-            }
-            (Some(_), None) => {}
-            (None, _) => lines.push(code.into()),
-        }
-    }
-    lines
 }
 
 /// Adapts a netlist exported by Xschem.
