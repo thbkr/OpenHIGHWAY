@@ -4,6 +4,11 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  InspectMacroLefRequest, MacroLefInfo,
+  FloorplanValidationRequest, FloorplanValidationResponse,
+  GenerateSdcRequest, GenerateSdcResponse,
+  DeepScanRequest, DeepScanResponse,
+  ExternalViewerStatus,
   CreateProjectRequest, ExtractOdbDefRequest, ExtractOdbDefResponse, InspectTestbenchesRequest,
   InspectTestbenchesResponse, LogLine, NetlistSummary,
   DoctorReport, ExecutionTargetConfig, ExternalViewerKind, OpenedProject, ProjectTemplateInfo,
@@ -53,6 +58,11 @@ export interface OpenHighwayClient extends WorkspaceClient {
   getNetlistSummary(projectId: string): Promise<NetlistSummary>;
   extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
   getDesignReport(projectId: string): Promise<DesignReport>;
+  inspectMacroLef(req: InspectMacroLefRequest): Promise<MacroLefInfo>;
+  validateFloorplan(req: FloorplanValidationRequest): Promise<FloorplanValidationResponse>;
+  generateStarterSdc(req: GenerateSdcRequest): Promise<GenerateSdcResponse>;
+  deepScanRtl(req: DeepScanRequest): Promise<DeepScanResponse>;
+  checkExternalViewers(): Promise<ExternalViewerStatus[]>;
   scanRtlProject(req: RtlScanRequest): Promise<RtlScanReport>;
   importFilelist(req: ImportFilelistRequest): Promise<ImportFilelistResponse>;
   importFilesToWorkspace(req: ImportFilesRequest): Promise<ImportFilesResponse>;
@@ -228,6 +238,21 @@ class TauriTransport implements OpenHighwayClient {
   }
   getDesignReport(projectId: string) {
     return invoke<DesignReport>("get_design_report", { projectId });
+  }
+  inspectMacroLef(req: InspectMacroLefRequest) {
+    return invoke<MacroLefInfo>("inspect_macro_lef", { req });
+  }
+  validateFloorplan(req: FloorplanValidationRequest) {
+    return invoke<FloorplanValidationResponse>("validate_floorplan", { req });
+  }
+  generateStarterSdc(req: GenerateSdcRequest) {
+    return invoke<GenerateSdcResponse>("generate_starter_sdc", { req });
+  }
+  deepScanRtl(req: DeepScanRequest) {
+    return invoke<DeepScanResponse>("deep_scan_rtl", { req });
+  }
+  checkExternalViewers() {
+    return invoke<ExternalViewerStatus[]>("check_external_viewers");
   }
   scanRtlProject(req: RtlScanRequest) {
     return invoke<RtlScanReport>("scan_rtl_project", { req });
@@ -455,6 +480,21 @@ class HttpTransport implements OpenHighwayClient {
   }
   getDesignReport(projectId: string) {
     return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report");
+  }
+  inspectMacroLef(req: InspectMacroLefRequest) {
+    return this.json<MacroLefInfo>("/api/floorplan/inspect-lef", "POST", req);
+  }
+  validateFloorplan(req: FloorplanValidationRequest) {
+    return this.json<FloorplanValidationResponse>("/api/floorplan/validate", "POST", req);
+  }
+  generateStarterSdc(req: GenerateSdcRequest) {
+    return this.json<GenerateSdcResponse>("/api/rtl/generate-sdc", "POST", req);
+  }
+  deepScanRtl(req: DeepScanRequest) {
+    return this.json<DeepScanResponse>("/api/rtl/deep-scan", "POST", req);
+  }
+  checkExternalViewers() {
+    return this.json<ExternalViewerStatus[]>("/api/viewers/status");
   }
   scanRtlProject(req: RtlScanRequest) {
     return this.json<RtlScanReport>("/api/rtl/scan", "POST", req);

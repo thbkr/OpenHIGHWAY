@@ -5,6 +5,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from shutil import which
 from threading import Thread
+from urllib.parse import parse_qs, urlsplit
 
 from playwright.sync_api import sync_playwright, expect
 from v033_browser import serve, frame_probe, runs, check_canvas, responses, stamp
@@ -154,7 +155,7 @@ def exercise_http(page, url):
     click(page, "Split View")
     child = popup(page, "Layout")
     expect(child.locator(".document-id")).to_have_text("3_place.def")
-    assert "projectPath=designs%2Faer.ohw" in child.url
+    assert parse_qs(urlsplit(child.url).query)["projectPath"] == [responses["/api/project/open"]["path"]]
     page.get_by_label("Stage checkpoint").select_option("1_synth.odb")
     expect(child.locator(".netlist")).to_be_visible()
     child.get_by_label("Stage checkpoint").select_option("3_place.def")

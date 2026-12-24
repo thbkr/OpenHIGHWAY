@@ -1,13 +1,17 @@
+import { SdcButton, type GenerateSdc } from "./RtlActions";
+import { needsSdc } from "./rtlTools";
 import { useEffect, useState } from "react";
 import type { PreflightResponse, ProjectManifest, QuickFixAction } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { Modal } from "./Modal";
 
-export function Preflight({ client, project, target, auto, disabled, close, run, apply }: {
+export function Preflight({ client, project, target, auto, disabled, generate, clocks, close, run, apply }: {
   client: OpenHighwayClient;
   project: ProjectManifest;
   target?: string;
   auto: boolean;
+  generate: GenerateSdc;
+  clocks: string[];
   disabled: boolean;
   close: () => void;
   run: () => void;
@@ -24,9 +28,12 @@ export function Preflight({ client, project, target, auto, disabled, close, run,
     return () => { active = false; };
   }, [client, project]);
 
+  const clockIssue = result?.issues.some(i => i.code === "multiple_clocks_without_sdc");
+  const multiClock = needsSdc(project, clocks) || clockIssue;
+  const warnings = multiClock || result?.issues.length;
   useEffect(() => {
-    if (auto && !disabled && result?.ready && !result.issues.length) run();
-  }, [auto, disabled, result, run]);
+    if (auto && !multiClock && !disabled && result?.ready && !result.issues.length) run();
+  }, [auto, disabled, result, run, multiClock]);
 
   function fix(action: QuickFixAction) {
     if (action.kind === "run_command_hint") {
@@ -41,8 +48,8 @@ export function Preflight({ client, project, target, auto, disabled, close, run,
   return <Modal title="Preflight" close={close}>
     {!result && !error && <p role="status">Checking project…</p>}
     {error && <div role="alert" className="error">Preflight unavailable · {error}</div>}
-    {result && <strong className={result.ready ? result.issues.length ? "amber" : "green" : "red"}>
-      {result.ready ? result.issues.length ? "Review warnings" : "Ready to run" : "Preflight found errors"}
+    {result && <strong className={result.ready ? warnings ? "amber" : "green" : "red"}>
+      {result.ready ? warnings ? "Review warnings" : "Ready to run" : "Preflight found errors"}
     </strong>}
     {result?.issues.map(({ code, severity, title, detail, quick_fix: quick }, i) =>
       <section className="preflight-issue" key={code + i}>
@@ -51,11 +58,13 @@ export function Preflight({ client, project, target, auto, disabled, close, run,
         {quick?.action.kind === "run_command_hint" && <code>{quick.action.command}</code>}
         {quick && <button className="purple" title={quick.description} onClick={() => fix(quick.action)}>{quick.label}</button>}
       </section>)}
+    {multiClock && !clockIssue && <p className="amber">Multiple clocks without a custom SDC · {clocks.join(", ")}</p>}
+    {multiClock && <SdcButton {...{ generate, disabled }} />}
     {copied && <small role="status">{copied}</small>}
     <div className="actions">
       <button className="cancel" onClick={close}>Close</button>
       {(error || result) && <button className="primary" disabled={disabled} onClick={run}>
-        {result?.ready && !result.issues.length ? "Run Flow" : "Continue Run"}{target && " to " + target}
+        {result?.ready && !warnings ? "Run Flow" : "Continue Run"}{target && " to " + target}
       </button>}
     </div>
   </Modal>;

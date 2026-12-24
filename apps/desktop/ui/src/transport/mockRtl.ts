@@ -1,3 +1,4 @@
+import { needsSdc } from "../rtlTools";
 import type {
   InspectTestbenchesRequest, TestbenchInfo,
   ImportFilelistResponse, PreflightIssue, ProjectManifest, RtlScanReport, WorkspaceEntry,
@@ -7,13 +8,17 @@ import { inside, parentDir, workspacePath } from "./workspace";
 type Files = ReadonlyMap<string, WorkspaceEntry & { content?: string }>;
 export const ignored = /(^|\/)(\.[^/]+|node_modules|target)(\/|$)/;
 const uncomment = (text: string) => text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, "");
-const isClock = (name: string) => /^(clk|clock|.+_clk)$/i.test(name);
+function clockRank(name: string) {
+  const index = ["clk", "clock", "clk_i"].indexOf(name.toLowerCase());
+  return index >= 0 ? index : /_clk$/i.test(name) ? 3 : 4;
+}
 
 // Lightweight ANSI port parsing for the in-memory demo, including grouped bus declarations.
 function moduleInfo(name: string, body: string) {
   const params = Array.from(body.matchAll(/\bparameter\s+[^,;=]*?\b(\w+)\s*=\s*([^,;)]+)/g),
     m => ({ name: m[1], default_value: m[2].trim() }));
   const inputs: string[] = [];
+  const clocks: string[] = [];
   let pins = 0;
   for (const m of body.matchAll(/\b(input|output|inout)\b([^;)]*?)(?=\b(?:input|output|inout)\b|[;)])/g)) {
     const width = m[2].match(/\[\s*(\w+)\s*(?:-\s*(\d+))?\s*:\s*(\d+)\s*\]/);
@@ -23,13 +28,15 @@ function moduleInfo(name: string, body: string) {
       const port = part.trim().match(/(\w+)$/)?.[1];
       if (!port) continue;
       if (m[1] === "input") inputs.push(port);
+      if (m[1] === "input" && !width && /^(?:[a-z0-9_]*clk|clock)(?:_i)?$/i.test(port)
+          && !/(?:^|_)(?:en|enable|rst|reset|sel|select)_/i.test(port)) clocks.push(port);
       pins += bits;
     }
   }
-  return { name, body, params, inputs, pins };
+  return { name, body, params, inputs, pins, clocks: clocks.sort((a,b) => clockRank(a) - clockRank(b)) };
 }
 
-function analyze(files: Files, paths: string[]) {
+function analyze(files: Files, paths: string[], target?: string) {
   const report: RtlScanReport = {
     rtl_files: [], package_files: [], testbench_files: [], sim_helper_files: [],
     detected_modules: [], top_parameters: [],
@@ -56,18 +63,19 @@ function analyze(files: Files, paths: string[]) {
   report.detected_modules = [...new Set(modules.map(m => m.name))];
   const instantiated = new Set(modules.flatMap(m =>
     Array.from(m.body.matchAll(/\b(\w+)(?=(?:\s*#\s*\([^;]*?\)\s*|\s+)\w+\s*\()/g), match => match[1])));
-  const top = modules.find(m => !instantiated.has(m.name));
+  const top = modules.find(m => m.name === target) ?? modules.find(m => !instantiated.has(m.name));
   if (top) {
     report.suggested_top_module = top.name;
-    report.suggested_clock_port = top.inputs.find(isClock);
+    report.detected_clocks = top.clocks;
+    report.suggested_clock_port = top.clocks[0];
     report.estimated_io_pins = top.pins;
     report.top_parameters = top.params;
   }
   return { report, modules };
 }
 
-export function scan(files: Files, paths: string[] = []) {
-  return analyze(files, paths).report;
+export function scan(files: Files, paths: string[] = [], target?: string) {
+  return analyze(files, paths, target).report;
 }
 
 export function preflight(files: Files, project: ProjectManifest) {
@@ -94,7 +102,12 @@ export function preflight(files: Files, project: ProjectManifest) {
     else {
       const key = project.backend_id === "librelane" ? "CLOCK_PORT" : "clock_port";
       const clock = String(config[key] ?? "clk");
-      const suggestion = top.inputs.find(isClock);
+      const suggestion = top.clocks[0];
+      if (needsSdc(project, top.clocks)) issues.push({
+        severity: "warning", code: "multiple_clocks_without_sdc",
+        title: "Multiple clock inputs detected without a custom SDC file",
+        detail: "Detected clocks: " + top.clocks.join(", ") + ". Define clock periods and asynchronous clock groups.",
+      });
       if (!top.inputs.includes(clock)) issues.push({
         code: "clock_port", severity: "warning", title: "Clock port not found", detail: top_module + " · " + clock,
         quick_fix: suggestion ? { id: "clock", label: "Use " + suggestion, description: "Set the detected clock port",
