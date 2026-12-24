@@ -705,6 +705,7 @@ async fn results_are_reported_and_cleaned() {
     let empty = json!({
         "project_id": "p1", "backend_id": "", "stage": null, "power": null,
         "critical_paths": [], "hierarchy_area": [],
+        "sta_corners": [], "ir_drop": [],
     });
     assert_eq!(report, empty);
 
