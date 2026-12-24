@@ -1052,6 +1052,10 @@ export interface AnalogSetupConfig {
   analyses?: AnalogAnalysisSpec[];
   measurements?: AnalogMeasurementSpec[];
   monte_carlo?: MonteCarloConfig | null;
+  sim_view?: AnalogSimView;
+  layout_path?: string | null;
+  pex_netlist_path?: string | null;
+  pex_mode?: PexMode | null;
 }
 
 export type AnalogDeviceType = "nmos" | "pmos" | "npn" | "pnp" | "diode" | "other";
@@ -1219,4 +1223,109 @@ export interface SchematicPreviewResponse {
   cache_hit: boolean;
   duration_ms: number;
   warnings?: string[];
+}
+
+// --- v0.5.1 Contracts (crates/openhighway-core/src/v051.rs) ---
+
+export type AnalogSimView = "schematic" | "post_layout_pex";
+
+export type PexMode = "c_only" | "rc";
+
+export interface AnalogVerifyRequest {
+  project: ProjectManifest;
+  layout_path: string;
+  cell_name?: string | null;
+  schematic_path?: string | null;
+  run_drc?: boolean;
+  run_lvs?: boolean;
+}
+
+export interface AnalogDrcRuleCount {
+  rule: string;
+  count: number;
+}
+
+export interface AnalogDrcResult {
+  passed: boolean;
+  violation_count: number;
+  rules: AnalogDrcRuleCount[];
+  report_path?: string | null;
+  duration_ms: number;
+  detail: string;
+}
+
+export interface AnalogVerifyResult {
+  supported: boolean;
+  pdk_mapped?: string | null;
+  cell_name: string;
+  layout_path: string;
+  drc?: AnalogDrcResult | null;
+  lvs?: LvsResult | null;
+  passed: boolean;
+  duration_ms: number;
+  detail: string;
+}
+
+export interface AnalogPexRequest {
+  project: ProjectManifest;
+  layout_path: string;
+  cell_name?: string | null;
+  mode?: PexMode;
+  cthresh_ff?: number | null;
+  rthresh_ohm?: number | null;
+  output_path?: string | null;
+}
+
+export interface AnalogPexResult {
+  supported: boolean;
+  pdk_mapped?: string | null;
+  cell_name: string;
+  mode: PexMode;
+  pex_netlist_path: string;
+  parasitic_caps: number;
+  parasitic_resistors: number;
+  port_order_matched: boolean;
+  schematic_ports?: string[];
+  extracted_ports?: string[];
+  warnings?: string[];
+  duration_ms: number;
+}
+
+export type MacroPinRole =
+  | "digital_in"
+  | "digital_out"
+  | "digital_inout"
+  | "analog_io"
+  | "power"
+  | "ground";
+
+export interface MacroPinSpec {
+  name: string;
+  role: MacroPinRole;
+  bus_width?: number | null;
+  capacitance_pf?: number | null;
+}
+
+export interface PackageAnalogMacroRequest {
+  project: ProjectManifest;
+  layout_path: string;
+  macro_name?: string | null;
+  output_dir?: string | null;
+  pins?: MacroPinSpec[];
+  add_obstructions?: boolean;
+  leakage_power_mw?: number | null;
+}
+
+export interface PackageAnalogMacroResponse {
+  macro_name: string;
+  lef_path: string;
+  gds_path: string;
+  lib_path: string;
+  blackbox_verilog_path: string;
+  width_um: number;
+  height_um: number;
+  pins: MacroPinSpec[];
+  macro_reference: MacroReference;
+  warnings?: string[];
+  duration_ms: number;
 }

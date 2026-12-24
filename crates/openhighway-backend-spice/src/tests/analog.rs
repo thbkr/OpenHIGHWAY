@@ -69,6 +69,7 @@ fn configured(
         analyses,
         measurements,
         monte_carlo: None,
+        ..Default::default()
     });
     project
 }

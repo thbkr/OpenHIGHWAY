@@ -118,6 +118,18 @@ pub struct AnalogSetupConfig {
     pub measurements: Vec<AnalogMeasurementSpec>,
     #[serde(default)]
     pub monte_carlo: Option<MonteCarloConfig>,
+    /// Active simulation netlist view (`schematic` Pre-Layout vs `post_layout_pex` Post-Layout).
+    #[serde(default)]
+    pub sim_view: crate::AnalogSimView,
+    /// Optional workspace-relative `.gds` or `.mag` layout path for analog DRC/LVS/PEX & macro packaging.
+    #[serde(default)]
+    pub layout_path: Option<String>,
+    /// Optional extracted PEX `.spice` netlist substituted for the DUT when `sim_view == PostLayoutPex`.
+    #[serde(default)]
+    pub pex_netlist_path: Option<String>,
+    /// Last or preferred PEX extraction mode (`c_only` vs `rc`).
+    #[serde(default)]
+    pub pex_mode: Option<crate::PexMode>,
 }
 
 // --- 2. Per-Device DC Operating Point (`.op`) Inspector ---
@@ -420,6 +432,7 @@ mod tests {
                 mode: MonteCarloMode::Mismatch,
                 max_parallel: Some(4),
             }),
+            ..Default::default()
         };
         let json = serde_json::to_string(&setup).unwrap();
         let parsed: AnalogSetupConfig = serde_json::from_str(&json).unwrap();
