@@ -5,6 +5,7 @@
 //!   imports files.
 //! - [`load_runs`], [`append_run`], [`set_lvs_errors`]: the persistent run history of a project.
 //! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
+//! - [`load_monte_carlo`], [`save_monte_carlo`]: the same for its Monte Carlo analyses.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
@@ -20,6 +21,7 @@ mod files;
 mod history;
 mod import;
 mod logs;
+mod monte_carlo;
 mod outputs;
 mod paths;
 mod projects;
@@ -35,6 +37,7 @@ pub use create::RtlScanner;
 pub use files::Workspace;
 pub use history::{append_run, load_runs, set_lvs_errors};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
+pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
     is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,

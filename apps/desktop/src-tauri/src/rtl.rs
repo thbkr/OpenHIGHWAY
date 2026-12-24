@@ -7,7 +7,7 @@ use openhighway_core::{
     RevealPathResponse, RtlScanReport, RtlScanRequest,
 };
 use openhighway_reports::design_report;
-use openhighway_rtl::{preflight, scan};
+use openhighway_rtl::scan;
 use openhighway_workspace::reveal;
 
 use crate::workspace::{Answer, Desktop, answer};
@@ -44,7 +44,8 @@ pub fn import_files_to_workspace(
 
 #[tauri::command(async)]
 pub fn preflight_project(state: Desktop, req: PreflightRequest) -> Answer<PreflightResponse> {
-    answer(state.workspace().and_then(|w| preflight(&w, &req)))
+    let workspace = state.workspace();
+    answer(workspace.and_then(|w| state.runs.preflight(&w, &req)))
 }
 
 #[tauri::command]

@@ -13,15 +13,21 @@ mod lint;
 mod live_log;
 mod lvs;
 mod manager;
+mod monte_carlo;
 mod odb;
 mod pareto;
 mod pdk;
 mod rtl_sim;
 mod run;
+mod schematic;
 mod script;
+mod svg;
 mod sweep;
 
-pub use backend::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
+pub use backend::{
+    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits, ToolCheck, Trial,
+    TrialOutcome,
+};
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};
 pub use odb::WRITE_DEF_TCL;
@@ -32,3 +38,5 @@ mod tests;
 mod v033_tests;
 #[cfg(test)]
 mod v040_tests;
+#[cfg(test)]
+mod v050_tests;

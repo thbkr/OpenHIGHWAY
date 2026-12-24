@@ -20,7 +20,7 @@ use crate::manager::lock;
 use crate::{ExecContext, ExecutableBackend, NodeOutcome};
 
 /// Lines buffered between a tool and the event hub; a full buffer slows the tool down.
-const LOG_BUFFER: usize = 4096;
+pub(crate) const LOG_BUFFER: usize = 4096;
 /// Pause between two log batches of a node, limiting the event rate of chatty tools.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Time a cancelled step gets to stop its processes before it is dropped.
@@ -287,26 +287,7 @@ impl Run {
             log_tx: log_tx.clone(),
         };
 
-        // A separate task contains panics; the set aborts it if this future is dropped.
-        let mut task = JoinSet::new();
-        task.spawn(step(ctx));
-        let joined = tokio::select! {
-            joined = task.join_next() => joined,
-            _ = async {
-                self.cancel.cancelled().await;
-                tokio::time::sleep(CANCEL_GRACE).await;
-            } => {
-                // Dropping the step kills whatever it is still running.
-                task.shutdown().await;
-                None
-            }
-        };
-        let result = match joined {
-            Some(Ok(Err(_))) if self.cancel.is_cancelled() => Err(CoreError::Cancelled),
-            Some(Ok(result)) => result,
-            Some(Err(e)) => Err(CoreError::Runtime(format!("internal error: {e}"))),
-            None => Err(CoreError::Cancelled),
-        };
+        let result = guarded(&self.cancel, step(ctx)).await;
 
         if let Err(e) = &result {
             let severity = match e {
@@ -326,6 +307,34 @@ impl Run {
         drop(log_tx);
         let _ = pump.await;
         result
+    }
+}
+
+/// Runs a step in a task of its own, which contains panics. Once it is cancelled, it gets some time
+/// to stop its processes.
+pub(crate) async fn guarded<T: Send + 'static>(
+    cancel: &CancellationToken,
+    step: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
+    // The set aborts the task if this future is dropped.
+    let mut task = JoinSet::new();
+    task.spawn(step);
+    let joined = tokio::select! {
+        joined = task.join_next() => joined,
+        _ = async {
+            cancel.cancelled().await;
+            tokio::time::sleep(CANCEL_GRACE).await;
+        } => {
+            // Dropping the step kills whatever it is still running.
+            task.shutdown().await;
+            None
+        }
+    };
+    match joined {
+        Some(Ok(Err(_))) if cancel.is_cancelled() => Err(CoreError::Cancelled),
+        Some(Ok(result)) => result,
+        Some(Err(e)) => Err(CoreError::Runtime(format!("internal error: {e}"))),
+        None => Err(CoreError::Cancelled),
     }
 }
 

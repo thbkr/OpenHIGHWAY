@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::{
-    CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, ProjectManifest, Result, RunMetrics,
+    CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, MonteCarloRequest, ProjectManifest,
+    Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
 use std::collections::BTreeMap;
@@ -61,6 +62,85 @@ pub trait ExecutableBackend: FlowBackend {
     fn tool_checks(&self) -> Vec<ToolCheck> {
         vec![]
     }
+
+    /// Checks a request for a Monte Carlo analysis. Fails with `Config` if it makes no sense, or if
+    /// the backend does not simulate circuits.
+    fn plan_monte_carlo(&self, request: &MonteCarloRequest) -> Result<MonteCarloPlan> {
+        Err(no_monte_carlo(&request.project))
+    }
+
+    /// Unit in which [`Self::run_trial`] returns a quantity.
+    fn quantity_unit(&self, _project: &ProjectManifest, _name: &str) -> Option<String> {
+        None
+    }
+
+    /// Writes what all trials of a Monte Carlo analysis have in common to `dir`, which is relative to
+    /// the workspace. May return a warning for the user.
+    async fn prepare_monte_carlo(
+        &self,
+        _ctx: &ExecContext,
+        request: &MonteCarloRequest,
+        _dir: &str,
+    ) -> Result<Option<String>> {
+        Err(no_monte_carlo(&request.project))
+    }
+
+    /// Simulates the circuit once, with random variations that only depend on the seed of the trial.
+    /// Called concurrently.
+    async fn run_trial(
+        &self,
+        _ctx: &ExecContext,
+        request: &MonteCarloRequest,
+        _trial: &Trial,
+    ) -> Result<TrialOutcome> {
+        Err(no_monte_carlo(&request.project))
+    }
+}
+
+fn no_monte_carlo(project: &ProjectManifest) -> CoreError {
+    CoreError::Config(format!(
+        "backend '{}' has no Monte Carlo analysis",
+        project.backend_id
+    ))
+}
+
+/// What a backend knows about a Monte Carlo analysis before it runs.
+#[derive(Debug, Default)]
+pub struct MonteCarloPlan {
+    /// Trials that run at the same time if the request does not say.
+    pub max_parallel: usize,
+    /// By name of the quantity.
+    pub specs: BTreeMap<String, SpecLimits>,
+    /// Something that the user may not expect.
+    pub warning: Option<String>,
+    /// What to do if all trials have the same results.
+    pub no_variation: String,
+}
+
+/// Values that a specification allows.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct SpecLimits {
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// One simulation of a Monte Carlo analysis.
+#[derive(Debug, Clone)]
+pub struct Trial {
+    /// Starting at 1.
+    pub index: u32,
+    /// Between 1 and `i32::MAX`.
+    pub seed: u64,
+    /// Below the directory for [`ExecutableBackend::prepare_monte_carlo`], and relative to the
+    /// workspace.
+    pub dir: String,
+}
+
+#[derive(Debug, Default)]
+pub struct TrialOutcome {
+    /// Whether all specifications are met.
+    pub passed: bool,
+    pub measurements: BTreeMap<String, f64>,
 }
 
 /// Everything a backend needs while preparing a run or running one of its nodes.

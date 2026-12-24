@@ -10,6 +10,7 @@ use openhighway_core::{
     DesignDomain, FlowBackend, FlowGraph, FlowNode, GeneratedConfigBundle, NodeKind, NodeStatus,
     ProjectManifest, Result, RunMetrics,
 };
+use openhighway_reports::{DEVICE_TABLE, parse_device_table};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -17,6 +18,7 @@ mod config;
 mod exec;
 mod netlist;
 mod results;
+mod setup;
 
 use config::{Corner, Sweep, node_id};
 
@@ -270,7 +272,7 @@ impl FlowBackend for SpiceBackend {
     }
 
     /// Accepts the files of each corner, keyed by paths like `sim_tt_25c/ngspice.log`: the log,
-    /// `ac.raw` (ASCII), and `deck.spice` for the supply voltage. Limits are not part of these
+    /// `ac.raw` (ASCII), the device table, and `deck.spice` for the supply voltage. Limits are not part of these
     /// files, so corners pass if all of their measurements succeeded.
     fn parse_metrics(&self, raw_reports: &BTreeMap<String, String>) -> Result<RunMetrics> {
         let mut corners = Vec::new();
@@ -292,14 +294,13 @@ impl FlowBackend for SpiceBackend {
             let mut corner = Corner::parse(name, 0.0, 0.0)?;
             corner.voltage_v = supply.unwrap_or(corner.voltage_v);
             let measurements = results::parse_log(log);
-            let ac_raw = file(exec::AC_RAW);
-            corners.push(results::corner_metrics(
-                &corner,
-                &measurements,
-                ac_raw,
-                "out",
-                &[],
-            ));
+            let devices = file(DEVICE_TABLE).map(parse_device_table);
+            let outputs = results::Outputs {
+                ac_raw: file(exec::AC_RAW),
+                devices: devices.as_ref(),
+            };
+            let metrics = results::corner_metrics(&corner, &measurements, &outputs, "out", &[]);
+            corners.push(metrics);
         }
         Ok(RunMetrics {
             extra: BTreeMap::from([(SUMMARY_KEY.into(), results::summary(&corners))]),

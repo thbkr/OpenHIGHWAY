@@ -4,7 +4,9 @@
 [ "$1" = -b ] || exit 1
 corner=$(sed -n '1s/.*corner //p' "$2")
 vdd=$(sed -n 's/^\.param VDD=//p' "$2")
-has() { grep -qs "$1" ../../../spice/*.spice; }
+seed=$(sed -n 's/^\.options seed=//p' "$2")
+# Trials of a Monte Carlo analysis are one level deeper than corners.
+has() { cat ../../../spice/*.spice ../../../../spice/*.spice 2>/dev/null | grep -q "$1"; }
 
 echo "Circuit: * corner $corner"
 if has together; then
@@ -24,7 +26,29 @@ if has "abort $corner"; then
   exit 0
 fi
 if has silent; then exit 0; fi
+if has devices; then
+  cat > .devices.txt <<'EOF'
+ BSIM4v5: Berkeley Short Channel IGFET Model-4
+m.xm1.msky130_fd_pr__nfet_01v8:
+    model              = xm1:sky130_fd_pr__nfet_01v8__model.14
+    type               = 1
+    vdsat              = 0.1
+    vth                = 0.4
+    id                 = 1e-05
+    vgs                = 0.6
+    vds                = 0.5
+m.xm2.msky130_fd_pr__nfet_01v8:
+    model              = xm2:sky130_fd_pr__nfet_01v8__model.14
+    vdsat              = 0.1
+    vth                = 0.4
+    id                 = 1e-05
+    vgs                = 0.6
+    vds                = 0.05
+
+EOF
+fi
 gain=60
+if has vary; then gain=5$((seed % 10)); fi
 if [ "$corner" = ss_125c ]; then gain=52.5; fi
 echo "dc_gain_db          =  $gain"
 echo "supply              =  $vdd from=  0.0e+00 to=  1.0e-07"

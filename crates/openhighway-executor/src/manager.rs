@@ -1,12 +1,14 @@
 use chrono::Utc;
 use openhighway_core::{
     AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
-    DeepScanResponse, DoctorReport, ExecutionTargetConfig, ExtractOdbDefRequest,
-    ExtractOdbDefResponse, LvsResult, ProjectManifest, Result, RtlLintRequest, RtlLintResponse,
-    RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SweepRecord, SweepRequest,
+    DeepScanResponse, DesignDomain, DiagnosticSeverity, DoctorReport, ExecutionTargetConfig,
+    ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, MonteCarloRecord, MonteCarloRequest,
+    PreflightIssue, PreflightRequest, PreflightResponse, ProjectManifest, Result, RtlLintRequest,
+    RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
+    SchematicPreviewRequest, SchematicPreviewResponse, SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
-use openhighway_workspace::{append_run, clean_work_dir, load_runs, set_lvs_errors};
+use openhighway_workspace::{Workspace, append_run, clean_work_dir, load_runs, set_lvs_errors};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -22,9 +24,11 @@ use crate::events::{EventHub, EventStream};
 use crate::lint::Lint;
 use crate::live_log::LiveLog;
 use crate::lvs::{self, Lvs};
+use crate::monte_carlo::{ActiveMonteCarlo, MonteCarlo, saved_monte_carlo};
 use crate::odb::Extraction;
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
+use crate::schematic::Preview;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
@@ -41,7 +45,7 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
-/// How long a request to cancel a simulation or LVS waits for its end.
+/// How long a request to cancel a simulation, LVS or Monte Carlo analysis waits for its end.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 
 /// Simulations or comparisons in progress, by project.
@@ -61,6 +65,7 @@ pub struct RunManager {
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
+    monte_carlo: ActiveMonteCarlo,
     simulating: ActiveJobs,
     /// Projects with a database that is being read.
     extracting: Projects,
@@ -147,6 +152,7 @@ impl RunManager {
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
+            monte_carlo: ActiveMonteCarlo::default(),
             simulating: ActiveJobs::default(),
             extracting: Projects::default(),
             comparing: ActiveJobs::default(),
@@ -191,6 +197,35 @@ impl RunManager {
         self.backends
             .get(id)
             .ok_or_else(|| CoreError::NotFound(format!("backend '{id}'")))
+    }
+
+    /// Like [`openhighway_rtl::preflight`], which only knows the settings of digital projects. For
+    /// others, the backend checks them.
+    pub fn preflight(
+        &self,
+        workspace: &Workspace,
+        request: &PreflightRequest,
+    ) -> Result<PreflightResponse> {
+        let mut response = openhighway_rtl::preflight(workspace, request)?;
+        let project = &request.project;
+        if !matches!(project.domain, DesignDomain::Digital)
+            && let Ok(backend) = self.backend(&project.backend_id)
+            && let Err(e) = backend.generate_config(project)
+        {
+            let detail = match e {
+                CoreError::Config(detail) => detail,
+                e => e.to_string(),
+            };
+            response.ready = false;
+            response.issues.push(PreflightIssue {
+                severity: DiagnosticSeverity::Error,
+                code: "invalid_config".into(),
+                title: "Setting is not valid".into(),
+                detail,
+                quick_fix: None,
+            });
+        }
+        Ok(response)
     }
 
     /// Opens an event stream covering all runs, including those already in progress.
@@ -352,6 +387,70 @@ impl RunManager {
         blocking(move || saved_sweeps(&root, &project_id, active)).await
     }
 
+    /// Validates the request, then simulates the circuit with random variations in the background.
+    /// `MonteCarloUpdated` events tell about its progress. Returns the record as it is at the start.
+    ///
+    /// Must be called from within a Tokio runtime.
+    pub fn start_monte_carlo(&self, request: MonteCarloRequest) -> Result<MonteCarloRecord> {
+        let backend = self.backend(&request.project.backend_id)?;
+        let workspace_root = self.workspace_root();
+        let runtime: Arc<dyn ExecutionRuntime> = Arc::from(build_runtime(
+            &request.project.target,
+            workspace_root.clone(),
+            backend.docker_images(),
+        ));
+        let hub = Arc::clone(&self.hub);
+        let run = MonteCarlo::new(request, Arc::clone(backend), runtime, workspace_root, hub)?;
+        let record = run.record().clone();
+        {
+            let mut active = lock(&self.monte_carlo);
+            let project_id = &record.project_id;
+            if let Some(id) = active
+                .iter()
+                .find_map(|(id, r)| (r.project_id == *project_id).then_some(id))
+            {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' already has an active Monte Carlo analysis ('{id}')"
+                )));
+            }
+            self.require_not_cleaning(project_id)?;
+            if self.tasks.is_closed() {
+                return Err(CoreError::Runtime("shutting down".into()));
+            }
+            active.insert(record.mc_id.clone(), run.handle());
+        }
+        self.tasks.spawn(run.execute(Arc::clone(&self.monte_carlo)));
+        Ok(record)
+    }
+
+    /// Stops a Monte Carlo analysis, and waits until all processes are stopped and the next one can be
+    /// started. Returns the final record, also if it has just ended by itself.
+    pub async fn cancel_monte_carlo(&self, mc_id: &str) -> Result<MonteCarloRecord> {
+        let run = lock(&self.monte_carlo).get(mc_id).cloned();
+        let Some(run) = run else {
+            let finished = self.hub.finished_monte_carlo(mc_id);
+            return finished
+                .ok_or_else(|| CoreError::NotFound(format!("active Monte Carlo '{mc_id}'")));
+        };
+        run.cancel.cancel();
+        // Processes that do not react are stopped in the end, too.
+        let _ = tokio::time::timeout(CANCEL_WAIT, run.ended.cancelled()).await;
+        let record = lock(&run.record).clone();
+        Ok(record)
+    }
+
+    /// Monte Carlo analyses of a project including an active one, the latest one last.
+    pub async fn list_monte_carlo_runs(&self, project_id: String) -> Result<Vec<MonteCarloRecord>> {
+        let root = self.workspace_root();
+        // Before reading the file: one is saved before it is removed here.
+        let active: Vec<MonteCarloRecord> = {
+            let active = lock(&self.monte_carlo);
+            let own = active.values().filter(|run| run.project_id == project_id);
+            own.map(|run| lock(&run.record).clone()).collect()
+        };
+        blocking(move || saved_monte_carlo(&root, &project_id, active)).await
+    }
+
     /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
     /// the tools are part of it, and so is a cancellation. Its output is published while it runs,
     /// as the log of a run with the id `sim-<project id>`. Dropping the future stops the simulation.
@@ -503,6 +602,18 @@ impl RunManager {
         Ok(ExtractOdbDefResponse { def_path })
     }
 
+    /// Draws a schematic with Xschem, unless there is a drawing that is up to date. The SVG has nothing
+    /// in it that a browser could execute or load. Dropping the future stops it.
+    pub async fn render_schematic_preview(
+        &self,
+        request: SchematicPreviewRequest,
+    ) -> Result<SchematicPreviewResponse> {
+        self.require_not_cleaning(&request.project.id)?;
+        let root = self.workspace_root();
+        let preview = blocking(move || Preview::new(request, root)).await?;
+        preview.run(&self.stopping.child_token()).await
+    }
+
     /// Must be called with the lock of what is about to start, which [`Self::clean_project`] also
     /// takes.
     fn require_not_cleaning(&self, project_id: &str) -> Result<()> {
@@ -514,8 +625,9 @@ impl RunManager {
         Ok(())
     }
 
-    /// Deletes the results of a project, by default except for its run history and sweeps. Fails
-    /// with `Conflict` while something runs, and nothing can start before it is done.
+    /// Deletes the results of a project, by default except for its history of runs, sweeps and Monte
+    /// Carlo analyses. Fails with `Conflict` while something runs, and nothing can start before it is
+    /// done.
     pub async fn clean_project(
         &self,
         project_id: String,
@@ -524,6 +636,7 @@ impl RunManager {
         let claim = {
             let active = lock(&self.active);
             let sweeps = lock(&self.sweeps);
+            let monte_carlo = lock(&self.monte_carlo);
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
             let comparing = lock(&self.comparing);
@@ -531,6 +644,8 @@ impl RunManager {
                 Some("run")
             } else if sweeps.values().any(|s| s.record.project_id == project_id) {
                 Some("sweep")
+            } else if monte_carlo.values().any(|r| r.project_id == project_id) {
+                Some("Monte Carlo analysis")
             } else if simulating.contains_key(&project_id) {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
@@ -560,15 +675,18 @@ impl RunManager {
         blocking(move || clean_work_dir(&root, &claim.project_id, keep_history)).await
     }
 
-    /// Cancels all runs, sweeps and simulations, refuses new ones, and waits until every process has been stopped.
+    /// Cancels everything that runs, refuses new requests, and waits until every process has been
+    /// stopped.
     pub async fn shutdown(&self) {
         {
             let active = lock(&self.active);
             let sweeps = lock(&self.sweeps);
+            let monte_carlo = lock(&self.monte_carlo);
             self.tasks.close();
             self.stopping.cancel();
             active.values().for_each(|run| run.cancel.cancel());
             sweeps.values().for_each(|sweep| sweep.cancel.cancel());
+            monte_carlo.values().for_each(|run| run.cancel.cancel());
         }
         self.tasks.wait().await;
         // They belong to whoever asked for them, but their containers would outlive the application.

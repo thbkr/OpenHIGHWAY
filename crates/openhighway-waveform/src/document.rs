@@ -2,10 +2,11 @@
 
 use openhighway_core::{
     CoreError, DEMO_WAVEFORM_ID, Result, WaveformDomain, WaveformEdgeRequest, WaveformEdgeResponse,
-    WaveformFormat, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
+    WaveformFormat, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse, WaveformSignalInfo,
 };
 use std::collections::{HashMap, HashSet};
 use std::io::{BufReader, Cursor};
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use wellen::SignalRef;
@@ -28,6 +29,34 @@ enum Source {
 enum Trace {
     Digital(DigitalTrace),
     Analog(AnalogTrace),
+}
+
+/// Fails unless something is visible between two positions.
+pub(crate) fn require_range([low, high]: [f64; 2]) -> Result<()> {
+    if low.is_finite() && high.is_finite() && low < high {
+        return Ok(());
+    }
+    Err(CoreError::Config(format!(
+        "[{low}, {high}] is not a range of positions"
+    )))
+}
+
+pub(crate) fn bucket_count(requested: u32) -> usize {
+    requested.clamp(MIN_BUCKETS, MAX_BUCKETS) as usize
+}
+
+/// A trace that is known to be an analog one.
+pub(crate) struct AnalogSamples(Arc<Trace>);
+
+impl Deref for AnalogSamples {
+    type Target = AnalogTrace;
+
+    fn deref(&self) -> &AnalogTrace {
+        match &*self.0 {
+            Trace::Analog(trace) => trace,
+            Trace::Digital(_) => unreachable!("checked by `Document::samples`"),
+        }
+    }
 }
 
 pub(crate) struct Document {
@@ -132,7 +161,7 @@ impl Document {
 
     fn new(
         mut info: WaveformInfo,
-        signals: impl Iterator<Item = (openhighway_core::WaveformSignalInfo, Source)>,
+        signals: impl Iterator<Item = (WaveformSignalInfo, Source)>,
         digital: Option<DigitalFile>,
     ) -> Self {
         // An empty range cannot be displayed.
@@ -196,6 +225,26 @@ impl Document {
         })
     }
 
+    pub(crate) fn has_signal(&self, signal_id: &str) -> bool {
+        self.index.contains_key(signal_id)
+    }
+
+    pub(crate) fn signal(&self, signal_id: &str) -> Result<&WaveformSignalInfo> {
+        Ok(&self.info.signals[self.position(signal_id)?])
+    }
+
+    /// The samples of an analog signal.
+    pub(crate) fn samples(&self, signal_id: &str) -> Result<AnalogSamples> {
+        let trace = self.trace(self.position(signal_id)?)?;
+        match &*trace {
+            Trace::Analog(_) => Ok(AnalogSamples(trace)),
+            Trace::Digital(_) => Err(CoreError::Config(format!(
+                "'{signal_id}' in '{}' is a digital signal",
+                self.info.document_id
+            ))),
+        }
+    }
+
     pub(crate) fn edge(&self, req: &WaveformEdgeRequest) -> Result<WaveformEdgeResponse> {
         if !req.from_x.is_finite() {
             return Err(CoreError::Config(format!(
@@ -216,18 +265,13 @@ impl Document {
     }
 
     pub(crate) fn query(&self, req: &WaveformQueryRequest) -> Result<WaveformQueryResponse> {
-        let [low, high] = req.x_range;
-        if !(low.is_finite() && high.is_finite() && low < high) {
-            return Err(CoreError::Config(format!(
-                "[{low}, {high}] is not a range of positions"
-            )));
-        }
+        require_range(req.x_range)?;
         if req.signal_ids.len() > MAX_QUERY_SIGNALS {
             return Err(CoreError::Config(format!(
                 "at most {MAX_QUERY_SIGNALS} signals can be queried at once"
             )));
         }
-        let buckets = req.max_buckets.clamp(MIN_BUCKETS, MAX_BUCKETS) as usize;
+        let buckets = bucket_count(req.max_buckets);
         let view = Viewport::new(req.x_range, buckets, self.info.x_is_log);
         let mut requested = HashSet::new();
         let ids = req.signal_ids.iter().filter(|id| requested.insert(*id));

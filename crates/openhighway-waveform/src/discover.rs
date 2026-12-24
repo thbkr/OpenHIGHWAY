@@ -24,8 +24,8 @@ const MAX_RESULTS: usize = 1000;
 /// Enough to tell waveforms from other files with the same extension.
 const SNIFFED_BYTES: u64 = 8 * 1024;
 
-/// Waveform files in the run directory of a project and in the workspace, latest first. Paths are
-/// relative to the workspace.
+/// Waveform files in the run directory of a project and in the workspace, latest first. Those of
+/// Monte Carlo trials go last, because there can be thousands. Paths are relative to the workspace.
 pub fn discover_waveforms(
     workspace_root: &Path,
     project_id: &str,
@@ -72,7 +72,11 @@ pub fn discover_waveforms(
             }
         }
     }
-    found.sort_by(|a, b| (b.modified_at, &a.path).cmp(&(a.modified_at, &b.path)));
+    let is_trial = |w: &WaveformArtifact| w.label.starts_with("mc_");
+    found.sort_by(|a, b| {
+        let latest_first = (b.modified_at, &a.path).cmp(&(a.modified_at, &b.path));
+        is_trial(a).cmp(&is_trial(b)).then(latest_first)
+    });
     found.truncate(MAX_RESULTS);
     Ok(found)
 }

@@ -29,6 +29,7 @@ mod rtl;
 mod v033;
 mod v034;
 mod v040;
+mod v050;
 mod windows;
 mod workspace;
 
@@ -331,6 +332,12 @@ fn main() {
             v040::generate_starter_sdc,
             v040::deep_scan_rtl,
             v040::check_external_viewers,
+            v050::get_analog_op_report,
+            v050::query_waveform_overlay,
+            v050::start_monte_carlo,
+            v050::cancel_monte_carlo,
+            v050::list_monte_carlo_runs,
+            v050::render_schematic_preview,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,

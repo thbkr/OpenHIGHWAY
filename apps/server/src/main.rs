@@ -37,6 +37,7 @@ mod rtl;
 mod v033;
 mod v034;
 mod v040;
+mod v050;
 mod workspace;
 
 struct AppState {
@@ -132,6 +133,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(v033::routes())
         .merge(v034::routes())
         .merge(v040::routes())
+        .merge(v050::routes())
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)

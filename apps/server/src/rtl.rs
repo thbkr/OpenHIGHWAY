@@ -11,7 +11,7 @@ use openhighway_core::{
     ImportFilelistRequest, ImportFilesRequest, PreflightRequest, RtlScanRequest,
 };
 use openhighway_reports::design_report;
-use openhighway_rtl::{import_filelist, preflight, scan};
+use openhighway_rtl::{import_filelist, scan};
 use openhighway_workspace::reveal;
 use serde::Deserialize;
 use std::sync::Arc;
@@ -53,7 +53,8 @@ async fn import_files(State(state): Shared, Json(req): Json<ImportFilesRequest>)
 }
 
 async fn preflight_project(State(state): Shared, Json(req): Json<PreflightRequest>) -> Response {
-    with_projects(state, move |p| preflight(&p.workspace()?, &req)).await
+    let shared = state.clone();
+    with_projects(state, move |p| shared.runs.preflight(&p.workspace()?, &req)).await
 }
 
 #[derive(Deserialize)]

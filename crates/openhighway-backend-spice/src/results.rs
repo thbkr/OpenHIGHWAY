@@ -1,14 +1,17 @@
 //! Turns ngspice logs and waveforms into `AnalogCornerMetrics`.
 
 use openhighway_backend_common::is_identifier;
-use openhighway_core::AnalogCornerMetrics;
+use openhighway_core::{AnalogCornerMetrics, BodeStabilityMarkers};
+use openhighway_reports::DeviceTable;
+use openhighway_waveform::bode_markers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::config::{Corner, Limit};
+use crate::setup::SETUP_MARK;
 
 /// Names of internal quantities of the generated testbench.
-const INTERNAL_PREFIX: &str = "tb_";
+pub(crate) const INTERNAL_PREFIX: &str = "tb_";
 
 /// Printed when a simulation fails. The exit code is not enough: a `.control` section that ends
 /// with `quit` hides the failure.
@@ -27,6 +30,19 @@ pub(crate) struct Measurements {
     pub(crate) failed: Vec<String>,
     /// The line saying that the simulation itself failed.
     pub(crate) fatal: Option<String>,
+    /// Whether the analyses that are configured in the project have run.
+    pub(crate) is_configured: bool,
+}
+
+impl Measurements {
+    /// Counts measurements without a value as failed. ngspice does not report all of them.
+    pub(crate) fn require<'a>(&mut self, names: impl Iterator<Item = &'a str>) {
+        for name in names.filter(|name| !self.values.contains_key(*name)) {
+            if !self.failed.iter().any(|failed| failed == name) {
+                self.failed.push(name.into());
+            }
+        }
+    }
 }
 
 pub(crate) fn parse_log(log: &str) -> Measurements {
@@ -39,9 +55,11 @@ pub(crate) fn parse_log(log: &str) -> Measurements {
             if !name.starts_with(INTERNAL_PREFIX) && !found.failed.contains(&name) {
                 found.failed.push(name);
             }
-        } else if let Some((name, value)) = measurement(line)
-            && !name.starts_with(INTERNAL_PREFIX)
-        {
+        } else if let Some((name, value)) = measurement(line) {
+            if name.starts_with(INTERNAL_PREFIX) {
+                found.is_configured |= name == SETUP_MARK;
+                continue;
+            }
             found.failed.retain(|failed| *failed != name);
             found.values.insert(name, value);
         }
@@ -86,18 +104,45 @@ const PHASE_MARGIN: Names = &[
     ("phase_margin", 1.0),
     ("pm", 1.0),
 ];
+const GAIN_MARGIN: Names = &[
+    ("gain_margin_db", 1.0),
+    ("gain_margin", 1.0),
+    ("gm_db", 1.0),
+];
 const POWER: Names = &[("power_mw", 1.0), ("power_w", 1e3), ("power", 1e3)];
+const NOISE: Names = &[("integrated_noise_uvrms", 1.0), ("noise_uvrms", 1.0)];
+pub(crate) const NON_SATURATED: &str = "non_sat_mosfets";
+/// Results of ngspice itself, in V. The noise at the output is known better: at the input, it can be
+/// a current, and grows without limit where the circuit has no gain.
+const NOISE_TOTALS: [&str; 2] = ["onoise_total", "inoise_total"];
 
-/// Evaluates one corner. `ac_raw` fills in for AC metrics that the testbench does not measure.
+/// What the simulation of a corner left, besides its log.
+#[derive(Default)]
+pub(crate) struct Outputs<'a> {
+    /// The AC analysis. It fills in for metrics that the testbench does not measure.
+    pub(crate) ac_raw: Option<&'a str>,
+    pub(crate) devices: Option<&'a DeviceTable>,
+}
+
+/// Evaluates one corner.
 pub(crate) fn corner_metrics(
     corner: &Corner,
     measurements: &Measurements,
-    ac_raw: Option<&str>,
+    outputs: &Outputs,
     output_node: &str,
     limits: &[Limit],
 ) -> AnalogCornerMetrics {
-    let response = ac_raw.and_then(|raw| FrequencyResponse::parse(raw, output_node));
-    let crossover = response.as_ref().and_then(FrequencyResponse::unity_gain);
+    let raw = outputs.ac_raw;
+    let response = raw.and_then(|raw| frequency_response(raw, output_node));
+    let response = response.as_ref();
+    let noise = NOISE_TOTALS
+        .iter()
+        .find_map(|name| measurements.values.get(*name));
+    // Netlists that run on their own may not mean everything that their sources deliver.
+    let power = outputs
+        .devices
+        .filter(|_| measurements.is_configured)
+        .and_then(|devices| devices.total_power_mw);
 
     let mut specs = measurements.values.clone();
     let mut field = |names: Names, computed: Option<f64>| {
@@ -115,16 +160,13 @@ pub(crate) fn corner_metrics(
         process: corner.process.to_ascii_uppercase(),
         voltage_v: corner.voltage_v,
         temperature_c: corner.temperature_c,
-        dc_gain_db: field(
-            GAIN,
-            response.as_ref().and_then(FrequencyResponse::dc_gain_db),
-        ),
-        ugbw_hz: field(UGBW, crossover.map(|(frequency, _)| frequency)),
-        phase_margin_deg: field(PHASE_MARGIN, crossover.map(|(_, margin)| margin)),
-        gain_margin_db: None,
-        power_mw: field(POWER, None),
-        integrated_noise_uvrms: None,
-        non_sat_mosfets: None,
+        dc_gain_db: field(GAIN, response.and_then(|r| r.dc_gain_db)),
+        ugbw_hz: field(UGBW, response.and_then(|r| r.ugbw_hz)),
+        phase_margin_deg: field(PHASE_MARGIN, response.and_then(|r| r.phase_margin_deg)),
+        gain_margin_db: field(GAIN_MARGIN, response.and_then(|r| r.gain_margin_db)),
+        power_mw: field(POWER, power),
+        integrated_noise_uvrms: field(NOISE, noise.map(|volts| volts * 1e6)),
+        non_sat_mosfets: outputs.devices.map(DeviceTable::non_saturated),
         passed: false,
         custom_specs: BTreeMap::new(),
     };
@@ -137,15 +179,43 @@ pub(crate) fn corner_metrics(
     metrics
 }
 
+/// Quantities that have a field of their own, with the unit of the field.
+fn fields(metrics: &AnalogCornerMetrics) -> [(Names, Option<f64>, Option<&'static str>); 7] {
+    [
+        (GAIN, metrics.dc_gain_db, Some("dB")),
+        (UGBW, metrics.ugbw_hz, Some("Hz")),
+        (PHASE_MARGIN, metrics.phase_margin_deg, Some("deg")),
+        (GAIN_MARGIN, metrics.gain_margin_db, Some("dB")),
+        (POWER, metrics.power_mw, Some("mW")),
+        (NOISE, metrics.integrated_noise_uvrms, Some("µVrms")),
+        (
+            &[(NON_SATURATED, 1.0)],
+            metrics.non_sat_mosfets.map(f64::from),
+            None,
+        ),
+    ]
+}
+
+/// All quantities of a corner by the name and in the unit of their field.
+pub(crate) fn quantities(metrics: &AnalogCornerMetrics) -> BTreeMap<String, f64> {
+    let own = fields(metrics).into_iter();
+    let own = own.filter_map(|(names, value, _)| Some((names[0].0.to_string(), value?)));
+    let custom = metrics.custom_specs.iter().map(|(k, v)| (k.clone(), *v));
+    own.chain(custom).collect()
+}
+
+/// Name and unit of the field for a quantity, and the factor that converts a value to it.
+pub(crate) fn field_of(name: &str) -> Option<(&'static str, f64, Option<&'static str>)> {
+    let nothing = AnalogCornerMetrics::default();
+    fields(&nothing).into_iter().find_map(|(names, _, unit)| {
+        let (_, factor) = names.iter().find(|(n, _)| *n == name)?;
+        Some((names[0].0, *factor, unit))
+    })
+}
+
 /// Looks up a quantity by any of its names, in the unit that goes with the name.
 fn value_of(metrics: &AnalogCornerMetrics, name: &str) -> Option<f64> {
-    let fields = [
-        (GAIN, metrics.dc_gain_db),
-        (UGBW, metrics.ugbw_hz),
-        (PHASE_MARGIN, metrics.phase_margin_deg),
-        (POWER, metrics.power_mw),
-    ];
-    for (names, value) in fields {
+    for (names, value, _) in fields(metrics) {
         if let Some((_, factor)) = names.iter().find(|(n, _)| *n == name) {
             return value.map(|v| v / factor);
         }
@@ -153,93 +223,52 @@ fn value_of(metrics: &AnalogCornerMetrics, name: &str) -> Option<f64> {
     metrics.custom_specs.get(name).copied()
 }
 
-/// Voltage of the output over frequency. It equals the gain, because AC testbenches use a source
-/// of 1 V.
-struct FrequencyResponse {
-    /// Frequency in Hz, gain in dB, and phase in degrees without jumps.
-    points: Vec<(f64, f64, f64)>,
-}
+/// Stability of the output in the AC analysis of an ngspice raw file in ASCII format. Its voltage
+/// equals the gain, because AC testbenches use a source of 1 V.
+fn frequency_response(raw: &str, output_node: &str) -> Option<BodeStabilityMarkers> {
+    let plot = raw
+        .split("Plotname:")
+        .skip(1)
+        .find(|plot| plot.trim_start().starts_with("AC Analysis"))?;
+    let (header, values) = plot.split_once("Values:")?;
+    let (_, variables) = header.split_once("Variables:\n")?;
+    // `6	v(out)	voltage`
+    let names: Vec<String> = variables
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(1))
+        .map(str::to_ascii_lowercase)
+        .collect();
+    let voltage = format!("v({output_node})");
+    let output = names.iter().position(|name| *name == voltage)?;
 
-impl FrequencyResponse {
-    /// Reads the AC analysis from an ngspice raw file in ASCII format.
-    fn parse(raw: &str, output_node: &str) -> Option<Self> {
-        let plot = raw
-            .split("Plotname:")
-            .skip(1)
-            .find(|plot| plot.trim_start().starts_with("AC Analysis"))?;
-        let (header, values) = plot.split_once("Values:")?;
-        let (_, variables) = header.split_once("Variables:\n")?;
-        // `6	v(out)	voltage`
-        let names: Vec<String> = variables
-            .lines()
-            .filter_map(|line| line.split_whitespace().nth(1))
-            .map(str::to_ascii_lowercase)
-            .collect();
-        let voltage = format!("v({output_node})");
-        let output = names.iter().position(|name| *name == voltage)?;
-
-        // Each point is its index, followed by `real,imaginary` of every variable.
-        let numbers: Vec<(f64, f64)> = values
-            .split_whitespace()
-            .filter_map(|word| {
-                let (re, im) = word.split_once(',')?;
-                Some((re.parse().ok()?, im.parse().ok()?))
-            })
-            .collect();
-        let mut points: Vec<(f64, f64, f64)> = Vec::new();
-        for point in numbers.chunks_exact(names.len()) {
-            let (re, im) = point[output];
-            let mut phase = im.atan2(re).to_degrees();
-            if let Some((_, _, previous)) = points.last() {
-                phase -= 360.0 * ((phase - previous) / 360.0).round();
-            }
-            points.push((point[0].0, 20.0 * re.hypot(im).log10(), phase));
-        }
-        (!points.is_empty()).then_some(Self { points })
+    // Each point is its index, followed by `real,imaginary` of every variable.
+    let numbers: Vec<(f64, f64)> = values
+        .split_whitespace()
+        .filter_map(|word| {
+            let (re, im) = word.split_once(',')?;
+            Some((re.parse().ok()?, im.parse().ok()?))
+        })
+        .collect();
+    let (mut frequency, mut gain, mut phase) = (Vec::new(), Vec::new(), Vec::new());
+    for point in numbers.chunks_exact(names.len()) {
+        let (re, im) = point[output];
+        frequency.push(point[0].0);
+        gain.push(20.0 * re.hypot(im).log10());
+        phase.push(im.atan2(re).to_degrees());
     }
-
-    fn dc_gain_db(&self) -> Option<f64> {
-        let (_, gain, _) = self.points[0];
-        gain.is_finite().then_some(gain)
-    }
-
-    /// Frequency at which the gain falls to 1, and the phase margin there.
-    fn unity_gain(&self) -> Option<(f64, f64)> {
-        // 0°, or 180° if the signal enters at the inverting input. Until the first point of the
-        // sweep, a dominant pole may already have added up to 90° of lag.
-        let (_, _, first_phase) = self.points[0];
-        let dc_phase = 180.0 * ((first_phase + 45.0) / 180.0).round();
-        let pair = self
-            .points
-            .windows(2)
-            .find(|pair| pair[0].1 >= 0.0 && pair[1].1 < 0.0)?;
-        let ((f1, gain1, phase1), (f2, gain2, phase2)) = (pair[0], pair[1]);
-        let t = gain1 / (gain1 - gain2);
-        let frequency = f1 * (f2 / f1).powf(t);
-        let phase = phase1 + t * (phase2 - phase1);
-        let margin = 180.0 + (phase - dc_phase);
-        (frequency.is_finite() && margin.is_finite()).then_some((frequency, margin))
-    }
+    Some(bode_markers(&frequency, &gain, &phase))
 }
 
 /// Lowest and highest value of every quantity over all corners.
 pub(crate) fn summary(corners: &[AnalogCornerMetrics]) -> Value {
-    let mut values: BTreeMap<&str, Vec<(f64, &str)>> = BTreeMap::new();
+    let mut values: BTreeMap<String, Vec<(f64, &str)>> = BTreeMap::new();
     for corner in corners {
-        let fields = [
-            ("dc_gain_db", corner.dc_gain_db),
-            ("ugbw_hz", corner.ugbw_hz),
-            ("phase_margin_deg", corner.phase_margin_deg),
-            ("power_mw", corner.power_mw),
-        ];
-        let fields = fields.into_iter().filter_map(|(k, v)| Some((k, v?)));
-        let custom = corner.custom_specs.iter().map(|(k, v)| (k.as_str(), *v));
-        for (name, value) in fields.chain(custom) {
+        for (name, value) in quantities(corner) {
             let entry = values.entry(name).or_default();
             entry.push((value, &corner.corner_name));
         }
     }
-    let ranges: BTreeMap<&str, Value> = values
+    let ranges: BTreeMap<String, Value> = values
         .into_iter()
         .filter_map(|(name, values)| {
             let min = values.iter().min_by(|a, b| a.0.total_cmp(&b.0))?;
