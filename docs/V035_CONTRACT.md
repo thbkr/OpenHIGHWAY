@@ -97,3 +97,35 @@ On Windows Docker Desktop, `openroad/orfs` runs as `root` (uid `0`, creating dir
 - **Claude (`feat/v035-docking-lvs-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v035.rs`.
 - **GPT (`feat/v035-docking-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`.
 - **Language Policy:** Write ALL commit messages, PR titles/descriptions, documentation updates, and code comments strictly in **English**.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not tell.
+
+### Events in several windows
+- **The name of the event is still `app-event`**, which `transport/client.ts` listens to. Every event is also emitted as `openhighway://event`, the name in §3. Listen to one of them only.
+- Every window calls `subscribe_events` after it has registered its listener, as the main window already does. One task sends the events for all windows. With one task per window, each window would get every event twice, because the `listen` of `@tauri-apps/api/event` also hears events that are meant for other windows.
+- For the same reason, **all windows get the replay when one of them subscribes**: `run_started` with the current statuses, `run_metrics_updated` and `sweep_updated` for whatever is in progress. `useFlow` handles the replay of a run, but it also calls `setReview(undefined)`. A user who looks at an old run while another one is active is therefore taken to the active one if a window is opened. The UI can avoid this by ignoring `run_started` for the review if `run_id` is already the active one.
+
+### Detached windows
+- The query is percent-encoded, so `new URLSearchParams(location.search)` returns the original values.
+- If the window is already open, it gets the title and the focus, but **it is not loaded again**. Its page has to learn about another `document_id` or project through the `BroadcastChannel`.
+- `width` and `height` below 640 × 420 are raised to that.
+- `close_detached_window` returns `false` for labels that are not those of an open panel, including `main`. It asks the page first, so a page with `onCloseRequested` can prevent it. The capabilities allow `close` and `destroy` of `@tauri-apps/api/window`, which `onCloseRequested` needs.
+- The panels are closed after the main window is gone, not when somebody tries to close it. The main window can thus still ask about unsaved changes and stay open. After that, **the panels are closed without asking**, so the question must include edits in detached windows.
+- `take_launch_project` returns `null` in detached windows, so that a double-clicked project always opens in the main one.
+
+### LVS log and cancellation
+- The log has `run_id: "lvs-<project_id>"` and `node_id: "lvs"`. `seq` starts at 1 for every LVS. As for simulations, there are no `run_started` and `run_finished` events, and the log is also written to `logs/lvs-<time>-<n>.log`.
+- Milestones have the severity `info`: `Exporting power-pin netlist from 6_final.odb...`, `Extracting layout with Magic (sky130A)...` and `Comparing layout vs schematic with Netgen...`. The first one is missing if `netlist_path` is given or if there is no `6_final.odb`.
+- Lines of the tools follow, except for blank ones and those that say nothing about the progress, such as device classes and vias. If a tool prints nothing for 30 seconds, there is a line such as `... still running (60 s)`, with the time since the container was started.
+- The last line starts with `LVS `, or is the error message: `LVS passed after 4.2 s: ...` (`info`), `LVS found 3 errors after 4.2 s: ...` (`error`), or `LVS was cancelled` (`warning`).
+- After `cancel_post_lvs`, the pending `run_post_lvs` fails with the message `cancelled` (HTTP status `400`), since `LvsResult` has no field for it. `cancel_post_lvs` answers when everything has stopped, so the next LVS can be started right away.
+- When the application is closed, it now waits for the containers of simulations and LVS to stop, for up to 15 seconds.
+
+### Users in containers
+- On Windows, all containers run with `--user 0:0`. Nothing else is needed for `hpretl/iic-osic-tools`: its entrypoint takes the user from `id -u`, so `USER_ID` and `GROUP_ID` have no effect. `PATH`, `PDK_ROOT` and `HOME` are the same as for its default user.
+- Magic and Netgen work in `${TMPDIR:-/tmp}/openhighway-lvs.XXXXXX`, on servers and local installations as well. The directory is deleted at the end and after a cancellation. If the process is killed, the next LVS after a day deletes it.
+- Only the netlist with supply pins, its script, and the report are in `.openhighway-work/<project_id>/lvs`. If that directory belongs to another user, `lvs-<uid>` next to it is used instead. `report_path` in `outputs/lvs/` does not change.

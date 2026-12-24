@@ -1,5 +1,5 @@
 //! Endpoints for stopping simulations, edges of waveforms, lint and LVS.
-//! Contract: `docs/V034_CONTRACT.md`.
+//! Contracts: `docs/V034_CONTRACT.md`, and `docs/V035_CONTRACT.md` for stopping LVS.
 
 use axum::{
     Json, Router,
@@ -20,6 +20,10 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/waves/edge", post(find_waveform_edge))
         .route("/api/rtl/lint", post(lint_rtl_project))
         .route("/api/signoff/lvs", post(run_post_lvs))
+        .route(
+            "/api/signoff/lvs/cancel/{project_id}",
+            post(cancel_post_lvs),
+        )
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
@@ -43,4 +47,9 @@ async fn lint_rtl_project(State(state): Shared, Json(req): Json<RtlLintRequest>)
 /// Answers when the comparison has ended. It is stopped if the client disconnects.
 async fn run_post_lvs(State(state): Shared, Json(req): Json<RunLvsRequest>) -> Response {
     json_response(state.runs.run_lvs(req).await)
+}
+
+/// Answers when the comparison has stopped, or at once if there is none.
+async fn cancel_post_lvs(State(state): Shared, Path(project_id): Path<String>) -> Response {
+    json_response(Ok(state.runs.cancel_lvs(&project_id).await))
 }

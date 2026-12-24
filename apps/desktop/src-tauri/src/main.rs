@@ -12,7 +12,7 @@ use openhighway_core::{
     BackendInfo, ConfigSchema, FlowGraph, GeneratedConfigBundle, HardwareProfile, ProjectManifest,
     ViewportRequest,
 };
-use openhighway_executor::RunManager;
+use openhighway_executor::{EventStream, RunManager};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_renderer::{RenderBackend, select_render_backend};
 use openhighway_viz_core::{LayoutInfo, LayoutStore};
@@ -20,19 +20,24 @@ use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{ProjectScope, ProjectStore};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use tauri::{App, Emitter, Manager, RunEvent, State, WebviewWindow, async_runtime::JoinHandle};
+use tauri::{App, AppHandle, Emitter, Manager, RunEvent, Runtime, State};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 mod analysis;
 mod launch;
 mod rtl;
 mod v033;
 mod v034;
+mod windows;
 mod workspace;
 
 use launch::LaunchProject;
+use windows::Opening;
 
-/// Tauri event carrying every `AppEvent`, the counterpart of the server's `/api/events`.
-const APP_EVENT: &str = "app-event";
+/// Tauri events carrying every `AppEvent`, the counterpart of the server's `/api/events`. Both are
+/// the same: the first one is what the UI has always used, the second one is the name in
+/// `docs/V035_CONTRACT.md`. A window only gets those that it listens to.
+const APP_EVENTS: [&str; 2] = ["app-event", "openhighway://event"];
 /// Tells the UI that there is a new project file to fetch with `take_launch_project`.
 #[cfg(target_os = "macos")]
 const LAUNCH_PROJECT_EVENT: &str = "launch-project";
@@ -44,7 +49,9 @@ struct DesktopState {
     waveforms: WaveformStore,
     runs: RunManager,
     projects: ProjectStore,
-    event_forwarder: Mutex<Option<JoinHandle<()>>>,
+    /// Asks the task that sends events to the windows to describe the current state again. None
+    /// until the first window subscribes.
+    event_replay: Mutex<Option<UnboundedSender<()>>>,
 }
 
 impl DesktopState {
@@ -68,7 +75,7 @@ impl DesktopState {
                 ],
             ),
             projects: ProjectStore::new(workspace, ProjectScope::AnyLocation, recent_projects),
-            event_forwarder: Mutex::new(None),
+            event_replay: Mutex::new(None),
         }
     }
 }
@@ -119,7 +126,7 @@ fn plan_flow(
         .map_err(|e| e.to_string())
 }
 
-/// Starts a run and returns its id at once. Progress is reported through `app-event`.
+/// Starts a run and returns its id at once. Progress is reported through [`APP_EVENTS`].
 // Async, because starting a run needs the Tokio runtime that async commands are executed on.
 #[tauri::command]
 async fn run_flow(
@@ -139,26 +146,49 @@ fn cancel_run(state: State<'_, DesktopState>, run_id: String) -> Result<(), Stri
     state.runs.cancel_run(&run_id).map_err(|e| e.to_string())
 }
 
-/// Starts sending `app-event`s to the calling window, beginning with the runs in progress.
+/// Starts sending events to all windows, beginning with the runs in progress.
 ///
 /// The UI calls this once its listener is registered, so nothing is emitted before anyone can
-/// hear it. Calling it again, e.g. after a page reload, replaces the previous subscription.
+/// hear it. Every other window does the same, and so does a page that is loaded again. The runs in
+/// progress are then sent once more. All windows get them, because Tauri has no events for a single
+/// one: the `listen` of its JavaScript API also hears what is meant for others. For the same reason,
+/// one task sends the events for all of them. With one per window, each would get everything twice.
+// Async, because it needs the Tokio runtime.
 #[tauri::command]
-fn subscribe_events(state: State<'_, DesktopState>, window: WebviewWindow) {
-    let mut events = state.runs.subscribe();
-    let forwarder = tauri::async_runtime::spawn(async move {
-        while let Some(event) = events.next().await {
-            if window.emit_to(window.label(), APP_EVENT, &event).is_err() {
-                break;
+async fn subscribe_events<R: Runtime>(
+    app: AppHandle<R>,
+    state: State<'_, DesktopState>,
+) -> Result<(), String> {
+    let mut replay = state.event_replay.lock().unwrap_or_else(|e| e.into_inner());
+    if !replay.as_ref().is_some_and(|tx| tx.send(()).is_ok()) {
+        let (tx, rx) = unbounded_channel();
+        *replay = Some(tx);
+        tauri::async_runtime::spawn(forward_events(app, state.runs.subscribe(), rx));
+    }
+    Ok(())
+}
+
+async fn forward_events<R: Runtime>(
+    app: AppHandle<R>,
+    mut events: EventStream,
+    mut replay: UnboundedReceiver<()>,
+) {
+    loop {
+        let event = tokio::select! {
+            Some(()) = replay.recv() => {
+                events.replay();
+                continue;
             }
+            event = events.next() => event,
+        };
+        let Some(event) = event else { break };
+        let Ok(payload) = serde_json::to_string(&event) else {
+            continue;
+        };
+        for name in APP_EVENTS {
+            // Fails for a window that is being closed, which is no reason to stop.
+            let _ = app.emit_str(name, payload.clone());
         }
-    });
-    let mut current = state
-        .event_forwarder
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    if let Some(previous) = current.replace(forwarder) {
-        previous.abort();
     }
 }
 
@@ -239,7 +269,9 @@ fn main() {
         .plugin(tauri_plugin_dialog::init())
         // Not part of the other state: macOS may name a file before `setup` is called.
         .manage(LaunchProject::default())
+        .manage(Opening::default())
         .setup(setup)
+        .on_window_event(windows::close_panels_with_main_window)
         .invoke_handler(tauri::generate_handler![
             probe_hw,
             list_backends,
@@ -292,6 +324,11 @@ fn main() {
             v034::find_waveform_edge,
             v034::lint_rtl_project,
             v034::run_post_lvs,
+            v034::cancel_post_lvs,
+            windows::open_detached_window,
+            windows::list_detached_windows,
+            windows::close_detached_window,
+            windows::set_window_title,
         ])
         .build(tauri::generate_context!())
         .expect("error while building OpenHIGHWAY desktop")

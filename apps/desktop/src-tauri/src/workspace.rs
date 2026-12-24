@@ -10,10 +10,11 @@ use openhighway_core::{
 };
 use openhighway_workspace::{Workspace, load_runs, open_viewer, stage_checkpoints, templates};
 use serde_json::{Value, json};
-use tauri::State;
+use tauri::{Runtime, State, WebviewWindow};
 
 use crate::DesktopState;
 use crate::launch::LaunchProject;
+use crate::windows::MAIN_WINDOW;
 
 pub(crate) type Desktop<'a> = State<'a, DesktopState>;
 pub(crate) type Answer<T> = Result<T, String>;
@@ -68,10 +69,16 @@ pub fn list_recent_projects(state: Desktop) -> Vec<RecentProjectEntry> {
 }
 
 /// The project file that the application was started with, or that the system asked it to open
-/// since. The UI passes it to `open_project`. Every file is returned only once.
+/// since. The UI passes it to `open_project`. Every file is returned only once, and only to the
+/// main window, so that a detached panel does not take it away.
 #[tauri::command]
-pub fn take_launch_project(launch: State<LaunchProject>) -> Option<String> {
-    launch.take()
+pub fn take_launch_project<R: Runtime>(
+    window: WebviewWindow<R>,
+    launch: State<LaunchProject>,
+) -> Option<String> {
+    (window.label() == MAIN_WINDOW)
+        .then(|| launch.take())
+        .flatten()
 }
 
 #[tauri::command(async)]

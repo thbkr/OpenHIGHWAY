@@ -223,12 +223,7 @@ impl DockerRuntime {
             },
         );
 
-        // Run as the host user so results are not left behind owned by root.
-        #[cfg(unix)]
-        // SAFETY: getuid/getgid cannot fail and touch no memory.
-        option("--user", unsafe {
-            format!("{}:{}", libc::getuid(), libc::getgid())
-        });
+        option("--user", container_user());
 
         let family = DockerImageFamily::of(image);
         match family {
@@ -355,6 +350,23 @@ impl Drop for ContainerGuard {
     }
 }
 
+/// The host user, so results are not left behind owned by root.
+#[cfg(unix)]
+fn container_user() -> String {
+    // SAFETY: getuid/getgid cannot fail and touch no memory.
+    unsafe { format!("{}:{}", libc::getuid(), libc::getgid()) }
+}
+
+/// Windows has no such user, and Docker Desktop lets every container user write to the files of the
+/// host. It does remember which one has created a directory, however. Images have different default
+/// users (`root` in `openroad/orfs`, 1000 in `hpretl/iic-osic-tools`), so without a common one, a
+/// container could not write to the directories of another. The files do not belong to `root` on
+/// the host.
+#[cfg(not(unix))]
+fn container_user() -> String {
+    "0:0".into()
+}
+
 fn unique_container_name() -> String {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now()
@@ -441,6 +453,22 @@ mod tests {
         assert!(joined.contains("-v /proj:/workspace -v /pdk:/pdk:ro -w /workspace "));
         assert!(joined.contains("-e HOME=/tmp -e NUM_CORES=4 "));
         assert!(joined.ends_with("openroad/orfs make synth"));
+    }
+
+    /// Otherwise, one could not write to the directories that the other has created.
+    #[test]
+    fn all_images_run_as_the_same_user() {
+        let rt = DockerRuntime::new(String::new(), vec![], "/proj".into());
+        let user = if cfg!(unix) {
+            format!("--user {}", container_user())
+        } else {
+            "--user 0:0".into()
+        };
+        for image in ["openroad/orfs", "hpretl/iic-osic-tools", "lab/tools"] {
+            let joined = rt.run_args(image, "c1", &request()).join(" ");
+            assert_eq!(joined.matches("--user").count(), 1, "{joined}");
+            assert!(joined.contains(&user), "{joined}");
+        }
     }
 
     #[test]

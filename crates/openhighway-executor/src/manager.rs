@@ -1,8 +1,8 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CancelSimResponse, CleanWorkResponse, CoreError, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, ProjectManifest, Result,
-    RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
+    AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DoctorReport,
+    ExecutionTargetConfig, ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, ProjectManifest,
+    Result, RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
     SweepRecord, SweepRequest,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
@@ -19,11 +19,11 @@ use crate::ExecutableBackend;
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
 use crate::lint::Lint;
+use crate::live_log::LiveLog;
 use crate::lvs::{self, Lvs};
 use crate::odb::Extraction;
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
-use crate::sim_log::SimLog;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
@@ -40,14 +40,14 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
-/// How long a request to cancel a simulation waits for its end.
+/// How long a request to cancel a simulation or LVS waits for its end.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 
-/// Simulations in progress, by project.
-type ActiveSims = Arc<Mutex<HashMap<String, ActiveSim>>>;
+/// Simulations or comparisons in progress, by project.
+type ActiveJobs = Arc<Mutex<HashMap<String, ActiveJob>>>;
 
 #[derive(Clone)]
-struct ActiveSim {
+struct ActiveJob {
     cancel: CancellationToken,
     /// Cancelled as soon as the next one may start.
     ended: CancellationToken,
@@ -60,11 +60,11 @@ pub struct RunManager {
     hub: Arc<EventHub>,
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
-    simulating: ActiveSims,
+    simulating: ActiveJobs,
     /// Projects with a database that is being read.
     extracting: Projects,
     /// Projects with a layout that is being compared to its netlist.
-    comparing: Projects,
+    comparing: ActiveJobs,
     /// OpenROAD needs much memory, so databases are read one after the other.
     extraction: tokio::sync::Mutex<()>,
     /// Projects whose results are being deleted.
@@ -76,18 +76,50 @@ pub struct RunManager {
 
 pub(crate) type Projects = Arc<Mutex<HashSet<String>>>;
 
-/// Releases a project when its simulation ends, even if nobody waits for it any more.
-struct SimClaim {
-    simulating: ActiveSims,
+/// Releases a project when its simulation or comparison ends, even if nobody waits for it any more.
+struct JobClaim {
+    jobs: ActiveJobs,
     project_id: String,
 }
 
-impl Drop for SimClaim {
-    fn drop(&mut self) {
-        if let Some(sim) = lock(&self.simulating).remove(&self.project_id) {
-            sim.ended.cancel();
+impl JobClaim {
+    /// Adds a job. The caller holds the lock and has checked that the project has none.
+    fn new(
+        jobs: &ActiveJobs,
+        active: &mut HashMap<String, ActiveJob>,
+        project_id: &str,
+        cancel: &CancellationToken,
+    ) -> Self {
+        let job = ActiveJob {
+            cancel: cancel.clone(),
+            ended: CancellationToken::new(),
+        };
+        active.insert(project_id.into(), job);
+        Self {
+            jobs: Arc::clone(jobs),
+            project_id: project_id.into(),
         }
     }
+}
+
+impl Drop for JobClaim {
+    fn drop(&mut self) {
+        if let Some(job) = lock(&self.jobs).remove(&self.project_id) {
+            job.ended.cancel();
+        }
+    }
+}
+
+/// Stops the job of a project, and waits until the next one can be started. Tells whether there
+/// was one.
+async fn cancel_job(jobs: &ActiveJobs, project_id: &str) -> bool {
+    let job = lock(jobs).get(project_id).cloned();
+    if let Some(job) = &job {
+        job.cancel.cancel();
+        // Processes that do not react are stopped in the end, too.
+        let _ = tokio::time::timeout(CANCEL_WAIT, job.ended.cancelled()).await;
+    }
+    job.is_some()
 }
 
 /// Releases a project when its extraction or cleanup ends, even if nobody waits for it any more.
@@ -114,9 +146,9 @@ impl RunManager {
             hub: Arc::new(EventHub::new()),
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
-            simulating: ActiveSims::default(),
+            simulating: ActiveJobs::default(),
             extracting: Projects::default(),
-            comparing: Projects::default(),
+            comparing: ActiveJobs::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
             stopping: CancellationToken::new(),
@@ -327,7 +359,7 @@ impl RunManager {
         let simulation = Simulation::new(request, root.clone())?;
         let project_id = simulation.request().project.id.clone();
         let cancel = self.stopping.child_token();
-        {
+        let _simulating = {
             let mut simulating = lock(&self.simulating);
             self.require_not_cleaning(&project_id)?;
             // Simulations of one project share a directory.
@@ -336,18 +368,10 @@ impl RunManager {
                     "project '{project_id}' already has a running simulation"
                 )));
             }
-            let sim = ActiveSim {
-                cancel: cancel.clone(),
-                ended: CancellationToken::new(),
-            };
-            simulating.insert(project_id.clone(), sim);
-        }
-        let _simulating = SimClaim {
-            simulating: Arc::clone(&self.simulating),
-            project_id: project_id.clone(),
+            JobClaim::new(&self.simulating, &mut simulating, &project_id, &cancel)
         };
         let hub = Arc::clone(&self.hub);
-        let mut log = SimLog::create(hub, &project_id, root, new_id("sim")).await;
+        let mut log = LiveLog::create("sim", hub, &project_id, root).await;
         let result = simulation
             .run(&cancel, rtl_sim::timeout(), &mut log)
             .await?;
@@ -360,14 +384,8 @@ impl RunManager {
     /// Stops the simulation of a project, and waits until the next one can be started. Tells
     /// whether there was one. Its result says that it was cancelled.
     pub async fn cancel_rtl_sim(&self, project_id: &str) -> CancelSimResponse {
-        let sim = lock(&self.simulating).get(project_id).cloned();
-        if let Some(sim) = &sim {
-            sim.cancel.cancel();
-            // Processes that do not react are stopped in the end, too.
-            let _ = tokio::time::timeout(CANCEL_WAIT, sim.ended.cancelled()).await;
-        }
         CancelSimResponse {
-            cancelled: sim.is_some(),
+            cancelled: cancel_job(&self.simulating, project_id).await,
         }
     }
 
@@ -379,7 +397,9 @@ impl RunManager {
     }
 
     /// Compares the final layout of a project to its netlist with Magic and Netgen. Mismatches are
-    /// the result, and their number is added to the latest run. Dropping the future stops it.
+    /// the result, and their number is added to the latest run. Its progress is published while it
+    /// runs, as the log of a run with the id `lvs-<project id>`. Fails with `Cancelled` if it is
+    /// cancelled. Dropping the future stops it.
     pub async fn run_lvs(&self, request: RunLvsRequest) -> Result<LvsResult> {
         let root = self.workspace_root();
         let project_id = request.project.id.clone();
@@ -390,6 +410,7 @@ impl RunManager {
         let Some(comparison) = Lvs::new(request, root.clone())? else {
             return Ok(lvs::unsupported());
         };
+        let cancel = self.stopping.child_token();
         let _comparing = {
             // Its results would be replaced meanwhile.
             let active = lock(&self.active);
@@ -400,23 +421,21 @@ impl RunManager {
             }
             let mut comparing = lock(&self.comparing);
             self.require_not_cleaning(&project_id)?;
-            if !comparing.insert(project_id.clone()) {
+            if comparing.contains_key(&project_id) {
                 return Err(CoreError::Conflict(format!(
                     "LVS of project '{project_id}' is already running"
                 )));
             }
-            Claim {
-                projects: Arc::clone(&self.comparing),
-                project_id: project_id.clone(),
-            }
+            JobClaim::new(&self.comparing, &mut comparing, &project_id, &cancel)
         };
+        let hub = Arc::clone(&self.hub);
+        let mut log = LiveLog::create("lvs", hub, &project_id, root.clone()).await;
         // The next one may end before the comparison does.
         let history = (root.clone(), project_id.clone());
         let latest = blocking(move || load_runs(&history.0, &history.1)).await;
         let latest = latest.ok().and_then(|mut runs| Some(runs.pop()?.run_id));
 
-        let cancel = self.stopping.child_token();
-        let mut result = comparison.run(images, &cancel).await?;
+        let mut result = comparison.run(images, &cancel, &mut log).await?;
         if let Some(run_id) = latest.filter(|_| comparison.is_of_latest_run()) {
             let errors = result.error_count;
             let saved = blocking(move || set_lvs_errors(&root, &project_id, &run_id, errors));
@@ -425,6 +444,14 @@ impl RunManager {
             }
         }
         Ok(result)
+    }
+
+    /// Stops the LVS of a project, and waits until the next one can be started. Tells whether there
+    /// was one. The pending [`Self::run_lvs`] fails with `Cancelled`.
+    pub async fn cancel_lvs(&self, project_id: &str) -> CancelLvsResponse {
+        CancelLvsResponse {
+            cancelled: cancel_job(&self.comparing, project_id).await,
+        }
     }
 
     /// Makes a DEF of an OpenROAD database, unless there is one that is up to date. Dropping the
@@ -494,7 +521,7 @@ impl RunManager {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
                 Some("extraction of a layout")
-            } else if comparing.contains(&project_id) {
+            } else if comparing.contains_key(&project_id) {
                 Some("LVS")
             } else {
                 None
@@ -530,6 +557,23 @@ impl RunManager {
             sweeps.values().for_each(|sweep| sweep.cancel.cancel());
         }
         self.tasks.wait().await;
+        // They belong to whoever asked for them, but their containers would outlive the application.
+        let jobs = [&self.simulating, &self.comparing];
+        let ended: Vec<CancellationToken> = jobs
+            .into_iter()
+            .flat_map(|jobs| {
+                lock(jobs)
+                    .values()
+                    .map(|job| job.ended.clone())
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let all_ended = async {
+            for job in &ended {
+                job.cancelled().await;
+            }
+        };
+        let _ = tokio::time::timeout(CANCEL_WAIT, all_ended).await;
     }
 }
 

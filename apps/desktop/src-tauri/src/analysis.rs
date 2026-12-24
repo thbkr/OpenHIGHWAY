@@ -101,6 +101,7 @@ pub(crate) mod tests {
         let recent = root.join("recent.json");
         let app = mock_builder()
             .manage(DesktopState::new(hardware, renderer, root.into(), recent))
+            .manage(crate::windows::Opening::default())
             .invoke_handler(commands)
             .build(tauri::test::mock_context(tauri::test::noop_assets()))
             .unwrap();

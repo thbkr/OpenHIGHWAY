@@ -23,9 +23,9 @@ use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::live_log::{LiveLog, Output};
 use crate::pdk;
 use crate::script::{self, IMAGES};
-use crate::sim_log::{Output, SimLog};
 
 /// Testbenches without `$finish` never end by themselves.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -168,7 +168,7 @@ impl Simulation {
         &self,
         cancel: &CancellationToken,
         timeout: Duration,
-        log: &mut SimLog,
+        log: &mut LiveLog,
     ) -> Result<RtlSimResult> {
         let start = Instant::now();
         let mut result = RtlSimResult {
@@ -216,7 +216,7 @@ impl Simulation {
         cancel: &CancellationToken,
         timeout: Duration,
         result: &mut RtlSimResult,
-        log: &mut SimLog,
+        log: &mut LiveLog,
     ) -> Result<()> {
         let mut first_problem = None;
         for target in script::targets(&self.request.project.target) {
@@ -239,7 +239,7 @@ impl Simulation {
         cancel: &CancellationToken,
         timeout: Duration,
         result: &mut RtlSimResult,
-        log: &mut SimLog,
+        log: &mut LiveLog,
     ) -> Result<Result<()>> {
         let testbench = self.testbench(runtime).await?;
         let plan = self.plan(&testbench)?;
@@ -611,7 +611,7 @@ async fn record(
     mark: &str,
     report: &mut Report,
     result: &mut RtlSimResult,
-    log: &mut SimLog,
+    log: &mut LiveLog,
 ) {
     let (mut stdout, mut stderr) = (Output::default(), Output::default());
     let mut batch = Vec::new();
