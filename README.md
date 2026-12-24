@@ -61,7 +61,7 @@ A project file (`.ohw`) is JSON: `{"format_version": 1, "project": ProjectManife
 cd apps/desktop/ui && npm ci
 cd ../src-tauri && npx @tauri-apps/cli@2 build     # or `dev`
 ```
-On Ubuntu, this needs `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf`. The installers end up in `target/release/bundle`, and are attached to GitHub releases: `.deb` and `.AppImage`, `.dmg` (Apple Silicon) and `.msi`. They are not signed with a certificate, so macOS and Windows warn about them.
+On Ubuntu, this needs `libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libayatana-appindicator3-dev patchelf`. The installers end up in `target/release/bundle`, and are attached to GitHub releases: `.deb` and `.AppImage`, `.dmg` (Apple Silicon) and `.msi`. They are not signed with a certificate, so macOS and Windows warn about them. Like the archives with the CLI and the server, they contain the compiler [slang](https://github.com/MikePopoloski/slang) for the exact Deep Scan. Own builds do not, and use one that is installed.
 
 `.ohw` files are associated with the app by the `.deb`, `.dmg` and `.msi`. `openhighway-desktop my_chip.ohw` opens a project as well.
 
@@ -106,7 +106,6 @@ Runs the Classic flow of LibreLane 2 or 3, found on `PATH`, as a Python module, 
 - A finished layout with timing, DRC or LVS violations is a run with warnings. Without a finished layout, the run fails.
 - `drc_violations` is the highest count of the routing, Magic and KLayout checks, because these overlap. `metrics.extra.signoff` has each of them, and the LVS result.
 - Violations found by KLayout inside of standard cells or macros are counted, but have no marker.
-- `macros` of a project are not passed on to LibreLane yet.
 - LibreLane 2 has no slang and refuses the setting for it. Set `USE_SLANG` to `false` there if a project has `.sv` files.
 
 ### Analog Corner Sweeps (ngspice)

@@ -162,6 +162,7 @@ What the types do not tell.
 - Every macro needs a GDS file, and an instance in RTL needs a module. Add a file with an empty `(* blackbox *)` module to the sources if there is no Verilog view.
 
 ### What the user still has to do for macros
+- **Since v0.4.1, the power connections of macros are generated**, see `docs/V041_CONTRACT.md`, §5. The following is only for macros without `power` settings.
 - **Connecting the power of macros is not generated.** Whether the power grid of the platform fits depends on the macro. For ORFS, set `PDN_TCL` in `extra_mk_vars`. For LibreLane, set `PDN_MACRO_CONNECTIONS` in `extra_json`, and the straps if they do not cross the macro. Otherwise, the flow may end in the power grid (`PDN-0217`) or in the IR drop report.
 
 ### Starter SDC
