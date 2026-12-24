@@ -78,6 +78,35 @@ pub(super) fn macro_size(
 
 type Parsed<T> = std::result::Result<T, String>;
 
+/// What a pin is for, as far as it matters for the power grid.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PinUse {
+    Power,
+    Ground,
+    Other,
+}
+
+/// Usual names of supply pins, for files that do not tell what a pin is for.
+const POWER_NAMES: [&str; 4] = ["vccd1", "VPWR", "VDD", "VDDCE"];
+const GROUND_NAMES: [&str; 4] = ["vssd1", "VGND", "VSS", "VSSE"];
+
+/// The pins with a use in the order of the file. If there are none, those with one of the names, in the
+/// order of the names.
+fn supply_pins(pins: &[(&str, PinUse)], wanted: PinUse, names: &[&str]) -> Vec<String> {
+    let declared = pins.iter().filter(|(_, pin_use)| *pin_use == wanted);
+    let declared: Vec<String> = declared.map(|(name, _)| name.to_string()).collect();
+    if !declared.is_empty() {
+        return declared;
+    }
+    let others = pins.iter().filter(|(_, pin_use)| *pin_use == PinUse::Other);
+    let others: Vec<&str> = others.map(|(name, _)| *name).collect();
+    let named = |name: &&str| {
+        let found = others.iter().find(|pin| pin.eq_ignore_ascii_case(name));
+        found.map(|pin| pin.to_string())
+    };
+    names.iter().filter_map(named).collect()
+}
+
 /// Words and semicolons, without comments, and the line of each.
 struct Tokens<'a> {
     lines: std::iter::Enumerate<std::str::Lines<'a>>,
@@ -218,7 +247,8 @@ impl<'a> Reader<'a> {
     fn read_macro(&mut self, line: usize) -> Parsed<MacroLefInfo> {
         let name = self.word(line)?;
         let (mut size, mut origin, mut class_name) = (None, [0.0; 2], None);
-        let mut pins = Vec::new();
+        let mut pins: Vec<MacroPinGeometry> = Vec::new();
+        let mut uses = Vec::new();
         loop {
             let (line, keyword) = self
                 .keyword()
@@ -236,7 +266,11 @@ impl<'a> Reader<'a> {
                 "CLASS" => class_name = Some(self.statement().join(" ")),
                 "ORIGIN" => origin = numbers(&self.statement(), line)?,
                 "SIZE" => size = Some(self.size(line)?),
-                "PIN" => pins.push(self.read_pin(line)?),
+                "PIN" => {
+                    let (pin, pin_use) = self.read_pin(line)?;
+                    pins.push(pin);
+                    uses.push(pin_use);
+                }
                 // They end with a plain `END`.
                 "OBS" | "DENSITY" => {
                     self.shapes(&keyword)?;
@@ -254,6 +288,10 @@ impl<'a> Reader<'a> {
                 *side = rounded(*side + origin[i % 2]);
             }
         }
+        let supplies: Vec<(&str, PinUse)> =
+            pins.iter().map(|p| p.name.as_str()).zip(uses).collect();
+        let power_pins = supply_pins(&supplies, PinUse::Power, &POWER_NAMES);
+        let ground_pins = supply_pins(&supplies, PinUse::Ground, &GROUND_NAMES);
         Ok(MacroLefInfo {
             lef_path: String::new(),
             macro_name: name.into(),
@@ -261,12 +299,13 @@ impl<'a> Reader<'a> {
             height_um,
             class_name: class_name.filter(|class: &String| !class.is_empty()),
             pins,
-            power_pins: vec![],
-            ground_pins: vec![],
+            power_pins,
+            ground_pins,
         })
     }
 
-    fn read_pin(&mut self, line: usize) -> Parsed<MacroPinGeometry> {
+    fn read_pin(&mut self, line: usize) -> Parsed<(MacroPinGeometry, PinUse)> {
+        let mut pin_use = PinUse::Other;
         let mut pin = MacroPinGeometry {
             name: self.word(line)?.into(),
             direction: None,
@@ -286,10 +325,18 @@ impl<'a> Reader<'a> {
                             pin.name
                         ));
                     }
-                    return Ok(pin);
+                    return Ok((pin, pin_use));
                 }
                 // `OUTPUT TRISTATE` has two words.
                 "DIRECTION" => pin.direction = Some(self.statement().join(" ").to_uppercase()),
+                "USE" => {
+                    let word = self.statement().first().map(|word| word.to_uppercase());
+                    pin_use = match word.as_deref() {
+                        Some("POWER") => PinUse::Power,
+                        Some("GROUND") => PinUse::Ground,
+                        _ => PinUse::Other,
+                    };
+                }
                 "PORT" => {
                     let (layer, bounds) = self.shapes(&keyword)?;
                     pin.layer = pin.layer.or(layer);

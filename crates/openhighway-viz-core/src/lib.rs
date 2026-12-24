@@ -21,8 +21,9 @@ mod store;
 pub use color::{RgbaColor, default_layer_color};
 pub use document::{LayerInfo, LayoutDocument, LayoutInfo};
 pub use floorplan::{
-    Area, DieSize, EdgePins, Orientation, PlacedMacro, check_area, die_size, edge_pins,
-    inspect_macro_lef, macro_references, other_pins, placed_macros, validate_floorplan,
+    Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, check_area, die_size, edge_pins,
+    inspect_macro_lef, macro_references, other_pins, placed_macros, powered_macros,
+    validate_floorplan,
 };
 pub use overlay::{ProjectedOverlay, markers_path};
 pub use scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};
