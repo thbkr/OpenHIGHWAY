@@ -1,4 +1,3 @@
-import { MonteCarlo } from "./MonteCarlo";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
@@ -45,6 +44,7 @@ import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
 import { parseProject } from "./projectFile";
+import { useSignoff } from "./useSignoff";
 import { useFlow } from "./useFlow";
 import { PanelBar } from "./PanelBar";
 import { Splitter, resetLayout } from "./Splitter";
@@ -54,6 +54,10 @@ import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
 import "./docking.css";
 import "./analog.css";
+import "./physical.css";
+
+const MonteCarlo = lazy(async () => ({ default: (await import("./MonteCarlo")).MonteCarlo }));
+const AnalogSignoff = lazy(() => import("./AnalogSignoff"));
 
 const route = readWindow(window.location.search);
 const detached = route?.panel;
@@ -255,8 +259,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
+  const physical = useSignoff(client, project, opened + ":" + cleanRevision, change);
+  const signoff = remote?.physical ?? physical.state;
   const flow = useFlow(client, project, current ? plan.graph : undefined, initial.runs,
-    demo?.projects[0] === project ? demo.sampleSession : undefined);
+    demo?.projects[0] === project ? demo.sampleSession : undefined, physical.onLog);
   const sample = !!demo && demo.projects.some(p => p.id === project.id);
   const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
     flow.nodes.find(n => n.status === "failed")?.id, flow.running,
@@ -272,7 +278,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       collapse(false);
       flow.setLvsLogs([]);
     });
-  const locked = remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
+  const locked = !!signoff.active || remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const metrics = remote?.active ? remote.metrics : flow.metrics;
   const documentId = layoutDocument(metrics, sample);
@@ -290,9 +296,9 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const context = useMemo<Context>(() => ({
     project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
-    lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
+    physical: physical.state, lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
   }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
-    nodes, flow.metrics, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
+    nodes, flow.metrics, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
   const link = usePanelLink(!!detached, context, dockLogs, lvsMode, receive, dispatch);
   const displayLogs = link.remote?.lines ?? dockLogs;
   const liveLvs = link.remote?.lvs ?? lvsMode;
@@ -347,6 +353,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         }
         break;
       case "review": selectRun(action.id); break;
+      case "physical": if (!locked || action.command.kind === "cancel") void physical.run(action.command); break;
       case "runLvs": if (!locked) void verification.lvs?.run(); break;
       case "cancelLvs": void verification.lvs?.cancel(); break;
       case "clear": clearLogs(); break;
@@ -550,7 +557,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     const next = backends.find((b) => b.id === id)!;
     const sameDomain = (id === "spice") === (project.backend_id === "spice");
     const example = demo?.projects.find((p) => p.backend_id === id);
-    if (!sameDomain && example) {
+    if (!sameDomain && project.domain !== "mixed_signal" && example) {
       void selectProject({ project: { ...example, target: project.target }, path: "" });
       return;
     }
@@ -797,6 +804,11 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           {right && <Splitter pane="split" />}
           {visible("PPA & Timing") && <div {...pane("PPA & Timing")}>
             <Dashboard
+              physical={project.backend_id === "spice" && <Suspense fallback="Loading signoff…">
+                <AnalogSignoff client={client} project={project} update={change} locked={locked}
+                  runs={remote?.runs ?? flow.runs} state={signoff} open={path => jump({ path, generated: true })}
+                  run={command => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command)} />
+              </Suspense>}
               lvs={lvs} lvsProgress={liveLvs ? displayLogs.at(-1)?.text : undefined}
               lvsEnabled={!locked && hasFinalGds(checkpoints, documentId)}
               key={opened + project.id + project.backend_id}
@@ -827,8 +839,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           )}
           {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
-              monteCarlo={project.backend_id === "spice" && <MonteCarlo {...{ client, schema, project }}
-                locked={disabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />}
+              monteCarlo={project.backend_id === "spice" && <Suspense fallback="Loading Monte Carlo…">
+                <MonteCarlo {...{ client, schema, project }}
+                  locked={disabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />
+              </Suspense>}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
               apply={overrides => {
                 change({ ...project, config: { ...project.config, ...overrides } });

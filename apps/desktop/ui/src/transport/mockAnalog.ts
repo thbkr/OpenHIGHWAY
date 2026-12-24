@@ -35,6 +35,7 @@ function command(a: AnalogAnalysisSpec) {
 
 export function mockDeck({ analog_setup: setup, top_module }: ProjectManifest, vdd: unknown) {
   const lines = ["* Mock SPICE deck", ".title " + top_module, ".param VDD=" + vdd];
+  if (setup?.sim_view === "post_layout_pex") lines.push('.include "' + setup.pex_netlist_path + '"');
   if (setup?.analyses?.length) {
     lines.push(".control");
     for (const a of setup.analyses) lines.push(command(a), `write ${a.kind}.raw ${a.kind === "ac" && a.output_node ? "v(" + a.output_node + ")" : "all"}`);

@@ -1,0 +1,75 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import type { AnalogPexResult, AnalogVerifyResult, PexMode, ProjectManifest } from "./contracts/protocol";
+import type { OpenHighwayClient } from "./transport/client";
+
+export type PhysicalCommand =
+  | { kind: "verify"; run_drc: boolean; run_lvs: boolean }
+  | { kind: "pex"; mode: PexMode; cthresh_ff: number; rthresh_ohm: number | null }
+  | { kind: "cancel" };
+
+export type PhysicalState = {
+  active?: "verify" | "pex";
+  cancelling?: boolean;
+  log?: string;
+  error?: string;
+  verify?: AnalogVerifyResult;
+  pex?: AnalogPexResult;
+};
+
+export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, revision: string,
+  change: (project: ProjectManifest) => void) {
+  const [state, set] = useState<PhysicalState>({});
+  const job = useRef<PhysicalCommand | undefined>(undefined);
+  const setup = project.analog_setup;
+  const layout_path = setup?.layout_path;
+  useEffect(() => {
+    set({});
+    return () => { job.current = undefined; };
+  }, [project.id, project.backend_id, project.top_module, project.pdk, layout_path, revision]);
+
+  const onLog = useCallback((kind: PhysicalState["active"], log?: string) => {
+    if (log) set(prev => prev.active === kind ? { ...prev, log } : prev);
+  }, []);
+
+  async function run(command: PhysicalCommand) {
+    if (command.kind === "cancel") {
+      const current = job.current;
+      if (!current) return;
+      set(prev => ({ ...prev, cancelling: true }));
+      try {
+        if (current.kind === "verify") await client.cancelAnalogVerify(project.id);
+        else await client.cancelAnalogPex(project.id);
+      } catch (e) {
+        if (job.current === current) set(prev => ({ ...prev, error: String(e), cancelling: false }));
+      }
+      return;
+    }
+    if (job.current || !layout_path) return;
+    job.current = command;
+    set(prev => ({ ...prev, [command.kind]: undefined, active: command.kind, error: "", log: "" }));
+    try {
+      const request = { project, layout_path };
+      if (command.kind === "verify") {
+        const { run_drc, run_lvs } = command;
+        const verify = await client.runAnalogVerify({ ...request, run_drc, run_lvs });
+        if (job.current === command) set(prev => ({ ...prev, verify }));
+      } else {
+        const { mode, cthresh_ff, rthresh_ohm } = command;
+        const pex = await client.extractAnalogPex({ ...request, mode, cthresh_ff, rthresh_ohm });
+        if (job.current !== command) return;
+        set(prev => ({ ...prev, pex }));
+        if (pex.supported && pex.pex_netlist_path) change({ ...project, analog_setup: {
+          ...setup, pex_netlist_path: pex.pex_netlist_path, pex_mode: pex.mode,
+        } });
+      }
+    } catch (e) {
+      if (job.current === command) set(prev => ({ ...prev, error: String(e) }));
+    } finally {
+      if (job.current === command) {
+        job.current = undefined;
+        set(prev => ({ ...prev, active: undefined, cancelling: false }));
+      }
+    }
+  }
+  return { state, run, onLog };
+}

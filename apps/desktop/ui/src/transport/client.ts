@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  AnalogVerifyRequest, AnalogVerifyResult, AnalogPexRequest, AnalogPexResult,
+  PackageAnalogMacroRequest, PackageAnalogMacroResponse,
   AnalogOpReportRequest, AnalogOpReport, WaveformOverlayRequest, WaveformOverlayResponse,
   MonteCarloRequest, MonteCarloRecord, SchematicPreviewRequest, SchematicPreviewResponse,
   InspectMacroLefRequest, MacroLefInfo,
@@ -71,6 +73,11 @@ export interface OpenHighwayClient extends WorkspaceClient {
   preflightProject(req: PreflightRequest): Promise<PreflightResponse>;
   cleanProjectWork(projectId: string, keepHistory?: boolean): Promise<CleanWorkResponse>;
   revealInFileManager(path: string): Promise<RevealPathResponse>;
+  runAnalogVerify(req: AnalogVerifyRequest): Promise<AnalogVerifyResult>;
+  cancelAnalogVerify(projectId: string): Promise<CancelLvsResponse>;
+  extractAnalogPex(req: AnalogPexRequest): Promise<AnalogPexResult>;
+  cancelAnalogPex(projectId: string): Promise<CancelLvsResponse>;
+  packageAnalogMacro(req: PackageAnalogMacroRequest): Promise<PackageAnalogMacroResponse>;
   getAnalogOpReport(req: AnalogOpReportRequest): Promise<AnalogOpReport>;
   queryWaveformOverlay(req: WaveformOverlayRequest): Promise<WaveformOverlayResponse>;
   startMonteCarlo(req: MonteCarloRequest): Promise<MonteCarloRecord>;
@@ -279,6 +286,21 @@ class TauriTransport implements OpenHighwayClient {
   }
   revealInFileManager(path: string) {
     return invoke<RevealPathResponse>("reveal_in_file_manager", { path });
+  }
+  runAnalogVerify(req: AnalogVerifyRequest) {
+    return invoke<AnalogVerifyResult>("run_analog_verify", { req });
+  }
+  cancelAnalogVerify(projectId: string) {
+    return invoke<CancelLvsResponse>("cancel_analog_verify", { project_id: projectId });
+  }
+  extractAnalogPex(req: AnalogPexRequest) {
+    return invoke<AnalogPexResult>("extract_analog_pex", { req });
+  }
+  cancelAnalogPex(projectId: string) {
+    return invoke<CancelLvsResponse>("cancel_analog_pex", { project_id: projectId });
+  }
+  packageAnalogMacro(req: PackageAnalogMacroRequest) {
+    return invoke<PackageAnalogMacroResponse>("package_analog_macro", { req });
   }
   getAnalogOpReport(req: AnalogOpReportRequest) {
     return invoke<AnalogOpReport>("get_analog_op_report", { req });
@@ -539,6 +561,21 @@ class HttpTransport implements OpenHighwayClient {
   }
   revealInFileManager(path: string) {
     return this.json<RevealPathResponse>("/api/files/reveal", "POST", { path });
+  }
+  runAnalogVerify(req: AnalogVerifyRequest) {
+    return this.json<AnalogVerifyResult>("/api/analog/verify", "POST", req);
+  }
+  cancelAnalogVerify(projectId: string) {
+    return this.json<CancelLvsResponse>("/api/analog/verify/cancel", "POST", { project_id: projectId });
+  }
+  extractAnalogPex(req: AnalogPexRequest) {
+    return this.json<AnalogPexResult>("/api/analog/pex", "POST", req);
+  }
+  cancelAnalogPex(projectId: string) {
+    return this.json<CancelLvsResponse>("/api/analog/pex/cancel", "POST", { project_id: projectId });
+  }
+  packageAnalogMacro(req: PackageAnalogMacroRequest) {
+    return this.json<PackageAnalogMacroResponse>("/api/analog/package-macro", "POST", req);
   }
   getAnalogOpReport(req: AnalogOpReportRequest) {
     return this.json<AnalogOpReport>("/api/analog/op-report", "POST", req);

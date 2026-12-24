@@ -1,3 +1,4 @@
+import { SimulationView } from "./PhysicalFields";
 import { useState } from "react";
 import type { AnalogAnalysisSpec, AnalogSetupConfig, ConfigSchema, MonteCarloConfig, ProjectManifest } from "./contracts/protocol";
 
@@ -99,6 +100,7 @@ export function AnalogSetup({ project, schema, update }: {
   const { analyses = [], measurements = [], monte_carlo } = setup;
   const corners = cornerOptions(project, schema);
   return <section className="ade ade-setup">
+    <SimulationView setup={setup} update={update} />
     <h3>Analyses &amp; measurements</h3>
     <small>{analyses.length ? "An existing .control block takes precedence." : "No overrides. The netlist controls the analysis."}</small>
     {defaults.map(d => {

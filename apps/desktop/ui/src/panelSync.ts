@@ -1,3 +1,4 @@
+import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DetachedPanelKind, FlowNode, LogLine, LvsResult, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
 import type { SourceLocation } from "./Sources";
@@ -12,11 +13,13 @@ export type Context = OpenedProject & {
   metrics?: RunMetrics;
   nodes: FlowNode[];
   lvsBusy: boolean;
+  physical?: PhysicalState;
   lvs?: LvsResult;
   lvsError?: string;
 };
 
 export type Action =
+  | { type: "physical"; command: PhysicalCommand }
   | { type: "dock"; panel: DetachedPanelKind }
   | { type: "show"; name: string; location?: SourceLocation }
   | { type: "edit"; project: ProjectManifest; saved?: ProjectManifest }

@@ -1,3 +1,4 @@
+import { MockPhysical } from "./mockPhysical";
 import { mockDeck, opReport, schematic } from "./mockAnalog";
 import { MockMonteCarlo } from "./mockMonteCarlo";
 import { overlay } from "./mockWaveforms";
@@ -8,6 +9,7 @@ import { MockAnalysis } from "./mockAnalysis";
 import { simulate } from "./simulate";
 import type { OpenHighwayClient } from "./client";
 import type {
+  AnalogVerifyRequest, AnalogPexRequest, PackageAnalogMacroRequest,
   AnalogOpReportRequest, MonteCarloRequest, SchematicPreviewRequest, WaveformOverlayRequest,
   BackendInfo, ConfigField, ConfigSchema, FlowGraph, GeneratedConfigBundle,
   HardwareProfile, LayoutInfo, ProjectManifest, ViewportRequest,
@@ -22,6 +24,13 @@ export { sampleSession } from "./simulate";
  */
 export class MockTransport extends MockAnalysis implements OpenHighwayClient {
   mode = "mock" as const;
+
+  private physical = new MockPhysical(this, event => this.listeners.forEach(f => f(event)));
+  runAnalogVerify(req: AnalogVerifyRequest) { return this.physical.verify(req); }
+  async cancelAnalogVerify(projectId: string) { return this.physical.cancel(projectId, "verify"); }
+  extractAnalogPex(req: AnalogPexRequest) { return this.physical.extract(req); }
+  async cancelAnalogPex(projectId: string) { return this.physical.cancel(projectId, "pex"); }
+  packageAnalogMacro(req: PackageAnalogMacroRequest) { return this.physical.packageMacro(req); }
 
   private mc = new MockMonteCarlo(run => this.listeners.forEach(f => f({ event: "monte_carlo_updated", run })));
   private previews = new Map<string, string>();
@@ -196,6 +205,11 @@ export class MockTransport extends MockAnalysis implements OpenHighwayClient {
       schema.sections.flatMap((s) => s.fields.map((f) => [f.key, f.default_value])),
     );
     const config = { ...defaults, ...project.config };
+    if (backend_id === "spice" && project.analog_setup?.sim_view === "post_layout_pex") {
+      const path = project.analog_setup.pex_netlist_path;
+      if (!path) throw new Error("Select a PEX netlist before running post-layout simulations.");
+      await this.readWorkspaceFile(path);
+    }
     if (backend_id === "spice")
       return {
         files: {

@@ -1,6 +1,6 @@
 import { useState } from "react";
 import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
-import type { BackendInfo, CreateProjectRequest, ExecutionTargetConfig } from "./contracts/protocol";
+import type { BackendInfo, CreateProjectRequest, DesignDomain, ExecutionTargetConfig } from "./contracts/protocol";
 import { projectFolders, projectSlug } from "./projectFile";
 import type { OpenHighwayClient } from "./transport/client";
 import { workspacePath } from "./transport/workspace";
@@ -21,7 +21,7 @@ export function CreateProject({ client, backends, busy, close, create }: {
   const [dir, setDir] = useState("");
   const [paths, setPaths] = useState("");
   const [copy, setCopy] = useState(true);
-  const [domain, setDomain] = useState<"digital" | "analog">("digital");
+  const [domain, setDomain] = useState<DesignDomain>("digital");
   const [id, setId] = useState("orfs");
   const [pdk, setPdk] = useState("");
   const [kind, setKind] = useState(defaultTarget().kind);
@@ -74,11 +74,13 @@ export function CreateProject({ client, backends, busy, close, create }: {
       <code>{(dir.trim() || "<destination>").replace(/[\\/]+$/, "")}/{projectSlug(name)}.ohw</code>
       <small>{projectFolders.map(folder => folder + "/").join("   ")}</small>
     </div>
+    {!choices.length && <small className="amber">No installed backend supports this domain.</small>}
     <div className="project-options">
-      <label>Domain<select value={domain} onChange={e => { setDomain(e.target.value === "digital" ? "digital" : "analog"); setPdk(""); }}>
+      <label>Domain<select value={domain} onChange={e => { setDomain(e.target.value as DesignDomain); setPdk(""); }}>
         <option value="digital">Digital</option><option value="analog">Analog</option>
+        <option value="mixed_signal">Mixed-Signal</option>
       </select></label>
-      <label>Backend<select value={backend?.id} onChange={e => { setId(e.target.value); setPdk(""); }}>
+      <label>Backend<select value={backend?.id ?? ""} onChange={e => { setId(e.target.value); setPdk(""); }}>
         {choices.map(b => <option key={b.id} value={b.id}>{b.id === "librelane" ? "LibreLane" : b.id.toUpperCase()}</option>)}
       </select></label>
       <label>PDK<select value={selected} onChange={e => setPdk(e.target.value)}>

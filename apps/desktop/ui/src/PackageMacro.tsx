@@ -1,0 +1,22 @@
+import { lazy, Suspense, useState } from "react";
+import { createPortal } from "react-dom";
+import type { ProjectManifest } from "./contracts/protocol";
+import type { OpenHighwayClient } from "./transport/client";
+
+export type PackageProps = {
+  client: OpenHighwayClient;
+  project: ProjectManifest;
+  update: (project: ProjectManifest) => void;
+  locked: boolean;
+};
+const Packager = lazy(() => import("./MacroDialog"));
+
+export function PackageMacro(props: PackageProps) {
+  const [open, show] = useState(false);
+  return <>
+    <button type="button" className="purple" disabled={props.locked} onClick={() => show(true)}>Hard Macro Packager</button>
+    {open && createPortal(<Suspense fallback="Opening packager…">
+      <Packager {...props} close={() => show(false)} />
+    </Suspense>, document.body)}
+  </>;
+}

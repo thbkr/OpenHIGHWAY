@@ -1,3 +1,4 @@
+import { extraSettings } from "../signoffModel";
 import { needsSdc } from "../rtlTools";
 import type {
   InspectTestbenchesRequest, TestbenchInfo,
@@ -86,7 +87,24 @@ export function preflight(files: Files, project: ProjectManifest) {
       code: "missing_source", severity: "error", title: "Missing source", detail: path,
     });
   }
-  if (project.domain !== "analog") {
+  if (project.backend_id === "librelane" && /^(sky130|gf180mcu)/i.test(project.pdk) && project.macros.length) {
+    const settings = extraSettings(config.extra_json);
+    if (!Object.hasOwn(settings, "PRIMARY_GDSII_STREAMOUT_TOOL")) issues.push({
+      code: "librelane_macro_streamout_tool", severity: "warning",
+      title: "LibreLane macro streamout may stall KLayout.Render with default Magic GDSII",
+      detail: "Use KLayout for GDSII streamout when integrating hard macros.",
+      quick_fix: { id: "set_librelane_klayout_streamout", label: "Use KLayout as Primary GDSII Streamout",
+        description: "Set PRIMARY_GDSII_STREAMOUT_TOOL to klayout in Extra JSON.",
+        action: { kind: "set_config", key: "extra_json",
+          value: JSON.stringify({ ...settings, PRIMARY_GDSII_STREAMOUT_TOOL: "klayout" }) } },
+    });
+  }
+  if (project.backend_id === "spice" && project.analog_setup?.sim_view === "post_layout_pex" &&
+    !files.has(project.analog_setup.pex_netlist_path ?? "")) issues.push({
+      code: "missing_pex", severity: "error", title: "Missing PEX netlist",
+      detail: "Extract PEX or select a schematic simulation.",
+    });
+  if (project.backend_id !== "spice") {
     const { report, modules } = analyze(sources.length ? files : new Map(), sources);
     for (const path of [...report.testbench_files, ...report.sim_helper_files]) issues.push({
       code: "simulation_source", severity: "warning", title: "Simulation file in synthesis",

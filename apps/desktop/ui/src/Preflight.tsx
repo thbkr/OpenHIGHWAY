@@ -1,3 +1,4 @@
+import { extraSettings } from "./signoffModel";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
 import { needsSdc } from "./rtlTools";
 import { useEffect, useState } from "react";
@@ -36,6 +37,14 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
   }, [auto, disabled, result, run, multiClock]);
 
   function fix(action: QuickFixAction) {
+    if (action.kind === "set_config" && action.key === "extra_json" && project.backend_id === "librelane") {
+      // The streamout fix can carry serialized JSON. The schema field stores an object.
+      try {
+        action = { ...action, value: { ...extraSettings(project.config.extra_json), ...extraSettings(action.value) } };
+      } catch {
+        return fail("Invalid Extra JSON. Review the object in Flow Config before applying this fix.");
+      }
+    }
     if (action.kind === "run_command_hint") {
       if (!navigator.clipboard) return report("Copy the command manually.");
       navigator.clipboard.writeText(action.command).then(() => report("Command copied"),

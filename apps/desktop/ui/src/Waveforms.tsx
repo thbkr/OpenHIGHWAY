@@ -62,7 +62,7 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
       <button aria-pressed={mode === "overlay"} onClick={() => switchMode("overlay")}>Overlay Corners</button>
       {ac && <button aria-pressed={mode === "bode"} onClick={() => switchMode("bode")}>Bode View</button>}
     </div>}
-    {overlay && <Suspense fallback="Opening overlay…"><CornerOverlay key={mode} client={client} projectId={project.id} files={corners} path={document.id} bode={mode === "bode"} /></Suspense>}
+    {overlay && <Suspense fallback="Opening overlay…"><CornerOverlay project={project} key={mode} client={client} projectId={project.id} files={corners} path={document.id} bode={mode === "bode"} /></Suspense>}
     <form className="strip" onSubmit={e => { e.preventDefault(); open(path.trim()); }}>
       <select aria-label="Waveform" value={document.id} onChange={e => open(e.target.value)}>
         {sample ? <option value={demo}>demo_waveform</option> : <option value="" disabled>Choose waveform…</option>}

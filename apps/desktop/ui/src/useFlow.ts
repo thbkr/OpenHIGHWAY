@@ -63,7 +63,8 @@ function update(session: Session, event: AppEvent, now: string): Session {
 }
 
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
-  initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session) {
+  initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session,
+  onPhysicalLog?: (kind: "verify" | "pex", text?: string) => void) {
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
   const [lvsLogs, setLvsLogs] = useState<LogLine[]>();
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
@@ -96,6 +97,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         return true;
       }
       if (event.event !== "log_batch") return false;
+      for (const kind of ["verify", "pex"] as const) {
+        if (event.run_id === "analog-" + kind + "-" + project.id) {
+          onPhysicalLog?.(kind, event.lines.at(-1)?.text);
+          return true;
+        }
+      }
       if (event.run_id === "lvs-" + project.id) {
         setLvsLogs(lines => [...(lines ?? []), ...event.lines]);
         return true;
@@ -178,7 +185,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, project, sampleSession]);
+  }, [client, graph, project, sampleSession, onPhysicalLog]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
