@@ -475,6 +475,10 @@ fn extra_settings_are_merged_into_the_configuration() {
     assert_eq!(config["PL_RESIZER_HOLD_SLACK_MARGIN"], json!(0.2));
     assert_eq!(config["MACROS"]["sram"]["gds"][0], "dir::sram.gds");
     assert_eq!(config["VERILOG_FILES"][1], "src/extra.v");
+    // The whole map may be text as well.
+    let text = r#"{"PRIMARY_GDSII_STREAMOUT_TOOL": "klayout"}"#;
+    let config = with_settings(json!({ "extra_json": text })).unwrap();
+    assert_eq!(config["PRIMARY_GDSII_STREAMOUT_TOOL"], "klayout");
 }
 
 #[test]
@@ -489,6 +493,7 @@ fn rejects_unsafe_advanced_settings() {
         json!({"RT_MAX_LAYER": "met4; exit"}),
         json!({"RUN_LVS": "maybe"}),
         json!({"extra_json": ["A"]}),
+        json!({"extra_json": "{ A"}),
         json!({"extra_json": {"lower": 1}}),
         json!({"extra_json": {"DESIGN_NAME": "other"}}),
         json!({"extra_json": {"DESIGN_NAME": 5}}),

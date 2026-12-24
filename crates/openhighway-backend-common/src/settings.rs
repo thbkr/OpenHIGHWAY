@@ -2,7 +2,7 @@
 
 use openhighway_core::{ConfigFieldType, ConfigSchema, CoreError, ProjectManifest, Result};
 use openhighway_viz_core::{DieSize, die_size};
-use openhighway_workspace::is_plain_path;
+use openhighway_workspace::{is_plain_path, parse_map};
 use serde_json::{Map, Value};
 
 /// Run directory of a project, relative to the workspace root.
@@ -185,15 +185,14 @@ impl<'a> Settings<'a> {
         text.split_whitespace().map(parameter).collect()
     }
 
-    /// A map of further settings. Empty if it is unset.
+    /// A map of further settings, or its JSON text. Empty if it is unset.
     pub fn key_values(&self, key: &str) -> Result<Map<String, Value>> {
-        match self.value(key).0 {
-            Value::Null => Ok(Map::new()),
-            Value::Object(map) => Ok(map),
-            other => Err(CoreError::Config(format!(
-                "'{key}' must be an object with names and values, got {other}"
-            ))),
-        }
+        let value = self.value(key).0;
+        parse_map(&value).ok_or_else(|| {
+            CoreError::Config(format!(
+                "'{key}' must be an object with names and values, got {value}"
+            ))
+        })
     }
 
     /// Accepts JSON booleans and their text form.

@@ -10,6 +10,7 @@ mod def;
 mod document;
 mod floorplan;
 mod gds;
+mod gds_edit;
 mod geometry;
 mod hierarchy;
 mod index;
@@ -22,9 +23,10 @@ pub use color::{RgbaColor, default_layer_color};
 pub use document::{LayerInfo, LayoutDocument, LayoutInfo};
 pub use floorplan::{
     Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, check_area, die_size, edge_pins,
-    inspect_macro_lef, macro_references, other_pins, placed_macros, powered_macros,
+    inspect_macro_lef, is_pin_name, macro_references, other_pins, placed_macros, powered_macros,
     validate_floorplan,
 };
+pub use gds_edit::{MacroGdsEdit, edit_macro_gds};
 pub use overlay::{ProjectedOverlay, markers_path};
 pub use scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};
 pub use store::{DEMO_DOCUMENT_ID, LayoutStore};

@@ -10,6 +10,7 @@
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
+//! - [`map_setting`]: reads settings of projects that are maps.
 //! - [`open_viewer`], [`reveal`]: start external viewers for results, and the file manager.
 //! - [`external_viewers`]: which viewers are installed.
 
@@ -21,6 +22,7 @@ mod files;
 mod history;
 mod import;
 mod logs;
+mod maps;
 mod monte_carlo;
 mod outputs;
 mod paths;
@@ -37,6 +39,7 @@ pub use create::RtlScanner;
 pub use files::Workspace;
 pub use history::{append_run, load_runs, set_lvs_errors};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
+pub use maps::{map_setting, parse_map};
 pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
