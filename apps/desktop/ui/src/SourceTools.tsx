@@ -1,3 +1,5 @@
+import { DeepScan, SdcButton, type GenerateSdc } from "./RtlActions";
+import { needsSdc } from "./rtlTools";
 import type { Verification } from "./Verification";
 import { useState } from "react";
 import { FileInput, Files, FolderInput, FolderOpen, ScanSearch } from "lucide-react";
@@ -14,13 +16,15 @@ function Paths({ title, paths }: { title: string; paths: string[] }) {
   </section>;
 }
 
-export function SourceTools({ lint, sourceDir, client, disabled, selected, project, apply, refresh }: Pick<Verification, "lint"> & {
+export function SourceTools({ lint, sourceDir, client, disabled, selected, project, apply, generate, clocks, refresh }: Pick<Verification, "lint"> & {
+  generate: GenerateSdc;
+  clocks: string[];
   sourceDir: string;
   client: OpenHighwayClient;
   disabled: boolean;
   selected?: string;
   project: ProjectManifest;
-  apply: (next: ProjectManifest, modules?: string[]) => void;
+  apply: (next: ProjectManifest, report?: RtlScanReport) => void;
   refresh: () => void;
 }) {
   const [panel, show] = useState<Panel>();
@@ -88,7 +92,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
     if (result.suggested_clock_port) config[libre ? "CLOCK_PORT" : "clock_port"] = result.suggested_clock_port;
     apply({ ...project, config, source_files: result.rtl_files,
       sim_files: [...new Set([...(project.sim_files ?? []), ...result.testbench_files, ...result.sim_helper_files])],
-      top_module: result.suggested_top_module || project.top_module }, result.detected_modules);
+      top_module: result.suggested_top_module || project.top_module }, result);
     show(undefined);
   }
 
@@ -112,6 +116,8 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
       <button disabled={disabled} onClick={() => start("Import Folder")}><FolderInput />Import Folder…</button>
       <button disabled={disabled} onClick={() => start("Import .f Filelist")}><FileInput />Import .f Filelist</button>
       <button className="purple" disabled={disabled} onClick={() => start("Auto-Detect RTL")}><ScanSearch />Auto-Detect RTL</button>
+      {project.domain !== "analog" && <DeepScan {...{ client, project, apply, disabled, generate }} />}
+      {needsSdc(project, clocks) && <SdcButton {...{ generate, disabled }} />}
       <button className="push" disabled={disabled} title={selected || "Workspace root"}
         onClick={() => start("Reveal in Explorer/Finder")}><FolderOpen />Reveal in Explorer/Finder</button>
     </div>
@@ -176,6 +182,12 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
           <div><small>Clock Port</small><code>{scan.suggested_clock_port || "—"}</code></div>
           <div><small>Estimated IO pins</small><code>{scan.estimated_io_pins ?? "—"}</code></div>
         </div>
+        {needsSdc(project, scan.detected_clocks) && <div className="sdc-warning">
+          <small className="amber">Detected clocks · {scan.detected_clocks?.join(", ")}</small>
+          {scan.suggested_top_module === project.top_module
+            ? <SdcButton {...{ disabled, generate }} done={() => show(undefined)} />
+            : <small>Apply the detected top before generating its SDC.</small>}
+        </div>}
         {!!scan.top_parameters.length && <code>{scan.top_parameters.map(p => p.name + "=" + p.default_value).join(" · ")}</code>}
         <Paths title="RTL compile order · packages first" paths={scan.rtl_files} />
         <Paths title="Testbenches · excluded" paths={scan.testbench_files} />

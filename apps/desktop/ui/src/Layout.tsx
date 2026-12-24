@@ -1,7 +1,8 @@
+import { FloorplanEditor } from "./FloorplanEditor";
 import { Splitter } from "./Splitter";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { ProjectManifest, ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import type { ProjectManifest, ExternalViewerKind, ExternalViewerStatus, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
 import { NetlistInspector } from "./NetlistInspector";
 import { attachRuler, matchesPreset, presets } from "./layoutTools";
 import type { OpenHighwayClient } from "./transport/client";
@@ -487,9 +488,18 @@ function ExtractedLayout({ client, project, odb_path }: {
   return <DocumentView client={client} documentId={def} />;
 }
 
+export function viewerProps(status?: ExternalViewerStatus, failed = false) {
+  return {
+    disabled: !status?.available,
+    title: status?.hint || (failed ? "Viewer availability could not be verified." : "Checking local installation…"),
+  };
+}
+
 export function Layout({
-  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument,
+  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument, update, locked,
 }: DocumentProps & {
+  update: (project: ProjectManifest) => void;
+  locked: boolean;
   checkpoints: StageCheckpoint[];
   checkpointError: string;
   artifact?: string;
@@ -499,7 +509,18 @@ export function Layout({
 }) {
   const sources = project.source_files;
   const initial = artifact ?? result;
-  const [inspect, setInspect] = useState(false);
+  const [mode, setMode] = useState<"viewer" | "floorplan" | "netlist">("viewer");
+  const [statuses, setStatuses] = useState<ExternalViewerStatus[]>();
+  useEffect(() => {
+    let active = true;
+    const timer = setTimeout(() => {
+      client.checkExternalViewers().then(
+        result => { if (active) setStatuses(result); },
+        () => { if (active) setStatuses([]); },
+      );
+    }, 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [client]);
   const [documentId, select] = useState(initial);
   const [path, setPath] = useState(initial === demo ? "" : initial);
   const [revision, setRevision] = useState(0);
@@ -512,10 +533,12 @@ export function Layout({
 
   const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
   const synth = /(^|[\\/])1_synth(?:[._-]|$)/i.test(documentId) || stage?.node_id === "synth" || stage?.label === "1_synth";
+  const editor = mode === "floorplan";
+  const inspect = !editor && (mode === "netlist" || synth);
   const physical = /\.odb$/i.test(documentId) && stage?.def_path ? stage.def_path : documentId;
 
   function open(id: string) {
-    setInspect(false);
+    setMode("viewer");
     select(id);
     onDocument(id);
     setPath(id === demo ? "" : id);
@@ -551,7 +574,7 @@ export function Layout({
   return (
     <div className="layout-tab">
       <div>
-        <form className="strip document-picker" onSubmit={(e) => { e.preventDefault(); open(path.trim()); }}>
+        {!editor && <form className="strip document-picker" onSubmit={(e) => { e.preventDefault(); open(path.trim()); }}>
           <Scan />
           {client.mode === "mock" && <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>demo_soc</button>}
           {result && result !== demo && (
@@ -570,26 +593,31 @@ export function Layout({
           <input aria-label="Workspace artifact path" placeholder="Workspace path · .def, .gds or viewer artifact"
             value={path} onChange={(e) => setPath(e.target.value)} required spellCheck={false} />
           <button disabled={!path.trim()}>Open</button>
-        </form>
+        </form>}
         <div className="strip viewer-actions">
-          <button className="purple" aria-pressed={inspect || synth}
-            onClick={() => {
-              if (synth) open(result === documentId ? "" : result);
-              else { setInspect(!inspect); onDocument(inspect ? documentId : "1_synth"); }
-            }}>
-            Netlist Inspector
-          </button>
-          {viewers.map(([viewer, name]) => (
-            <button disabled={launching} key={viewer} onClick={() => launch(viewer)}>
+          <button aria-pressed={!inspect && !editor} onClick={() => {
+            if (synth) open(result === documentId ? "" : result);
+            else { setMode("viewer"); onDocument(documentId); }
+          }}>GDS/DEF Viewer</button>
+          <button aria-pressed={editor} onClick={() => setMode("floorplan")}>Floorplan Editor</button>
+          <button aria-pressed={inspect} onClick={() => {
+            setMode("netlist");
+            onDocument(synth ? documentId : "1_synth");
+          }}>Netlist Inspector</button>
+          {!editor && viewers.map(([viewer, name]) => {
+            const props = viewerProps(statuses?.find(s => s.viewer === viewer), !!statuses);
+            return <button disabled={launching || props.disabled} title={props.title} key={viewer} onClick={() => launch(viewer)}>
               <SquareArrowOutUpRight />{name}
-            </button>
-          ))}
+            </button>;
+          })}
           {checkpointError && <small className="amber" title={checkpointError}>Checkpoints unavailable</small>}
         </div>
         {error && <div className="error" role="alert">{error}</div>}
         {message && <div className="strip green" role="status">{message}</div>}
       </div>
-      {inspect || synth ? (
+      {editor ? (
+        <FloorplanEditor {...{ client, project, update, locked }} />
+      ) : inspect ? (
         <NetlistInspector key={revision} client={client} projectId={project.id} />
       ) : /\.odb$/i.test(physical) ? (
         <ExtractedLayout key={revision} client={client} project={project} odb_path={physical} />

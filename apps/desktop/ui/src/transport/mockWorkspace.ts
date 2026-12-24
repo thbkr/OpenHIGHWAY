@@ -1,4 +1,6 @@
+import { inspectLef, validate } from "./mockFloorplan";
 import type {
+  DeepScanRequest, ExternalViewerStatus, FloorplanValidationRequest, GenerateSdcRequest, InspectMacroLefRequest,
   CreateProjectRequest, ExtractOdbDefRequest, InspectTestbenchesRequest, LogLine, NetlistSummary,
   DesignReport, ImportFilesRequest, ImportFilelistRequest, PreflightRequest, RtlScanRequest,
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
@@ -50,6 +52,26 @@ export abstract class MockWorkspace implements WorkspaceClient {
       this.put(project.top_module + ".ohw", envelope(project));
       this.seedCheckpoints(project.id, project.backend_id);
     }
+    this.put("macros/sram.lef", `MACRO sram
+  CLASS BLOCK ;
+  SIZE 180 BY 100 ;
+  PIN clk
+    DIRECTION INPUT ;
+    PORT
+      LAYER met2 ;
+      RECT 0 28 3 32 ;
+    END
+  END clk
+  PIN data
+    DIRECTION OUTPUT ;
+    PORT
+      LAYER met2 ;
+      RECT 177 68 180 72 ;
+    END
+  END data
+END sram`);
+    this.put("macros/sram.gds", "Mock GDS");
+    this.put("macros/sram.lib", "Mock Liberty");
     this.put("design.f", "+incdir+rtl\n+define+SIM -DWIDTH=8\nrtl/counter_pkg.sv\napps/desktop/ui/examples/rtl/counter.v\n");
     this.put("project.json", JSON.stringify(projects[0], null, 2));
     this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");
@@ -88,6 +110,48 @@ export abstract class MockWorkspace implements WorkspaceClient {
     };
     this.entries.set(path, { ...entry, content });
     return entry;
+  }
+
+  async inspectMacroLef({ lef_path }: InspectMacroLefRequest) {
+    return inspectLef(this.entries, lef_path);
+  }
+
+  async validateFloorplan({ project }: FloorplanValidationRequest) {
+    return validate(this.entries, project);
+  }
+
+  async checkExternalViewers(): Promise<ExternalViewerStatus[]> {
+    return [
+      { viewer: "open_road_gui", available: false, hint: "OpenROAD runs inside Docker — use built-in Layout Viewer or Netlist Inspector" },
+      { viewer: "k_layout", available: true, hint: "Simulate KLayout" },
+      { viewer: "surfer", available: true, hint: "Simulate Surfer" },
+      { viewer: "xschem", available: true, hint: "Simulate Xschem" },
+    ];
+  }
+
+  async deepScanRtl({ project }: DeepScanRequest) {
+    const start = performance.now();
+    const report = scan(this.entries, project.source_files, project.top_module);
+    return { engine: "rust_fallback", duration_ms: Math.round(performance.now() - start), report, cache_hit: false,
+      warnings: ["Mock scan estimates IO widths. Install slang on the host for compiler elaboration."] };
+  }
+
+  async generateStarterSdc({ project, clock_ports, default_period_ns, output_path }: GenerateSdcRequest) {
+    const report = scan(this.entries, project.source_files, project.top_module);
+    const ports = clock_ports?.length ? clock_ports : report.suggested_top_module === project.top_module ? report.detected_clocks : [];
+    if (!ports?.length) throw new Error("No clocks detected on " + project.top_module);
+    const path = workspacePath(output_path ?? "constraints/" + project.top_module + ".sdc");
+    if (!/\.sdc$/i.test(path)) throw new Error("Expected an .sdc file.");
+    const period = default_period_ns ?? project.config.clock_period_ns ?? project.config.CLOCK_PERIOD ?? 10;
+    const content = [
+      "# Starter timing constraints. Review clock periods and IO delays.",
+      ...ports.map(p => `create_clock -name ${p} -period ${period} [get_ports {${p}}]`),
+      "# set_input_delay 0 -clock " + ports[0] + " [all_inputs]",
+      "# set_output_delay 0 -clock " + ports[0] + " [all_outputs]",
+      "# set_clock_groups -asynchronous " + ports.map(p => "-group {" + p + "}").join(" "), "",
+    ].join("\n");
+    this.put(path, content);
+    return { path, content, clock_ports: ports };
   }
 
   async scanRtlProject({ paths }: RtlScanRequest) {

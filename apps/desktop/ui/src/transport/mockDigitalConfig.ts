@@ -1,3 +1,4 @@
+import { floorplanConfig } from "./mockFloorplan";
 import { libreSettings, orfsSettings } from "./mockProConfig";
 import type { GeneratedConfigBundle, ProjectManifest } from "../contracts/protocol";
 
@@ -25,21 +26,22 @@ export function mockDigitalConfig(project: ProjectManifest, config: ProjectManif
   const sv = source_files.some(path => /\.svh?$/i.test(path));
   const dieKey = libre ? "DIE_AREA" : "die_area";
   const coreKey = libre ? "CORE_AREA" : "core_area";
-  const die = area(config[dieKey], dieKey);
-  const core = area(config[coreKey], coreKey);
+  const plan = floorplanConfig(project);
+  const die = project.floorplan?.die_area_um ?? area(config[dieKey], dieKey);
+  const core = project.floorplan?.core_area_um ?? area(config[coreKey], coreKey);
   if (core && !die) throw new Error(coreKey + " requires " + dieKey + ".");
 
   if (libre) {
     const { USE_SLANG, DIE_AREA, CORE_AREA, FP_CORE_UTIL, ...settings } = config;
     const slang = String(USE_SLANG);
     const output = {
-      ...settings,
+      ...settings, ...plan.settings,
       DESIGN_NAME: top_module,
       VERILOG_FILES: source_files,
       USE_SLANG: slang === "auto" ? sv : slang === "true",
       ...(die ? { FP_SIZING: "absolute", DIE_AREA: die, CORE_AREA: core } : { FP_CORE_UTIL }),
     };
-    return { files: { "config.json": JSON.stringify(libreSettings(output), null, 2) } };
+    return { files: { "config.json": JSON.stringify(libreSettings(output), null, 2), ...plan.files } };
   }
 
   const slang = config.hdl_frontend === "slang" || (config.hdl_frontend === "auto" && sv);
@@ -55,7 +57,7 @@ export function mockDigitalConfig(project: ProjectManifest, config: ProjectManif
   } else lines.push("export CORE_UTILIZATION = " + config.core_utilization);
   lines.push("export PLACE_DENSITY = " + config.place_density);
   lines.push(...orfsSettings(config, project.pdk, !!die));
-  const files: Record<string, string> = { "config.mk": lines.join("\n") };
+  const files: Record<string, string> = { "config.mk": [...lines, ...plan.lines].join("\n"), ...plan.files };
   if (!config.custom_sdc_file)
     files["constraint.sdc"] = `create_clock -name core_clock -period ${config.clock_period_ns} [get_ports ${config.clock_port}]\n`;
   return { files };

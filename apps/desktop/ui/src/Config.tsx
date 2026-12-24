@@ -150,6 +150,7 @@ export function Config({
   updateTop,
   rename,
   modules,
+  scanTools,
   update,
   disabled,
   pending,
@@ -161,6 +162,7 @@ export function Config({
   updateTop: (name: string) => void;
   rename: (name: string) => void;
   modules: string[];
+  scanTools?: React.ReactNode;
   update: (config: ProjectManifest["config"]) => void;
   disabled: boolean;
   pending: boolean;
@@ -186,6 +188,7 @@ export function Config({
             <RotateCcw />
           </button>
         </div>
+        {scanTools}
         <fieldset disabled={disabled} key={revision}>
           <section className="top-module">
             <div className="field">
