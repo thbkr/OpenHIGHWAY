@@ -19,6 +19,7 @@ pub mod v032;
 pub mod v033;
 pub mod v034;
 pub mod v035;
+pub mod v040;
 pub mod workspace;
 
 pub use backend::*;
@@ -33,4 +34,5 @@ pub use v032::*;
 pub use v033::*;
 pub use v034::*;
 pub use v035::*;
+pub use v040::*;
 pub use workspace::*;

@@ -52,6 +52,9 @@ pub struct ProjectManifest {
     pub config: ConfigValues,
     /// Optional external analog/hard macros integrated into a mixed-signal top-level design.
     pub macros: Vec<MacroReference>,
+    /// Optional interactive macro & IO pin floorplan configuration persisted in `.ohw`.
+    #[serde(default)]
+    pub floorplan: Option<crate::FloorplanPlan>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -201,6 +201,7 @@ pub(crate) fn project(actions: &[(&str, &str)]) -> ProjectManifest {
             .map(|(k, v)| (k.to_string(), serde_json::json!(v)))
             .collect(),
         macros: vec![],
+        floorplan: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

@@ -24,6 +24,7 @@ fn request(backend: &str, logs: &[&str]) -> AnalyzeDiagnosticsRequest {
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
             macros: vec![],
+            floorplan: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         },

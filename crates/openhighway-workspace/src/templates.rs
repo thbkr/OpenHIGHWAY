@@ -158,6 +158,7 @@ pub(crate) fn create(
         },
         config,
         macros: vec![],
+        floorplan: None,
         created_at: now,
         updated_at: now,
     };

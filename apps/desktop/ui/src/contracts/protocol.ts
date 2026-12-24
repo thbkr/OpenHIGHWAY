@@ -114,6 +114,7 @@ export interface ProjectManifest {
   target: ExecutionTargetConfig;
   config: Record<string, unknown>;
   macros: MacroReference[];
+  floorplan?: FloorplanPlan | null;
   created_at: string;
   updated_at: string;
 }
@@ -628,6 +629,7 @@ export interface RtlScanReport {
   sim_helper_files: string[];
   suggested_top_module?: string | null;
   suggested_clock_port?: string | null;
+  detected_clocks?: string[];
   top_parameters: RtlParameterInfo[];
   estimated_io_pins?: number | null;
   detected_modules: string[];
@@ -865,4 +867,104 @@ export interface DetachedWindowInfo {
   label: string;
   panel: DetachedPanelKind;
   title: string;
+}
+
+// --- v0.4.0 Contracts (crates/openhighway-core/src/v040.rs) ---
+
+export interface MacroInstancePlacement {
+  instance_name: string;
+  macro_name: string;
+  x_um: number;
+  y_um: number;
+  orientation: string;
+  halo_um?: [number, number, number, number] | null;
+  locked?: boolean;
+}
+
+export type PinEdge = "north" | "south" | "east" | "west";
+
+export interface IoPinGroup {
+  edge: PinEdge;
+  patterns: string[];
+  spacing_multiplier?: number | null;
+}
+
+export interface FloorplanPlan {
+  die_area_um?: [number, number, number, number] | null;
+  core_area_um?: [number, number, number, number] | null;
+  snap_grid_um?: number | null;
+  macro_placements: MacroInstancePlacement[];
+  io_pin_groups: IoPinGroup[];
+}
+
+export interface InspectMacroLefRequest {
+  lef_path: string;
+}
+
+export interface MacroPinGeometry {
+  name: string;
+  direction?: string | null;
+  layer?: string | null;
+  bounds_um?: [number, number, number, number] | null;
+}
+
+export interface MacroLefInfo {
+  lef_path: string;
+  macro_name: string;
+  width_um: number;
+  height_um: number;
+  class_name?: string | null;
+  pins: MacroPinGeometry[];
+}
+
+export interface FloorplanValidationRequest {
+  project: ProjectManifest;
+}
+
+export interface FloorplanIssue {
+  severity: DiagnosticSeverity;
+  code: string;
+  message: string;
+  instance_name?: string | null;
+}
+
+export interface FloorplanValidationResponse {
+  valid: boolean;
+  issues: FloorplanIssue[];
+  macro_area_um2: number;
+  core_area_um2?: number | null;
+  macro_coverage_pct?: number | null;
+}
+
+export interface GenerateSdcRequest {
+  project: ProjectManifest;
+  clock_ports?: string[];
+  default_period_ns?: number | null;
+  output_path?: string | null;
+}
+
+export interface GenerateSdcResponse {
+  path: string;
+  content: string;
+  clock_ports: string[];
+}
+
+export interface DeepScanRequest {
+  project: ProjectManifest;
+  force_refresh?: boolean;
+}
+
+export interface DeepScanResponse {
+  engine: string;
+  cache_hit: boolean;
+  duration_ms: number;
+  report: RtlScanReport;
+  warnings: string[];
+}
+
+export interface ExternalViewerStatus {
+  viewer: ExternalViewerKind;
+  available: boolean;
+  path?: string | null;
+  hint: string;
 }

@@ -29,6 +29,7 @@ fn sample_project() -> ProjectManifest {
         target: ExecutionTargetConfig::Local { tool_root: None },
         config,
         macros: vec![],
+        floorplan: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

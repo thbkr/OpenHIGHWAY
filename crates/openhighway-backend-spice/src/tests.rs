@@ -29,6 +29,7 @@ fn sample_project() -> ProjectManifest {
             ("corners".into(), json!("tt_25c,ss_125c,ff_m40c")),
         ]),
         macros: vec![],
+        floorplan: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

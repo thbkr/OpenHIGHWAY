@@ -104,6 +104,7 @@ fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlSc
         suggested_clock_port: found
             .and_then(|top| top::clock_port(top.module))
             .map(String::from),
+        detected_clocks: vec![],
         top_parameters: found
             .map(|top| top::parameters(top.module))
             .unwrap_or_default(),

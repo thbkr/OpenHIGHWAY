@@ -427,6 +427,7 @@ async fn orfs_flow_on_a_real_server() {
         target,
         domain: DesignDomain::Digital,
         macros: vec![],
+        floorplan: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

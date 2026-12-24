@@ -535,6 +535,7 @@ impl ProjectStore {
             target,
             config: configuration(request, clock_port, sdc)?,
             macros: vec![],
+            floorplan: None,
             created_at: now,
             updated_at: now,
         };

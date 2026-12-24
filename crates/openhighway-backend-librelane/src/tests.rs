@@ -29,6 +29,7 @@ fn sample_project() -> ProjectManifest {
             ("CLOCK_PERIOD".into(), json!("10")),
         ]),
         macros: vec![],
+        floorplan: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

@@ -87,6 +87,9 @@ pub struct RtlScanReport {
     pub suggested_top_module: Option<String>,
     /// Likely primary clock input port on `suggested_top_module` (e.g. "clk").
     pub suggested_clock_port: Option<String>,
+    /// All clock-like input ports detected on `suggested_top_module` (used for multi-clock SDC warnings).
+    #[serde(default)]
+    pub detected_clocks: Vec<String>,
     /// Parameters declared on `suggested_top_module`.
     pub top_parameters: Vec<RtlParameterInfo>,
     /// Rough sum of input/output port widths on `suggested_top_module` (for floorplan warnings).
