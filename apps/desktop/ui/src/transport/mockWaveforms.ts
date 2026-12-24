@@ -1,4 +1,6 @@
+import { corners } from "../demo";
 import type {
+  WaveformOverlayRequest, WaveformOverlayResponse,
   WaveformEdgeRequest, DigitalTransition, WaveformArtifact, WaveformInfo, WaveformQueryRequest,
   WaveformQueryResponse, WaveformSeries, WaveformSignalInfo,
 } from "../contracts/protocol";
@@ -13,6 +15,15 @@ export function describe(document_id: string): WaveformInfo {
   const demo = document_id === "demo_waveform";
   const format = demo ? "vcd" : waveformFormat(document_id);
   if (!format) throw new Error("Unsupported waveform: " + document_id);
+  const kind = document_id.match(/(?:^|\/)(tran|dc|noise)\.raw$/i)?.[1].toLowerCase();
+  if (kind) {
+    const noise = kind === "noise", dc = kind === "dc";
+    const scope = kind + "1";
+    return { document_id, format, x_axis_label: noise ? "Frequency" : dc ? "Voltage" : "Time",
+      x_bounds: noise ? [1, 1e9] : dc ? [0, 1.8] : [0, 240], x_unit: noise ? "Hz" : dc ? "V" : "ns",
+      x_is_log: noise, signals: (noise ? ["onoise_spectrum", "inoise_spectrum"] : ["v(out)", "v(in)"]).map(name =>
+        ({ name, scope, id: scope + "." + name, bit_width: 1, domain: "analog", kind: "voltage", unit: noise ? "V/√Hz" : "V" })) };
+  }
   const ac = format === "spice_raw";
   const analog = ac || format === "csv";
   const signals: WaveformSignalInfo[] = [];
@@ -29,6 +40,8 @@ export function describe(document_id: string): WaveformInfo {
       signals.push({ id: scope + "." + name, scope, name, bit_width: 1, domain: "analog", kind: "voltage", unit: "V" });
     }
   }
+  if (ac) for (const [name, unit] of [["db(v(out))", "dB"], ["phase(v(out))", "°"]])
+    signals.push({ id: "ac1." + name, scope: "ac1", name, bit_width: 1, domain: "analog", kind: "real", unit });
   return { document_id, format, signals, x_bounds: ac ? [1, 1e9] : [0, 240],
     x_unit: ac ? "Hz" : "ns", x_axis_label: ac ? "Frequency" : "Time", x_is_log: ac };
 }
@@ -68,16 +81,36 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
       return { domain: "digital", signal_id, bit_width, initial_value: logic(lo), transitions };
     }
     const at = (i: number) => x_is_log ? lo * (hi / lo) ** (i / n) : lo + (hi - lo) * i / n;
+    const c = cornerFor(document_id);
+    const speed = c.ugbw_hz! / 24e6;
     const sample = (x: number) => {
-      if (x_is_log) return name === "v(in)" ? 1 : 1.8 / Math.hypot(1, x / 1e5);
+      if (signal.scope === "noise1") return (name.startsWith("o") ? 5e-8 : 2e-9) * Math.sqrt(1 + 500 / x) / speed;
+      if (signal.scope === "dc1") return name === "v(in)" ? x : c.voltage_v / (1 + Math.exp(16 * (x - c.voltage_v / 2)));
+      if (signal.scope === "ac1") {
+        const f = x / c.ugbw_hz!, gain = 10 ** (c.dc_gain_db! / 20);
+        const pole = Math.sqrt(gain ** 2 - 1);
+        if (name.startsWith("phase")) {
+          const phase = Math.atan(f * pole) * 180 / Math.PI;
+          const lag = 180 - c.phase_margin_deg! - Math.atan(pole) * 180 / Math.PI;
+          const crossover = 10 ** (c.gain_margin_db! / 20);
+          const extra = 180 - Math.atan(crossover * pole) * 180 / Math.PI;
+          const ratio = 180 / lag - 1;
+          const slope = Math.log(ratio / (180 / extra - 1)) / Math.log(crossover);
+          return -phase - 180 / (1 + ratio * f ** -slope);
+        }
+        const mag = gain / Math.hypot(1, f * pole);
+        if (name.startsWith("db")) return 20 * Math.log10(mag);
+        return name === "v(in)" ? 1 : mag;
+      }
+
       return name === "v(in)" ? 0.9 + 0.75 * Math.sin(x * Math.PI / 28)
-        : 0.9 + 0.72 * Math.tanh(3 * Math.sin((x - 6) * Math.PI / 28)) + 0.06 * Math.cos(x * 2);
+        : 0.9 + 0.72 * Math.tanh(3 * Math.sin((x - 6 / speed) * Math.PI / 28)) + 0.06 * Math.cos(x * 2);
     };
     const buckets = Array.from({ length: n }, (_, i) => {
       const x = at(i), first = sample(x), last = sample(at(i + 1)), mid = sample(at(i + 0.5));
       return { x, first, last, min: Math.min(first, mid, last), max: Math.max(first, mid, last) };
     });
-    return { domain: "analog", signal_id, unit: "V", buckets, y_bounds: [0, 1.8] };
+    return { domain: "analog", signal_id, unit: signal.unit, buckets, y_bounds: [Math.min(...buckets.map(b => b.min)), Math.max(...buckets.map(b => b.max))] };
   });
   return { document_id, x_range, series };
 }
@@ -97,4 +130,30 @@ export function findEdge({ document_id, signal_id, from_x, direction }: Waveform
   }
   const edge = edges[direction === "prev" ? lo - 1 : lo];
   return edge ? { found: true, x: edge.x, value: edge.value } : { found: false };
+}
+
+function cornerFor(path: string) {
+  return corners.find(c => path.includes("sim_" + c.corner_name + "/")) ?? corners[0];
+}
+
+export function overlay({ sources, x_range, max_buckets }: WaveformOverlayRequest): WaveformOverlayResponse {
+  if (!sources.length) throw new Error("Select a corner.");
+  const docs = sources.map(s => describe(s.path));
+  const { x_axis_label, x_unit, x_is_log } = docs[0];
+  const x_bounds: [number, number] = [Math.min(...docs.map(d => d.x_bounds[0])), Math.max(...docs.map(d => d.x_bounds[1]))];
+  const range = x_range ?? x_bounds;
+  if (!(range[0] < range[1]) || (x_is_log && range[0] <= 0)) throw new Error("Invalid overlay range.");
+  const traces = sources.map((source, i) => {
+    const { path, signal_id } = source;
+    if (docs[i].x_unit !== x_unit || docs[i].x_is_log !== x_is_log)
+      throw new Error("Choose compatible analog axes.");
+    const [series] = query({ document_id: path, signal_ids: [signal_id], x_range: range, max_buckets }).series;
+    if (series.domain !== "analog") throw new Error("Choose analog signals.");
+    const { dc_gain_db, ugbw_hz, phase_margin_deg, gain_margin_db } = cornerFor(path);
+    return { ...source, ...series, bode_markers: signal_id.includes(".db(") ? {
+      dc_gain_db, ugbw_hz, phase_margin_deg, gain_margin_db, phase_crossover_hz: ugbw_hz! * 10 ** (gain_margin_db! / 20),
+    } : null };
+  });
+  return { x_axis_label, x_unit, x_is_log, x_bounds, x_range: range, traces,
+    y_bounds: [Math.min(...traces.map(t => t.y_bounds[0])), Math.max(...traces.map(t => t.y_bounds[1]))] };
 }

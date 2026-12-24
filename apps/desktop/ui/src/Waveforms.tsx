@@ -1,14 +1,20 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { cornerArtifacts } from "./overlayModel";
 import { RefreshCw } from "lucide-react";
 import type { WaveformArtifact, WaveformInfo } from "./contracts/protocol";
 import { SimulationRunner, type RunnerProps } from "./SimulationRunner";
 import { WaveViewer } from "./WaveViewer";
 
+const CornerOverlay = lazy(() => import("./CornerOverlay"));
 const demo = "demo_waveform";
 
 export function Waveforms(props: RunnerProps & { sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
   const { client, project, sample, active } = props;
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
+  const corners = useMemo(() => cornerArtifacts(files), [files]);
+  const [mode, switchMode] = useState<"single" | "overlay" | "bode">("single");
+  const ac = corners.some(f => f.analysis === "ac");
+  const overlay = corners.length > 0 && mode !== "single" && (mode !== "bode" || ac);
   const [path, setPath] = useState(props.doc ?? "");
   const [document, setDocument] = useState<{ id: string; bench?: string }>({ id: props.doc ?? (sample ? demo : "") });
   const [info, describe] = useState<WaveformInfo>();
@@ -17,12 +23,16 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
   const [listError, report] = useState("");
   const [revision, refresh] = useState(0);
   useEffect(() => {
-    let active = true;
+    if (!active) return;
+    let current = true;
     client.listWaveforms(project.id).then(data => {
-      if (active) { setFiles(data); report(""); }
-    }, e => { if (active) report(String(e)); });
-    return () => { active = false; };
-  }, [client, project.id, revision]);
+      if (current) {
+        setFiles(prev => JSON.stringify(prev) === JSON.stringify(data) ? prev : data);
+        report("");
+      }
+    }, e => { if (current) report(String(e)); });
+    return () => { current = false; };
+  }, [client, project.id, revision, active]);
   useEffect(() => {
     let active = true;
     if (!document.id || (document.id === demo && client.mode !== "mock")) return;
@@ -37,6 +47,7 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
     if (props.doc && props.doc !== document.id) open(props.doc, undefined, true);
   }, [props.doc]);
   function open(id: string, bench?: string, synced = false) {
+    switchMode("single");
     if (!synced) props.onDocument(id);
     if (id === demo && !sample) return fail("Choose a workspace waveform file.");
     if (!bench || (bench !== document.bench && id !== document.id)) { describe(undefined); newSession(n => n + 1); }
@@ -44,8 +55,14 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
     setPath(id === demo ? "" : id);
     setDocument({ id, bench });
   }
-  return <div className="waveforms">
+  return <div className="waveforms" data-overlay={overlay}>
     {project.domain !== "analog" && <SimulationRunner {...props} open={(id, bench) => { open(id, bench); refresh(n => n + 1); }} />}
+    {corners.length > 0 && <div className="strip ade">
+      <button aria-pressed={!overlay} onClick={() => switchMode("single")}>Single View</button>
+      <button aria-pressed={mode === "overlay"} onClick={() => switchMode("overlay")}>Overlay Corners</button>
+      {ac && <button aria-pressed={mode === "bode"} onClick={() => switchMode("bode")}>Bode View</button>}
+    </div>}
+    {overlay && <Suspense fallback="Opening overlay…"><CornerOverlay key={mode} client={client} projectId={project.id} files={corners} path={document.id} bode={mode === "bode"} /></Suspense>}
     <form className="strip" onSubmit={e => { e.preventDefault(); open(path.trim()); }}>
       <select aria-label="Waveform" value={document.id} onChange={e => open(e.target.value)}>
         {sample ? <option value={demo}>demo_waveform</option> : <option value="" disabled>Choose waveform…</option>}
@@ -56,8 +73,8 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
       <input aria-label="Waveform path" placeholder="Open .vcd / .fst / .raw / .csv path" value={path} onChange={e => setPath(e.target.value)} />
       <button disabled={!path.trim()}>Open</button>
     </form>
-    {(listError || error) && <div className="error" role="alert">{listError || error}</div>}
-    {info ? <WaveViewer key={session} info={info} client={client} top={project.top_module} active={active} /> :
+    {(listError || (!overlay && error)) && <div className="error" role="alert">{listError || error}</div>}
+    {info ? <WaveViewer key={session} info={info} client={client} top={project.top_module} active={active && !overlay} /> : !overlay &&
       <div className="layout-message">{!error && (document.id ? "Opening waveform…" : "Select a waveform or run a simulation.")}</div>}
   </div>;
 }

@@ -1,3 +1,4 @@
+import { SchematicPreview } from "./SchematicPreview";
 import type { GenerateSdc } from "./RtlActions";
 import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
@@ -75,7 +76,7 @@ function Editor({ location, path, text, edit }: { location?: SourceLocation; pat
         highlightActiveLine(),
         highlightActiveLineGutter(),
         keymap.of([...defaultKeymap, ...historyKeymap, ...searchKeymap, indentWithTab]),
-        path.endsWith(".spice") ? [] : StreamLanguage.define(path.endsWith(".sdc") ? tcl : verilog),
+        /\.(spice|sch)$/i.test(path) ? [] : StreamLanguage.define(path.endsWith(".sdc") ? tcl : verilog),
         theme,
         colors,
         EditorView.updateListener.of((update) => {
@@ -136,6 +137,9 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   ])];
   const [entry, select] = useState<WorkspaceEntry>();
   const [buffer, setBuffer] = useState<Buffer>();
+  const [schematic, showSchematic] = useState(false);
+  const canPreview = buffer && /\.sch$/i.test(buffer.path);
+  useEffect(() => showSchematic(false), [buffer?.path]);
   useEffect(() => onDocument(buffer?.path), [onDocument, buffer?.path]);
   const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
   const [revision, refresh] = useState(0);
@@ -431,15 +435,20 @@ export default function Sources({ lint, onDocument, location, client, active, pr
         </details>
       </aside>
       <Splitter pane="sources" />
-      <div className="editor">
+      <div className="editor" data-schematic={!!canPreview && schematic}>
         <div className="strip">
           <FileCode2 className="purple" />
           <code title={buffer?.path}>{buffer?.path ?? "No file open"}</code>
+          {canPreview && <>
+            <button aria-pressed={!schematic} onClick={() => showSchematic(false)}>Code</button>
+            <button aria-pressed={schematic} onClick={() => showSchematic(true)}>Schematic</button>
+          </>}
           {dirty && <span aria-label="Unsaved file" className="dirty">●</span>}
           <button className="push" disabled={disabled || !buffer} onClick={() => save(false)} title="Save file (Ctrl+S)"><Save />Save</button>
           <button disabled={disabled || !buffer} onClick={() => save(true)} title="Save file as (Ctrl+Shift+S)"><SaveAll />Save As…</button>
         </div>
         {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
+        {canPreview && schematic && <SchematicPreview key={buffer.saved} path={buffer.path} {...{ client, project, dirty }} />}
         {buffer ? <Editor location={buffer.location} path={buffer.path} text={buffer.text} edit={(text) => setBuffer((b) => b && { ...b, text })} />
           : <p className="empty">{busy ? "Loading…" : "Select a text file or create one in the workspace."}</p>}
       </div>

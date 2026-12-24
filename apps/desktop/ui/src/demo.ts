@@ -42,7 +42,7 @@ export const examples = Object.fromEntries(
 );
 
 // Sample measurements for the offline mock transport.
-const corners: AnalogCornerMetrics[] = [
+export const corners: AnalogCornerMetrics[] = [
   {
     corner_name: "tt_25c",
     process: "TT",
@@ -51,6 +51,7 @@ const corners: AnalogCornerMetrics[] = [
     dc_gain_db: 68.4,
     ugbw_hz: 24e6,
     phase_margin_deg: 68,
+    gain_margin_db: 15, integrated_noise_uvrms: 22, non_sat_mosfets: 1,
     power_mw: 1.23,
     passed: true,
     custom_specs: {},
@@ -63,6 +64,7 @@ const corners: AnalogCornerMetrics[] = [
     dc_gain_db: 58.1,
     ugbw_hz: 17e6,
     phase_margin_deg: 51,
+    gain_margin_db: 9, integrated_noise_uvrms: 30, non_sat_mosfets: 1,
     power_mw: 1.06,
     passed: false,
     custom_specs: {},
@@ -75,6 +77,7 @@ const corners: AnalogCornerMetrics[] = [
     dc_gain_db: 72.8,
     ugbw_hz: 31e6,
     phase_margin_deg: 62,
+    gain_margin_db: 12, integrated_noise_uvrms: 19, non_sat_mosfets: 1,
     power_mw: 1.58,
     passed: true,
     custom_specs: {},

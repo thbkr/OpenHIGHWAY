@@ -9,9 +9,6 @@ const samples: Record<string, string> = {
   clock_period_ns: "8, 10, 12", CLOCK_PERIOD: "8, 10, 12",
   core_utilization: "35, 45, 55", FP_CORE_UTIL: "35, 45, 55", vdd_v: "1.6, 1.7, 1.8, 1.9, 2",
 };
-function draft(field: ConfigField): Draft {
-  return { field, text: samples[field.key] ?? String(field.default_value ?? "") };
-}
 function parse({ field, text }: Draft): SweepAxis {
   const type = field.field_type;
   const values = text.split(",").map(s => {
@@ -118,11 +115,16 @@ function Results({ sweep, apply, locked }: {
   </div>;
 }
 
-export function Sweep({ project, client, schema, nodes, records, listError, apply, locked }: {
+export function Sweep({ monteCarlo, project, client, schema, nodes, records, listError, apply, locked }: {
+  monteCarlo?: React.ReactNode;
   project: ProjectManifest; client: OpenHighwayClient; schema: ConfigSchema; nodes: FlowNode[];
   records: SweepRecord[]; listError: string; apply: (overrides: ProjectManifest["config"]) => void; locked: boolean;
 }) {
   const fields = schema.sections.flatMap(s => s.fields).filter(f => !["file_list", "key_value_map"].includes(f.field_type.type));
+  function draft(field: ConfigField): Draft {
+    const sample = client.mode === "mock" ? samples[field.key] : undefined;
+    return { field, text: sample ?? String(project.config[field.key] ?? field.default_value ?? "") };
+  }
   const [drafts, edit] = useState(() => {
     const preferred = fields.filter(f => Object.hasOwn(samples, f.key));
     return (preferred.length ? preferred : fields.slice(0, 1)).map(draft);
@@ -156,7 +158,14 @@ export function Sweep({ project, client, schema, nodes, records, listError, appl
     }
   }
 
+  const [mc, showMC] = useState(false);
+  const modes = monteCarlo && <div className="ade ade-row">
+    <button aria-pressed={!mc} onClick={() => showMC(false)}>Parameter Sweep</button>
+    <button aria-pressed={mc} onClick={() => showMC(true)}>Monte Carlo</button>
+  </div>;
+  if (mc && monteCarlo) return <div className="sweep">{modes}{monteCarlo}</div>;
   return <div className="sweep">
+    {modes}
     <form onSubmit={e => { e.preventDefault(); void submit(false); }}>
       <div className="strip">
         <input aria-label="Sweep name" required value={name} onChange={e => rename(e.target.value)} />

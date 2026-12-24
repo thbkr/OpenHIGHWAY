@@ -1,3 +1,4 @@
+import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
 import {
@@ -286,6 +287,11 @@ function CornerOverview({ summary }: { summary: CornerSummary }) {
 }
 
 function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
+  const optional = [
+    ["gain_margin_db", "Gain Margin (dB)", ""], ["integrated_noise_uvrms", "Noise (µVrms)", ""],
+    ["non_sat_mosfets", "Non-Sat", ""],
+  ] as const;
+  const visible = [...measurements, ...optional.filter(([key]) => corners.some(c => c[key] != null))];
   const custom = [...new Set(corners.flatMap((c) => Object.keys(c.custom_specs)))].sort();
   return (
     <table aria-label="PVT corner matrix">
@@ -296,20 +302,20 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
           <th>Process</th>
           <th>Voltage</th>
           <th>Temp.</th>
-          {measurements.map(([key, label]) => <th key={key}>{label}</th>)}
+          {visible.map(([key, label]) => <th key={key}>{label}</th>)}
           {custom.map((key) => <th key={key}>{key}</th>)}
         </tr>
       </thead>
       <tbody>
         {corners.map((c) => (
           <tr key={c.corner_name}>
-            <td>{c.corner_name}</td>
-            <td><Status pass={c.passed} /></td>
-            <td>{c.process}</td>
-            <td>{measurement(c.voltage_v, "V")}</td>
-            <td>{measurement(c.temperature_c, "°C")}</td>
-            {measurements.map(([key, , unit]) => <td key={key}>{measurement(c[key], unit)}</td>)}
-            {custom.map((key) => <td key={key}>{measurement(c.custom_specs[key])}</td>)}
+            <td data-label="Corner">{c.corner_name}</td>
+            <td data-label="Status"><Status pass={c.passed} /></td>
+            <td data-label="Process">{c.process}</td>
+            <td data-label="Voltage">{measurement(c.voltage_v, "V")}</td>
+            <td data-label="Temp.">{measurement(c.temperature_c, "°C")}</td>
+            {visible.map(([key, label, unit]) => <td key={key} data-label={label}>{measurement(c[key], unit)}</td>)}
+            {custom.map((key) => <td key={key} data-label={key}>{measurement(c.custom_specs[key])}</td>)}
           </tr>
         ))}
       </tbody>
@@ -525,6 +531,7 @@ export function Dashboard({
           {!count && <p className="empty">{pvt ? "No corner data." : "Completed runs will appear here."}</p>}
         </div>
       </div>
+      {analog && <DeviceInspector {...{ client, projectId, live }} revision={reportRevision} />}
     </div>
   );
 }

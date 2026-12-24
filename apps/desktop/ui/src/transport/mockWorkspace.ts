@@ -6,7 +6,7 @@ import type {
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
   ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, RunRecord, StageCheckpoint, WorkspaceEntry,
 } from "../contracts/protocol";
-import { examples, projects, runs } from "../demo";
+import { corners, examples, projects, runs } from "../demo";
 import { ignored, inspect, parseFilelist, preflight, scan } from "./mockRtl";
 import { parseProject, projectFolders, projectSlug } from "../projectFile";
 import { inside, parentDir, workspacePath, type WorkspaceClient } from "./workspace";
@@ -104,6 +104,10 @@ END ram_pdn`);
     this.put("sim/tb_picorv32.sv", 'module tb_picorv32; picorv32 dut(); assertions_a check_a(); initial if ($test$plusargs("TRACE")) $dumpvars; endmodule');
     this.put("sim/legacy/tb_counter.v", "module tb_counter; counter dut(); endmodule");
     this.put("tran.csv", "time,v(in),v(out)\n");
+    this.history.push({ run_id: "opamp-pvt", label: "PVT", project_id: projects[2].id, backend_id: "spice",
+      pdk: projects[2].pdk, started_at: projects[2].created_at, succeeded: true, metrics: { extra: {}, analog_corners: corners } });
+    for (const c of corners) for (const kind of ["ac", "tran", "dc", "noise"])
+      this.put(`.openhighway-work/${projects[2].id}/sim_${c.corner_name}/${kind}.raw`, "Mock " + kind);
     this.put("ac.raw", "Mock AC analysis\n");
     this.put("counter.fst", "Mock FST\n");
     this.put("wave.vcd", "$timescale 1ns $end\n");

@@ -7,9 +7,20 @@ import type {
   ProjectManifest,
   RunMetrics,
   RunRecord,
+  MonteCarloRecord,
   SweepRecord,
 } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
+
+// Snapshots and start responses can arrive after progress or cancellation.
+export function mergeMonteCarlo(previous: MonteCarloRecord[], incoming: MonteCarloRecord[]) {
+  const runs = new Map(previous.map(run => [run.mc_id, run]));
+  for (const run of incoming) {
+    const old = runs.get(run.mc_id);
+    if (!old || (!old.completed && run.completed_trials >= old.completed_trials)) runs.set(run.mc_id, run);
+  }
+  return [...runs.values()].sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
+}
 
 const emptyLogs: LogLine[] = [];
 
@@ -57,6 +68,11 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const [lvsLogs, setLvsLogs] = useState<LogLine[]>();
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState(initialRuns);
+  const [monteCarlo, setMonteCarlo] = useState<MonteCarloRecord[]>([]);
+  const [mcError, setMcError] = useState("");
+  function mergeRuns(records: MonteCarloRecord[]) {
+    setMonteCarlo(prev => mergeMonteCarlo(prev, records));
+  }
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
   const [sweepError, setSweepError] = useState("");
   const [review, setReview] = useState<string>();
@@ -74,7 +90,11 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
 
   useEffect(() => {
     setError("");
-    function simulationLog(event: AppEvent) {
+    function handleAuxiliaryEvent(event: AppEvent) {
+      if (event.event === "monte_carlo_updated") {
+        if (event.run.project_id === project.id) mergeRuns([event.run]);
+        return true;
+      }
       if (event.event !== "log_batch") return false;
       if (event.run_id === "lvs-" + project.id) {
         setLvsLogs(lines => [...(lines ?? []), ...event.lines]);
@@ -86,7 +106,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
     if (!graph) {
       setSession({ nodes: [], logs: [] });
-      return client.subscribeEvents(simulationLog);
+      return client.subscribeEvents(handleAuxiliaryEvent);
     }
     setSession(
       sampleSession
@@ -105,7 +125,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
     const unsubscribe = client.subscribeEvents(
       (event) => {
-        if (simulationLog(event)) return;
+        if (handleAuxiliaryEvent(event)) return;
         if (event.event === "sweep_updated") {
           const { sweep } = event;
           if (sweep.project_id === project.id) {
@@ -134,6 +154,13 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       (ready) => {
         const token = ++generation;
         if (ready) {
+          if (project.backend_id === "spice") {
+            setMcError("");
+            client.listMonteCarloRuns(project.id).then(
+              records => { if (token === generation) mergeRuns(records); },
+              e => { if (token === generation) setMcError(String(e)); },
+            );
+          }
           setSweepError("");
           client.listSweeps(project.id).then(
             records => { if (token === generation) setSweeps(merge(records)); },
@@ -224,6 +251,9 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     logs: archivedId ? loaded?.lines ?? emptyLogs : session.logs,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
     sweepError,
+    mcError,
+    mcRuns: monteCarlo.filter(r => r.project_id === project.id),
+    mergeRuns,
     runs,
     restoreRuns,
     selected,
