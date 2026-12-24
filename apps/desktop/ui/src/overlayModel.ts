@@ -1,4 +1,4 @@
-import type { OverlayTraceSeries, WaveformArtifact, WaveformOverlayResponse } from "./contracts/protocol";
+import type { ProjectManifest, OverlayTraceSeries, WaveformArtifact, WaveformOverlayResponse } from "./contracts/protocol";
 import type { Camera } from "./waveformCanvas";
 
 export function cornerArtifacts(files: WaveformArtifact[]) {
@@ -119,4 +119,15 @@ export function drawOverlay(canvas: HTMLCanvasElement, data: WaveformOverlayResp
     line(px, 20, px, height - 34, tone);
     ctx.fillStyle = tone; ctx.textAlign = "center"; ctx.fillText(i ? "B" : "A", px, 14);
   });
+}
+
+export function bodeDefault(project: ProjectManifest, ids: string[]) {
+  const ac = project.analog_setup?.analyses?.find(a => a.kind === "ac" && a.output_node?.trim());
+  for (const name of [ac?.kind === "ac" && ac.output_node, project.config.output_node]) {
+    if (typeof name !== "string" || !name.trim()) continue;
+    const node = name.trim().toLowerCase().replace(/^v\((.*)\)$/, "$1");
+    const match = ids.find(id => id.toLowerCase().endsWith(".db(v(" + node + "))"));
+    if (match) return match;
+  }
+  return ids.find(id => id.includes(".db("));
 }

@@ -1,14 +1,14 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { WaveformInfo, WaveformOverlayResponse } from "./contracts/protocol";
+import type { ProjectManifest, WaveformInfo, WaveformOverlayResponse } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { cameraFor, clampRange, zoom } from "./waveformModel";
-import { color, cornerArtifacts, cursorValue, drawOverlay, fmt, left, phaseId, right } from "./overlayModel";
+import { bodeDefault, color, cornerArtifacts, cursorValue, drawOverlay, fmt, left, phaseId, right } from "./overlayModel";
 
 type Props = {
   client: OpenHighwayClient; projectId: string; files: ReturnType<typeof cornerArtifacts>; bode: boolean;
 };
 
-export default function CornerOverlay({ client, projectId, files, bode, path }: Props & { path: string }) {
+export default function CornerOverlay({ client, projectId, files, bode, path, project }: Props & { path: string; project: ProjectManifest }) {
   const [choice, choose] = useState(files.find(f => f.path === path)?.analysis);
   const kinds = [...new Set(files.map(f => f.analysis))];
   const preferred = kinds.includes("tran") ? "tran" : kinds[0];
@@ -28,7 +28,8 @@ export default function CornerOverlay({ client, projectId, files, bode, path }: 
   }, [client, corners]);
   const signals = info?.signals.filter(s => s.domain === "analog" && (!bode ||
     (s.id.includes(".db(") && info.signals.some(p => p.id === phaseId(s.id))))) ?? [];
-  const id = signals.find(s => s.id === signal)?.id ?? signals.find(s => s.id.includes(".db("))?.id ?? signals[0]?.id;
+  const initial = bode ? bodeDefault(project, signals.map(s => s.id)) : signals.find(s => s.id.includes(".db("))?.id;
+  const id = signals.find(s => s.id === signal)?.id ?? initial ?? signals[0]?.id;
   return <div className="ade ade-overlay">
     <div className="ade-row">
       <select aria-label="Overlay analysis" value={kind} disabled={bode} onChange={e => choose(e.target.value)}>

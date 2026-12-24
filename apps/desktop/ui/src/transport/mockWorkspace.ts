@@ -1,3 +1,4 @@
+import { simulationMetrics } from "./mockPhysical";
 import { inspectLef, validate } from "./mockFloorplan";
 import type {
   DeepScanRequest, ExternalViewerStatus, FloorplanValidationRequest, GenerateSdcRequest, InspectMacroLefRequest,
@@ -104,8 +105,14 @@ END ram_pdn`);
     this.put("sim/tb_picorv32.sv", 'module tb_picorv32; picorv32 dut(); assertions_a check_a(); initial if ($test$plusargs("TRACE")) $dumpvars; endmodule');
     this.put("sim/legacy/tb_counter.v", "module tb_counter; counter dut(); endmodule");
     this.put("tran.csv", "time,v(in),v(out)\n");
-    this.history.push({ run_id: "opamp-pvt", label: "PVT", project_id: projects[2].id, backend_id: "spice",
-      pdk: projects[2].pdk, started_at: projects[2].created_at, succeeded: true, metrics: { extra: {}, analog_corners: corners } });
+    this.put("layouts/opamp_top.gds", "Mock GDSII");
+    this.put("layouts/opamp_missing_pin.mag", "magic\ntech sky130A\n");
+    for (const view of ["schematic", "post_layout_pex"] as const) {
+      this.history.push({ run_id: "opamp-" + view, label: view === "schematic" ? "Schematic PVT" : "PEX PVT",
+        project_id: projects[2].id, backend_id: "spice", pdk: projects[2].pdk,
+        started_at: view === "schematic" ? projects[2].created_at : "2026-01-02T00:00:00Z",
+        succeeded: true, metrics: simulationMetrics(view) });
+    }
     for (const c of corners) for (const kind of ["ac", "tran", "dc", "noise"])
       this.put(`.openhighway-work/${projects[2].id}/sim_${c.corner_name}/${kind}.raw`, "Mock " + kind);
     this.put("ac.raw", "Mock AC analysis\n");
@@ -394,7 +401,7 @@ END ram_pdn`);
       return dest;
     });
     for (const folder of projectFolders) this.ensureDir(dir + "/" + folder, true);
-    const source_files = copy("sources", [...report.rtl_files, ...files.filter(p => /\.(spice|sp|cir)$/i.test(p))]);
+    const source_files = copy("sources", [...report.rtl_files, ...files.filter(p => /\.(spice|sp|cir|sch)$/i.test(p))]);
     const sim_files = copy("sim", [...report.testbench_files, ...report.sim_helper_files]);
     const constraints = copy("constraints", files.filter(p => /\.(sdc|xdc|pcf)$/i.test(p)));
     const sdc = constraints.filter(p => /\.sdc$/i.test(p));

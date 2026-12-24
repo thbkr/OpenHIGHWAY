@@ -324,6 +324,7 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
 }
 
 export function Dashboard({
+  physical,
   lvs, lvsEnabled, lvsProgress,
   client,
   open,
@@ -338,6 +339,7 @@ export function Dashboard({
   selectRun,
   live,
 }: Pick<Verification, "lvs"> & {
+  physical?: React.ReactNode;
   lvsEnabled: boolean;
   lvsProgress?: string;
   client: OpenHighwayClient;
@@ -531,6 +533,7 @@ export function Dashboard({
           {!count && <p className="empty">{pvt ? "No corner data." : "Completed runs will appear here."}</p>}
         </div>
       </div>
+      {physical}
       {analog && <DeviceInspector {...{ client, projectId, live }} revision={reportRevision} />}
     </div>
   );

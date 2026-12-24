@@ -40,7 +40,7 @@ export function describe(document_id: string): WaveformInfo {
       signals.push({ id: scope + "." + name, scope, name, bit_width: 1, domain: "analog", kind: "voltage", unit: "V" });
     }
   }
-  if (ac) for (const [name, unit] of [["db(v(out))", "dB"], ["phase(v(out))", "°"]])
+  if (ac) for (const [name, unit] of [["db(v(out))", "dB"], ["phase(v(out))", "°"], ["db(v(in))", "dB"], ["phase(v(in))", "°"]])
     signals.push({ id: "ac1." + name, scope: "ac1", name, bit_width: 1, domain: "analog", kind: "real", unit });
   return { document_id, format, signals, x_bounds: ac ? [1, 1e9] : [0, 240],
     x_unit: ac ? "Hz" : "ns", x_axis_label: ac ? "Frequency" : "Time", x_is_log: ac };
@@ -87,6 +87,7 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
       if (signal.scope === "noise1") return (name.startsWith("o") ? 5e-8 : 2e-9) * Math.sqrt(1 + 500 / x) / speed;
       if (signal.scope === "dc1") return name === "v(in)" ? x : c.voltage_v / (1 + Math.exp(16 * (x - c.voltage_v / 2)));
       if (signal.scope === "ac1") {
+        if (name.endsWith("(v(in))")) return 0;
         const f = x / c.ugbw_hz!, gain = 10 ** (c.dc_gain_db! / 20);
         const pole = Math.sqrt(gain ** 2 - 1);
         if (name.startsWith("phase")) {
@@ -150,7 +151,7 @@ export function overlay({ sources, x_range, max_buckets }: WaveformOverlayReques
     const [series] = query({ document_id: path, signal_ids: [signal_id], x_range: range, max_buckets }).series;
     if (series.domain !== "analog") throw new Error("Choose analog signals.");
     const { dc_gain_db, ugbw_hz, phase_margin_deg, gain_margin_db } = cornerFor(path);
-    return { ...source, ...series, bode_markers: signal_id.includes(".db(") ? {
+    return { ...source, ...series, bode_markers: signal_id.endsWith(".db(v(out))") ? {
       dc_gain_db, ugbw_hz, phase_margin_deg, gain_margin_db, phase_crossover_hz: ugbw_hz! * 10 ** (gain_margin_db! / 20),
     } : null };
   });

@@ -1,0 +1,30 @@
+.signoff, .macro-dialog, .macro-dialog fieldset, .simulation-view, .signoff-result {
+  display: grid; grid-template-columns: minmax(0,1fr); gap: 10px; min-width: 0;
+}
+.signoff, .simulation-view { padding-block: 12px; border-top: 1px solid var(--line) }
+.signoff > .ade-row, .signoff-result > .ade-row, .signoff-delta > .ade-row { justify-content: space-between }
+.signoff-grid { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(360px,100%),1fr)); gap: 12px }
+.signoff-result { gap: 7px; padding-top: 10px; border-top: 1px solid var(--line) }
+.signoff .matched { background: #17342f; color: var(--mint) }
+.signoff .mismatch, .signoff .degraded { background: #36281c; color: var(--amber) }
+.signoff progress { accent-color: var(--mint) }
+.signoff [role=status] { flex-basis: 100%; max-height: 72px; overflow: auto }
+.signoff .primary, .macro-dialog .primary { align-self: start; background: #ac95ff; color: #151128; font-weight: 600 }
+.physical-path input, .simulation-view input, .macro-file code { flex: 1 1 180px }
+.signoff-delta td small { display: block; margin-top: 5px; color: #adb6ca }
+.signoff-delta table td { height: auto; padding-block: 10px; font-variant-numeric: tabular-nums }
+.modal:has(.macro-dialog) { width: min(670px,94vw) }
+.macro-dialog fieldset { border: none; padding: 0; margin: 0 }
+.macro-pin { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(120px,100%),1fr)); align-items: end; gap: 8px }
+.macro-dialog .macro-pin label { display: grid }
+.signoff input:disabled { opacity: .55 }
+.signoff .physical-path input[aria-invalid=true] { border-color: var(--amber) }
+.macro-dialog pre { white-space: pre-wrap; max-height: 22vh; overflow: auto; background: #12141c; padding: 10px }
+@container (width < 910px) {
+  .signoff-delta :is(table,tbody) { display: block }
+  .signoff-delta thead { display: none }
+  .signoff-delta tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(124px,100%),1fr)); border-top: 1px solid var(--line) }
+  .signoff-delta td { text-align: left; border: none }
+  .signoff-delta td:first-child { grid-column: 1 / -1; font-weight: 600 }
+  .signoff-delta td:not(:first-child)::before { content: attr(data-label); display: block; color: var(--muted); margin-bottom: 6px }
+}

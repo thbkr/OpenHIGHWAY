@@ -1,3 +1,4 @@
+import { PackageMacro } from "./PackageMacro";
 import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
@@ -340,6 +341,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
       <div className="fp-tabs">{panels.map(p => <button key={p} aria-pressed={panel === p} onClick={() => show(p)}>{p}</button>)}</div>
       <fieldset className="fp-body" key={panel} disabled={locked}>
         {panel === "Library" && <>
+          <PackageMacro {...{ client, project, update, locked }} />
           <h3>Macro library<button className="push" title="Refresh workspace and LEFs"
             onClick={() => { setAbstracts(new Map()); refresh(r => r + 1); }}><RefreshCw /></button></h3>
           {!projectBounds(project).die && layouts.length > 0 &&

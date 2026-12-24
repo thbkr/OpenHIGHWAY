@@ -1,3 +1,4 @@
+import { simulationMetrics } from "./mockPhysical";
 import type {
   AppEvent,
   FlowGraph,
@@ -104,11 +105,8 @@ export function simulate(
     const sample = runs[runs.length - 1].metrics;
     const { synth_area_um2, instance_count, sequential_count } = sample.digital!;
     const digital = target === "synth" ? { synth_area_um2, instance_count, sequential_count } : sample.digital;
-    const metrics = {
-      digital: project.backend_id === "spice" || !succeeded ? null : digital,
-      analog_corners: project.backend_id === "spice" && succeeded ? sample.analog_corners : [],
-      extra: {},
-    };
+    const metrics = project.backend_id === "spice" ? simulationMetrics(project.analog_setup?.sim_view, succeeded)
+      : { digital: succeeded ? digital : null, analog_corners: [], extra: {} };
     emit({ event: "run_metrics_updated", run_id, metrics });
     emit({
       event: "run_finished",

@@ -1,0 +1,156 @@
+import { useMemo, useState } from "react";
+import type { AnalogPexResult, AnalogVerifyResult, PexMode, RunRecord } from "./contracts/protocol";
+import { PackageMacro, type PackageProps } from "./PackageMacro";
+import { LayoutPath, layoutFile, SimulationView } from "./PhysicalFields";
+import { compareCorners, metrics, pinDifferences } from "./signoffModel";
+import type { PhysicalCommand, PhysicalState } from "./useSignoff";
+
+type Props = PackageProps & {
+  state: PhysicalState;
+  runs: RunRecord[];
+  run: (command: PhysicalCommand) => void;
+  open: (path: string) => void;
+};
+
+function Checks({ result, open }: { result: AnalogVerifyResult; open: Props["open"] }) {
+  const { drc, lvs } = result;
+  return <>
+    <small className={result.passed ? "green" : "amber"}>{result.detail} · {result.duration_ms} ms</small>
+    {drc && <div className="signoff-result">
+      <div className="ade-row">
+        <b className={drc.passed ? "green" : "amber"}>DRC · {drc.violation_count} violation{drc.violation_count !== 1 && "s"}</b>
+        {drc.report_path && <button onClick={() => open(drc.report_path!)}>Open DRC Report</button>}
+      </div>
+      {drc.rules.map(({ rule, count }) => <div className="ade-row" key={rule}><span>{rule}</span><code>{count}</code></div>)}
+      <small>{drc.detail}</small>
+    </div>}
+    {lvs && <div className="signoff-result">
+      <div className="ade-row">
+        <b className={lvs.passed ? "green" : "amber"}>LVS · {!lvs.supported ? "Unsupported" : lvs.passed ? "Matched" : "Mismatch"}</b>
+        {lvs.report_path && <button onClick={() => open(lvs.report_path!)}>Open LVS Report</button>}
+      </div>
+      <small>{lvs.detail}</small>
+      {lvs.supported && <div>{lvs.matched_devices ?? "—"} devices · {lvs.matched_nets ?? "—"} nets matched · {lvs.error_count} error{lvs.error_count !== 1 && "s"}</div>}
+      {lvs.mismatches.map((m, i) => <div className="amber" key={i}>{m.kind} · {m.summary}</div>)}
+    </div>}
+  </>;
+}
+
+function Extraction({ result, open }: { result: AnalogPexResult; open: Props["open"] }) {
+  const { missing, extra } = pinDifferences(result);
+  const matched = result.port_order_matched;
+  return <div className="signoff-result">
+    {result.supported ? <>
+      <div className="ade-row">
+        <b>{result.mode === "rc" ? "R+C" : "C-only"} · {result.parasitic_caps} capacitors · {result.parasitic_resistors} resistors</b>
+        <small>{result.duration_ms} ms</small>
+      </div>
+      <div className="ade-row">Port order
+        <b className={"ade-badge " + (matched ? "matched" : "mismatch")}>{matched ? "Matched" : "Mismatch"}</b>
+        {result.pex_netlist_path && <button title={result.pex_netlist_path} onClick={() => open(result.pex_netlist_path)}>Open netlist</button>}
+      </div>
+      {!matched && <div className="ade-warning">
+        {!!missing.length && <div>Missing pins · {missing.join(", ")}</div>}
+        {!!extra.length && <div>Extra pins · {extra.join(", ")}</div>}
+        <div>Schematic · {result.schematic_ports?.join(" → ") || "—"}</div>
+        <div>Extracted · {result.extracted_ports?.join(" → ") || "—"}</div>
+      </div>}
+    </> : <b className="amber">Extraction unavailable</b>}
+    {result.warnings?.map((text, i) => <small key={i} className="amber">{text}</small>)}
+  </div>;
+}
+
+const format = (n?: number | null) => n == null ? "—" : String(+n.toPrecision(4));
+function readings(pre: number | null | undefined, post: number | null | undefined, unit: string) {
+  const peak = Math.max(pre ?? 0, post ?? 0);
+  const scale = unit !== "Hz" ? 1 : peak >= 1e9 ? 1e9 : peak >= 1e6 ? 1e6 : peak >= 1e3 ? 1e3 : 1;
+  const show = (n?: number | null) => n == null ? "—" : format(n / scale);
+  const prefix = scale === 1e9 ? "G" : scale === 1e6 ? "M" : scale === 1e3 ? "k" : "";
+  return show(pre) + " → " + show(post) + " " + prefix + unit;
+}
+
+function DeltaTable({ runs }: Pick<Props, "runs">) {
+  const comparison = useMemo(() => compareCorners(runs), [runs]);
+  if (!comparison) return null;
+  const { pre, post, rows } = comparison;
+  return <div className="ade-card signoff-delta">
+    <div className="ade-row">
+      <h3>Pre-Layout vs Post-Layout</h3>
+      <small>{pre.run_id} → {post.run_id}</small>
+    </div>
+    {!rows.length ? <small>No matching corners in these runs.</small> : <>
+      <div className="table-wrap"><table>
+        <thead><tr><th>Corner</th>
+          {metrics.map(([key, label,, percent]) => <th key={key}>{label} Δ{percent && "%"}</th>)}
+        </tr></thead>
+        <tbody>{rows.map(row => <tr key={row.name}>
+          <td data-label="Corner">{row.name}</td>
+          {row.values.map(({ key, label, pre, post, unit, delta, percent, degraded }) =>
+            <td key={key} className={degraded ? "degraded" : ""} data-label={label + (percent ? " Δ%" : " Δ")}>
+              <b>{delta == null ? "—" : (delta > 0 ? "+" : "") + format(delta) + (percent ? "%" : " " + unit)}</b>
+              <small>{readings(pre, post, unit)}</small>
+            </td>)}
+        </tr>)}</tbody>
+      </table></div>
+      <small>Pre → post values below each change. Amber marks UGBW loss over 10% or phase margin loss over 5°.</small>
+    </>}
+  </div>;
+}
+
+export default function AnalogSignoff(props: Props) {
+  const { project, client, locked, update, runs, state, run, open } = props;
+  const setup = project.analog_setup ?? {};
+  const path = setup.layout_path ?? "";
+  const [drc, setDrc] = useState(true);
+  const [lvs, setLvs] = useState(true);
+  const [mode, setMode] = useState<PexMode>(setup.pex_mode ?? "c_only");
+  const [cap, setCap] = useState("0.01");
+  const [res, setRes] = useState("10");
+  const disabled = locked || !layoutFile.test(path);
+  const progress = (kind: "verify" | "pex") => <div className="ade-row">
+    <progress aria-label={kind + " progress"} />
+    <button disabled={state.cancelling} onClick={() => run({ kind: "cancel" })}>Cancel</button>
+    <code role="status">{state.cancelling ? "Cancelling…" : state.log || "Starting…"}</code>
+  </div>;
+  return <section className="ade signoff" aria-label="Analog Signoff">
+    <div className="ade-row">
+      <h3>Analog Signoff &amp; PEX</h3>
+      <PackageMacro {...{ client, project, update, locked }} />
+    </div>
+    <LayoutPath client={client} value={path} disabled={locked} update={layout_path => {
+      const reset = path && path !== layout_path && setup.pex_netlist_path ? { pex_netlist_path: null, sim_view: "schematic" as const } : {};
+      update({ ...project, analog_setup: { ...setup, ...reset, layout_path: layout_path || null } });
+    }} />
+    {path && setup.pex_netlist_path && <small>Changing the layout clears the PEX selection and restores schematic simulation.</small>}
+    {state.error && <div role="alert" className="ade-warning">{state.error}</div>}
+    <div className="signoff-grid">
+      <div className="ade-card">
+        <h3>Analog DRC + LVS</h3>
+        <div className="ade-row">
+          <label><input type="checkbox" disabled={locked} checked={drc} onChange={e => setDrc(e.target.checked)} />DRC</label>
+          <label><input type="checkbox" disabled={locked} checked={lvs} onChange={e => setLvs(e.target.checked)} />LVS</label>
+          {state.active !== "verify" && <button className="primary" disabled={disabled || !(drc || lvs)}
+            onClick={() => run({ kind: "verify", run_drc: drc, run_lvs: lvs })}>Run Verify</button>}
+        </div>
+        {state.active === "verify" && progress("verify")}
+        {state.verify && <Checks result={state.verify} open={open} />}
+      </div>
+      <div className="ade-card">
+        <h3>Post-Layout PEX</h3>
+        <div className="ade-fields">
+          <label>PEX mode<select disabled={locked} value={mode} onChange={e => setMode(e.target.value as PexMode)}>
+            <option value="c_only">C-only (Fast)</option><option value="rc">R+C (Signoff)</option>
+          </select></label>
+          <label>cthresh (fF)<input disabled={locked} type="number" min="0" step="any" value={cap} onChange={e => setCap(e.target.value)} /></label>
+          <label>rthresh (Ω)<input disabled={locked || mode !== "rc"} type="number" min="0" step="any" value={res} onChange={e => setRes(e.target.value)} /></label>
+        </div>
+        {state.active === "pex" ? progress("pex") :
+          <button className="primary" disabled={disabled || !cap || +cap < 0 || (mode === "rc" && (!res || +res < 0))}
+            onClick={() => run({ kind: "pex", mode, cthresh_ff: +cap, rthresh_ohm: mode === "rc" ? +res : null })}>Extract PEX</button>}
+        {state.pex && <Extraction result={state.pex} open={open} />}
+      </div>
+    </div>
+    <SimulationView setup={setup} disabled={locked} update={analog_setup => update({ ...project, analog_setup })} />
+    <DeltaTable runs={runs} />
+  </section>;
+}
