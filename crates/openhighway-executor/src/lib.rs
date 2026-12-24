@@ -4,6 +4,7 @@
 //! - [`RunManager`]: starts, tracks and cancels runs; shared by the Axum server and the Tauri shell.
 //! - [`EventStream`]: a per-client view of `AppEvent`s that stays consistent for late or slow clients.
 
+mod analog;
 mod ast;
 mod backend;
 mod deep_scan;
@@ -21,6 +22,7 @@ mod rtl_sim;
 mod run;
 mod schematic;
 mod script;
+pub mod spice;
 mod svg;
 mod sweep;
 

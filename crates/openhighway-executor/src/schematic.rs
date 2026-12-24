@@ -1,7 +1,8 @@
 //! Draws a schematic of Xschem as SVG. Drawings are kept until the schematic or a symbol changes.
 
 use openhighway_core::{
-    CoreError, ExecutionTargetConfig, Result, SchematicPreviewRequest, SchematicPreviewResponse,
+    CoreError, ExecutionTargetConfig, ProjectManifest, Result, SchematicPreviewRequest,
+    SchematicPreviewResponse,
 };
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
 use openhighway_workspace::{Workspace, work_dir};
@@ -12,7 +13,7 @@ use std::time::{Duration, Instant, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 use crate::manager::new_id;
-use crate::pdk::foundry_name;
+use crate::pdk::pdk_names;
 use crate::run::blocking;
 use crate::script::{self, Finished, IMAGES, Script, TOOL_MISSING};
 use crate::svg::{Drawing, sanitize};
@@ -29,30 +30,38 @@ const MAX_SVG_BYTES: u64 = 32 << 20;
 const MAX_FILES: usize = 1000;
 const MAX_NAMED: usize = 5;
 
-/// Arguments: path of the drawing, the schematic, the configured location of PDKs, which may be
-/// empty, and the names that the PDK can have.
+/// Shell function that finds the settings of Xschem for a PDK, which the PDK is a part of. Arguments:
+/// the configured location of PDKs, which may be empty, and the names that the PDK can have.
+pub(crate) const FIND_XSCHEMRC: &str = r#"
+find_xschemrc() {
+  configured=$1; shift; names=$*
+  if [ -n "$configured" ]; then
+    set -- "$configured"
+  else
+    set -- "$PDK_ROOT" "$HOME/.ciel" "$HOME/.volare" /usr/local/share/pdk /usr/share/pdk
+  fi
+  rcfile=
+  for pdk in $names; do for root in "$@"; do
+    if [ -n "$root" ] && [ -f "$root/$pdk/libs.tech/xschem/xschemrc" ]; then
+      PDK=$pdk; PDK_ROOT=$(cd "$root" && pwd); export PDK PDK_ROOT
+      rcfile=$PDK_ROOT/$pdk/libs.tech/xschem/xschemrc
+      say pdk
+      return
+    fi
+  done; done
+}
+"#;
+
+/// Arguments: path of the drawing, the schematic, and those of `find_xschemrc`.
 ///
 /// `--svg --plotfile` would write the drawing before the view fits it, which shows nothing. The
 /// command gets the path from the environment, so that no character of it is special.
 const DRAW: &str = r#"
 has xschem || exit 93
-svg=$1; schematic=$2; configured=$3; shift 3; names=$*
+svg=$1; schematic=$2; shift 2
 mkdir -p "$(dirname "$svg")" || exit 1
 SCHEMATIC_SVG=$(cd "$(dirname "$svg")" && pwd)/$(basename "$svg"); export SCHEMATIC_SVG
-if [ -n "$configured" ]; then
-  set -- "$configured"
-else
-  set -- "$PDK_ROOT" "$HOME/.ciel" "$HOME/.volare" /usr/local/share/pdk /usr/share/pdk
-fi
-rcfile=
-for pdk in $names; do for root in "$@"; do
-  if [ -n "$root" ] && [ -f "$root/$pdk/libs.tech/xschem/xschemrc" ]; then
-    PDK=$pdk; PDK_ROOT=$(cd "$root" && pwd); export PDK PDK_ROOT
-    rcfile=$PDK_ROOT/$pdk/libs.tech/xschem/xschemrc
-    say pdk
-    break 2
-  fi
-done; done
+find_xschemrc "$@"
 # Symbols are searched in the current directory.
 cd "$(dirname "$schematic")" || exit 1
 set -- --no_x --quit --no_readline --command 'xschem zoom_full; xschem print svg $env(SCHEMATIC_SVG)' "./$(basename "$schematic")"
@@ -94,6 +103,59 @@ fn references(drawing: &str) -> impl Iterator<Item = &str> {
     })
 }
 
+/// A schematic with its text, and everything that can be a part of its drawing: what is next to it, in
+/// the project, or used by one of the others.
+pub(crate) fn drawings(
+    workspace: &Workspace,
+    workspace_root: &Path,
+    project: &ProjectManifest,
+    schematic: &str,
+    text: String,
+) -> Result<BTreeMap<String, String>> {
+    let mut waiting: BTreeSet<String> = project
+        .source_files
+        .iter()
+        .filter(|path| is_drawing(path))
+        .filter_map(|path| workspace.relative_path(path).ok())
+        .collect();
+    let (directory, _) = schematic.rsplit_once('/').unwrap_or_default();
+    let siblings = std::fs::read_dir(workspace_root.join(directory))?;
+    let in_directory = |name: &str| match directory {
+        "" => name.to_string(),
+        directory => format!("{directory}/{name}"),
+    };
+    for entry in siblings.take(10 * MAX_FILES).flatten() {
+        if let Some(name) = entry.file_name().to_str().filter(|name| is_drawing(name)) {
+            waiting.insert(in_directory(name));
+        }
+    }
+    waiting.extend(references(&text).map(in_directory));
+    waiting.remove(schematic);
+    let mut texts = BTreeMap::from([(schematic.to_string(), text)]);
+    while let Some(path) = waiting.pop_first() {
+        if texts.len() == MAX_FILES {
+            break;
+        }
+        // Those that are missing come from a library.
+        if let Ok(path) = workspace.relative_path(&path)
+            && let Ok(text) = workspace.read_lossy(&path)
+        {
+            let used = references(&text).map(in_directory);
+            waiting.extend(used.filter(|path| !texts.contains_key(path)));
+            texts.insert(path, text);
+        }
+    }
+    Ok(texts)
+}
+
+/// Names of symbols that Xschem did not find.
+pub(crate) fn missing_symbols(output: &str) -> BTreeSet<&str> {
+    let missing = output
+        .lines()
+        .filter_map(|line| line.split_once("Symbol not found:"));
+    missing.map(|(_, name)| name.trim()).collect()
+}
+
 impl Preview {
     /// Reads the files, so it blocks.
     pub(crate) fn new(request: SchematicPreviewRequest, workspace_root: PathBuf) -> Result<Self> {
@@ -114,54 +176,14 @@ impl Preview {
             e => e,
         })?;
 
-        // What is next to the schematic, in the project, or used by one of the others.
-        let mut waiting: BTreeSet<String> = project
-            .source_files
-            .iter()
-            .filter(|path| is_drawing(path))
-            .filter_map(|path| workspace.relative_path(path).ok())
-            .collect();
-        let (directory, _) = schematic.rsplit_once('/').unwrap_or_default();
-        let siblings = std::fs::read_dir(workspace_root.join(directory))?;
-        let in_directory = |name: &str| match directory {
-            "" => name.to_string(),
-            directory => format!("{directory}/{name}"),
-        };
-        for entry in siblings.take(10 * MAX_FILES).flatten() {
-            if let Some(name) = entry.file_name().to_str().filter(|name| is_drawing(name)) {
-                waiting.insert(in_directory(name));
-            }
-        }
-        waiting.extend(references(&text).map(in_directory));
-        waiting.remove(&schematic);
-        let mut texts = BTreeMap::from([(schematic.clone(), text)]);
-        while let Some(path) = waiting.pop_first() {
-            if texts.len() == MAX_FILES {
-                break;
-            }
-            // Those that are missing come from a library.
-            if let Ok(path) = workspace.relative_path(&path)
-                && let Ok(text) = workspace.read_lossy(&path)
-            {
-                let used = references(&text).map(in_directory);
-                waiting.extend(used.filter(|path| !texts.contains_key(path)));
-                texts.insert(path, text);
-            }
-        }
-
-        let pdk = project.pdk.trim();
-        let in_names = |c: char| c.is_ascii_alphanumeric() || "_-.".contains(c);
-        let is_name = !pdk.is_empty() && !pdk.starts_with('.') && pdk.chars().all(in_names);
-        // The project may name a platform of ORFS instead.
-        let foundry = foundry_name(pdk).filter(|name| *name != pdk);
-        let names = is_name.then_some(pdk).into_iter().chain(foundry);
+        let texts = drawings(&workspace, &workspace_root, &project, &schematic, text)?;
         let pdk_root = project.config.get("pdk_root").and_then(|v| v.as_str());
         let mut preview = Self {
             target: project.target,
             workspace_root,
             schematic,
             files: texts.keys().cloned().collect(),
-            pdk: names.map(String::from).collect(),
+            pdk: pdk_names(&project.pdk),
             pdk_root: pdk_root.unwrap_or_default().trim().into(),
             directory: format!("{}/{CACHE}", work_dir(&project.id)),
             key: String::new(),
@@ -255,7 +277,7 @@ impl Preview {
         let tool_root = script::tool_root(target);
         runtime.sync_inputs(&self.files).await?;
         let script = Script {
-            code: DRAW,
+            code: &format!("{FIND_XSCHEMRC}{DRAW}"),
             args: arguments.into_iter().chain(&self.pdk).cloned().collect(),
             env: BTreeMap::new(),
             timeout: TIMEOUT,
@@ -282,9 +304,7 @@ impl Preview {
 
     fn warnings(&self, drawing: &Drawing, finished: &Finished) -> Vec<String> {
         let mut warnings = Vec::new();
-        let lines = finished.output.lines();
-        let missing = lines.filter_map(|line| line.split_once("Symbol not found:"));
-        let missing: BTreeSet<&str> = missing.map(|(_, name)| name.trim()).collect();
+        let missing = missing_symbols(&finished.output);
         if !missing.is_empty() {
             let mut names: Vec<&str> = missing.iter().copied().take(MAX_NAMED).collect();
             let more = format!("{} more", missing.len() - names.len());
