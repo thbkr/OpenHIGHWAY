@@ -1,3 +1,6 @@
+import { mockDeck, opReport, schematic } from "./mockAnalog";
+import { MockMonteCarlo } from "./mockMonteCarlo";
+import { overlay } from "./mockWaveforms";
 import { topModuleError } from "../hdl";
 import { proControls } from "./mockProConfig";
 import { mockDigitalConfig } from "./mockDigitalConfig";
@@ -5,6 +8,7 @@ import { MockAnalysis } from "./mockAnalysis";
 import { simulate } from "./simulate";
 import type { OpenHighwayClient } from "./client";
 import type {
+  AnalogOpReportRequest, MonteCarloRequest, SchematicPreviewRequest, WaveformOverlayRequest,
   BackendInfo, ConfigField, ConfigSchema, FlowGraph, GeneratedConfigBundle,
   HardwareProfile, LayoutInfo, ProjectManifest, ViewportRequest,
 } from "../contracts/protocol";
@@ -18,6 +22,22 @@ export { sampleSession } from "./simulate";
  */
 export class MockTransport extends MockAnalysis implements OpenHighwayClient {
   mode = "mock" as const;
+
+  private mc = new MockMonteCarlo(run => this.listeners.forEach(f => f({ event: "monte_carlo_updated", run })));
+  private previews = new Map<string, string>();
+  async getAnalogOpReport(req: AnalogOpReportRequest) { return opReport(req); }
+  async queryWaveformOverlay(req: WaveformOverlayRequest) { return overlay(req); }
+  async startMonteCarlo(req: MonteCarloRequest) { return this.mc.start(req); }
+  async cancelMonteCarlo(mcId: string) { return this.mc.cancel(mcId); }
+  async listMonteCarloRuns(projectId: string) { return this.mc.list(projectId); }
+  async renderSchematicPreview({ project, schematic_path, force_refresh }: SchematicPreviewRequest) {
+    if (!/\.sch$/i.test(schematic_path)) throw new Error("Expected an Xschem .sch file.");
+    const { content } = await this.readWorkspaceFile(schematic_path);
+    const key = JSON.stringify([project.id, project.pdk, schematic_path]);
+    const cache_hit = !force_refresh && this.previews.get(key) === content;
+    this.previews.set(key, content);
+    return { schematic_path, cache_hit, duration_ms: cache_hit ? 1 : 123, svg: schematic };
+  }
 
   async probeHardware(): Promise<HardwareProfile> {
     return {
@@ -179,7 +199,7 @@ export class MockTransport extends MockAnalysis implements OpenHighwayClient {
     if (backend_id === "spice")
       return {
         files: {
-          "tb_top.spice": `* Mock SPICE deck\n.title ${top_module}\n.param VDD=${config.vdd_v}\n.end`,
+          "tb_top.spice": mockDeck(project, config.vdd_v),
         },
       };
     return mockDigitalConfig(project, config);

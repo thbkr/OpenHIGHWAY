@@ -1,3 +1,4 @@
+import { AnalogSetup } from "./AnalogSetup";
 import { Splitter } from "./Splitter";
 import { useState } from "react";
 import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
@@ -148,6 +149,7 @@ export function Config({
   bundle,
   topError,
   updateTop,
+  updateSetup,
   rename,
   modules,
   scanTools,
@@ -160,6 +162,7 @@ export function Config({
   bundle: GeneratedConfigBundle | null;
   topError: string;
   updateTop: (name: string) => void;
+  updateSetup: (value: ProjectManifest["analog_setup"]) => void;
   rename: (name: string) => void;
   modules: string[];
   scanTools?: React.ReactNode;
@@ -207,6 +210,7 @@ export function Config({
             </datalist>
             {topError && <small id="design-top-error" className="red" role="alert">{topError}</small>}
           </section>
+          {project.backend_id === "spice" && <AnalogSetup {...{ project, schema }} update={updateSetup} />}
           {schema.sections.filter(s => advanced || s.fields.some(f => !f.advanced)).map((section) => (
             <section key={section.id}>
               <h3>{section.title}</h3>
@@ -239,6 +243,8 @@ export function Config({
         <div className="strip">
           Generated files <small className="push">{pending ? "Updating…" : "Read only"}</small>
         </div>
+        {project.backend_id === "spice" && project.analog_setup &&
+          <Preview name="Project · analog_setup" text={JSON.stringify(project.analog_setup, null, 2)} />}
         {bundle &&
           Object.entries(bundle.files).map(([name, text]) => <Preview key={name} name={name} text={text} />)}
       </div>

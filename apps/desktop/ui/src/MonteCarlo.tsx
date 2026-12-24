@@ -1,0 +1,156 @@
+import { useState } from "react";
+import { cornerOptions, mcDefaults, MonteCarloFields } from "./AnalogSetup";
+import type { ConfigSchema, MonteCarloConfig, MonteCarloRecord, MonteCarloSpecStats, ProjectManifest } from "./contracts/protocol";
+import type { OpenHighwayClient } from "./transport/client";
+
+const fmt = (n: number) => String(+n.toPrecision(5));
+const percent = (n: number) => n.toFixed(1) + "%";
+
+function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
+  const [index, select] = useState<number>();
+  const { bins, mean, sigma3_low, sigma3_high, limit_min, limit_max } = stat;
+  if (!bins.length) return <small>No distribution yet.</small>;
+  const peak = Math.max(1, ...bins.map(b => b.count));
+  const min = Math.min(bins[0].low, sigma3_low, limit_min ?? Infinity, limit_max ?? Infinity);
+  const max = Math.max(bins.at(-1)!.high, sigma3_high, limit_min ?? -Infinity, limit_max ?? -Infinity);
+  const x = (n: number) => 45 + (n - min) / (max - min || 1) * 510;
+  const height = (n: number) => n / peak * 132;
+  const selected = index == null ? null : bins[index];
+  const markers = [["μ", mean], ["−3σ", sigma3_low], ["+3σ", sigma3_high], ["LSL", limit_min], ["USL", limit_max]] as const;
+  return <div>
+    <svg viewBox="0 0 600 205" className="ade-hist" aria-label="Yield histogram">
+      {[0, .5, 1].map(f => <g key={f} transform={`translate(0,${166 - height(peak * f)})`}>
+        <line x1="40" x2="560" stroke="var(--line)" /><text textAnchor="end" x="33" y="4">{peak * f}</text>
+      </g>)}
+      {bins.map((b, i) => {
+        const width = Math.max(1, x(b.high) - x(b.low) - 2);
+        return <g key={i} transform={`translate(${x(b.low) + 1},166)`} tabIndex={0} role="button"
+          aria-label={`${fmt(b.low)} to ${fmt(b.high)}, ${b.pass_count} pass, ${b.count - b.pass_count} fail`}
+          onPointerEnter={() => select(i)} onClick={() => select(i)} onFocus={() => select(i)}
+          onKeyDown={e => { if (e.key === "Enter") select(i); }}>
+          <rect width={width} height={132} y={-132} fill={i === index ? "#ffffff18" : "transparent"} />
+          <rect width={width} height={height(b.pass_count)} y={-height(b.pass_count)} fill="var(--mint)" />
+          <rect width={width} height={height(b.count - b.pass_count)} y={-height(b.count)} fill="var(--red)" />
+        </g>;
+      })}
+      {markers.map(([label, value], i) => value != null && <g key={label} pointerEvents="none">
+        <line x1={x(value)} x2={x(value)} y1="27" y2="170" stroke={i < 3 ? "var(--accent)" : "var(--amber)"}
+          strokeWidth="2" strokeDasharray={i < 3 ? "4 3" : undefined} />
+        {i < 3 && (i === 0 || stat.std_dev > 0) && <text x={x(value)} y="19" textAnchor="middle">{label}</text>}
+      </g>)}
+      {[0, .25, .5, .75, 1].map(f => <text key={f} x={45 + 510 * f} y="190" textAnchor="middle">{fmt(min + f * (max - min))}</text>)}
+    </svg>
+    <div className="ade-row">
+      <span className="green">● Pass</span><span className="red">● Fail</span>
+      {limit_min != null && <span className="amber">Min ≥ {fmt(limit_min)}</span>}
+      {limit_max != null && <span className="amber">Max ≤ {fmt(limit_max)}</span>}
+      <small>{selected ? `${fmt(selected.low)} – ${fmt(selected.high)} · ${selected.pass_count} pass / ${selected.count - selected.pass_count} fail` : "Hover a bin for counts"}</small>
+    </div>
+  </div>;
+}
+
+export function varianceWarning(run: MonteCarloRecord) {
+  return run.warning || (run.completed_trials >= 2 && run.stats.length && run.stats.every(s => s.std_dev === 0)
+    ? "Zero variance across all specs. Enable Load PDK Models or add gauss() or agauss() parameters." : "");
+}
+
+function Distribution({ run }: { run: MonteCarloRecord }) {
+  const [name, select] = useState("");
+  const [trial, inspect] = useState<number>();
+  const selected = run.trials.find(t => t.index === trial);
+  const s = run.stats.find(s => s.name === name) ?? run.stats[0];
+  const warning = varianceWarning(run);
+  return <>
+    {warning && <div className="ade-warning" role="alert">{warning}</div>}
+    {s && <section className="ade-card">
+      <div className="ade-row">
+        <h3>Distribution</h3>
+        <select aria-label="Measured spec" value={s.name} onChange={e => select(e.target.value)}>
+          {run.stats.map(stat => <option key={stat.name} value={stat.name}>{stat.name} {stat.unit}</option>)}
+        </select>
+        <small>{s.passed_count} / {s.sample_count} passed</small>
+      </div>
+      <div className="ade-stats">
+        {[["Mean", fmt(s.mean)], ["σ", fmt(s.std_dev)], ["±3σ", fmt(s.sigma3_low) + " … " + fmt(s.sigma3_high)],
+          ["Min / Max", fmt(s.min) + " / " + fmt(s.max)], ["p05", fmt(s.p05)], ["Median", fmt(s.median)],
+          ["p95", fmt(s.p95)], ["Yield", percent(s.yield_pct)]].map(([label, value]) =>
+            <div key={label}><small>{label}</small><code>{value}</code></div>)}
+      </div>
+      <Histogram key={s.name} stat={s} />
+    </section>}
+    {run.trials.length > 0 && <section className="ade-card">
+      <h3>Worst-case trials</h3>
+      <div className="table-wrap"><table aria-label="Worst-case trials">
+        <thead><tr><th>Spec</th><th>Trial</th><th>Seed</th><th>Value</th><th>Overall</th></tr></thead>
+        <tbody>{run.stats.map(stat => {
+          const t = run.trials.find(t => t.index === stat.worst_trial_index);
+          if (!t) return null;
+          return <tr key={stat.name} className={s === stat ? "current" : ""}
+            onClick={() => { select(stat.name); inspect(t.index); }}>
+            <td data-label="Spec"><button>{stat.name}</button></td><td data-label="Trial">#{t.index}</td><td data-label="Seed">{t.seed}</td>
+            <td data-label="Value">{t.measurements[stat.name] == null ? "—" : fmt(t.measurements[stat.name])} {stat.unit}</td>
+            <td data-label="Overall" className={t.passed ? "green" : "red"}>{t.passed ? "Pass" : "Fail"}</td>
+          </tr>;
+        })}</tbody>
+      </table></div>
+      <select aria-label="Inspect trial" value={trial ?? ""} onChange={e => inspect(e.target.value === "" ? undefined : +e.target.value)}>
+        <option value="">Inspect a trial…</option>
+        {run.trials.map(t => <option key={t.index} value={t.index}>#{t.index} · Seed {t.seed} · {t.succeeded ? t.passed ? "Pass" : "Fail" : "Error"}</option>)}
+      </select>
+      {selected && <div className="ade-row">
+        {selected.error && <span className="red">{selected.error}</span>}
+        {Object.entries(selected.measurements).map(([key, value]) => <code key={key}>{key} = {fmt(value)}</code>)}
+        {selected.raw_paths?.map(path => <code key={path}>{path}</code>)}
+      </div>}
+    </section>}
+  </>;
+}
+
+export function MonteCarlo({ client, project, schema, locked, records, listError, merge }: {
+  client: OpenHighwayClient; project: ProjectManifest; schema: ConfigSchema; locked: boolean;
+  records: MonteCarloRecord[]; listError: string; merge: (runs: MonteCarloRecord[]) => void;
+}) {
+  const corners = cornerOptions(project, schema);
+  const [draft, edit] = useState<MonteCarloConfig>();
+  const config = draft ?? project.analog_setup?.monte_carlo ?? mcDefaults(corners);
+  const [id, select] = useState("");
+  const [busy, wait] = useState(false);
+  const [error, fail] = useState("");
+  const active = records.find(r => !r.completed && !r.cancelled);
+  const run = records.find(r => r.mc_id === id) ?? active ?? records[0];
+  async function submit(cancel: boolean) {
+    wait(true);
+    fail("");
+    try {
+      const result = cancel && active ? await client.cancelMonteCarlo(active.mc_id) :
+        await client.startMonteCarlo({ project, ...config });
+      merge([result]);
+      select(result.mc_id);
+    } catch (e) { fail(String(e)); }
+    finally { wait(false); }
+  }
+  return <div className="ade ade-mc">
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!active && !busy && !locked) void submit(false); }}>
+      <MonteCarloFields value={config} corners={corners} update={edit} />
+      <div className="ade-row">
+        <button className="primary" disabled={locked || busy || !!active || !config.corner}>Run Monte Carlo</button>
+        <button className="cancel" type="button" disabled={!active || busy} onClick={() => void submit(true)}>Cancel</button>
+        {active && <><progress max={active.total_trials} value={active.completed_trials} />
+          <code>{active.completed_trials} / {active.total_trials}</code></>}
+      </div>
+    </form>
+    {(error || listError) && <div className="ade-warning" role="alert">{error || listError}</div>}
+    {run ? <>
+      <div className="ade-row">
+        <select aria-label="Monte Carlo history" value={run.mc_id} onChange={e => select(e.target.value)}>
+          {records.map(r => <option key={r.mc_id} value={r.mc_id}>
+            {new Date(r.started_at).toLocaleString()} · {r.corner} · {r.mode} · Seed {r.seed}
+          </option>)}
+        </select>
+        <small>{run.cancelled ? "Cancelled" : run.completed ? "Completed" : "Running"} · {run.completed_trials} / {run.total_trials}</small>
+        <b className="ade-badge">Overall yield {percent(run.overall_yield_pct)}</b>
+      </div>
+      <Distribution key={run.mc_id} run={run} />
+    </> : <small>Run Monte Carlo to measure variation and yield.</small>}
+  </div>;
+}

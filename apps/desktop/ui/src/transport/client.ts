@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  AnalogOpReportRequest, AnalogOpReport, WaveformOverlayRequest, WaveformOverlayResponse,
+  MonteCarloRequest, MonteCarloRecord, SchematicPreviewRequest, SchematicPreviewResponse,
   InspectMacroLefRequest, MacroLefInfo,
   FloorplanValidationRequest, FloorplanValidationResponse,
   GenerateSdcRequest, GenerateSdcResponse,
@@ -69,6 +71,12 @@ export interface OpenHighwayClient extends WorkspaceClient {
   preflightProject(req: PreflightRequest): Promise<PreflightResponse>;
   cleanProjectWork(projectId: string, keepHistory?: boolean): Promise<CleanWorkResponse>;
   revealInFileManager(path: string): Promise<RevealPathResponse>;
+  getAnalogOpReport(req: AnalogOpReportRequest): Promise<AnalogOpReport>;
+  queryWaveformOverlay(req: WaveformOverlayRequest): Promise<WaveformOverlayResponse>;
+  startMonteCarlo(req: MonteCarloRequest): Promise<MonteCarloRecord>;
+  cancelMonteCarlo(mcId: string): Promise<MonteCarloRecord>;
+  listMonteCarloRuns(projectId: string): Promise<MonteCarloRecord[]>;
+  renderSchematicPreview(req: SchematicPreviewRequest): Promise<SchematicPreviewResponse>;
   listWaveforms(projectId: string): Promise<WaveformArtifact[]>;
   describeWaveform(documentId: string): Promise<WaveformInfo>;
   queryWaveform(req: WaveformQueryRequest): Promise<WaveformQueryResponse>;
@@ -271,6 +279,24 @@ class TauriTransport implements OpenHighwayClient {
   }
   revealInFileManager(path: string) {
     return invoke<RevealPathResponse>("reveal_in_file_manager", { path });
+  }
+  getAnalogOpReport(req: AnalogOpReportRequest) {
+    return invoke<AnalogOpReport>("get_analog_op_report", { req });
+  }
+  queryWaveformOverlay(req: WaveformOverlayRequest) {
+    return invoke<WaveformOverlayResponse>("query_waveform_overlay", { req });
+  }
+  startMonteCarlo(req: MonteCarloRequest) {
+    return invoke<MonteCarloRecord>("start_monte_carlo", { req });
+  }
+  cancelMonteCarlo(mcId: string) {
+    return invoke<MonteCarloRecord>("cancel_monte_carlo", { mc_id: mcId });
+  }
+  listMonteCarloRuns(projectId: string) {
+    return invoke<MonteCarloRecord[]>("list_monte_carlo_runs", { project_id: projectId });
+  }
+  renderSchematicPreview(req: SchematicPreviewRequest) {
+    return invoke<SchematicPreviewResponse>("render_schematic_preview", { req });
   }
   listWaveforms(projectId: string) {
     return invoke<WaveformArtifact[]>("list_waveforms", { projectId });
@@ -513,6 +539,24 @@ class HttpTransport implements OpenHighwayClient {
   }
   revealInFileManager(path: string) {
     return this.json<RevealPathResponse>("/api/files/reveal", "POST", { path });
+  }
+  getAnalogOpReport(req: AnalogOpReportRequest) {
+    return this.json<AnalogOpReport>("/api/analog/op-report", "POST", req);
+  }
+  queryWaveformOverlay(req: WaveformOverlayRequest) {
+    return this.json<WaveformOverlayResponse>("/api/waveforms/overlay", "POST", req);
+  }
+  startMonteCarlo(req: MonteCarloRequest) {
+    return this.json<MonteCarloRecord>("/api/analog/monte-carlo/start", "POST", req);
+  }
+  cancelMonteCarlo(mcId: string) {
+    return this.json<MonteCarloRecord>(`/api/analog/monte-carlo/${encodeURIComponent(mcId)}/cancel`, "POST");
+  }
+  listMonteCarloRuns(projectId: string) {
+    return this.json<MonteCarloRecord[]>(`/api/analog/monte-carlo?project_id=${encodeURIComponent(projectId)}`);
+  }
+  renderSchematicPreview(req: SchematicPreviewRequest) {
+    return this.json<SchematicPreviewResponse>("/api/analog/schematic-preview", "POST", req);
   }
   listWaveforms(projectId: string) {
     return this.json<WaveformArtifact[]>("/api/waveforms/" + encodeURIComponent(projectId));

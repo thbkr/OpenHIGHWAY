@@ -1,3 +1,4 @@
+import { MonteCarlo } from "./MonteCarlo";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
@@ -52,6 +53,7 @@ import { channelName, usePanelLink, type Context, type Action } from "./panelSyn
 import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
 import "./docking.css";
+import "./analog.css";
 
 const route = readWindow(window.location.search);
 const detached = route?.panel;
@@ -633,7 +635,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         <ProjectTools resetLayout={reset} backends={backends}
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
-          sweepActive={flow.sweeps.some(s => !s.completed && !s.cancelled)}
+          sweepActive={[...flow.sweeps, ...flow.mcRuns].some(s => !s.completed && !s.cancelled)}
           cleaned={() => {
             setArtifact(undefined);
             bumpCleanRevision(n => n + 1);
@@ -825,6 +827,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           )}
           {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
+              monteCarlo={project.backend_id === "spice" && <MonteCarlo {...{ client, schema, project }}
+                locked={disabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
               apply={overrides => {
                 change({ ...project, config: { ...project.config, ...overrides } });
@@ -884,6 +888,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               rename={name => change({ ...project, name })}
               topError={topError}
               updateTop={(top_module) => change({ ...project, top_module })}
+              updateSetup={analog_setup => change({ ...project, analog_setup })}
               pending={!current && !error && !topError}
               bundle={
                 !error && !topError && plan?.project.backend_id === project.backend_id &&
