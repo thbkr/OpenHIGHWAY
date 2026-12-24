@@ -3,12 +3,12 @@
 use openhighway_core::{CoreError, ExecutionTargetConfig, LogLine, LogSeverity, Result};
 use openhighway_runtime::{DockerImageFamily, ExecRequest, ExecutionRuntime};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::live_log::{LiveLog, Output};
 use crate::manager::new_id;
-use crate::sim_log::Output;
 
 /// Images with simulators, linters, and tools for signoff. `openroad/orfs` has none of them.
 pub(crate) const IMAGES: &[DockerImageFamily] = &[DockerImageFamily::IicOsicTools];
@@ -27,6 +27,20 @@ say begin >&2
 
 /// Exit code of scripts if there is no such tool.
 pub(crate) const TOOL_MISSING: i32 = 93;
+
+/// Name of marked lines that tell what a script does next. They are only shown.
+const STEP: &str = "step";
+/// Lines are shown together, since every batch is an event for all clients.
+const LOG_INTERVAL: Duration = Duration::from_millis(100);
+/// Tools that print nothing for so long get a line that says that they still run.
+const QUIET: Duration = Duration::from_secs(30);
+
+/// Where the output of a script is shown while it runs.
+pub(crate) struct Progress<'a> {
+    pub(crate) log: &'a mut LiveLog,
+    /// Lines that nobody needs to see.
+    pub(crate) is_noise: fn(&str) -> bool,
+}
 
 /// Where the tools of [`IMAGES`] may be, most likely first: the image of the flow may lack them, but
 /// another one that is installed may have them.
@@ -91,6 +105,28 @@ impl Script<'_> {
         tool_root: &str,
         cancel: &CancellationToken,
     ) -> Result<Finished> {
+        self.execute(runtime, tool_root, cancel, None).await
+    }
+
+    /// Like [`Self::run`], and shows the output meanwhile.
+    pub(crate) async fn run_with_progress(
+        self,
+        runtime: &dyn ExecutionRuntime,
+        tool_root: &str,
+        cancel: &CancellationToken,
+        progress: Progress<'_>,
+    ) -> Result<Finished> {
+        self.execute(runtime, tool_root, cancel, Some(progress))
+            .await
+    }
+
+    async fn execute(
+        self,
+        runtime: &dyn ExecutionRuntime,
+        tool_root: &str,
+        cancel: &CancellationToken,
+        mut progress: Option<Progress<'_>>,
+    ) -> Result<Finished> {
         // Unknown to the tools, which may print anything.
         let mark = format!("openhighway-{}:", new_id("mark"));
         let mut env = self.env;
@@ -111,22 +147,47 @@ impl Script<'_> {
             let mut finished = Finished::default();
             let (mut output, mut before) = (Output::default(), String::new());
             let mut began = [false; 2];
-            while let Some(line) = rx.recv().await {
-                let stream = usize::from(line.severity == LogSeverity::Stderr);
-                if let Some((text, marked)) = line.text.split_once(&mark) {
-                    if marked == "begin" {
-                        began[stream] = true;
+            let mut batch = Vec::new();
+            let start = Instant::now();
+            loop {
+                match tokio::time::timeout(QUIET, rx.recv_many(&mut batch, 1024)).await {
+                    Ok(0) => break,
+                    Ok(_) => {}
+                    Err(_) => {
+                        if let Some(progress) = &mut progress {
+                            let text =
+                                format!("... still running ({} s)", start.elapsed().as_secs());
+                            progress.log.add(vec![(LogSeverity::Info, text)]).await;
+                        }
                         continue;
                     }
-                    let (name, value) = marked.split_once(':').unwrap_or((marked, ""));
-                    finished.marked.push((name.into(), value.into()));
-                    if !text.is_empty() {
-                        output.add(text);
+                }
+                let mut shown = Vec::new();
+                for line in batch.drain(..) {
+                    let stream = usize::from(line.severity == LogSeverity::Stderr);
+                    let (text, marked) = match line.text.split_once(&mark) {
+                        Some((text, marked)) => (text, Some(marked)),
+                        None => (line.text.as_str(), None),
+                    };
+                    if began[stream] {
+                        if marked.is_none() || !text.is_empty() {
+                            output.add(text);
+                            shown.push((line.severity, text.to_string()));
+                        }
+                    } else if !text.trim().is_empty() {
+                        before = text.into();
                     }
-                } else if began[stream] {
-                    output.add(&line.text);
-                } else if !line.text.trim().is_empty() {
-                    before = line.text;
+                    match marked.map(|marked| marked.split_once(':').unwrap_or((marked, ""))) {
+                        None => {}
+                        Some(("begin", _)) => began[stream] = true,
+                        Some((STEP, value)) => shown.push((LogSeverity::Info, value.into())),
+                        Some((name, value)) => finished.marked.push((name.into(), value.into())),
+                    }
+                }
+                if let Some(Progress { log, is_noise }) = &mut progress {
+                    shown.retain(|(_, text)| !text.trim().is_empty() && !is_noise(text));
+                    log.add(shown).await;
+                    tokio::time::sleep(LOG_INTERVAL).await;
                 }
             }
             finished.output = output.text();

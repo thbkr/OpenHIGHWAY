@@ -4,7 +4,10 @@ use openhighway_core::{
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
-use tokio::sync::broadcast::{self, error::RecvError};
+use tokio::sync::broadcast::{
+    self,
+    error::{RecvError, TryRecvError},
+};
 
 /// Events buffered per subscriber before it is considered lagging. Log lines are batched, so
 /// this corresponds to minutes of output from a busy run.
@@ -223,6 +226,25 @@ impl EventStream {
             }
             return Some(event);
         }
+    }
+
+    /// Describes the runs and sweeps in progress again, after everything that was sent before. For a
+    /// client that passes the events on to others, when there is a new one among them.
+    pub fn replay(&mut self) {
+        let hub = Arc::clone(&self.hub);
+        // Nothing can be sent meanwhile.
+        let state = hub.lock();
+        loop {
+            match self.rx.try_recv() {
+                Ok(event) => self.pending.push_back(event),
+                Err(TryRecvError::Lagged(dropped)) => {
+                    drop(state);
+                    return self.resync(dropped);
+                }
+                Err(TryRecvError::Empty | TryRecvError::Closed) => break,
+            }
+        }
+        self.pending.extend(state.snapshot());
     }
 
     fn resync(&mut self, dropped: u64) {

@@ -44,7 +44,8 @@ impl Workspace {
 
     fn write_tool(&self, name: &str, script: &str) {
         let path = format!("tools/bin/{name}");
-        self.write(&path, &format!("#!/bin/sh\n{script}"));
+        let root = self.0.display();
+        self.write(&path, &format!("#!/bin/sh\nroot='{root}'\n{script}"));
         let executable = std::fs::Permissions::from_mode(0o755);
         std::fs::set_permissions(self.0.join(path), executable).unwrap();
     }
@@ -90,12 +91,13 @@ impl Workspace {
         self.write_tool(
             "magic",
             "[ \"$(cat \"$LVS_GDS\")\" = layout ] || exit 1\n\
+             pwd > \"$root/scratch\"\necho 'Processing dut'\necho 'Extracting dut into dut.ext:'\n\
              printf '.subckt dut a b\\n+ PWR GND\\nX0 a cell_inv\\n.ends\\n' > layout.spice\n",
         );
         self.write_tool(
             "netgen",
-            "if [ -f ../../../../block ]; then touch ../../../../blocked; sleep 60; fi\n\
-             cp netlist.v libraries ../../../..\ncp ../../../../report \"$LVS_REPORT\"\n",
+            "if [ -f \"$root/block\" ]; then touch \"$root/blocked\"; sleep 60; fi\n\
+             cp netlist.v libraries \"$root\"\ncp \"$root/report\" report\n",
         );
         let pdk = "tools/share/pdk/sky130A";
         self.write(&format!("{pdk}/libs.tech/magic/sky130A.magicrc"), "");
@@ -209,6 +211,119 @@ async fn lvs_tells_what_is_missing() {
     assert!(matches!(e, CoreError::NotFound(_)), "{e:?}");
 }
 
+/// Whatever a container of another user has left there, only the report has to be written.
+#[tokio::test]
+async fn lvs_does_not_need_its_old_directory() {
+    const DIR: &str = ".openhighway-work/p/lvs";
+    let workspace = Workspace::new();
+    let request = workspace.lvs(REPORT);
+    let manager = workspace.manager();
+    let check = async || {
+        let result = manager.run_lvs(request.clone()).await.unwrap();
+        assert!(result.passed, "{result:?}");
+        assert_eq!(
+            result.report_path.as_deref(),
+            Some("outputs/lvs/dut_lvs.rpt")
+        );
+        assert_eq!(workspace.read("outputs/lvs/dut_lvs.rpt"), REPORT);
+        std::fs::remove_dir_all(workspace.0.join("outputs")).unwrap();
+        // The layout is extracted somewhere else, and nothing of that is left.
+        let scratch = PathBuf::from(workspace.read("scratch").trim());
+        assert!(!scratch.starts_with(&workspace.0) && !scratch.exists());
+        let name = scratch.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("openhighway-lvs."), "{name}");
+    };
+
+    // `root` can write to it regardless.
+    workspace.write(&format!("{DIR}/extract/dut.ext"), "old");
+    workspace.write(&format!("{DIR}/dut_lvs.rpt"), "old");
+    let set_mode = |mode| {
+        let mode = std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(workspace.0.join(DIR), mode).unwrap();
+    };
+    set_mode(0o555);
+    check().await;
+    set_mode(0o755);
+    // Nobody can create this one.
+    std::fs::remove_dir_all(workspace.0.join(DIR)).unwrap();
+    workspace.write(DIR, "");
+    check().await;
+}
+
+#[tokio::test]
+async fn lvs_shows_its_progress_and_can_be_cancelled() {
+    let workspace = Workspace::new();
+    let request = workspace.lvs(REPORT);
+    let manager = Arc::new(workspace.manager());
+    assert!(!manager.cancel_lvs("p").await.cancelled);
+
+    let mut events = manager.subscribe();
+    manager.run_lvs(request.clone()).await.unwrap();
+    let mut lines: Vec<LogLine> = Vec::new();
+    while !lines.last().is_some_and(|l| l.text.starts_with("LVS ")) {
+        match events.next().await.unwrap() {
+            AppEvent::LogBatch { run_id, lines: new } => {
+                assert_eq!(run_id, "lvs-p");
+                lines.extend(new);
+            }
+            event => panic!("{event:?}"),
+        }
+    }
+    assert!(lines.iter().all(|l| l.node_id.as_deref() == Some("lvs")));
+    assert!(lines.iter().map(|l| l.seq).eq(1..=lines.len() as u64));
+    let texts: Vec<&str> = lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(
+        texts[..4],
+        [
+            "Exporting power-pin netlist from 6_final.odb...",
+            "Extracting layout with Magic (sky130A)...",
+            "Extracting dut into dut.ext:",
+            "Comparing layout vs schematic with Netgen...",
+        ]
+    );
+    assert!(texts[4].starts_with("LVS passed after "), "{texts:?}");
+
+    workspace.write("block", "");
+    let pending = tokio::spawn({
+        let (manager, request) = (Arc::clone(&manager), request.clone());
+        async move { manager.run_lvs(request).await }
+    });
+    while !workspace.0.join("blocked").exists() {
+        assert!(!pending.is_finished());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let start = std::time::Instant::now();
+    assert!(!manager.cancel_lvs("other").await.cancelled);
+    assert!(manager.cancel_lvs("p").await.cancelled);
+    assert!(start.elapsed() < Duration::from_secs(5));
+    assert!(!PathBuf::from(workspace.read("scratch").trim()).exists());
+    // The next one can start before the first one has returned.
+    std::fs::remove_file(workspace.0.join("block")).unwrap();
+    assert!(manager.run_lvs(request).await.unwrap().passed);
+    let result = pending.await.unwrap();
+    assert!(matches!(result, Err(CoreError::Cancelled)), "{result:?}");
+    assert!(!manager.cancel_lvs("p").await.cancelled);
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_lvs() {
+    let workspace = Workspace::new();
+    let request = workspace.lvs(REPORT);
+    workspace.write("block", "");
+    let manager = Arc::new(workspace.manager());
+    let pending = tokio::spawn({
+        let manager = Arc::clone(&manager);
+        async move { manager.run_lvs(request).await }
+    });
+    while !workspace.0.join("blocked").exists() {
+        assert!(!pending.is_finished());
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    manager.shutdown().await;
+    assert!(!PathBuf::from(workspace.read("scratch").trim()).exists());
+    assert!(matches!(pending.await.unwrap(), Err(CoreError::Cancelled)));
+}
+
 #[tokio::test]
 async fn one_lvs_per_project_that_stops_with_the_caller() {
     let workspace = Workspace::new();
@@ -229,6 +344,8 @@ async fn one_lvs_per_project_that_stops_with_the_caller() {
     assert!(matches!(cleaned, Err(CoreError::Conflict(_))));
     first.abort();
     assert!(first.await.unwrap_err().is_cancelled());
+    // It was killed, so it could not do this itself.
+    let _ = std::fs::remove_dir_all(workspace.read("scratch").trim());
     assert!(manager.clean_project("p".into(), true).await.is_ok());
 }
 

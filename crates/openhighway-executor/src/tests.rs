@@ -486,6 +486,42 @@ async fn late_subscriber_receives_current_state() {
 }
 
 #[tokio::test]
+async fn a_shared_stream_can_be_replayed() {
+    let hub = Arc::new(EventHub::with_capacity(4));
+    let error = |i: usize| AppEvent::Error {
+        message: i.to_string(),
+    };
+    let mut stream = hub.subscribe();
+    stream.replay();
+    let graph = FakeBackend::default()
+        .build_flow_graph(&project(&[]))
+        .unwrap();
+    hub.publish(AppEvent::RunStarted {
+        run_id: "r".into(),
+        graph,
+    });
+    hub.publish(error(1));
+    stream.replay();
+    hub.publish(error(2));
+    // Nothing is lost, and the run comes again after what was sent before.
+    let is_run = |e: &AppEvent| matches!(e, AppEvent::RunStarted { run_id, .. } if run_id == "r");
+    let is_error = |e: &AppEvent, i: usize| matches!(e, AppEvent::Error { message } if *message == i.to_string());
+    assert!(is_run(&next(&mut stream).await));
+    assert!(is_error(&next(&mut stream).await, 1));
+    assert!(is_run(&next(&mut stream).await));
+    assert!(is_error(&next(&mut stream).await, 2));
+
+    // Even if it has fallen behind.
+    (0..9).for_each(|i| hub.publish(error(i)));
+    stream.replay();
+    let event = next(&mut stream).await;
+    assert!(matches!(&event, AppEvent::Error { message } if message.contains("fell behind")));
+    assert!(is_run(&next(&mut stream).await));
+    hub.publish(error(10));
+    assert!(is_error(&next(&mut stream).await, 10));
+}
+
+#[tokio::test]
 async fn lagging_subscriber_is_resynchronised() {
     let hub = Arc::new(EventHub::with_capacity(4));
     let graph = |id: &str| {

@@ -8,6 +8,7 @@ mod backend;
 mod doctor;
 mod events;
 mod lint;
+mod live_log;
 mod lvs;
 mod manager;
 mod odb;
@@ -16,7 +17,6 @@ mod pdk;
 mod rtl_sim;
 mod run;
 mod script;
-mod sim_log;
 mod sweep;
 
 pub use backend::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};

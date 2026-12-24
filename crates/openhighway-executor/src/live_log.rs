@@ -1,4 +1,4 @@
-//! Shows the output of a simulation while it runs, and keeps it.
+//! Shows the output of a simulation or LVS while it runs, and keeps it.
 
 use chrono::Utc;
 use openhighway_core::{LogLine, LogSeverity};
@@ -8,9 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::events::EventHub;
-
-/// Where lines come from, for the user interface.
-const NODE: &str = "sim";
+use crate::manager::new_id;
 
 /// Simulations may print without end. Clients get this much at most, and the log files as well.
 const MAX_SHOWN_LINES: u64 = 50_000;
@@ -19,30 +17,35 @@ const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 /// Output of a stream that is returned. Of a longer one, the middle is left out.
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
-/// The log of a simulation: sent to clients as that of a run, and written to `logs/`.
-pub(crate) struct SimLog {
+/// The log of a simulation or LVS: sent to clients as that of a run, and written to `logs/`.
+pub(crate) struct LiveLog {
     hub: Arc<EventHub>,
     /// Always the same for a project, so that clients know it in advance.
     run_id: String,
-    /// It is nice to have, so simulations go on without it.
+    /// Where lines come from, for the user interface.
+    node: &'static str,
+    /// It is nice to have, so the work goes on without it.
     file: Option<Arc<RunLog>>,
     file_name: String,
     seq: u64,
     saved: usize,
 }
 
-impl SimLog {
+impl LiveLog {
+    /// The log `<node>-<project id>`.
     pub(crate) async fn create(
+        node: &'static str,
         hub: Arc<EventHub>,
         project_id: &str,
         workspace_root: PathBuf,
-        file_name: String,
     ) -> Self {
+        let file_name = new_id(node);
         let name = file_name.clone();
         let file = tokio::task::spawn_blocking(move || RunLog::create(&workspace_root, &name));
         Self {
             hub,
-            run_id: format!("sim-{project_id}"),
+            run_id: format!("{node}-{project_id}"),
+            node,
             file: file.await.ok().and_then(Result::ok).map(Arc::new),
             file_name,
             seq: 0,
@@ -55,7 +58,7 @@ impl SimLog {
         LogLine {
             seq: self.seq,
             timestamp: Utc::now(),
-            node_id: Some(NODE.into()),
+            node_id: Some(self.node.into()),
             severity,
             text,
         }
@@ -96,7 +99,7 @@ impl SimLog {
         }
     }
 
-    /// How a simulation ended. Clients get it however much there was before.
+    /// How it ended. Clients get it however much there was before.
     pub(crate) async fn end(&mut self, severity: LogSeverity, text: String) {
         let line = vec![self.line(severity, text)];
         self.hub.publish_log(&self.run_id, line.clone());

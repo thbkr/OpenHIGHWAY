@@ -1,9 +1,9 @@
 //! Commands for stopping simulations, edges of waveforms, lint and LVS: the counterparts of the
-//! server's HTTP endpoints. Contract: `docs/V034_CONTRACT.md`.
+//! server's HTTP endpoints. Contracts: `docs/V034_CONTRACT.md`, and `docs/V035_CONTRACT.md` for stopping LVS.
 
 use openhighway_core::{
-    CancelSimResponse, LvsResult, RtlLintRequest, RtlLintResponse, RunLvsRequest,
-    WaveformEdgeRequest, WaveformEdgeResponse,
+    CancelLvsResponse, CancelSimResponse, LvsResult, RtlLintRequest, RtlLintResponse,
+    RunLvsRequest, WaveformEdgeRequest, WaveformEdgeResponse,
 };
 
 use crate::workspace::{Answer, Desktop, answer};
@@ -34,12 +34,64 @@ pub async fn run_post_lvs(state: Desktop<'_>, req: RunLvsRequest) -> Answer<LvsR
     answer(state.runs.run_lvs(req).await)
 }
 
+/// Answers when the comparison has stopped, or at once if there is none. `run_post_lvs` then fails.
+#[tauri::command]
+pub async fn cancel_post_lvs(state: Desktop<'_>, project_id: String) -> Answer<CancelLvsResponse> {
+    Ok(state.runs.cancel_lvs(&project_id).await)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::analysis;
     use crate::analysis::tests::{invoke, window};
     use serde_json::{Value, json};
+
+    /// However many windows subscribe.
+    #[test]
+    fn windows_get_every_event_once() {
+        use tauri::Listener;
+        let name = format!("openhighway-desktop-events-{}", std::process::id());
+        let root = std::env::temp_dir().join(name);
+        std::fs::create_dir_all(&root).unwrap();
+        let window = window(
+            &root,
+            tauri::generate_handler![crate::subscribe_events, run_post_lvs],
+        );
+        let (tx, events) = std::sync::mpsc::channel();
+        for name in crate::APP_EVENTS {
+            let tx = tx.clone();
+            window.listen_any(name, move |event| {
+                let _ = tx.send((name, event.payload().to_string()));
+            });
+        }
+        invoke(&window, "subscribe_events", json!({})).unwrap();
+        invoke(&window, "subscribe_events", json!({})).unwrap();
+        let project = json!({
+            "id": "p1", "name": "Demo", "domain": "digital", "pdk": "sky130hd",
+            "backend_id": "orfs", "top_module": "counter", "source_files": ["counter.v"],
+            "target": { "kind": "local" }, "config": {}, "macros": [],
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        });
+        // There is no layout, which its log says.
+        invoke(
+            &window,
+            "run_post_lvs",
+            json!({ "req": { "project": project } }),
+        )
+        .unwrap_err();
+        let wait = std::time::Duration::from_secs;
+        for name in crate::APP_EVENTS {
+            let (received, payload) = events.recv_timeout(wait(10)).unwrap();
+            let event: Value = serde_json::from_str(&payload).unwrap();
+            assert_eq!(received, name);
+            assert_eq!(event["event"], "log_batch");
+            assert_eq!(event["run_id"], "lvs-p1");
+            assert_eq!(event["lines"][0]["node_id"], "lvs");
+        }
+        assert!(events.recv_timeout(wait(1)).is_err());
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     /// Names and arguments as agreed with the UI.
     #[test]
@@ -55,6 +107,7 @@ mod tests {
                 find_waveform_edge,
                 lint_rtl_project,
                 run_post_lvs,
+                cancel_post_lvs,
             ],
         );
         let ok = |cmd: &str, args: Value| invoke(&window, cmd, args).unwrap();
@@ -63,8 +116,10 @@ mod tests {
             error.as_str().unwrap().to_string()
         };
 
-        let cancelled = ok("cancel_rtl_sim", json!({ "projectId": "p1" }));
-        assert_eq!(cancelled, json!({ "cancelled": false }));
+        for command in ["cancel_rtl_sim", "cancel_post_lvs"] {
+            let cancelled = ok(command, json!({ "projectId": "p1" }));
+            assert_eq!(cancelled, json!({ "cancelled": false }));
+        }
 
         let demo = "demo_waveform";
         let info = ok("describe_waveform", json!({ "documentId": demo }));

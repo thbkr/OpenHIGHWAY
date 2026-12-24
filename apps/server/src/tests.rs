@@ -831,11 +831,13 @@ async fn edges_lint_lvs_and_cancellation_are_served() {
         root.clone(),
         [Arc::new(WaitingBackend(OrfsBackend::new())) as _],
     );
-    let (status, reply) = call(&app, "POST", "/api/sim/cancel/p1", None).await;
-    assert_eq!(
-        (status, reply),
-        (StatusCode::OK, json!({ "cancelled": false }))
-    );
+    for path in ["/api/sim/cancel/p1", "/api/signoff/lvs/cancel/p1"] {
+        let (status, reply) = call(&app, "POST", path, None).await;
+        assert_eq!(
+            (status, reply),
+            (StatusCode::OK, json!({ "cancelled": false }))
+        );
+    }
 
     let vcd = "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
                $upscope $end\n$enddefinitions $end\n#0\n0!\n#5\n1!\n#90\n0!\n#100\n";
