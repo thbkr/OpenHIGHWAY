@@ -153,7 +153,7 @@ nav button[aria-pressed=true] { color: #c2b3ff; background: #242235; box-shadow:
 .checks { margin-left: auto; gap: 15px; font-size: 12px; font-weight: 500 }
 .checks span { gap: 4px }
 .checks svg { width: 14px; stroke-width: 2.5 }
-.metrics { display: grid; grid-template-columns: 1fr 1fr 1.28fr 1fr 1fr; gap: 12px }
+.metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 12px }
 .panel { border-radius: 8px; border: 1px solid #303440; background: var(--panel); min-width: 0; overflow: hidden }
 .metric { padding: clamp(10px, 1.6vh, 20px) 16px }
 .metric span { color: #adb6c9; font-weight: 500; font-size: 12px }
@@ -358,11 +358,8 @@ header .actions { order: 2; margin-left: 0 }
 .modal .input-row { display: flex; gap: 8px; min-width: 0 }
 .modal .input-row input { flex: 1; min-width: 0 }
 .modal .input-row .browse { border: 1px solid #3c4252; border-radius: 5px; padding: 0 12px; background: #222634; font-size: 12px }
-.modal .template { display: flex; align-items: flex-start; padding: 12px; gap: 12px; border-radius: 7px; border: 1px solid #373b4a; cursor: pointer; min-width: 0 }
-.modal .template input { margin-top: 2px; flex-shrink: 0 }
-.modal .template > span, .recents button > span { flex: 1; min-width: 0 }
+.recents button > span { flex: 1; min-width: 0 }
 .template:has(:checked) { background: #28243d; border-color: #8170c7 }
-.template code { color: var(--accent); font-size: 11px }
 .recents button { white-space: normal; text-align: left }
 .doctor section { border-top: 1px solid var(--line); padding: 12px 0; min-width: 0 }
 .doctor > h3 { margin-bottom: 12px; justify-content: space-between; text-transform: capitalize }
@@ -479,8 +476,6 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .top-module input { font: 12px var(--mono) }
 .top-module input[aria-invalid=true], .modal input[aria-invalid=true] { border-color: var(--red) }
 .top-module small { display: block; margin-top: 8px; line-height: 1.5 }
-.compile-order { display: flex; flex-direction: column; flex: none; max-height: max(165px, 43%); border-top: 1px solid var(--line); margin-top: 10px }
-.compile-order h3 { padding-bottom: 4px }
 .order-tools { display: flex; align-items: center; padding: 0 4px 6px }
 .sources .order-tools button { height: 26px; padding: 4px 8px; background: #29253d; color: #c7baff; font-weight: 500 }
 .compile-order ol { margin: 0; padding: 0; overflow: auto }
@@ -551,7 +546,13 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .layer-presets { display: flex; gap: 5px; margin-bottom: 7px }
 .layer-presets button { flex: 1; padding-inline: 4px; font-size: 11px }
 .layer-presets [aria-pressed=true], .viewport .strip [aria-pressed=true] { background: #302c43; border-color: var(--accent); color: #c7baff }
-.viewport > .strip:first-child { flex-wrap: wrap; flex-shrink: 0 }
+/* Keep canvas height stable when the ruler exposes Clear or zoom digits change. */
+.viewport > .strip:first-child { flex-shrink: 0; gap: 7px }
+.viewport > .strip:first-child small { flex-shrink: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis }
+@media (max-width: 1100px) {
+  .viewport > .strip:first-child { padding-inline: 8px; gap: 5px }
+  .viewport > .strip:first-child button { padding-inline: 6px }
+}
 .viewport canvas.measuring { cursor: crosshair }
 .ruler-overlay, .ruler-readout { pointer-events: none }
 .ruler-readout { position: absolute; top: 8px; left: 8px; max-width: calc(100% - 16px); border: 1px solid #69614c; border-radius: 4px; color: #ffdc80; background: #111621ed; padding: 6px 9px; font: 12px var(--mono); overflow-wrap: anywhere }
@@ -561,3 +562,82 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
   .report-link svg { display: none }
   .source-tools .lucide { display: none }
 }
+
+/* Project manager and project creation */
+.manager { width: min(900px, 90vw); margin: clamp(48px, 14vh, 160px) auto; overflow-wrap: anywhere }
+.manager h1 { margin: 36px 0 28px; font-size: clamp(28px, 4vw, 38px); letter-spacing: -1.4px; font-weight: 600 }
+.manager-grid { display: grid; align-items: start; gap: 36px; grid-template-columns: 230px minmax(0,1fr) }
+.manager .actions { display: grid; margin: 0; gap: 12px }
+.manager .actions button { justify-content: start; height: 44px; gap: 12px; font-size: 14px }
+.manager .actions button:last-child { color: #bbc4da; font-weight: 500 }
+.manager .panel { padding: 8px 14px 15px }
+.manager h2 { display: flex; align-items: center; padding: 10px; font-size: 15px; gap: 10px; margin-bottom: 6px }
+.manager p { padding: 0 10px; line-height: 1.6 }
+.recents button { border-top: 1px solid var(--line); padding-block: 14px; overflow-wrap: anywhere }
+.recents button > span:first-of-type { flex: 2 }
+.recents button > span:last-child { text-align: right; font-size: 12px }
+.recents small { display: block; margin-top: 5px }
+.modal:has(.create-project), .modal:has(.testbenches) { width: min(640px,94vw) }
+.project-options { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px }
+.folder-preview { border-left: 2px solid var(--accent); background: var(--bg); padding: 8px 12px }
+.folder-preview code { color: #c9beff }
+.folder-preview small { white-space: pre-wrap }
+.create-project .browse { min-height: 30px }
+.create-project .inline-check { margin: 0 }
+@media (max-width: 660px) {
+  .manager-grid, .project-options { grid-template-columns: minmax(0,1fr) }
+  .manager { margin: 32px auto }
+}
+
+.sources aside { display: block }
+.sources aside details { border-bottom: 1px solid var(--line); padding: 4px 0 8px }
+.sources aside summary { font-weight: 600 }
+.sources aside summary small { margin-left: auto }
+.sources aside summary svg { color: var(--muted) }
+.sources .source-group > button { color: #b9adff }
+.source-group > div { display: flex; align-items: center; gap: 4px }
+.sources .source-group div button:first-child {
+  flex: 1; min-width: 0; text-align: left; white-space: normal; overflow-wrap: anywhere; height: auto; min-height: 28px;
+}
+.sources .source-group > small, .sources .compile-order > small { display: block; padding: 4px }
+.compile-order ol { max-height: 30vh }
+
+.testbenches { max-height: 25vh; overflow: auto }
+.testbenches legend { font-weight: 550; padding: 0 0 6px }
+.testbenches > div { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; padding: 3px 0 }
+.testbenches .legacy:not(:has([aria-pressed=true])) { opacity: .65 }
+.testbenches button, .auto-dut { border-radius: 5px; padding: 5px 8px; background: #242938; font-size: 12px }
+.testbenches button[aria-pressed] { flex: 1 1 280px; flex-wrap: wrap; justify-content: start; min-width: 0; border: 1px solid transparent }
+.testbenches button[aria-pressed=true] { border-color: var(--accent); background: #2c2843 }
+.testbenches code { text-align: left; margin: 0 }
+.testbenches span { border-radius: 4px; background: #13151e; padding: 3px 6px }
+.testbenches .dut { color: #8dbbff }
+.testbenches .plusarg, .auto-dut { color: #c9beff; border: 1px solid #484264 }
+.auto-dut { margin: 8px 0 }
+.sim-extras b { font-size: 10px; color: var(--muted); text-transform: uppercase }
+.modal .sim-extras label { overflow-wrap: anywhere }
+
+.dashboard { grid-template-columns: minmax(0,1fr) }
+.metric { padding-block: 10px }
+.metric span, .metric strong { white-space: normal; overflow-wrap: anywhere }
+.metric strong { margin-top: 5px; font-size: clamp(16px,1.5vw,23px) }
+.comparison table, .netlist table { white-space: normal; table-layout: fixed; overflow-wrap: anywhere }
+.comparison :is(th,td), .netlist :is(th,td) { padding: 6px; font-size: 11.5px }
+.comparison th:first-child { width: 6% }
+.comparison th:nth-child(2) { width: 14% }
+.comparison td span { flex-wrap: wrap; justify-content: end }
+.viewer-actions [aria-pressed=true] { border-color: var(--accent); background: #2c2843 }
+.document-picker { flex-wrap: wrap }
+.document-picker input { min-width: 90px }
+.netlist { padding: 16px; overflow: auto; overflow-wrap: anywhere }
+.netlist > code { display: block; margin-top: 6px }
+.netlist > .panel, .netlist .metrics { margin-top: 12px }
+.netlist .table-wrap { max-height: 32vh }
+.netlist th:first-child { width: 35% }
+.netlist progress { width: 100%; height: 9px }
+.netlist :is(th,td):first-child { padding-left: 16px }
+.netlist :is(th,td):last-child { padding-right: 16px }
+.metrics.synthesis { grid-template-columns: repeat(3,minmax(0,1fr)) }
+.dashboard.compact { grid-template-rows: 32px auto auto minmax(180px,1fr) }
+.inspect-link { justify-self: start; padding: 9px 14px; color: #c7baff }
+.archive-id { max-width: 15vw; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap }

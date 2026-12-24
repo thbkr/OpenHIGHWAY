@@ -4,7 +4,7 @@ import type { ImportFilelistResponse, ImportFilesResponse, ProjectManifest, RtlS
 import type { OpenHighwayClient } from "./transport/client";
 import { Modal } from "./Modal";
 
-type Panel = "Import Files" | "Import Folder" | "Import .f Filelist" | "Auto-Detect RTL" | "Open in Explorer / Finder";
+type Panel = "Import Files" | "Import Folder" | "Import .f Filelist" | "Auto-Detect RTL" | "Reveal in Explorer/Finder";
 
 function Paths({ title, paths }: { title: string; paths: string[] }) {
   return <section className="import-paths">
@@ -13,7 +13,8 @@ function Paths({ title, paths }: { title: string; paths: string[] }) {
   </section>;
 }
 
-export function SourceTools({ client, disabled, selected, project, apply, refresh }: {
+export function SourceTools({ sourceDir, client, disabled, selected, project, apply, refresh }: {
+  sourceDir: string;
   client: OpenHighwayClient;
   disabled: boolean;
   selected?: string;
@@ -49,7 +50,7 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
   }
 
   async function copy(source_paths: string[]) {
-    const result = await client.importFilesToWorkspace({ source_paths, target_dir: "rtl" });
+    const result = await client.importFilesToWorkspace({ source_paths, target_dir: sourceDir });
     setImported(result);
     refresh();
   }
@@ -67,7 +68,7 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
         setFilelists([]);
         const files = await client.listWorkspaceTree();
         setFilelists(files.filter(e => !e.is_dir && /\.f$/i.test(e.path)).map(e => e.path));
-      } else if (next === "Open in Explorer / Finder") {
+      } else if (next === "Reveal in Explorer/Finder") {
         const result = await client.revealInFileManager(selected ?? "");
         if (!result.revealed) throw new Error("Could not reveal the selected path.");
         if (client.mode === "mock") setRevealed(result.path || "Workspace root");
@@ -85,6 +86,7 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
     const config = { ...project.config };
     if (result.suggested_clock_port) config[libre ? "CLOCK_PORT" : "clock_port"] = result.suggested_clock_port;
     apply({ ...project, config, source_files: result.rtl_files,
+      sim_files: [...new Set([...(project.sim_files ?? []), ...result.testbench_files, ...result.sim_helper_files])],
       top_module: result.suggested_top_module || project.top_module }, result.detected_modules);
     show(undefined);
   }
@@ -109,7 +111,7 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
       <button disabled={disabled} onClick={() => start("Import .f Filelist")}><FileInput />Import .f Filelist</button>
       <button className="purple" disabled={disabled} onClick={() => start("Auto-Detect RTL")}><ScanSearch />Auto-Detect RTL</button>
       <button className="push" disabled={disabled} title={selected || "Workspace root"}
-        onClick={() => start("Open in Explorer / Finder")}><FolderOpen />Open in Explorer / Finder</button>
+        onClick={() => start("Reveal in Explorer/Finder")}><FolderOpen />Reveal in Explorer/Finder</button>
     </div>
     {panel && <Modal title={panel} busy={busy} close={() => show(undefined)}>
       {busy && <p role="status">Working…</p>}
@@ -117,7 +119,7 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
       {revealed && <code>Simulated reveal · {revealed}</code>}
       {!busy && (panel === "Import Files" || panel === "Import Folder") && (
         imported ? <>
-          <Paths title="Copied into rtl/" paths={imported.imported_paths} />
+          <Paths title={"Copied into " + sourceDir + "/"} paths={imported.imported_paths} />
           {!!imported.skipped.length && <Paths title="Skipped" paths={imported.skipped} />}
           <div className="actions">
             <button className="cancel" onClick={() => show(undefined)}>Done</button>
@@ -129,8 +131,8 @@ export function SourceTools({ client, disabled, selected, project, apply, refres
             <textarea rows={4} value={input} onChange={e => edit(e.target.value)}
               placeholder={panel === "Import Folder" ? "apps/desktop/ui/examples/rtl" : "apps/desktop/ui/examples/rtl/counter.v"} />
           </label>
-          <small>Copy into rtl/ and review detected sources before updating the project.</small>
-          <div className="actions"><button className="primary" disabled={!paths.length}>Copy to rtl/</button></div>
+          <small>Copy into {sourceDir}/ and review detected sources before updating the project.</small>
+          <div className="actions"><button className="primary" disabled={!paths.length}>Copy to {sourceDir}/</button></div>
         </form>
       )}
       {panel === "Import .f Filelist" && <>

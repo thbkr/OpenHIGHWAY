@@ -58,12 +58,13 @@ export abstract class MockAnalysis extends MockWorkspace {
     const { topError, argsError } = simulationErrors(req);
     if (topError || argsError) throw new Error(topError || argsError);
     const files = await Promise.all([...extra_sources, testbench_file].map(path => this.readWorkspaceFile(path)));
-    const sources = [...project.source_files, ...extra_sources, testbench_file];
+    const design = req.source_files_override ?? project.source_files;
+    const sources = [...new Set([...design, ...extra_sources, testbench_file])];
     let simulator_used = simulator;
     if (simulator === "auto") {
       const usesSV = (text: string) => /\b(package|import|assert\s+property)\b/.test(text);
       let sv = sources.some(path => /\.svh?$/i.test(path)) || files.some(file => usesSV(file.content));
-      for (const path of project.source_files) {
+      for (const path of design) {
         if (sv) break;
         if (/\.vh?$/i.test(path)) {
           const file = await this.readWorkspaceFile(path).catch(() => null);
@@ -77,6 +78,7 @@ export abstract class MockAnalysis extends MockWorkspace {
     const stdout = [
       "Simulated testbench " + testbench_file,
       "Top module: " + (top || "auto"),
+      "Compile order: " + sources.join(" "),
       "Extra sources: " + extra_sources.join(" "),
       "Plusargs: " + plusargs.join(" "),
     ].join("\n");

@@ -1,0 +1,112 @@
+import { useState } from "react";
+import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
+import type { BackendInfo, CreateProjectRequest, ExecutionTargetConfig } from "./contracts/protocol";
+import { projectFolders, projectSlug } from "./projectFile";
+import type { OpenHighwayClient } from "./transport/client";
+import { workspacePath } from "./transport/workspace";
+
+export function defaultTarget(): ExecutionTargetConfig {
+  return /Win/i.test(navigator.platform || navigator.userAgent)
+    ? { kind: "docker", image: "", mounts: [] } : { kind: "local" };
+}
+
+export function CreateProject({ client, backends, busy, close, create }: {
+  client: OpenHighwayClient;
+  backends: BackendInfo[];
+  busy: boolean;
+  close: () => void;
+  create: (req: CreateProjectRequest) => void;
+}) {
+  const [name, setName] = useState("");
+  const [dir, setDir] = useState("");
+  const [paths, setPaths] = useState("");
+  const [copy, setCopy] = useState(true);
+  const [domain, setDomain] = useState<"digital" | "analog">("digital");
+  const [id, setId] = useState("orfs");
+  const [pdk, setPdk] = useState("");
+  const [kind, setKind] = useState(defaultTarget().kind);
+  const [error, fail] = useState("");
+  const [picking, setPicking] = useState(false);
+  const choices = backends.filter(b => b.supported_domains.includes(domain));
+  const backend = choices.find(b => b.id === id) ?? choices[0];
+  const selected = backend?.supported_pdks.includes(pdk) ? pdk : backend?.supported_pdks[0];
+  const location = (path: string) => client.mode === "tauri" ? path : workspacePath(path);
+
+  async function browse(what: "destination" | "files" | "folder") {
+    setPicking(true);
+    fail("");
+    try {
+      if (what === "destination") {
+        const path = await client.pickDirectory!(dir || undefined);
+        if (path) setDir(path);
+      } else {
+        const files = await client.pickImportPaths!(what === "folder");
+        setPaths(previous => [previous, ...files].filter(Boolean).join("\n"));
+      }
+    } catch (e) { fail(String(e)); }
+    finally { setPicking(false); }
+  }
+
+  function submit(form: HTMLFormElement) {
+    const data = new FormData(form);
+    const field = (key: string) => String(data.get(key) ?? "").trim();
+    const target: ExecutionTargetConfig = kind === "ssh_remote"
+      ? { kind, host: field("host"), user: field("user"), port: Number(field("port")), remote_workdir: field("workdir") }
+      : kind === "docker" ? { kind, image: "", mounts: [] } : { kind };
+    try {
+      fail("");
+      const files = paths.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(location);
+      create({ name: name.trim(), destination_dir: location(dir.trim()), domain, backend_id: backend.id,
+        pdk: selected, target, import_paths: [...new Set(files)], copy_sources: copy });
+    } catch (e) { fail(String(e)); }
+  }
+
+  return <form className="create-project" onSubmit={e => { e.preventDefault(); submit(e.currentTarget); }}>
+    <label>Project name<input autoFocus required placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
+    <label>Destination directory
+      <span className="input-row">
+        <input required value={dir} onChange={e => setDir(e.target.value)} placeholder="designs/my_design" spellCheck={false} />
+        {client.pickDirectory && <button type="button" className="browse" disabled={picking || busy}
+          onClick={() => browse("destination")}>Browse…</button>}
+      </span>
+    </label>
+    <div className="folder-preview">
+      <code>{(dir.trim() || "<destination>").replace(/[\\/]+$/, "")}/{projectSlug(name)}.ohw</code>
+      <small>{projectFolders.map(folder => folder + "/").join("   ")}</small>
+    </div>
+    <div className="project-options">
+      <label>Domain<select value={domain} onChange={e => { setDomain(e.target.value === "digital" ? "digital" : "analog"); setPdk(""); }}>
+        <option value="digital">Digital</option><option value="analog">Analog</option>
+      </select></label>
+      <label>Backend<select value={backend?.id} onChange={e => { setId(e.target.value); setPdk(""); }}>
+        {choices.map(b => <option key={b.id} value={b.id}>{b.id === "librelane" ? "LibreLane" : b.id.toUpperCase()}</option>)}
+      </select></label>
+      <label>PDK<select value={selected} onChange={e => setPdk(e.target.value)}>
+        {backend?.supported_pdks.map(p => <option key={p}>{p}</option>)}
+      </select></label>
+      <label>Execution target<select value={kind} onChange={e => setKind(e.target.value as typeof kind)}>
+        <option value="local">Local</option><option value="docker">Docker</option><option value="ssh_remote">Lab SSH Server</option>
+      </select></label>
+      {kind === "ssh_remote" && <>
+        <label>Host<input name="host" required /></label><label>User<input name="user" required /></label>
+        <label>Port<input name="port" type="number" min="1" max="65535" required defaultValue="22" /></label>
+        <label>Remote directory<input name="workdir" required defaultValue="~/openhighway" /></label>
+      </>}
+    </div>
+    <label>Initial files and folders (optional)
+      <textarea rows={3} placeholder="One file or folder per line" value={paths} onChange={e => setPaths(e.target.value)} />
+    </label>
+    {client.pickImportPaths ? <div className="input-row">
+      <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("files")}><FilePlus2 />Add Files</button>
+      <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("folder")}><FolderPlus />Add Folder</button>
+    </div> : <small>Use workspace-relative paths for the destination and imports.</small>}
+    <label className="inline-check"><input type="checkbox" checked={copy} onChange={e => setCopy(e.target.checked)} />Copy sources into project</label>
+    {error && <div className="error" role="alert">{error}</div>}
+    <div className="actions">
+      <button className="cancel" type="button" disabled={busy} onClick={close}>Cancel</button>
+      <button className="primary" disabled={busy || picking || !name.trim() || !dir.trim() || !selected}>
+        <FolderOpen />{busy ? "Creating…" : "Create & Open"}
+      </button>
+    </div>
+  </form>;
+}

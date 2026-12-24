@@ -41,7 +41,7 @@ export const examples = Object.fromEntries(
   Object.entries(files).map(([path, content]) => [path.replace("../examples/", exampleRoot), content]),
 );
 
-// The client has no run-history API. Keep example measurements separate from live plans.
+// Sample measurements for the offline mock transport.
 const corners: AnalogCornerMetrics[] = [
   {
     corner_name: "tt_25c",
@@ -117,6 +117,9 @@ export const runs: RunRecord[] = [
     succeeded: wns_ns >= 0 && !drc_violations,
     metrics: {
       digital: {
+        synth_area_um2: 21000 + i * 10,
+        instance_count: 1811,
+        sequential_count: 608,
         die_area_um2,
         utilization_pct,
         wns_ns,

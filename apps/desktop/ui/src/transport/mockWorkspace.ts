@@ -1,11 +1,12 @@
 import type {
+  CreateProjectRequest, ExtractOdbDefRequest, InspectTestbenchesRequest, LogLine, NetlistSummary,
   DesignReport, ImportFilesRequest, ImportFilelistRequest, PreflightRequest, RtlScanRequest,
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
   ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, RunRecord, StageCheckpoint, WorkspaceEntry,
 } from "../contracts/protocol";
 import { examples, projects, runs } from "../demo";
-import { ignored, parseFilelist, preflight, scan } from "./mockRtl";
-import { parseProject } from "../projectFile";
+import { ignored, inspect, parseFilelist, preflight, scan } from "./mockRtl";
+import { parseProject, projectFolders, projectSlug } from "../projectFile";
 import { inside, parentDir, workspacePath, type WorkspaceClient } from "./workspace";
 
 const now = () => new Date().toISOString();
@@ -36,6 +37,8 @@ function envelope(project: ProjectManifest) {
 
 export abstract class MockWorkspace implements WorkspaceClient {
   abstract listBackends(): Promise<BackendInfo[]>;
+  private logs = new Map<string, LogLine[]>();
+  private tops = new Map<string, string>();
   private entries = new Map<string, Entry>();
   private recent: RecentProjectEntry[] = [];
   private history = [...runs];
@@ -55,6 +58,8 @@ export abstract class MockWorkspace implements WorkspaceClient {
     this.put("rtl/counter_pkg.sv", "package counter_pkg; typedef logic [7:0] count_t; endpackage\n");
     this.put("rtl/defines.svh", "`define COUNTER_WIDTH 8\n");
     this.put("tb.sv", "module tb; initial $dumpfile(\"wave.vcd\"); endmodule\n");
+    this.put("sim/tb_picorv32.sv", 'module tb_picorv32; picorv32 dut(); assertions_a check_a(); initial if ($test$plusargs("TRACE")) $dumpvars; endmodule');
+    this.put("sim/legacy/tb_counter.v", "module tb_counter; counter dut(); endmodule");
     this.put("tran.csv", "time,v(in),v(out)\n");
     this.put("ac.raw", "Mock AC analysis\n");
     this.put("counter.fst", "Mock FST\n");
@@ -239,6 +244,7 @@ export abstract class MockWorkspace implements WorkspaceClient {
     if (!/\.(ohw|json)$/i.test(path)) throw new Error("Choose an .ohw or .json project.");
     const file = await this.readWorkspaceFile(path);
     const project = await this.parse(file.content);
+    this.tops.set(project.id, project.top_module);
     this.remember(file.path, project);
     return { path: file.path, project, runs: await this.listRuns(project.id) };
   }
@@ -266,6 +272,90 @@ export abstract class MockWorkspace implements WorkspaceClient {
   protected recordRun(record: RunRecord) {
     this.history.push(record);
     if (record.succeeded) this.seedCheckpoints(record.project_id, record.backend_id);
+  }
+
+  async createProject(req: CreateProjectRequest) {
+    const { backend_id, domain, pdk, target = null } = req;
+    const name = req.name.trim();
+    if (!name) throw new Error("Enter a project name.");
+    const dir = workspacePath(req.destination_dir);
+    const slug = projectSlug(name);
+    const path = dir + "/" + slug + ".ohw";
+    if (this.entries.has(path)) throw new Error("Project already exists.");
+    const paths = (req.import_paths ?? []).map(p => workspacePath(p));
+    paths.forEach(p => this.require(p));
+    const imports = new Map([...this.entries].filter(([p, file]) =>
+      !file.is_dir && !ignored.test(p) && paths.some(root => inside(p, root))));
+    const files = [...imports.keys()];
+    const report = scan(imports);
+    const copy = (folder: string, items: string[]) => items.map(p => {
+      if (req.copy_sources === false) return p;
+      const root = dir + "/" + folder + "/";
+      let dest = root + this.require(p).name;
+      if (this.entries.has(dest)) dest = root + p;
+      if (this.entries.has(dest)) throw new Error("File already exists: " + dest);
+      this.put(dest, this.require(p).content);
+      return dest;
+    });
+    for (const folder of projectFolders) this.ensureDir(dir + "/" + folder, true);
+    const source_files = copy("sources", [...report.rtl_files, ...files.filter(p => /\.(spice|sp|cir)$/i.test(p))]);
+    const sim_files = copy("sim", [...report.testbench_files, ...report.sim_helper_files]);
+    const constraints = copy("constraints", files.filter(p => /\.(sdc|xdc|pcf)$/i.test(p)));
+    const sdc = constraints.filter(p => /\.sdc$/i.test(p));
+    const config: ProjectManifest["config"] = {};
+    const clock = req.clock_port || report.suggested_clock_port;
+    if (clock) config[backend_id === "librelane" ? "CLOCK_PORT" : "clock_port"] = clock;
+    if (sdc.length === 1) config[backend_id === "librelane" ? "PNR_SDC_FILE" : "custom_sdc_file"] = sdc[0];
+    const stamp = now();
+    const project: ProjectManifest = {
+      id: slug + "-" + crypto.randomUUID(), name, domain, backend_id, pdk, config, macros: [],
+      top_module: req.top_module || report.suggested_top_module || "top",
+      source_files, sim_files, target: target ?? { kind: "local" }, created_at: stamp, updated_at: stamp,
+    };
+    this.put(path, envelope(project));
+    return this.openProject(path);
+  }
+
+  protected appendLogs(projectId: string, runId: string, lines: LogLine[]) {
+    const key = JSON.stringify([projectId, runId]);
+    this.logs.set(key, [...(this.logs.get(key) ?? []), ...lines]);
+  }
+
+  async getRunLogs(projectId: string, runId: string): Promise<LogLine[]> {
+    const lines = this.logs.get(JSON.stringify([projectId, runId]));
+    if (lines) return structuredClone(lines);
+    const sample = runs.find(r => r.project_id === projectId && r.run_id === runId);
+    return sample ? [{ seq: 1, timestamp: sample.started_at, severity: "info", text: "Sample run " + runId + " · " + sample.label }] : [];
+  }
+
+  async inspectTestbenches(req: InspectTestbenchesRequest) {
+    return inspect(this.entries, req);
+  }
+
+  async getNetlistSummary(project_id: string): Promise<NetlistSummary> {
+    const top_module = this.tops.get(project_id) ?? projects.find(p => p.id === project_id)?.top_module ?? "";
+    const { hierarchy_area: modules } = await this.getDesignReport(project_id);
+    if (!modules.length) return { project_id, top_module, modules, ports: [], cell_types: [],
+      total_instances: 0, sequential_count: 0, combinational_count: 0 };
+    return { project_id, top_module, modules, stage: "synth", total_instances: 1811,
+      sequential_count: 608, combinational_count: 1203, cell_area_um2: 21090,
+      cell_types: [
+        { cell_name: "and2_1", category: "combinational", count: 890 },
+        { cell_name: "dfxtp_1", category: "sequential", count: 608 },
+        { cell_name: "buf_2", category: "buffer", count: 313 },
+      ],
+      ports: [{ name: "clk", direction: "input", width: 1 }, { name: "q", direction: "output", width: 8 }],
+    };
+  }
+
+  async extractOdbDef({ project, odb_path }: ExtractOdbDefRequest) {
+    const file = await this.readWorkspaceFile(odb_path);
+    if (!/\.odb$/i.test(file.path) || /1_synth/i.test(file.path)) throw new Error("Choose a physical checkpoint.");
+    const sibling = file.path.replace(/\.odb$/i, ".def");
+    if ((this.entries.get(sibling)?.modified_at ?? "") >= (file.modified_at ?? "")) return { def_path: sibling };
+    const def_path = workspacePath(".openhighway-work/" + project.id + "/odb-cache/" + sibling.split("/").pop());
+    this.put(def_path, "DESIGN " + project.top_module + " ;\nEND DESIGN\n");
+    return { def_path };
   }
 
   async listTemplates() {
@@ -315,13 +405,12 @@ export abstract class MockWorkspace implements WorkspaceClient {
   private seedCheckpoints(id: string, backend: string) {
     if (backend === "spice") return;
     const dir = ".openhighway-work/" + id.replace(/[^a-zA-Z0-9_-]/g, "_") + "/";
-    const stages = backend === "librelane" ? ["synth", "floorplan", "place", "cts", "route", "signoff"]
-      : ["floorplan", "place", "cts", "route", "finish"];
+    const stages = ["synth", "floorplan", "place", "cts", "route", backend === "librelane" ? "signoff" : "finish"];
     this.checkpoints.set(id, stages.map((node_id, i) => {
       const final = i === stages.length - 1;
       const name = final ? "6_final" : (i + 7 - stages.length) + "_" + node_id;
       const base = dir + name;
-      this.put(base + ".def", "DESIGN " + name + " ;\nEND DESIGN\n");
+      if (i > 1) this.put(base + ".def", "DESIGN " + name + " ;\nEND DESIGN\n");
       this.put(base + ".odb", "Mock OpenDB");
       if (final) this.put(base + ".gds", "Mock GDSII");
       return {

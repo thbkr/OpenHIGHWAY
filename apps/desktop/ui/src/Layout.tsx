@@ -1,6 +1,7 @@
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import type { ProjectManifest, ExternalViewerKind, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import { NetlistInspector } from "./NetlistInspector";
 import { attachRuler, matchesPreset, presets } from "./layoutTools";
 import type { OpenHighwayClient } from "./transport/client";
 
@@ -22,9 +23,10 @@ function layerKey(layer: LayerInfo) {
   return `${layer.gds_layer}/${layer.gds_datatype}`;
 }
 
-export function layoutDocument(metrics?: RunMetrics) {
+export function layoutDocument(metrics?: RunMetrics, sample = false) {
   const id = metrics?.extra.layout_document;
-  return typeof id === "string" && id.trim() ? id : demo;
+  if (typeof id === "string" && id.trim() && id !== demo) return id;
+  return sample ? demo : "";
 }
 
 function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
@@ -449,7 +451,9 @@ export function LayoutPreview({ client, documentId, open }: DocumentProps & { op
       <span className="panel-title">
         Layout preview <Expand size={15} />
       </span>
-      <DocumentView key={documentId} client={client} documentId={documentId} preview />
+      {documentId && !/\.odb$/i.test(documentId)
+        ? <DocumentView key={documentId} client={client} documentId={documentId} preview />
+        : <span className="layout-message">Open Layout</span>}
     </button>
   );
 }
@@ -461,16 +465,39 @@ const viewers = [
   ["surfer", "Surfer"],
 ] as const;
 
+function ExtractedLayout({ client, project, odb_path }: {
+  client: OpenHighwayClient; project: ProjectManifest; odb_path: string;
+}) {
+  const [def, setDef] = useState("");
+  const [error, fail] = useState("");
+  useEffect(() => {
+    let active = true;
+    // Defer past StrictMode's mount probe to avoid starting OpenROAD twice.
+    const timer = setTimeout(() => {
+      client.extractOdbDef({ project, odb_path }).then(
+        result => { if (active) setDef(result.def_path); },
+        e => { if (active) fail(String(e)); },
+      );
+    }, 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [client, project, odb_path]);
+  if (error) return <div className="layout-message" role="alert">{error}</div>;
+  if (!def) return <div className="layout-message" role="status">Extracting DEF from {odb_path}…</div>;
+  return <DocumentView client={client} documentId={def} />;
+}
+
 export function Layout({
-  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, sources,
+  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project,
 }: DocumentProps & {
   checkpoints: StageCheckpoint[];
   checkpointError: string;
   artifact?: string;
   refresh: () => void;
-  sources: string[];
+  project: ProjectManifest;
 }) {
+  const sources = project.source_files;
   const initial = artifact ?? result;
+  const [inspect, setInspect] = useState(false);
   const [documentId, select] = useState(initial);
   const [path, setPath] = useState(initial === demo ? "" : initial);
   const [revision, setRevision] = useState(0);
@@ -481,7 +508,12 @@ export function Layout({
     [cp.def_path, cp.odb_path, cp.gds_path].flatMap((file) => file ? [{ label: cp.label, file }] : []),
   );
 
+  const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
+  const synth = /(^|[\\/])1_synth(?:[._-]|$)/i.test(documentId) || stage?.node_id === "synth" || stage?.label === "1_synth";
+  const physical = /\.odb$/i.test(documentId) && stage?.def_path ? stage.def_path : documentId;
+
   function open(id: string) {
+    setInspect(false);
     select(id);
     setPath(id === demo ? "" : id);
     setRevision((n) => n + 1);
@@ -518,8 +550,8 @@ export function Layout({
       <div>
         <form className="strip document-picker" onSubmit={(e) => { e.preventDefault(); open(path.trim()); }}>
           <Scan />
-          <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>demo_soc</button>
-          {result !== demo && (
+          {client.mode === "mock" && <button type="button" aria-pressed={documentId === demo} onClick={() => open(demo)}>demo_soc</button>}
+          {result && result !== demo && (
             <button type="button" title={result} aria-pressed={documentId === result} onClick={() => open(result)}>
               Run result
             </button>
@@ -537,6 +569,10 @@ export function Layout({
           <button disabled={!path.trim()}>Open</button>
         </form>
         <div className="strip viewer-actions">
+          <button className="purple" aria-pressed={inspect || synth}
+            onClick={() => synth ? open(result === documentId ? "" : result) : setInspect(!inspect)}>
+            Netlist Inspector
+          </button>
           {viewers.map(([viewer, name]) => (
             <button disabled={launching} key={viewer} onClick={() => launch(viewer)}>
               <SquareArrowOutUpRight />{name}
@@ -547,13 +583,16 @@ export function Layout({
         {error && <div className="error" role="alert">{error}</div>}
         {message && <div className="strip green" role="status">{message}</div>}
       </div>
-      {documentId === demo || /\.(def|gds|gdsii)$/i.test(documentId) ? (
-        <DocumentView key={revision} client={client} documentId={documentId}
+      {inspect || synth ? (
+        <NetlistInspector key={revision} client={client} projectId={project.id} />
+      ) : /\.odb$/i.test(physical) ? (
+        <ExtractedLayout key={revision} client={client} project={project} odb_path={physical} />
+      ) : (client.mode === "mock" && physical === demo) || /\.(def|gds|gdsii)$/i.test(physical) ? (
+        <DocumentView key={revision} client={client} documentId={physical}
           metrics={documentId === result ? metrics : undefined} />
       ) : (
         <div className="layout-message">
-          <code>{documentId}</code>
-          <p>{/\.odb$/i.test(documentId) ? "Open this database with OpenROAD GUI." : "Choose an external viewer above."}</p>
+          {documentId ? "Choose an external viewer above." : "Select a checkpoint, inspect synthesis or open a DEF / GDS file."}
         </div>
       )}
     </div>

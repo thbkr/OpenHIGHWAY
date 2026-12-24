@@ -19,11 +19,12 @@ import { searchKeymap } from "@codemirror/search";
 import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
-import { ArrowDown, ArrowUp, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
+import { ArrowDown, ArrowUp, ChevronDown, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
 import type { ProjectManifest, WorkspaceEntry } from "./contracts/protocol";
 import { inside, parentDir, workspacePath } from "./transport/workspace";
 import { SourceTools } from "./SourceTools";
 import type { OpenHighwayClient } from "./transport/client";
+import { projectFolders } from "./projectFile";
 import { packagesFirst } from "./hdl";
 import { WorkspaceTree } from "./WorkspaceTree";
 import { Modal, saveShortcut } from "./Modal";
@@ -51,7 +52,7 @@ const colors = syntaxHighlighting(
 
 export type SourceLocation = { path: string; line?: number | null };
 type Buffer = { location?: SourceLocation; path: string; saved: string; text: string };
-type Action = "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
+type Action = "Add Sim Files" | "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
 function Editor({ location, path, text, edit }: { location?: SourceLocation; path: string; text: string; edit: (text: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -114,6 +115,17 @@ export default function Sources({ location, client, active, project, apply, clea
   openProject: (path: string) => Promise<void>;
 }) {
   const sources = project.source_files;
+  const simulation = project.sim_files ?? [];
+  const [entries, setEntries] = useState<WorkspaceEntry[]>([]);
+  const [simPaths, setSimPaths] = useState("");
+  const folder = parentDir(projectPath.replaceAll("\\", "/"));
+  const [workspace, showWorkspace] = useState(false);
+  const root = folder && entries.some(e => e.is_dir && parentDir(e.path) === folder && projectFolders.includes(e.name))
+    ? folder + "/" : "";
+  const constraints = [...new Set([
+    ...[project.config.custom_sdc_file, project.config.PNR_SDC_FILE].filter((v): v is string => typeof v === "string" && !!v),
+    ...entries.filter(e => !e.is_dir && e.path.startsWith(root + "constraints/")).map(e => e.path),
+  ])];
   const [entry, select] = useState<WorkspaceEntry>();
   const [buffer, setBuffer] = useState<Buffer>();
   const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
@@ -236,7 +248,47 @@ export default function Sources({ location, client, active, project, apply, clea
     return () => document.removeEventListener("keydown", shortcut);
   });
 
+  function remapFiles(old: string, to?: string) {
+    const move = (p: string) => !inside(p, old) ? p : to ? to + p.slice(old.length) : "";
+    const remap = (files: string[]) => [...new Set(files.map(move).filter(Boolean))];
+    const config = { ...project.config };
+    for (const key of ["custom_sdc_file", "PNR_SDC_FILE"]) {
+      const path = config[key];
+      if (typeof path !== "string" || !inside(path, old)) continue;
+      if (to) config[key] = move(path);
+      else delete config[key];
+    }
+    apply({ ...project, config, source_files: remap(sources), sim_files: project.sim_files && remap(simulation) });
+  }
+
+  function addSim(files: string[]) {
+    const sim_files = [...new Set([...simulation, ...files])];
+    apply({ ...project, sim_files, source_files: sources.filter(p => !sim_files.includes(p)) });
+  }
+
+  function addSimulationFiles() {
+    if (!client.pickImportPaths) {
+      setSimPaths("");
+      show("Add Sim Files");
+      return;
+    }
+    void perform(async () => {
+      const source_paths = await client.pickImportPaths!(false);
+      if (!source_paths.length) return;
+      const result = await client.importFilesToWorkspace({ source_paths, target_dir: root + "sim" });
+      if (result.imported_paths.length) addSim(result.imported_paths);
+      refresh(n => n + 1);
+      if (result.skipped.length) throw new Error(result.skipped.join(", "));
+    });
+  }
+
   async function submit(input: string) {
+    if (action === "Add Sim Files") {
+      const paths = simPaths.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(p => workspacePath(p));
+      if (!paths.length) throw new Error("Choose at least one simulation file.");
+      addSim(paths);
+      return;
+    }
     const path = action === "Delete" ? "" : workspacePath(input.trim());
     if (action === "New File" || action === "Save File As") {
       if (path === buffer?.path) throw new Error("Choose a new path or use Save.");
@@ -264,13 +316,13 @@ export default function Sources({ location, client, active, project, apply, clea
         if (buffer && inside(buffer.path, old)) setBuffer(undefined);
         if (projectPath && inside(projectPath, old)) relocate("");
         select(undefined);
-        if (sources.some((p) => inside(p, old))) update(sources.filter((p) => !inside(p, old)));
+        remapFiles(old);
       } else {
         const moved = await client.renameWorkspaceEntry(old, path);
         const move = (p: string) => inside(p, old) ? moved.path + p.slice(old.length) : p;
         if (buffer) setBuffer((prev) => prev && { ...prev, path: move(prev.path) });
         if (projectPath && inside(projectPath, old)) relocate(move(projectPath));
-        if (sources.some((p) => inside(p, old))) update([...new Set(sources.map(move))]);
+        remapFiles(old, moved.path);
         reveal(moved);
       }
     }
@@ -278,39 +330,13 @@ export default function Sources({ location, client, active, project, apply, clea
   }
 
   const initial = action === "Rename / Move" ? entry?.path :
-    action === "Save File As" ? buffer?.path : dir ? dir + "/" : "";
+    action === "Save File As" ? buffer?.path : dir ? dir + "/" : workspace ? "" : root;
   return (
     <div className="sources">
-      <SourceTools {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
+      <SourceTools sourceDir={root + "sources"} {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
       <aside>
-        <h3>Workspace
-          <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
-        </h3>
-        <div className="tree-tools">
-          <button title="New File" disabled={disabled} onClick={() => show("New File")}><FilePlus2 /></button>
-          <button title="New Folder" disabled={disabled} onClick={() => show("New Folder")}><FolderPlus /></button>
-          <button title="Rename / Move" disabled={disabled || !entry} onClick={() => show("Rename / Move")}><Pencil /></button>
-          <button title="Delete" disabled={disabled || !entry} onClick={() => show("Delete")}><Trash2 /></button>
-        </div>
-        <div className="file-tree">
-          <WorkspaceTree client={client} dir="" revision={revision} expanded={expanded} selected={entry?.path}
-            select={choose} sources={sources} disabled={disabled} />
-        </div>
-        {entry && (
-          <div className="tree-selection">
-            <code>{entry.path}</code>
-            {!entry.is_dir && /\.(json|ohw)$/i.test(entry.path) && (
-              <button disabled={disabled} onClick={() => void perform(() => openProject(entry.path))}>Open Project</button>
-            )}
-            {!entry.is_dir && !/\.ohw$/i.test(entry.path) && (
-              <button disabled={disabled} onClick={() => update(included ? sources.filter((p) => p !== entry.path) : [...sources, entry.path])}>
-                {included ? "Remove from" : "Add to"} Project Sources
-              </button>
-            )}
-          </div>
-        )}
-        <section className="compile-order" aria-label="Project Sources (Compile Order)">
-          <h3>Project Sources <small>({sources.length})</small></h3>
+        <details open className="compile-order">
+          <summary><ChevronDown />Design Sources <small>({sources.length})</small></summary>
           <div className="order-tools">
             <small>Compile Order</small>
             <button className="push" title="Move packages and headers to the front"
@@ -318,7 +344,7 @@ export default function Sources({ location, client, active, project, apply, clea
               Packages First
             </button>
           </div>
-          {!sources.length && <small>Add files from the workspace above.</small>}
+          {!sources.length && <small>Add design files from the folder browser.</small>}
           <ol>
             {sources.map((path, i) => {
               const name = path.split(/[\\/]/).pop()!;
@@ -341,7 +367,55 @@ export default function Sources({ location, client, active, project, apply, clea
               );
             })}
           </ol>
-        </section>
+        </details>
+        {[{ title: "Simulation Sources", paths: simulation }, { title: "Constraints", paths: constraints }].map(({ title, paths }) =>
+          <details open className="source-group" key={title}>
+            <summary><ChevronDown />{title} <small>({paths.length})</small></summary>
+            {paths.map(path => <div key={path}>
+              <button title={path} aria-pressed={buffer?.path === path} disabled={disabled}
+                onClick={() => choose({ path, name: path.split("/").pop()!, is_dir: false })}>{path}</button>
+              {paths === simulation && <button disabled={disabled} title="Remove simulation source"
+                aria-label={"Remove " + path} onClick={() => apply({ ...project, sim_files: simulation.filter(p => p !== path) })}><X /></button>}
+            </div>)}
+            {paths === simulation ? <button disabled={disabled} onClick={addSimulationFiles}>+ Add Sim Files</button>
+              : !paths.length && <small>No constraints linked.</small>}
+          </details>)}
+        <details open className="project-tree">
+          <summary><ChevronDown />Project Folder Browser</summary>
+          <h3>{root ? <button className="purple" onClick={() => showWorkspace(!workspace)}>
+              {workspace ? "Show project folder" : "Show full workspace"}
+            </button> : "Workspace"}
+            <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
+          </h3>
+          <div className="tree-tools">
+            <button title="New File" disabled={disabled} onClick={() => show("New File")}><FilePlus2 /></button>
+            <button title="New Folder" disabled={disabled} onClick={() => show("New Folder")}><FolderPlus /></button>
+            <button title="Rename / Move" disabled={disabled || !entry} onClick={() => show("Rename / Move")}><Pencil /></button>
+            <button title="Delete" disabled={disabled || !entry} onClick={() => show("Delete")}><Trash2 /></button>
+          </div>
+          <div className="file-tree">
+            <WorkspaceTree client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
+              select={choose} sources={[...sources, ...simulation, ...constraints]} disabled={disabled} />
+          </div>
+          {entry && (
+            <div className="tree-selection">
+              <code>{entry.path}</code>
+              {!entry.is_dir && /\.(json|ohw)$/i.test(entry.path) && (
+                <button disabled={disabled} onClick={() => void perform(() => openProject(entry.path))}>Open Project</button>
+              )}
+              {!entry.is_dir && !simulation.includes(entry.path) && /\.s?vh?$/i.test(entry.path) && (
+                <button disabled={disabled} onClick={() => addSim([entry.path])}>
+                  {included ? "Move to" : "Add to"} Simulation Sources
+                </button>
+              )}
+              {!entry.is_dir && !simulation.includes(entry.path) && !constraints.includes(entry.path) && !/\.ohw$/i.test(entry.path) && (
+                <button disabled={disabled} onClick={() => update(included ? sources.filter((p) => p !== entry.path) : [...sources, entry.path])}>
+                  {included ? "Remove from" : "Add to"} Design Sources
+                </button>
+              )}
+            </div>
+          )}
+        </details>
       </aside>
       <div className="editor">
         <div className="strip">
@@ -362,7 +436,18 @@ export default function Sources({ location, client, active, project, apply, clea
             const input = String(new FormData(e.currentTarget).get("path") ?? "");
             void perform(() => submit(input));
           }}>
-            {action === "Delete" ? (
+            {action === "Add Sim Files" ? <>
+              <label>Simulation paths (one per line)
+                <textarea rows={4} required value={simPaths} onChange={e => setSimPaths(e.target.value)} />
+              </label>
+              <fieldset className="sim-extras"><legend>Workspace files</legend><div>
+                {entries.filter(e => !e.is_dir && /\.s?vh?$/i.test(e.path) && !simulation.includes(e.path)).map(({ path }) => {
+                  const paths = simPaths.split("\n").filter(Boolean);
+                  return <label key={path}><input type="checkbox" checked={paths.includes(path)} onChange={e =>
+                    setSimPaths((e.target.checked ? [...paths, path] : paths.filter(p => p !== path)).join("\n"))} />{path}</label>;
+                })}
+              </div></fieldset>
+            </> : action === "Delete" ? (
               <p>Permanently delete <strong>{entry?.path}</strong>{entry?.is_dir && " and all its contents"}?
                 {buffer && dirty && inside(buffer.path, entry!.path) && " Unsaved changes will be lost."}</p>
             ) : (
@@ -372,7 +457,7 @@ export default function Sources({ location, client, active, project, apply, clea
             <div className="actions">
               <button type="button" className="cancel" disabled={busy} onClick={() => show()}>Cancel</button>
               <button className={action === "Delete" ? "danger" : "primary"} disabled={disabled}>
-                {action === "Save File As" ? "Save As" : action === "New Folder" || action === "New File" ? "Create" : action}
+                {action === "Add Sim Files" ? "Add Files" : action === "Save File As" ? "Save As" : action === "New Folder" || action === "New File" ? "Create" : action}
               </button>
             </div>
           </form>

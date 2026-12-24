@@ -144,8 +144,8 @@ export function Navigator({
 
 const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts", "Diagnostics"] as const;
 const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox, Stethoscope];
-type DockProps = Selection & { diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+type DockProps = Selection & { archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
+export function Dock({ archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -194,12 +194,13 @@ export function Dock({ diagnostics, count, logs, clear, nodes, selected, select,
               }}
             >
               <Icon />
-              {name}
+              {i === 0 && archivedId ? "Run Logs" : name}
               {i === 4 && <small>{count}</small>}
               {(i === 1 || i === 2) && <small>{filtered[i].length}</small>}
             </button>
           );
         })}
+        {archivedId && tab < 3 && <code className="archive-id" title={archivedId}>{archivedId}</code>}
         <div className="spacer" />
         {selected && tab !== 4 && (
           <button className="filter" title="Clear stage filter" onClick={() => select()}>
@@ -245,7 +246,7 @@ export function Dock({ diagnostics, count, logs, clear, nodes, selected, select,
             ) : (
               <p>No artifacts reported for this plan.</p>
             )
-          ) : rows.length ? (
+          ) : loading ? <p role="status">Loading run logs…</p> : rows.length ? (
             <div style={{ height: virtual.getTotalSize() }}>
               {virtual.getVirtualItems().map((item) => {
                 const line = rows[item.index];
@@ -266,7 +267,7 @@ export function Dock({ diagnostics, count, logs, clear, nodes, selected, select,
               })}
             </div>
           ) : (
-            <p>{selected || query ? "No matching entries." : "No " + tabs[tab].toLowerCase() + "."}</p>
+            <p>{selected || query ? "No matching entries." : archivedId && tab === 0 ? "No saved logs for this run." : "No " + tabs[tab].toLowerCase() + "."}</p>
           )}
         </div>
       )}

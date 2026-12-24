@@ -9,9 +9,9 @@ import type {
   RunRecord,
   SweepRecord,
 } from "./contracts/protocol";
-import { projects, runs as samples } from "./demo";
 import type { OpenHighwayClient } from "./transport/client";
-import { sampleSession } from "./transport/simulate";
+
+const emptyLogs: LogLine[] = [];
 
 type Session = {
   nodes: FlowNode[];
@@ -51,12 +51,19 @@ function update(session: Session, event: AppEvent, now: string): Session {
   }
 }
 
-export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph?: FlowGraph) {
+export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
+  initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session) {
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
-  const [history, setHistory] = useState<RunRecord[]>(client.mode === "mock" ? samples : []);
+  const [history, setHistory] = useState(initialRuns);
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
   const [sweepError, setSweepError] = useState("");
-  const [review, selectRun] = useState<string>();
+  const [review, setReview] = useState<string>();
+  const [logRevision, reload] = useState(0);
+  const [archive, setArchive] = useState<{ key: string; lines: LogLine[]; error?: string }>();
+  function selectRun(runId?: string) {
+    setReview(runId);
+    reload(n => n + 1);
+  }
   const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
   const connected = !!graph && graph === subscribedGraph;
   const [starting, setStarting] = useState(false);
@@ -64,13 +71,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
 
   useEffect(() => {
     setError("");
-    selectRun(undefined);
     if (!graph) {
       setSession({ nodes: [], logs: [] });
       return;
     }
     setSession(
-      client.mode === "mock" && project === projects[0]
+      sampleSession
         ? sampleSession(graph)
         : { nodes: graph.nodes, logs: [] },
     );
@@ -101,7 +107,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         if (event.event === "run_started") {
           if (event.graph.id !== graph.id || event.graph.backend_id !== graph.backend_id) return;
           setStarting(false);
-          selectRun(undefined);
+          setReview(undefined);
         }
         if (event.event === "run_finished") {
           const { record } = event;
@@ -130,7 +136,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, project]);
+  }, [client, graph, project, sampleSession]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
@@ -168,8 +174,26 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
 
   const runs = history.filter((r) => r.project_id === project.id && r.backend_id === project.backend_id);
   const selected = runs.find((r) => r.run_id === review) ?? (session.active ? undefined : runs.at(-1));
+  // Keep archived logs separate so a late response cannot replace the live stream.
+  const showSession = !review && (sampleSession || session.runId === selected?.run_id);
+  const archivedId = showSession ? undefined : selected?.run_id;
+  const key = JSON.stringify([project.id, archivedId, logRevision]);
+  useEffect(() => {
+    if (!archivedId) return;
+    let active = true;
+    client.getRunLogs(project.id, archivedId).then(
+      lines => { if (active) setArchive({ key, lines }); },
+      e => { if (active) setArchive({ key, lines: [], error: String(e) }); },
+    );
+    return () => { active = false; };
+  }, [client, project.id, archivedId, key]);
+  const loaded = archive?.key === key ? archive : undefined;
   return {
     ...session,
+    logRevision,
+    archivedId,
+    loadingLogs: !!archivedId && !loaded,
+    logs: archivedId ? loaded?.lines ?? emptyLogs : session.logs,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
     sweepError,
     runs,
@@ -178,11 +202,14 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     selectRun,
     metrics: selected?.metrics ?? session.metrics,
     connected,
-    error,
-    dismiss: () => setError(""),
+    error: error || loaded?.error,
+    dismiss: () => {
+      setError("");
+      if (loaded?.error) setArchive({ key, lines: [] });
+    },
     start,
     cancel,
     running,
-    clear: () => setSession((prev) => ({ ...prev, logs: [] })),
+    clear: () => archivedId ? setArchive({ key, lines: [] }) : setSession((prev) => ({ ...prev, logs: [] })),
   };
 }

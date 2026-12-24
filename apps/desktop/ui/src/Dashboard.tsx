@@ -17,7 +17,7 @@ import {
 } from "lucide-react";
 import type { DesignReport, AnalogCornerMetrics, DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { LayoutPreview, layoutDocument } from "./Layout";
+import { LayoutPreview } from "./Layout";
 
 function fmt(value?: number | null, decimals = 2, signed = false) {
   if (value == null) return "—";
@@ -35,8 +35,15 @@ const checks = [
   ["Antenna", "antenna_violations"],
 ] as const;
 
+function hasSynthesis(data: DigitalMetrics) {
+  return data.synth_area_um2 != null || data.instance_count != null || data.sequential_count != null;
+}
+
 function Summary({ data }: { data: DigitalMetrics }) {
   const cards = [
+    [Box, "Synth Cell Area (µm²)", fmt(data.synth_area_um2), "", "purple"],
+    [Cpu, "Instances", fmt(data.instance_count, 0), "", "blue"],
+    [Activity, "Sequential (FFs)", fmt(data.sequential_count, 0), "", "cyan"],
     [Box, "Die area", fmt(data.die_area_um2, 0), "µm²", "purple"],
     [Cpu, "Utilization", fmt(data.utilization_pct, 1), "%", "blue"],
     [
@@ -49,9 +56,11 @@ function Summary({ data }: { data: DigitalMetrics }) {
     [Gauge, "Fmax", fmt(data.fmax_mhz, 1), "MHz", "cyan"],
     [Zap, "Total power", fmt(data.total_power_mw, 1), "mW", "amber"],
   ] as const;
+  const synthOnly = hasSynthesis(data) && [data.die_area_um2, data.utilization_pct, data.wns_ns,
+    data.tns_ns, data.fmax_mhz, data.total_power_mw].every(n => n == null);
   return (
-    <div className="metrics">
-      {cards.map(([Icon, label, value, unit, color]) => (
+    <div className={synthOnly ? "metrics synthesis" : "metrics"}>
+      {(synthOnly ? cards.slice(0, 3) : cards).map(([Icon, label, value, unit, color]) => (
         <div className="panel metric" key={label}>
           <span>
             <Icon className={color} />
@@ -311,6 +320,7 @@ export function Dashboard({
   client,
   open,
   analog,
+  documentId,
   projectName,
   projectId,
   reportRevision,
@@ -321,7 +331,8 @@ export function Dashboard({
   live,
 }: {
   client: OpenHighwayClient;
-  open: () => void;
+  documentId: string;
+  open: (path?: string) => void;
   analog: boolean;
   projectName: string;
   projectId: string;
@@ -342,9 +353,11 @@ export function Dashboard({
   const corners = metrics?.analog_corners ?? [];
   const signoff = metrics?.extra.signoff as Signoff | undefined;
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
+  const synthesis = !analog && !documentId && hasSynthesis(data);
+  const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
   const count = pvt ? corners.length : runs.length;
   return (
-    <div className={analog ? "dashboard analog" : "dashboard"}>
+    <div className={analog ? "dashboard analog" : compact ? "dashboard compact" : "dashboard"}>
       <div className="dash-head">
         <h2>Run overview</h2>
         <label className="selector">
@@ -391,15 +404,17 @@ export function Dashboard({
             <Summary data={data} />
             {signoff && <SignoffChecks data={signoff} />}
           </div>
-          <div className="charts">
+          {compact ? <button className="panel inspect-link" onClick={() => open("1_synth")}>
+            <Cpu />Open Synthesis Netlist Inspector
+          </button> : <div className="charts">
             <Trend records={runs} selected={index} select={select} />
             <LayoutPreview
               key={selected?.run_id}
               client={client}
-              documentId={layoutDocument(metrics)}
-              open={open}
+              documentId={documentId}
+              open={() => open()}
             />
-          </div>
+          </div>}
         </>
       )}
       <div className="panel comparison">
@@ -431,7 +446,10 @@ export function Dashboard({
                   {[
                     "Run",
                     "Label",
-                    "Area (µm²)",
+                    "Instances",
+                    "FFs",
+                    "Cell Area (µm²)",
+                    "Die / Synth (µm²)",
                     "Utilization",
                     "WNS (ns)",
                     "TNS (ns)",
@@ -452,12 +470,15 @@ export function Dashboard({
                     return (
                       <tr key={run_id} className={index === i ? "current" : ""} onClick={() => select(i)}>
                         <td>
-                          <button title={run_id} onClick={() => select(i)}>
+                          <button title={run_id}>
                             #{i + 1}
                           </button>
                         </td>
                         <td>{label}</td>
-                        <td>{fmt(d.die_area_um2, 0)}</td>
+                        <td>{fmt(d.instance_count, 0)}</td>
+                        <td>{fmt(d.sequential_count, 0)}</td>
+                        <td>{fmt(d.synth_area_um2)}</td>
+                        <td title={d.die_area_um2 == null ? "Synth Cell Area" : "Die Area"}>{fmt(d.die_area_um2 ?? d.synth_area_um2)}</td>
                         <td>
                           {fmt(d.utilization_pct, 1)}
                           {d.utilization_pct != null && "%"}
