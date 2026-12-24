@@ -30,6 +30,7 @@ mod v033;
 mod v034;
 mod v040;
 mod v050;
+mod v051;
 mod windows;
 mod workspace;
 
@@ -338,6 +339,11 @@ fn main() {
             v050::cancel_monte_carlo,
             v050::list_monte_carlo_runs,
             v050::render_schematic_preview,
+            v051::run_analog_verify,
+            v051::cancel_analog_verify,
+            v051::extract_analog_pex,
+            v051::cancel_analog_pex,
+            v051::package_analog_macro,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,

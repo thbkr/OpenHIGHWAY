@@ -1112,3 +1112,88 @@ async fn settings_of_analog_projects_are_checked_before_a_run() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn analog_layouts_are_verified_extracted_and_packaged() {
+    let root = new_workspace("server-analog-layouts");
+    let app = app_in(root.clone(), flow_backends());
+    for path in ["/api/analog/verify/cancel", "/api/analog/pex/cancel"] {
+        let (status, reply) = post_json(&app, path, json!({ "project_id": "p1" })).await;
+        assert_eq!(
+            (status, reply),
+            (StatusCode::OK, json!({ "cancelled": false }))
+        );
+    }
+
+    let mut request = json!({ "project": project(), "layout_path": "stage.gds" });
+    request["project"]["domain"] = json!("analog");
+    request["project"]["backend_id"] = json!("spice");
+    request["project"]["pdk"] = json!("asap7");
+    let (verify, pex) = ("/api/analog/verify", "/api/analog/pex");
+    let package = "/api/analog/package-macro";
+    for path in [verify, pex] {
+        let (status, result) = post_json(&app, path, request.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{result}");
+        assert_eq!(result["supported"], false);
+    }
+    let (status, reply) = post_json(&app, package, request.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    request["project"]["pdk"] = json!("sky130A");
+    for path in [verify, pex, package] {
+        for (layout, expected) in [("../a.gds", 400), ("a.txt", 400), ("none.gds", 404)] {
+            request["layout_path"] = json!(layout);
+            let (status, reply) = post_json(&app, path, request.clone()).await;
+            assert_eq!(status.as_u16(), expected, "{path} {layout}: {reply}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// With a stand-in for Magic that does not end by itself.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_has_one_analog_job_that_can_be_cancelled() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = new_workspace("server-analog-jobs");
+    let app = app_in(root.clone(), flow_backends());
+    let rc = root.join("tools/share/pdk/sky130A/libs.tech/magic");
+    std::fs::create_dir_all(&rc).unwrap();
+    std::fs::write(rc.join("sky130A.magicrc"), "").unwrap();
+    std::fs::write(root.join("stage.gds"), "layout").unwrap();
+    let magic = root.join("tools/bin/magic");
+    std::fs::create_dir_all(root.join("tools/bin")).unwrap();
+    let script = format!("#!/bin/sh\n: > '{}/started'\nsleep 60\n", root.display());
+    std::fs::write(&magic, script).unwrap();
+    std::fs::set_permissions(magic, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let mut request = json!({ "project": project(), "layout_path": "stage.gds", "run_lvs": false });
+    request["project"]["pdk"] = json!("sky130A");
+    request["project"]["target"] =
+        json!({ "kind": "local", "tool_root": root.join("tools").to_str() });
+    let id = request["project"]["id"].clone();
+    let (verify, pex) = ("/api/analog/verify", "/api/analog/pex");
+    for (path, other) in [(verify, pex), (pex, verify)] {
+        let pending = tokio::spawn({
+            let (app, request) = (app.clone(), request.clone());
+            async move { post_json(&app, path, request).await }
+        });
+        while !root.join("started").exists() {
+            assert!(!pending.is_finished());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        for path in [verify, pex] {
+            let (status, reply) = post_json(&app, path, request.clone()).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+        }
+        let body = json!({ "project_id": id });
+        for (path, cancelled) in [(other, false), (path, true)] {
+            let uri = format!("{path}/cancel");
+            let (_, reply) = post_json(&app, &uri, body.clone()).await;
+            assert_eq!(reply, json!({ "cancelled": cancelled }), "{uri}");
+        }
+        let (status, _) = pending.await.unwrap();
+        assert!(!status.is_success());
+        std::fs::remove_file(root.join("started")).unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+mod analog;
 mod run;
 mod sim;
 mod sweep;
@@ -142,6 +143,9 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Check, extract and package the layouts of analog circuits
+    #[command(subcommand)]
+    Analog(analog::AnalogCommands),
     /// Sort the RTL files of a directory into design and testbench, and find the top module. Prints JSON
     Scan {
         /// Files or directories, relative to the project directory. All of it if there are none
@@ -392,6 +396,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             };
             return verify::lvs(&run_manager(workspace.root()?), request, json).await;
         }
+        Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {
             waveform,
             workspace,
