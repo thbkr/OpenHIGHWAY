@@ -1,9 +1,13 @@
 use super::*;
 use crate::config::Limit;
 use crate::netlist::{Contents, adapt_export, testbench};
-use crate::results::{corner_metrics, parse_log};
+use crate::results::{Outputs, corner_metrics, parse_log};
+use crate::setup::Setup;
 use chrono::Utc;
 use openhighway_core::{CoreError, ExecutionTargetConfig};
+use openhighway_reports::DeviceTable;
+
+mod analog;
 
 /// Log of ngspice 47 for the generated testbench with an amplifier in ihp-sg13g2.
 const LOG: &str = include_str!("fixtures/ngspice.log");
@@ -187,7 +191,7 @@ fn finds_analyses_and_subcircuits_in_netlists() {
 #[test]
 fn bare_amplifiers_get_an_open_loop_testbench() {
     let files = ["../../spice/amp.spice".to_string()];
-    let build = |netlist: &str| testbench(&files, &scan(netlist), "amp", 2.0);
+    let build = |netlist: &str| testbench(&files, &scan(netlist), "amp", 2.0, &Setup::default());
     let (text, warning) = build(".subckt amp vdd out inn inp vss\n.ends\n").unwrap();
     assert!(text.contains(".include \"../../spice/amp.spice\"\n"));
     assert!(text.contains("Xtb_dut tb_vdd tb_out tb_inn tb_inp 0 amp\n"));
@@ -206,7 +210,9 @@ fn bare_amplifiers_get_an_open_loop_testbench() {
 
 #[test]
 fn testbenches_of_the_user_are_kept() {
-    let build = |netlist: &str| testbench(&["tb.spice".into()], &scan(netlist), "tb", 1.0).unwrap();
+    let files = ["tb.spice".to_string()];
+    let none = Setup::default();
+    let build = |netlist: &str| testbench(&files, &scan(netlist), "tb", 1.0, &none).unwrap();
     // Its own `.control` section does everything.
     let (text, _) = build(".control\nrun\n.endc\n");
     assert!(!text.contains(".control"));
@@ -231,15 +237,18 @@ fn adapts_xschem_netlists_to_corners() {
     let is_model = |file: &str| config::is_model_file("sky130A", file);
     let cell = "**.subckt amp inp out\nR1 inp out 1k\n**.ends\n\
                 .lib /pdk/libs.tech/combined/sky130.lib.spice tt\n.include other.spice\n.end\n";
-    let adapted = adapt_export(cell, is_model);
+    let adapted = adapt_export(cell, is_model, false);
     assert!(adapted.starts_with(".subckt amp inp out\nR1 inp out 1k\n.ends\n* replaced"));
     assert!(adapted.contains("\n.include other.spice\n"));
     assert!(scan(&adapted).libraries.is_empty());
     // The top level of a testbench has to stay at the top level.
     let bench = format!("{cell}.op\n");
-    assert!(adapt_export(&bench, is_model).starts_with("**.subckt amp"));
+    assert!(adapt_export(&bench, is_model, false).starts_with("**.subckt amp"));
     // The models stay if nothing replaces them.
-    assert_eq!(scan(&adapt_export(cell, |_| false)).libraries.len(), 1);
+    assert_eq!(
+        scan(&adapt_export(cell, |_| false, false)).libraries.len(),
+        1
+    );
 }
 
 fn evaluate(
@@ -256,7 +265,11 @@ fn evaluate(
         })
         .collect();
     let corner = Corner::parse("ss_125c", 1.8, 10.0).unwrap();
-    corner_metrics(&corner, &parse_log(log), ac_raw, "out", &limits)
+    let outputs = Outputs {
+        ac_raw,
+        devices: None,
+    };
+    corner_metrics(&corner, &parse_log(log), &outputs, "out", &limits)
 }
 
 #[test]
@@ -350,6 +363,37 @@ fn missing_ac_metrics_are_taken_from_the_waveform() {
     assert_eq!((m.dc_gain_db, m.phase_margin_deg), (Some(50.0), None));
 }
 
+#[test]
+fn noise_and_bias_become_metrics() {
+    // The noise at the output counts, in µV.
+    let m = evaluate("inoise_total = 3e-6\nonoise_total = 1.5e-4\n", None, &[]);
+    assert!((m.integrated_noise_uvrms.unwrap() - 150.0).abs() < 1e-9);
+    assert_eq!(m.custom_specs.len(), 2);
+    let m = evaluate(
+        "noise_uvrms = 12\nonoise_total = 1.5e-4\ngm_db = 9\n",
+        None,
+        &[],
+    );
+    assert_eq!(m.integrated_noise_uvrms, Some(12.0));
+    assert_eq!(m.gain_margin_db, Some(9.0));
+
+    let devices = DeviceTable {
+        total_power_mw: Some(0.25),
+        ..DeviceTable::default()
+    };
+    let corner = Corner::parse("tt_25c", 1.8, 10.0).unwrap();
+    let outputs = Outputs {
+        ac_raw: None,
+        devices: Some(&devices),
+    };
+    let metrics = |log| corner_metrics(&corner, &parse_log(log), &outputs, "out", &[]);
+    assert_eq!(metrics("tb_setup = 1\n").power_mw, Some(0.25));
+    assert_eq!(metrics("tb_setup = 1\npower_mw = 1\n").power_mw, Some(1.0));
+    // Netlists that run on their own did not have this value before.
+    let own = metrics("dc_gain_db = 1\n");
+    assert_eq!((own.power_mw, own.non_sat_mosfets), (None, Some(0)));
+}
+
 /// Full runs through `RunManager` and `LocalRuntime` against a stand-in for ngspice.
 #[cfg(unix)]
 mod flow {
@@ -360,10 +404,10 @@ mod flow {
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct Workspace(PathBuf);
+    pub(super) struct Workspace(PathBuf);
 
     impl Workspace {
-        fn new(name: &str, netlist: &str) -> Self {
+        pub(super) fn new(name: &str, netlist: &str) -> Self {
             let dir = std::env::temp_dir()
                 .join(format!("openhighway-spice-{}-{name}", std::process::id()));
             std::fs::create_dir_all(dir.join("spice")).unwrap();
@@ -373,11 +417,24 @@ mod flow {
             Self(dir)
         }
 
-        fn manager(&self) -> RunManager {
+        pub(super) fn root(&self) -> &Path {
+            &self.0
+        }
+
+        /// The run directory of the project.
+        pub(super) fn path(&self) -> PathBuf {
+            self.0.join(".openhighway-work/amp-1")
+        }
+
+        pub(super) fn read(&self, path: &str) -> String {
+            std::fs::read_to_string(self.path().join(path)).unwrap()
+        }
+
+        pub(super) fn manager(&self) -> RunManager {
             RunManager::new(self.0.clone(), [Arc::new(SpiceBackend::new()) as _])
         }
 
-        fn project(&self, settings: &[(&str, serde_json::Value)]) -> ProjectManifest {
+        pub(super) fn project(&self, settings: &[(&str, serde_json::Value)]) -> ProjectManifest {
             let tools = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/fixtures");
             let mut project = with(settings);
             project
@@ -396,8 +453,8 @@ mod flow {
         }
     }
 
-    struct Finished {
-        record: RunRecord,
+    pub(super) struct Finished {
+        pub(super) record: RunRecord,
         statuses: BTreeMap<String, NodeStatus>,
         logs: Vec<LogLine>,
         /// Number of corners in each update of the metrics.
@@ -405,12 +462,12 @@ mod flow {
     }
 
     impl Finished {
-        fn has_log(&self, text: &str) -> bool {
+        pub(super) fn has_log(&self, text: &str) -> bool {
             self.logs.iter().any(|l| l.text.contains(text))
         }
     }
 
-    async fn next(events: &mut EventStream) -> AppEvent {
+    pub(super) async fn next(events: &mut EventStream) -> AppEvent {
         let event = tokio::time::timeout(Duration::from_secs(30), events.next()).await;
         event.expect("run timed out").unwrap()
     }
@@ -441,7 +498,7 @@ mod flow {
         }
     }
 
-    async fn run(ws: &Workspace, project: ProjectManifest) -> Finished {
+    pub(super) async fn run(ws: &Workspace, project: ProjectManifest) -> Finished {
         let manager = ws.manager();
         let mut events = manager.subscribe();
         manager.start_run(project, None).unwrap();

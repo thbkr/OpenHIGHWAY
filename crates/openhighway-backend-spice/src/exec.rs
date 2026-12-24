@@ -4,28 +4,35 @@ use async_trait::async_trait;
 use openhighway_backend_common::{read_if_exists, work_dir};
 use openhighway_core::{
     AnalogCornerMetrics, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity,
-    ProjectManifest, Result, RunMetrics,
+    MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
 };
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
+use openhighway_executor::{
+    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits, ToolCheck, Trial,
+    TrialOutcome,
+};
+use openhighway_reports::{DEVICE_PARAMETERS, DEVICE_TABLE, parse_device_table};
 use openhighway_runtime::DockerImageFamily;
 use serde_json::json;
 use std::collections::BTreeMap;
 
-use crate::config::{Corner, DECK, PDK_LINK, Sweep, TESTBENCH, is_model_file, node_id};
-use crate::netlist::{Contents, adapt_export, testbench};
-use crate::results::{self, corner_metrics, parse_log};
+use crate::config::{
+    Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
+};
+use crate::netlist::{Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench};
+use crate::results::{
+    self, NON_SATURATED, Outputs, corner_metrics, field_of, parse_log, quantities,
+};
 use crate::{NETLIST_NODE, SUMMARIZE_NODE, SUMMARY_KEY, SpiceBackend};
 
 pub(crate) const LOG: &str = "ngspice.log";
 pub(crate) const AC_RAW: &str = "ac.raw";
 const SUMMARY_JSON: &str = "summary.json";
-/// Netlist exported from a schematic.
-const EXPORTED: &str = "schematic.spice";
 
 /// Links the PDK into the run directory. Arguments: link, PDK, configured PDK root (may be
 /// empty), and whether the PDK is required.
 const LINK_PDK: &str = r#"
 link=$1; pdk=$2; configured=$3; required=$4
+mkdir -p "$(dirname "$link")" || exit 1
 rm -f -- "${link:?}"
 if [ -n "$configured" ]; then
   set -- "$configured"
@@ -64,9 +71,10 @@ xschem "$@" && [ -s "$dir/$netlist" ]
 "#;
 
 /// Simulates one corner. Arguments: configured ngspice location (may be empty), directory of the
-/// corner, and the PDK if its models are used.
+/// corner, the PDK if its models are used, more settings for them (may be empty), and the names of
+/// parameters that the device table has, separated by `|`.
 const RUN_NGSPICE: &str = r#"
-configured=$1; dir=$2; pdk=$3
+configured=$1; dir=$2; pdk=$3; settings=$4; parameters=$5
 if [ -n "$configured" ]; then
   for file in "$configured" "$configured/ngspice" "$configured/bin/ngspice"; do
     if [ -f "$file" ] && [ -x "$file" ]; then
@@ -81,7 +89,7 @@ if [ -z "$ngspice" ]; then
   exit 3
 fi
 cd "$dir" || exit 1
-rm -f -- ngspice.log .exit_code .spiceinit ./*.raw
+rm -f -- ngspice.log .exit_code .spiceinit .devices.txt devices_op.txt ./*.raw
 if [ -n "$pdk" ]; then
   # Settings the models rely on. Images may preset those of another PDK.
   case $pdk in
@@ -89,11 +97,20 @@ if [ -n "$pdk" ]; then
     *) echo "set ngbehavior=hsa" ;;
   esac > .spiceinit
   echo "set ng_nomodcheck" >> .spiceinit
+  if [ -n "$settings" ]; then echo "$settings" >> .spiceinit; fi
   SPICE_USERINIT_DIR=$PWD; export SPICE_USERINIT_DIR
 fi
 # Corners already run side by side.
 OMP_NUM_THREADS=${OMP_NUM_THREADS:-1}; export OMP_NUM_THREADS
 { "$ngspice" -b deck.spice 2>&1; echo $? > .exit_code; } | tee ngspice.log
+if [ -s .devices.txt ]; then
+  {
+    sed -n 's/^\.param VDD=/supply_v = /p; s/^\.temp /temperature_c = /p' deck.spice
+    sed -n 's/^\* device model /model /p' ../testbench.spice
+    grep -E "^[^ ]+:\$|^ +($parameters) +=" .devices.txt
+  } > devices_op.txt
+fi
+rm -f -- .devices.txt
 exit "$(cat .exit_code)"
 "#;
 
@@ -192,7 +209,13 @@ impl ExecutableBackend for SpiceBackend {
     async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
         let sweep = self.sweep(&ctx.project)?;
         match node.id.as_str() {
-            NETLIST_NODE => write_testbench(ctx, &sweep).await,
+            NETLIST_NODE => {
+                let warning = write_testbench(ctx, &sweep, &work_dir(&ctx.project)).await?;
+                Ok(NodeOutcome {
+                    warnings: warning.is_some(),
+                    metrics: None,
+                })
+            }
             SUMMARIZE_NODE => summarize(ctx, &sweep).await,
             id => {
                 let corner = sweep.corners.iter().find(|c| node_id(c) == id);
@@ -202,12 +225,95 @@ impl ExecutableBackend for SpiceBackend {
             }
         }
     }
+
+    fn plan_monte_carlo(&self, request: &MonteCarloRequest) -> Result<MonteCarloPlan> {
+        let sweep = self.sweep(&request.project)?;
+        let corner = sweep.corner(&request.corner)?;
+        let mut specs: BTreeMap<String, SpecLimits> = BTreeMap::new();
+        for limit in &sweep.limits {
+            // Measurements have the name and the unit of their field.
+            let (name, factor) = match field_of(&limit.name) {
+                Some((field, factor, _)) => (field, factor),
+                None => (limit.name.as_str(), 1.0),
+            };
+            let value = limit.value * factor;
+            let spec = specs.entry(name.into()).or_default();
+            if limit.is_minimum {
+                spec.min = Some(spec.min.map_or(value, |min| min.max(value)));
+            } else {
+                spec.max = Some(spec.max.map_or(value, |max| max.min(value)));
+            }
+        }
+        let is_typical_only = sweep.load_models && request.mode != MonteCarloMode::Mismatch;
+        let warning = (is_typical_only && corner.process != "tt").then(|| {
+            format!(
+                "The PDK describes the variation of the process around its typical point only, so that '{}' only sets the temperature and the supply.",
+                corner.name
+            )
+        });
+        let no_variation = if !sweep.load_models {
+            "Turn on 'Load PDK Models', or give parameters of the netlist a distribution with gauss() or agauss()."
+        } else if request.project.pdk.starts_with("ihp-") && request.mode != MonteCarloMode::Process
+        {
+            "Devices of this PDK only differ from each other if they have the parameter mm_ok=1. Xschem adds it to its netlists, but others need it on every device."
+        } else {
+            "The circuit may have no devices with statistical models. Parameters of the netlist can have a distribution with gauss() or agauss()."
+        };
+        Ok(MonteCarloPlan {
+            max_parallel: sweep.max_parallel,
+            specs,
+            warning,
+            no_variation: no_variation.into(),
+        })
+    }
+
+    fn quantity_unit(&self, project: &ProjectManifest, name: &str) -> Option<String> {
+        if let Some((_, _, unit)) = field_of(name) {
+            return unit.map(String::from);
+        }
+        let sweep = self.sweep(project).ok()?;
+        sweep.setup.unit(name).map(String::from)
+    }
+
+    async fn prepare_monte_carlo(
+        &self,
+        ctx: &ExecContext,
+        _request: &MonteCarloRequest,
+        dir: &str,
+    ) -> Result<Option<String>> {
+        ctx.runtime.sync_inputs(&ctx.project.source_files).await?;
+        write_testbench(ctx, &self.sweep(&ctx.project)?, dir).await
+    }
+
+    async fn run_trial(
+        &self,
+        ctx: &ExecContext,
+        request: &MonteCarloRequest,
+        trial: &Trial,
+    ) -> Result<TrialOutcome> {
+        let sweep = self.sweep(&ctx.project)?;
+        let corner = sweep.corner(&request.corner)?;
+        let variation = Variation {
+            mode: request.mode,
+            seed: trial.seed,
+        };
+        let deck = deck(&ctx.project, &sweep, &corner, Some(variation));
+        let path = format!("{}/{DECK}", trial.dir);
+        ctx.runtime.write_text_file(&path, &deck).await?;
+        let metrics = run_deck(ctx, &sweep, &corner, &trial.dir).await?;
+        show_results(ctx, &trial.dir).await?;
+        Ok(TrialOutcome {
+            passed: metrics.passed,
+            measurements: quantities(&metrics),
+        })
+    }
 }
 
-/// The `netlist` node: exports the schematic if there is one, and adds what is missing to run it.
-async fn write_testbench(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
+/// What the `netlist` node does: exports the schematic if there is one, and adds what is missing to
+/// run it. The testbench goes to `dir`, for all simulations in directories below it. Returns a
+/// warning that was also logged.
+async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<Option<String>> {
     let project = &ctx.project;
-    let dir = work_dir(project);
     let link = format!("{dir}/{PDK_LINK}");
     let root = sweep.pdk_root.as_deref().unwrap_or_default();
     let required = sweep.load_models.to_string();
@@ -218,9 +324,7 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome
 
     let mut contents = Contents::default();
     let mut files = Vec::new();
-    // Symbols are only listed so that they are uploaded to a server.
-    let is_netlist = |path: &&String| !path.ends_with(".sch") && !path.ends_with(".sym");
-    for source in project.source_files.iter().filter(is_netlist) {
+    for source in project.source_files.iter().filter(|path| is_netlist(path)) {
         let text = match read_if_exists(ctx, source).await? {
             Some(text) => text,
             None => return Err(CoreError::NotFound(format!("source file '{source}'"))),
@@ -232,41 +336,32 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome
                 "'{source}' loads the models of a fixed corner from '{library}'. Remove that line, or turn off 'Load PDK Models'"
             )));
         }
-        files.push(if source.starts_with('/') {
-            source.clone()
-        } else {
-            // From the run directory to the root of the project.
-            format!("../../{source}")
-        });
+        files.push(path_from(dir, source));
     }
     if let Some(schematic) = top_schematic(project)? {
         ctx.log(LogSeverity::Info, format!("Exporting {schematic}"))
             .await;
-        let args = [&dir, &project.pdk, EXPORTED, schematic];
+        let args = [dir, &project.pdk, EXPORTED, schematic];
         if run_script(ctx, RUN_XSCHEM, &args).await? != 0 {
             return Err(failed(format!("Xschem could not export '{schematic}'")));
         }
         let path = format!("{dir}/{EXPORTED}");
         let exported = ctx.runtime.read_text_file(&path).await?;
-        let adapted = adapt_export(&exported, is_replaced);
+        let adapted = adapt_export(&exported, is_replaced, !sweep.setup.is_empty());
         ctx.runtime.write_text_file(&path, &adapted).await?;
         contents.scan(&adapted);
         files.push(EXPORTED.into());
     }
 
     let top = &project.top_module;
-    let (text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf)?;
+    let (text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
     let path = format!("{dir}/{TESTBENCH}");
     ctx.runtime.write_text_file(&path, &text).await?;
     ctx.log(LogSeverity::Info, format!("Wrote {path}")).await;
-    let warnings = warning.is_some();
-    if let Some(warning) = warning {
+    if let Some(warning) = &warning {
         ctx.log(LogSeverity::Warning, warning).await;
     }
-    Ok(NodeOutcome {
-        warnings,
-        metrics: None,
-    })
+    Ok(warning)
 }
 
 /// The schematic to export. Others are cells used by it, which Xschem finds itself.
@@ -287,10 +382,14 @@ fn top_schematic(project: &ProjectManifest) -> Result<Option<&String>> {
     }
 }
 
-/// A `sim_<corner>` node.
-async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<NodeOutcome> {
+/// Runs the deck in a directory next to the testbench, and evaluates the results.
+async fn run_deck(
+    ctx: &ExecContext,
+    sweep: &Sweep,
+    corner: &Corner,
+    dir: &str,
+) -> Result<AnalogCornerMetrics> {
     let project = &ctx.project;
-    let dir = format!("{}/{}", work_dir(project), node_id(corner));
     let home = sweep.ngspice_home.as_deref().or(match &project.target {
         ExecutionTargetConfig::Local { tool_root } => tool_root.as_deref(),
         _ => None,
@@ -298,25 +397,36 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
     let pdk = if sweep.load_models { &project.pdk } else { "" };
     ctx.log(LogSeverity::Info, format!("$ ngspice -b {dir}/{DECK}"))
         .await;
-    let args = [home.unwrap_or_default().trim(), &dir, pdk];
+    let settings = if sweep.setup.has_noise() {
+        // Resistors of a PDK are expressions, which do not make any noise by default.
+        "set enable_noisy_r"
+    } else {
+        ""
+    };
+    let parameters = DEVICE_PARAMETERS.join("|");
+    let home = home.unwrap_or_default().trim();
+    let args = [home, dir, pdk, settings, &parameters];
     let exit_code = run_script(ctx, RUN_NGSPICE, &args).await?;
     if exit_code != 0 {
         return Err(failed(format!("ngspice failed with exit code {exit_code}")));
     }
+    let (metrics, failed) = evaluate(ctx, sweep, corner, dir).await?;
+    if !failed.is_empty() {
+        let text = format!("Failed measurements: {}", failed.join(", "));
+        ctx.log(LogSeverity::Warning, text).await;
+    }
+    Ok(metrics)
+}
 
-    let metrics = evaluate(ctx, sweep, corner).await?;
+/// A `sim_<corner>` node.
+async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<NodeOutcome> {
+    let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
+    let metrics = run_deck(ctx, sweep, corner, &dir).await?;
     if !metrics.passed {
         let text = format!("Corner {} misses its specifications", corner.name);
         ctx.log(LogSeverity::Warning, text).await;
     }
-    if let Err(e) = fetch_waveforms(ctx, &dir).await {
-        if matches!(e, CoreError::Cancelled) {
-            return Err(e);
-        }
-        // The metrics are complete without them.
-        let text = format!("The waveforms cannot be displayed: {e}");
-        ctx.log(LogSeverity::Warning, text).await;
-    }
+    show_results(ctx, &dir).await?;
     Ok(NodeOutcome {
         warnings: !metrics.passed,
         metrics: Some(RunMetrics {
@@ -326,12 +436,25 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
     })
 }
 
-/// Makes the `.raw` files of a corner available to the waveform viewer.
-async fn fetch_waveforms(ctx: &ExecContext, dir: &str) -> Result<()> {
+/// Makes the `.raw` files and the device table of a simulation available to the viewers.
+async fn fetch_results(ctx: &ExecContext, dir: &str) -> Result<()> {
     if !matches!(ctx.project.target, ExecutionTargetConfig::SshRemote { .. }) {
         return Ok(()); // They are in the workspace already.
     }
-    let args = [dir, "-maxdepth", "1", "-name", "*.raw", "-size", "+0"];
+    let args = [
+        dir,
+        "-maxdepth",
+        "1",
+        "(",
+        "-name",
+        "*.raw",
+        "-o",
+        "-name",
+        DEVICE_TABLE,
+        ")",
+        "-size",
+        "+0",
+    ];
     let args = args.map(String::from).to_vec();
     let (_, lines) = ctx.exec_capture("find", args).await?;
     // Login scripts may print messages of their own.
@@ -341,48 +464,61 @@ async fn fetch_waveforms(ctx: &ExecContext, dir: &str) -> Result<()> {
     Ok(())
 }
 
-/// Reads the results that a corner left behind.
+/// Like [`fetch_results`]. Metrics are complete without them, so only a cancellation is a failure.
+async fn show_results(ctx: &ExecContext, dir: &str) -> Result<()> {
+    match fetch_results(ctx, dir).await {
+        Err(e) if !matches!(e, CoreError::Cancelled) => {
+            let text = format!("The waveforms and operating points cannot be displayed: {e}");
+            ctx.log(LogSeverity::Warning, text).await;
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// Reads the results that a simulation left behind. The second value are the names of measurements
+/// that failed.
 async fn evaluate(
     ctx: &ExecContext,
     sweep: &Sweep,
     corner: &Corner,
-) -> Result<AnalogCornerMetrics> {
-    let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
+    dir: &str,
+) -> Result<(AnalogCornerMetrics, Vec<String>)> {
     let log = ctx.runtime.read_text_file(&format!("{dir}/{LOG}")).await?;
-    let measurements = parse_log(&log);
+    let mut measurements = parse_log(&log);
     if let Some(message) = &measurements.fatal {
         return Err(failed(format!("the simulation failed: {message}")));
     }
+    if measurements.is_configured {
+        measurements.require(sweep.setup.names());
+    }
     let ac_raw = read_if_exists(ctx, &format!("{dir}/{AC_RAW}")).await?;
-    let metrics = corner_metrics(
-        corner,
-        &measurements,
-        ac_raw.as_deref(),
-        &sweep.output_node,
-        &sweep.limits,
-    );
-    let fields = [
-        metrics.dc_gain_db,
-        metrics.ugbw_hz,
-        metrics.phase_margin_deg,
-        metrics.power_mw,
-    ];
-    if fields.iter().all(Option::is_none)
-        && metrics.custom_specs.is_empty()
-        && measurements.failed.is_empty()
-    {
-        // An empty row that counts as passed would be misleading.
+    let devices = read_if_exists(ctx, &format!("{dir}/{DEVICE_TABLE}")).await?;
+    let devices = devices.as_deref().map(parse_device_table);
+    let outputs = Outputs {
+        ac_raw: ac_raw.as_deref(),
+        devices: devices.as_ref(),
+    };
+    let node = &sweep.output_node;
+    let metrics = corner_metrics(corner, &measurements, &outputs, node, &sweep.limits);
+    // The waveforms are the result of analyses that somebody configured without any measurement.
+    // Otherwise, an empty row that counts as passed would be misleading.
+    let is_empty = quantities(&metrics)
+        .keys()
+        .all(|name| name == NON_SATURATED);
+    if is_empty && measurements.failed.is_empty() && !measurements.is_configured {
         return Err(failed(
             "the simulation measured nothing; add `.meas` cards to the testbench",
         ));
     }
-    Ok(metrics)
+    Ok((metrics, measurements.failed))
 }
 
 async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
     let mut corners = Vec::new();
     for corner in &sweep.corners {
-        corners.push(evaluate(ctx, sweep, corner).await?);
+        let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
+        corners.push(evaluate(ctx, sweep, corner, &dir).await?.0);
     }
     let summary = results::summary(&corners);
     let path = format!("{}/{SUMMARY_JSON}", work_dir(&ctx.project));

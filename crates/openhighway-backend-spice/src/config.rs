@@ -1,7 +1,15 @@
 //! Validated project settings, PVT corners, and the ngspice deck generated for each of them.
 
-use openhighway_backend_common::{Settings, check, is_identifier, is_name_char, is_plain_path};
-use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
+use openhighway_backend_common::{
+    Settings, check, is_identifier, is_name_char, is_plain_path, work_dir,
+};
+use openhighway_core::{
+    ConfigSchema, CoreError, GeneratedConfigBundle, MonteCarloMode, ProjectManifest, Result,
+};
+use std::collections::BTreeMap;
+
+use crate::netlist::{Contents, EXPORTED, is_netlist, path_from, testbench};
+use crate::setup::Setup;
 
 pub(crate) const DECK: &str = "deck.spice";
 /// Written by the netlist node: the design and its testbench, shared by all corners.
@@ -117,6 +125,10 @@ impl Limit {
 #[derive(Debug)]
 pub(crate) struct Sweep {
     pub(crate) corners: Vec<Corner>,
+    vdd_v: f64,
+    supply_tolerance_pct: f64,
+    /// Analyses and measurements of the project. Empty if the netlists have them.
+    pub(crate) setup: Setup,
     pub(crate) limits: Vec<Limit>,
     pub(crate) load_models: bool,
     pub(crate) output_node: String,
@@ -156,13 +168,17 @@ impl Sweep {
         if corners.is_empty() {
             return Err(CoreError::Config("at least one corner is required".into()));
         }
-        let output_node = settings.text("output_node")?.to_ascii_lowercase();
+        let setup = Setup::of(project)?;
+        let output_node = match setup.output_node() {
+            Some(node) => node,
+            None => settings.text("output_node")?.to_ascii_lowercase(),
+        };
         check(&output_node, "output node", |s| {
             s.chars().all(|c| is_name_char(c) || c == '.')
         })?;
 
         let load_models = settings.flag("load_pdk_models")?;
-        if load_models && model_cards(&project.pdk, "tt").is_none() {
+        if load_models && model_cards(&project.pdk, "tt", None).is_none() {
             return Err(CoreError::Config(format!(
                 "no ngspice models are known for PDK '{}'; turn off 'Load PDK Models' if the netlist includes its own",
                 project.pdk
@@ -170,6 +186,9 @@ impl Sweep {
         }
         Ok(Self {
             corners,
+            vdd_v,
+            supply_tolerance_pct: tolerance,
+            setup,
             limits: list(&settings.optional_text("specs")?.unwrap_or_default())
                 .map(Limit::parse)
                 .collect::<Result<_>>()?,
@@ -180,6 +199,11 @@ impl Sweep {
             ngspice_home: settings.optional_text("ngspice_home")?,
             pdk_root: settings.optional_text("pdk_root")?,
         })
+    }
+
+    /// Any operating condition, whether it is one of the corners of the project or not.
+    pub(crate) fn corner(&self, name: &str) -> Result<Corner> {
+        Corner::parse(name.trim(), self.vdd_v, self.supply_tolerance_pct)
     }
 }
 
@@ -194,35 +218,122 @@ pub(crate) fn node_id(corner: &Corner) -> String {
     format!("sim_{}", corner.name)
 }
 
-/// Model files below `libs.tech/ngspice` of the PDK, with the section to load for a process.
-/// Files without a section are included as a whole.
-fn model_cards(pdk: &str, process: &str) -> Option<Vec<(&'static str, Option<String>)>> {
+/// A line that loads models, or that sets one of their parameters.
+#[derive(Debug, PartialEq)]
+enum ModelCard {
+    /// A section of a file below `libs.tech/ngspice` of the PDK.
+    Section(&'static str, String),
+    /// A file that is included as a whole.
+    File(&'static str),
+    Parameters(&'static str),
+}
+
+/// What makes the models of the PDK vary from one trial of a Monte Carlo analysis to the next.
+fn varies(variation: Option<MonteCarloMode>) -> (bool, bool) {
+    match variation {
+        None => (false, false),
+        Some(MonteCarloMode::Process) => (true, false),
+        Some(MonteCarloMode::Mismatch) => (false, true),
+        Some(MonteCarloMode::Both) => (true, true),
+    }
+}
+
+/// Loads the models of a PDK for a process. With a variation, their parameters are random. The
+/// foundries describe the variation of the process around its typical point only, so that the
+/// process does not matter then.
+fn model_cards(
+    pdk: &str,
+    process: &str,
+    variation: Option<MonteCarloMode>,
+) -> Option<Vec<ModelCard>> {
+    use ModelCard::{File, Parameters, Section};
+
     // Passive and bipolar devices only have slow and fast corners as a whole.
     let pick = |typical: &str, slow: &str, fast: &str| match process {
         "ss" => slow.to_string(),
         "ff" => fast.to_string(),
         _ => typical.to_string(),
     };
+    let (process_varies, devices_vary) = varies(variation);
     if pdk.starts_with("sky130") {
-        Some(vec![("sky130.lib.spice", Some(process.into()))])
+        const FILE: &str = "sky130.lib.spice";
+        Some(match (process_varies, devices_vary) {
+            (false, false) => vec![Section(FILE, process.into())],
+            (false, true) => vec![Section(FILE, format!("{process}_mm"))],
+            (true, false) => vec![Section(FILE, "mc".into())],
+            (true, true) => vec![Section(FILE, "mc".into()), Parameters("mc_mm_switch=1")],
+        })
     } else if pdk.starts_with("gf180mcu") {
         const FILE: &str = "sm141064.ngspice";
+        let mut cards = vec![File("design.ngspice")];
+        // They replace those of the file above, which switch everything off.
+        cards.extend(match (process_varies, devices_vary) {
+            (false, false) => None,
+            (false, true) => Some(Parameters("sw_stat_global=0 sw_stat_mismatch=1")),
+            (true, false) => Some(Parameters("sw_stat_global=1 sw_stat_mismatch=0")),
+            (true, true) => Some(Parameters("sw_stat_global=1 sw_stat_mismatch=1")),
+        });
+        if process_varies {
+            let sections = [
+                "statistical",
+                "bjt_statistical",
+                "diode_typical",
+                "res_statistical",
+                "mimcap_statistical",
+                "moscap_typical",
+            ];
+            cards.extend(sections.map(|section| Section(FILE, section.into())));
+            return Some(cards);
+        }
         let mos = if process == "tt" { "typical" } else { process };
-        let mut cards = vec![("design.ngspice", None), (FILE, Some(mos.into()))];
+        cards.push(Section(FILE, mos.into()));
         for device in ["bjt", "diode", "res", "mimcap", "moscap"] {
             let section = format!("{device}_{}", pick("typical", "ss", "ff"));
-            cards.push((FILE, Some(section)));
+            cards.push(Section(FILE, section));
         }
         Some(cards)
     } else if pdk == "ihp-sg13g2" {
         let speed = pick("typ", "wcs", "bcs");
-        Some(vec![
-            ("models/cornerMOSlv.lib", Some(format!("mos_{process}"))),
-            ("models/cornerMOShv.lib", Some(format!("mos_{process}"))),
-            ("models/cornerHBT.lib", Some(format!("hbt_{speed}"))),
-            ("models/cornerRES.lib", Some(format!("res_{speed}"))),
-            ("models/cornerCAP.lib", Some(format!("cap_{speed}"))),
-        ])
+        let mismatch = if devices_vary { "_mismatch" } else { "" };
+        let cornered = |suffix: &str| {
+            vec![
+                Section("models/cornerMOSlv.lib", format!("mos_{process}{suffix}")),
+                Section("models/cornerMOShv.lib", format!("mos_{process}{suffix}")),
+                Section("models/cornerHBT.lib", format!("hbt_{speed}{suffix}")),
+                Section("models/cornerRES.lib", format!("res_{speed}{suffix}")),
+                Section("models/cornerCAP.lib", format!("cap_{speed}{suffix}")),
+            ]
+        };
+        if !process_varies {
+            return Some(cornered(mismatch));
+        }
+        let mut cards = Vec::new();
+        if devices_vary {
+            // The sections for the process load devices that match perfectly. There are no others,
+            // but of several definitions of a device, ngspice uses the first one.
+            let devices = [
+                "models/sg13g2_moslv_mismatch.lib",
+                "models/sg13g2_moslv_mod_mismatch.lib",
+                "models/sg13g2_moshv_mismatch.lib",
+                "models/sg13g2_moshv_mod_mismatch.lib",
+                "models/capacitors_mod_mismatch.lib",
+            ];
+            cards.extend(devices.map(File));
+        }
+        cards.extend([
+            Section("models/cornerMOSlv.lib", "mos_tt_stat".into()),
+            Section("models/cornerMOShv.lib", "mos_tt_stat".into()),
+            Section("models/cornerHBT.lib", "hbt_typ_stat".into()),
+            Section("models/cornerRES.lib", format!("res_stat{mismatch}")),
+            Section("models/cornerCAP.lib", "cap_typ_stat".into()),
+        ]);
+        if devices_vary {
+            // Those of the section `hbt_typ_mismatch`.
+            cards.push(Parameters(
+                "is_var_mm=0.038 ibei_var_mm=0.130 iben_var_mm=0.010 cje_var_mm=0.017 cjc_var_mm=0.010 cjcp_var_mm=0.028 re_var_mm=0.055 rcx_var_mm=0.010 rbx_var_mm=0.010 tf_var_mm=0.010",
+            ));
+        }
+        Some(cards)
     } else {
         None
     }
@@ -233,49 +344,96 @@ pub(crate) fn is_model_file(pdk: &str, path: &str) -> bool {
     fn name(path: &str) -> &str {
         path.rsplit('/').next().unwrap_or(path)
     }
-    model_cards(pdk, "tt")
-        .into_iter()
-        .flatten()
-        .any(|(file, _)| name(file).eq_ignore_ascii_case(name(path)))
+    let cards = model_cards(pdk, "tt", None).into_iter().flatten();
+    let mut files = cards.filter_map(|card| match card {
+        ModelCard::Section(file, _) | ModelCard::File(file) => Some(file),
+        ModelCard::Parameters(_) => None,
+    });
+    files.any(|file| name(file).eq_ignore_ascii_case(name(path)))
 }
 
-/// One deck per corner. They differ in the operating condition only.
+/// Makes the models and parameters of one trial of a Monte Carlo analysis random.
+#[derive(Clone, Copy)]
+pub(crate) struct Variation {
+    pub(crate) mode: MonteCarloMode,
+    pub(crate) seed: u64,
+}
+
+/// The file that ngspice runs in a directory next to the testbench. Decks differ in the operating
+/// condition only.
+pub(crate) fn deck(
+    project: &ProjectManifest,
+    sweep: &Sweep,
+    corner: &Corner,
+    variation: Option<Variation>,
+) -> String {
+    let mut deck = format!(
+        "* {top}, corner {name}\n\
+         * Generated by OpenHIGHWAY (SPICE Adapter) — change it through the project settings\n",
+        top = project.top_module,
+        name = corner.name,
+    );
+    if let Some(Variation { seed, .. }) = variation {
+        // The only way that also works for random parameters of the netlist, which are evaluated
+        // before anything in a `.control` section. ngspice takes the first seed that it finds, so
+        // this one replaces a seed in the design.
+        deck += &format!(".options seed={seed}\n");
+    }
+    if sweep.load_models {
+        let mode = variation.map(|v| v.mode);
+        let cards = model_cards(&project.pdk, &corner.process, mode).expect("checked above");
+        let path = |file: &str| format!("../{PDK_LINK}/libs.tech/ngspice/{file}");
+        for card in cards {
+            deck += &match card {
+                ModelCard::Section(file, section) => format!(".lib \"{}\" {section}\n", path(file)),
+                ModelCard::File(file) => format!(".include \"{}\"\n", path(file)),
+                ModelCard::Parameters(parameters) => format!(".param {parameters}\n"),
+            };
+        }
+    }
+    deck += &format!(
+        "* Design and testbench, prepared by the netlist step\n\
+         .include \"../{TESTBENCH}\"\n\
+         * Last, because the last definition wins\n\
+         .param VDD={voltage}\n\
+         .temp {temperature}\n\
+         .options temp={temperature}\n",
+        voltage = corner.voltage_v,
+        temperature = corner.temperature_c,
+    );
+    deck + ".end\n"
+}
+
+/// One deck per corner.
 pub(crate) fn generate(
     project: &ProjectManifest,
     schema: &ConfigSchema,
 ) -> Result<GeneratedConfigBundle> {
     let sweep = Sweep::of(project, schema)?;
     let files = sweep.corners.iter().map(|corner| {
-        let mut deck = format!(
-            "* {top}, corner {name}\n\
-             * Generated by OpenHIGHWAY (SPICE Adapter) — change it through the project settings\n",
-            top = project.top_module,
-            name = corner.name,
-        );
-        if sweep.load_models {
-            let cards = model_cards(&project.pdk, &corner.process).expect("checked above");
-            for (file, section) in cards {
-                let path = format!("../{PDK_LINK}/libs.tech/ngspice/{file}");
-                deck += &match section {
-                    Some(section) => format!(".lib \"{path}\" {section}\n"),
-                    None => format!(".include \"{path}\"\n"),
-                };
-            }
-        }
-        deck += &format!(
-            "* Design and testbench, prepared by the netlist step\n\
-             .include \"../{TESTBENCH}\"\n\
-             * Last, because the last definition wins\n\
-             .param VDD={voltage}\n\
-             .temp {temperature}\n\
-             .options temp={temperature}\n\
-             .end\n",
-            voltage = corner.voltage_v,
-            temperature = corner.temperature_c,
-        );
+        let deck = deck(project, &sweep, corner, None);
         (format!("{}/{DECK}", node_id(corner)), deck)
     });
-    Ok(GeneratedConfigBundle {
-        files: files.collect(),
-    })
+    let mut files: BTreeMap<String, String> = files.collect();
+    if !sweep.setup.is_empty() {
+        // Without looking into the netlists. The netlist step replaces it before it is used.
+        let dir = work_dir(project);
+        let sources = project.source_files.iter();
+        let mut included: Vec<String> = sources
+            .clone()
+            .filter(|path| is_netlist(path))
+            .map(|path| path_from(&dir, path))
+            .collect();
+        if sources.clone().any(|path| path.ends_with(".sch")) {
+            included.push(EXPORTED.into());
+        }
+        let contents = Contents {
+            has_devices: true,
+            ..Contents::default()
+        };
+        let top = &project.top_module;
+        let (text, _) = testbench(&included, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
+        files.insert(TESTBENCH.into(), text);
+    }
+    Ok(GeneratedConfigBundle { files })
 }

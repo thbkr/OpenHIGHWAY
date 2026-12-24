@@ -1,6 +1,6 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, FlowGraph, LogLine, NodeStatus, RunMetrics, RunRecord, SweepRecord,
+    AppEvent, FlowGraph, LogLine, MonteCarloRecord, NodeStatus, RunMetrics, RunRecord, SweepRecord,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -16,6 +16,8 @@ const CHANNEL_CAPACITY: usize = 4096;
 /// Finished runs, and as many sweeps, remembered so lagging subscribers still learn how theirs
 /// ended.
 const FINISHED_HISTORY: usize = 64;
+/// The same for Monte Carlo analyses, which can have a thousand trials.
+const FINISHED_MONTE_CARLO: usize = 8;
 
 struct LiveRun {
     graph: FlowGraph,
@@ -29,10 +31,12 @@ struct HubState {
     finished: VecDeque<RunRecord>,
     live_sweeps: BTreeMap<String, SweepRecord>,
     finished_sweeps: VecDeque<SweepRecord>,
+    live_monte_carlo: BTreeMap<String, MonteCarloRecord>,
+    finished_monte_carlo: VecDeque<MonteCarloRecord>,
 }
 
-fn remember<T>(finished: &mut VecDeque<T>, record: T) {
-    if finished.len() == FINISHED_HISTORY {
+fn remember<T>(finished: &mut VecDeque<T>, record: T, limit: usize) {
+    if finished.len() == limit {
         finished.pop_front();
     }
     finished.push_back(record);
@@ -84,22 +88,32 @@ impl HubState {
             }
             AppEvent::RunFinished { record } => {
                 self.live.remove(&record.run_id);
-                remember(&mut self.finished, record.clone());
+                remember(&mut self.finished, record.clone(), FINISHED_HISTORY);
             }
             AppEvent::SweepUpdated { sweep } => {
                 if sweep.completed {
                     self.live_sweeps.remove(&sweep.sweep_id);
-                    remember(&mut self.finished_sweeps, sweep.clone());
+                    remember(&mut self.finished_sweeps, sweep.clone(), FINISHED_HISTORY);
                 } else {
                     let id = sweep.sweep_id.clone();
                     self.live_sweeps.insert(id, sweep.clone());
+                }
+            }
+            AppEvent::MonteCarloUpdated { run } => {
+                if run.completed {
+                    self.live_monte_carlo.remove(&run.mc_id);
+                    let finished = &mut self.finished_monte_carlo;
+                    remember(finished, run.clone(), FINISHED_MONTE_CARLO);
+                } else {
+                    let id = run.mc_id.clone();
+                    self.live_monte_carlo.insert(id, run.clone());
                 }
             }
             _ => {}
         }
     }
 
-    /// Events that bring a new subscriber up to date with the runs and sweeps in progress.
+    /// Events that bring a new subscriber up to date with everything in progress.
     fn snapshot(&self) -> VecDeque<AppEvent> {
         let mut events = VecDeque::new();
         for (run_id, run) in &self.live {
@@ -116,6 +130,8 @@ impl HubState {
         }
         let sweeps = self.live_sweeps.values().cloned();
         events.extend(sweeps.map(|sweep| AppEvent::SweepUpdated { sweep }));
+        let monte_carlo = self.live_monte_carlo.values().cloned();
+        events.extend(monte_carlo.map(|run| AppEvent::MonteCarloUpdated { run }));
         events
     }
 }
@@ -167,6 +183,13 @@ impl EventHub {
         }
     }
 
+    /// A Monte Carlo analysis that ended recently.
+    pub(crate) fn finished_monte_carlo(&self, mc_id: &str) -> Option<MonteCarloRecord> {
+        let state = self.lock();
+        let mut finished = state.finished_monte_carlo.iter();
+        finished.find(|run| run.mc_id == mc_id).cloned()
+    }
+
     pub(crate) fn subscribe(self: &Arc<Self>) -> EventStream {
         let state = self.lock();
         EventStream {
@@ -174,6 +197,7 @@ impl EventHub {
             pending: state.snapshot(),
             open_runs: HashSet::new(),
             open_sweeps: HashSet::new(),
+            open_monte_carlo: HashSet::new(),
             hub: Arc::clone(self),
         }
     }
@@ -182,8 +206,9 @@ impl EventHub {
 /// One client's stream of `AppEvent`s.
 ///
 /// It starts with a `RunStarted` (current node statuses included) for every run already in
-/// progress, and a `SweepUpdated` for every active sweep. A client too slow to keep up loses buffered events, gets an `Error` event saying so,
-/// and is then brought up to date the same way, so it never misses that a run has ended.
+/// progress, a `SweepUpdated` for every active sweep, and a `MonteCarloUpdated` for every active
+/// Monte Carlo analysis. A client too slow to keep up loses buffered events, gets an `Error` event
+/// saying so, and is then brought up to date the same way, so it never misses that a run has ended.
 pub struct EventStream {
     hub: Arc<EventHub>,
     rx: broadcast::Receiver<AppEvent>,
@@ -192,6 +217,8 @@ pub struct EventStream {
     open_runs: HashSet<String>,
     /// The same for sweeps.
     open_sweeps: HashSet<String>,
+    /// The same for Monte Carlo analyses.
+    open_monte_carlo: HashSet<String>,
 }
 
 impl EventStream {
@@ -222,13 +249,19 @@ impl EventStream {
                 AppEvent::SweepUpdated { sweep } => {
                     self.open_sweeps.insert(sweep.sweep_id.clone());
                 }
+                AppEvent::MonteCarloUpdated { run } if run.completed => {
+                    self.open_monte_carlo.remove(&run.mc_id);
+                }
+                AppEvent::MonteCarloUpdated { run } => {
+                    self.open_monte_carlo.insert(run.mc_id.clone());
+                }
                 _ => {}
             }
             return Some(event);
         }
     }
 
-    /// Describes the runs and sweeps in progress again, after everything that was sent before. For a
+    /// Describes everything in progress again, after everything that was sent before. For a
     /// client that passes the events on to others, when there is a new one among them.
     pub fn replay(&mut self) {
         let hub = Arc::clone(&self.hub);
@@ -271,6 +304,10 @@ impl EventStream {
             .extend(ended.map(|sweep| AppEvent::SweepUpdated {
                 sweep: sweep.clone(),
             }));
+        let monte_carlo = state.finished_monte_carlo.iter();
+        let ended = monte_carlo.filter(|run| self.open_monte_carlo.contains(&run.mc_id));
+        self.pending
+            .extend(ended.map(|run| AppEvent::MonteCarloUpdated { run: run.clone() }));
         self.pending.extend(state.snapshot());
     }
 }
