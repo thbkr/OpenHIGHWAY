@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
-  Activity,
+  Activity, ExternalLink, PanelLeftOpen, Columns2,
   ChartNoAxesCombined,
   ChevronDown,
   CircuitBoard,
@@ -18,7 +18,7 @@ import {
   type LucideIcon,
 } from "lucide-react";
 import type {
-  ConfigSchema,
+  ConfigSchema, DetachedPanelKind,
   FlowGraph,
   GeneratedConfigBundle,
   ProjectManifest,
@@ -43,7 +43,17 @@ import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
 import { parseProject } from "./projectFile";
 import { useFlow } from "./useFlow";
+import { PanelBar } from "./PanelBar";
+import { Splitter, resetLayout } from "./Splitter";
+import { hydrateStages } from "./flowHistory";
+import { channelName, usePanelLink, type Context, type Action } from "./panelSync";
+import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
+import "./docking.css";
+
+const route = readWindow(window.location.search);
+const detached = route?.panel;
+const panelFor = (name: string) => (Object.keys(panelNames) as DetachedPanelKind[]).find(k => panelNames[k] === name)!;
 
 const Sources = lazy(() => import("./Sources"));
 const tabs = [
@@ -128,7 +138,34 @@ export function App() {
       active = false;
     };
   }, []);
+  useEffect(() => {
+    if (!services || !route || initial) return;
+    let active = true;
+    const link = typeof BroadcastChannel === "undefined" ? undefined : new BroadcastChannel(channelName);
+    function requestContext() {
+      if (!active) return;
+      const project = services?.demo?.projects.find(p => p.id === route?.projectId) ??
+        (!route?.projectId ? services?.demo?.projects[0] : undefined);
+      if (project) setInitial({ project, path: "", runs: services!.demo!.runs });
+      else if (link) link.postMessage({ type: "hello", id: route?.projectId });
+      else fail("Open a saved project to detach this panel.");
+    }
+    if (link) link.onmessage = ({ data }) => {
+      if (data.type === "context" && (!route.projectId || data.id === route.projectId)) setInitial(data.value);
+    };
+    if (route.path) services.client.openProject(route.path).then(value => {
+      if (active) setInitial(value);
+    }, e => { if (active) { fail(String(e)); requestContext(); } });
+    else requestContext();
+    return () => { active = false; link?.close(); };
+  }, [services, initial]);
   if (!services) return <div className="loading">{error || "Connecting to OpenHIGHWAY…"}</div>;
+  if (detached) return initial ? <Workbench {...services} initial={initial} /> :
+    <div className="detached">
+      <PanelBar panel={detached} name={route?.projectId ?? "No project"} path={route?.path ?? ""} connected={false}
+        close={() => void services.client.closeDetachedWindow("panel-" + detached)} />
+      <p className="empty">{error || "Waiting for the main window to share its project…"}</p>
+    </div>;
   if (services.demo)
     return <Workbench {...services} initial={{ project: services.demo.projects[0], path: "", runs: services.demo.runs }} />;
   if (!initial) return <>
@@ -148,7 +185,9 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [snapshot, setSnapshot] = useState(first);
   const [sourceDirty, setSourceDirty] = useState(false);
   const [opened, setOpened] = useState(0);
-  const [location, goTo] = useState<SourceLocation>();
+  const [location, goTo] = useState<SourceLocation | undefined>(
+    detached === "sources" && route?.doc ? { path: route.doc } : undefined);
+  const [sourceDoc, setSourceDoc] = useState<string>();
   const [modules, setModules] = useState<string[]>([]);
   const [preflight, check] = useState<{ target?: string; auto: boolean }>();
   const [cleanRevision, bumpCleanRevision] = useState(0);
@@ -156,7 +195,9 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [showSources, setShowSources] = useState(false);
   const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
-  const [artifact, setArtifact] = useState<string>();
+  const [artifact, setArtifact] = useState(detached === "layout" ? route?.doc : undefined);
+  const [waveform, setWaveform] = useState(detached === "waveforms" ? route?.doc : undefined);
+  const [remote, setRemote] = useState<Context>();
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [checkpointRevision, reloadCheckpoints] = useState(0);
   const [catalog, setCatalog] = useState(() => demo
@@ -173,7 +214,29 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     bundle: GeneratedConfigBundle;
     project: ProjectManifest;
   }>();
-  const [tab, setTab] = useState("PPA & Timing");
+  const [tab, primary] = useState<string>(detached ? panelNames[detached] : "PPA & Timing");
+  const [right, secondary] = useState<string>();
+  const [navHidden, hideNav] = useState(false);
+  const [maximized, maximize] = useState(false);
+  const visible = (name: string) => tab === name || right === name;
+  const pane = (name: string) => ({ className: "workspace", hidden: !visible(name),
+    "data-pane": name, style: { gridColumn: right === name ? 3 : 1 } });
+  function setTab(name: string) {
+    if (detached) {
+      if (name !== tab) link.send({ type: "show", name });
+      return;
+    }
+    const next = splitTabs(tab, right, name);
+    primary(next.primary);
+    secondary(next.secondary);
+  }
+  function reset() {
+    resetLayout();
+    secondary(undefined);
+    hideNav(false);
+    maximize(false);
+    collapse(false);
+  }
   const [stage, setStage] = useState<string>();
   const [collapsed, collapse] = useState(false);
   const [error, fail] = useState("");
@@ -194,39 +257,145 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     flow.nodes.find(n => n.status === "failed")?.id, flow.running,
     sample && !flow.runId);
   function jump(location: SourceLocation) {
+    if (detached && detached !== "sources") return link.send({ type: "show", name: "Sources", location });
     goTo({ ...location });
     setTab("Sources");
   }
   const verification = useVerification(client, manifest, opened + ":" + cleanRevision,
-    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"));
-  const locked = flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
+    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"), () => {
+      select(undefined);
+      collapse(false);
+      flow.setLvsLogs([]);
+    });
+  const locked = remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
-  const documentId = layoutDocument(flow.metrics, sample);
+  const metrics = remote?.active ? remote.metrics : flow.metrics;
+  const documentId = layoutDocument(metrics, sample);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
-  const selected = flow.nodes.find((n) => n.id === stage);
+  const nodes = useMemo(() => {
+    if (remote?.active) return remote.nodes;
+    if (!flow.reviewing && (flow.running || flow.runId || sample)) return flow.nodes;
+    return hydrateStages(current ? plan.graph.nodes : flow.nodes, checkpoints, flow.selected, flow.runs.at(-1) === flow.selected);
+  }, [remote, current, plan, flow.nodes, checkpoints, flow.selected, flow.runs, flow.running, flow.reviewing, flow.runId, sample]);
+  const selected = nodes.find(n => n.id === stage);
+  const lvsBusy = !!verification.lvs?.busy;
+  const lvsMode = !!flow.lvsLogs;
+  const dockLogs = flow.lvsLogs ?? flow.logs;
+  const context = useMemo<Context>(() => ({
+    project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
+    artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
+    lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
+  }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
+    nodes, flow.metrics, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
+  const link = usePanelLink(!!detached, context, dockLogs, lvsMode, receive, dispatch);
+  const displayLogs = link.remote?.lines ?? dockLogs;
+  const liveLvs = link.remote?.lvs ?? lvsMode;
+  const lvs = remote && verification.lvs ? {
+    ...verification.lvs, busy: remote.lvsBusy, result: remote.lvs, error: remote.lvsError ?? "",
+    run: async () => link.send({ type: "runLvs" }), cancel: async () => link.send({ type: "cancelLvs" }),
+  } : verification.lvs;
+  useEffect(() => {
+    if (liveLvs) { setStage(undefined); collapse(false); }
+  }, [liveLvs]);
+
+  function receive(value: Context) {
+    if (value.project.id !== project.id) {
+      if (sourceDirty && !confirmSwitch()) return;
+      loadProject(value);
+    } else {
+      if (value.path !== projectPath) bind(value.path);
+      if (JSON.stringify(value.project) !== JSON.stringify(manifest)) {
+        setProject(value.project);
+        setProfileUpdate(undefined);
+      }
+      if (JSON.stringify(value.runs) !== JSON.stringify(flow.runs)) flow.setHistory(value.runs);
+    }
+    setSnapshot(value.saved);
+    setRemote(value);
+    if (flow.review !== value.review || (value.project.id !== project.id && value.review)) flow.selectRun(value.review);
+    setStage(value.stage);
+    if (value.artifact !== artifact && (remote?.artifact !== value.artifact || value.project.id !== project.id)) {
+      setArtifact(value.artifact);
+      setLayoutRevision(n => n + 1);
+    }
+    if (remote?.waveform !== value.waveform) setWaveform(value.waveform);
+  }
+  function dispatch(action: Action) {
+    switch (action.type) {
+      case "dock":
+        if (action.panel === "logs") collapse(false);
+        else setTab(panelNames[action.panel]);
+        window.focus();
+        break;
+      case "show":
+        if (action.location) goTo(action.location);
+        setTab(action.name);
+        break;
+      case "layout": viewArtifact(action.doc, false); break;
+      case "waveforms": setWaveform(action.doc); break;
+      case "edit":
+        if (!locked) {
+          setProfileUpdate(undefined);
+          change(action.project);
+          if (action.saved) setSnapshot(action.saved);
+        }
+        break;
+      case "review": selectRun(action.id); break;
+      case "runLvs": if (!locked) void verification.lvs?.run(); break;
+      case "cancelLvs": void verification.lvs?.cancel(); break;
+      case "clear": clearLogs(); break;
+      case "unfilter": select(undefined); break;
+    }
+  }
+  function clearLogs() {
+    if (link.remote) link.send({ type: "clear" });
+    else if (flow.lvsLogs) flow.setLvsLogs([]);
+    else flow.clear();
+  }
+  function selectRun(id?: string) {
+    if (detached) link.send({ type: "review", id });
+    setArtifact(undefined);
+    select(undefined);
+    collapse(false);
+    flow.selectRun(id);
+  }
+  function pop(panel: DetachedPanelKind) {
+    void client.openDetachedWindow({
+      panel, title: windowTitle(manifest.name, false, panel), project_id: project.id, project_path: projectPath || undefined,
+      document_id: panel === "layout" ? artifact ?? documentId :
+        panel === "waveforms" ? waveform : panel === "sources" ? sourceDoc : undefined,
+    }).catch(e => setProjectError(String(e)));
+  }
+  function dockBack() {
+    if (!detached) return;
+    link.send({ type: "dock", panel: detached });
+    void client.closeDetachedWindow("panel-" + detached).catch(e => setProjectError(String(e)));
+  }
+  const title = windowTitle(project.name, dirty || sourceDirty, detached);
+  useEffect(() => { void client.setWindowTitle(title).catch(e => setProjectError(String(e))); }, [client, title]);
 
   useEffect(() => {
-    if (tab === "Waveforms") setShowWaves(true);
-    if (tab === "Sources") setShowSources(true);
-  }, [tab]);
+    if (visible("Waveforms")) setShowWaves(true);
+    if (visible("Sources")) setShowSources(true);
+  }, [tab, right]);
 
   useEffect(() => {
-    if (tab !== "Flow Config" || project.domain === "analog") return;
+    if (!visible("Flow Config") || project.domain === "analog") return;
     let active = true;
     client.scanRtlProject({ paths: project.source_files }).then(
       result => { if (active) setModules(result.detected_modules); },
       () => { /* Top Module remains editable when scan is unavailable. */ },
     );
     return () => { active = false; };
-  }, [client, tab, project.source_files, project.domain]);
+  }, [client, tab, right, project.source_files, project.domain]);
 
   useEffect(() => {
-    if (!dirty && !sourceDirty) return;
+    if ((!dirty || (detached && remote)) && !sourceDirty) return;
     const warn = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = true; };
     window.addEventListener("beforeunload", warn);
     return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty, sourceDirty]);
+  }, [dirty, sourceDirty, !!remote]);
 
   useEffect(() => {
     let active = true;
@@ -239,10 +408,11 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     return () => { active = false; };
   }, [client, project.id, project.backend_id, opened, flow.running, checkpointRevision]);
 
-  function viewArtifact(path?: string) {
+  function viewArtifact(path?: string, show = true) {
+    if (detached) link.send({ type: "layout", doc: path ?? documentId });
     setArtifact(path);
     setLayoutRevision((n) => n + 1);
-    setTab("Layout");
+    if (show) setTab("Layout");
   }
 
   function confirmSwitch() {
@@ -256,12 +426,14 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
 
   async function saveProfiles(sim_profiles: SimProfile[]) {
     setProfileUpdate({ sim_profiles, updated_at: manifest.updated_at });
+    if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles } });
     if (!/\.ohw$/i.test(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
     // Autosave just this profile change, leaving unsaved project edits in memory.
     const saved = { ...snapshot, sim_profiles };
     const { updated_at } = await client.saveProject(projectPath, saved);
     setProfileUpdate({ sim_profiles, updated_at });
     setSnapshot({ ...saved, updated_at });
+    if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles, updated_at }, saved: { ...saved, updated_at } });
     remember({ ...saved, updated_at }, projectPath);
   }
 
@@ -271,17 +443,20 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     remember(next, path);
     setSnapshot(next);
     goTo(undefined);
+    setSourceDoc(undefined);
     setShowSources(false);
     setShowWaves(false);
     setProfileUpdate(undefined);
-    setTab("PPA & Timing");
+    if (!detached) setTab("PPA & Timing");
+    setWaveform(undefined);
+    flow.setLvsLogs(undefined);
     collapse(false);
     setSourceDirty(false);
     setProjectError("");
     setOpened((n) => n + 1);
     setArtifact(undefined);
     flow.restoreRuns(next.id, runs);
-    change(next);
+    change(next, false);
   }
 
   useEffect(() => {
@@ -325,12 +500,13 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     };
   }, [client, project, schema, retry, topError]);
 
-  function change(next: ProjectManifest) {
+  function change(next: ProjectManifest, publish = true) {
     fail("");
     setStage(undefined);
     check(undefined);
     if (project.source_files !== next.source_files) setModules([]);
     setProject(next);
+    if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...profileUpdate } });
   }
 
   async function importProject(file: File) {
@@ -379,6 +555,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
 
   function select(id?: string) {
+    if (detached && !id) link.send({ type: "unfilter" });
     setStage(id);
     if (id) collapse(false);
   }
@@ -394,8 +571,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
   function fix(action: QuickFixAction, rerun = false) {
     if (action.kind === "open_file") {
-      goTo({ path: action.path, line: action.line });
-      setTab("Sources");
+      jump({ path: action.path, line: action.line });
     } else if (action.kind === "switch_target") {
       setTargets({ ...targets, [target.kind]: target });
       change({ ...project, target: action.target });
@@ -427,12 +603,14 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     if (flow.running) return client.mode === "mock" ? "Simulating" : "Running";
     return "Ready";
   }
-  const selection = { nodes: flow.nodes, selected, select };
+  const selection = { nodes, selected, select };
   return (
-    <div className={"workbench" + (collapsed ? " collapsed" : "")}>
+    <div className={detached ? "detached" : "workbench"} data-nav-hidden={navHidden} data-dock={collapsed ? "collapsed" : maximized ? "maximized" : "normal"}>
+      {detached ? <PanelBar panel={detached} name={project.name} path={projectPath}
+        connected={flow.connected} close={dockBack} /> : <>
       <header>
         <Brand />
-        <ProjectTools backends={backends}
+        <ProjectTools resetLayout={reset} backends={backends}
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
           sweepActive={flow.sweeps.some(s => !s.completed && !s.cancelled)}
@@ -536,16 +714,33 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           }}
         />
       )}
-      <Navigator lint={verification.lint} locked={locked} {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
-      <main>
-        <nav>
+      {navHidden ?
+        <button className="restore-nav" title="Expand Flow Navigator" onClick={() => hideNav(false)}><PanelLeftOpen /></button>
+        : <>
+          <Navigator collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
+            {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
+          <Splitter pane="navigator" />
+        </>}
+      {!collapsed && !maximized && <Splitter pane="dock" />}
+      </>}
+      {detached !== "logs" && <main>
+        {!detached && <nav>
           {tabs.map(([name, Icon]) => (
-            <button key={name} aria-pressed={tab === name} onClick={() => setTab(name)}>
-              <Icon />
-              {name === "PPA & Timing" && project.backend_id === "spice" ? "PVT Corners" : name}
-            </button>
+            <div className="tab-pair" key={name}>
+              <button aria-pressed={tab === name} onClick={() => setTab(name)}>
+                <Icon />{name === "PPA & Timing" && project.backend_id === "spice" ? "PVT Corners" : name}
+              </button>
+              <button className="pop" title={"Pop out " + name} onClick={() => pop(panelFor(name))}><ExternalLink /></button>
+            </div>
           ))}
-        </nav>
+          <button className="push split-toggle" title="Split Right" aria-label="Split View" aria-pressed={!!right}
+            onClick={() => secondary(right ? undefined : tab === "Waveforms" ? "Sources" : "Waveforms")}>
+            <Columns2 />Split View
+          </button>
+          {right && <select value={right} aria-label="Right tab" onChange={e => secondary(e.target.value)}>
+            {tabs.map(([name]) => <option key={name} disabled={name === tab}>{name}</option>)}
+          </select>}
+        </nav>}
         {topError && tab !== "Flow Config" && (
           <div className="error" role="alert">
             {topError} <button onClick={() => setTab("Flow Config")}>Edit Top Module</button>
@@ -576,10 +771,11 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
             <button onClick={flow.dismiss}>Dismiss</button>
           </div>
         )}
-        <div className="workspace">
-          {tab === "PPA & Timing" && (
+        <div className="panes" data-split={!!right}>
+          {right && <Splitter pane="split" />}
+          {visible("PPA & Timing") && <div {...pane("PPA & Timing")}>
             <Dashboard
-              lvs={verification.lvs}
+              lvs={lvs} lvsProgress={liveLvs ? displayLogs.at(-1)?.text : undefined}
               lvsEnabled={!locked && hasFinalGds(checkpoints, documentId)}
               key={opened + project.id + project.backend_id}
               documentId={documentId}
@@ -587,37 +783,40 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               projectId={project.id}
               reportRevision={cleanRevision}
               runs={flow.runs}
-              metrics={flow.metrics}
-              selected={flow.selected}
-              selectRun={id => {
-                setArtifact(undefined);
-                select(undefined);
-                collapse(false);
-                flow.selectRun(id);
-              }}
-              live={!!flow.active}
+              metrics={metrics}
+              selected={remote?.active && !remote.review ? undefined : flow.selected}
+              selectRun={selectRun}
+              live={remote?.active ?? !!flow.active}
               client={client}
               open={viewArtifact}
               analog={project.backend_id === "spice"}
             />
-          )}
-          {(tab === "Waveforms" || showWaves) && (
-            <div className="source-host" hidden={tab !== "Waveforms"}>
-              <Waveforms sample={sample} key={opened + ":" + cleanRevision} active={tab === "Waveforms"}
+          </div>}
+          {(visible("Waveforms") || showWaves) && (
+            <div {...pane("Waveforms")}>
+              <Waveforms sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
+                doc={waveform} onDocument={doc => {
+                  setWaveform(doc);
+                  if (detached) link.send({ type: "waveforms", doc });
+                }}
                 project={manifest} client={client} locked={locked} stream={flow.simStream}
                 jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
             </div>
           )}
-          {tab === "Sweep" && schema?.backend_id === project.backend_id && (
+          {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
             <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
               apply={overrides => {
                 change({ ...project, config: { ...project.config, ...overrides } });
                 setTab("Flow Config");
               }} />
-          )}
-          {tab === "Layout" && (
+          </div>}
+          {visible("Layout") && <div {...pane("Layout")}>
             <Layout
+              onDocument={doc => {
+                setArtifact(doc);
+                if (detached) link.send({ type: "layout", doc });
+              }}
               key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}:${layoutRevision}`}
               client={client}
               documentId={documentId}
@@ -626,14 +825,14 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               checkpointError={checkpointError}
               refresh={() => reloadCheckpoints((n) => n + 1)}
               project={project}
-              metrics={flow.metrics}
+              metrics={metrics}
             />
-          )}
-          {(tab === "Sources" || showSources) && (
-            <div className="source-host" hidden={tab !== "Sources"}>
+          </div>}
+          {(visible("Sources") || showSources) && (
+            <div {...pane("Sources")}>
               <Suspense fallback="Loading editor…">
                 <Sources
-                  key={opened} location={location} client={client} active={tab === "Sources"} project={project}
+                  key={opened} onDocument={setSourceDoc} location={location} client={client} active={visible("Sources")} project={project}
                   cleanRevision={cleanRevision}
                   apply={(next, names) => {
                     change(next);
@@ -651,7 +850,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               </Suspense>
             </div>
           )}
-          {tab === "Flow Config" && schema?.backend_id === project.backend_id && (
+          {visible("Flow Config") && schema?.backend_id === project.backend_id && <div {...pane("Flow Config")}>
             <Config
               key={project.id + backend.id}
               schema={schema}
@@ -670,21 +869,23 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               update={(config) => change({ ...project, config })}
               disabled={locked}
             />
-          )}
+          </div>}
         </div>
-      </main>
-      <Dock key={opened + ":" + flow.logRevision}
+      </main>}
+      {(!detached || detached === "logs") && <Dock key={opened + ":" + flow.logRevision + ":" + liveLvs + ":" + !!lvs?.busy}
+        pop={detached ? undefined : () => pop("logs")}
+        maximized={maximized} maximize={() => { collapse(false); maximize(!maximized); }}
         {...selection}
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
-        archivedId={flow.archivedId}
-        loading={flow.loadingLogs}
-        logs={flow.logs}
-        clear={flow.clear}
+        archivedId={liveLvs ? undefined : flow.archivedId}
+        loading={!liveLvs && !link.remote && flow.loadingLogs}
+        logs={displayLogs}
+        clear={clearLogs}
         collapsed={collapsed}
-        toggle={() => collapse(!collapsed)}
-      />
-      <footer>
+        toggle={() => { maximize(false); collapse(!collapsed); }}
+      />}
+      {!detached && <footer>
         <span>
           <i className={client.mode === "mock" || error || !flow.connected ? "amber" : "green"} />
           {client.mode === "mock"
@@ -706,7 +907,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           Execution · {client.mode === "mock" ? "Simulation" : target.kind}
           {client.mode !== "mock" && destination && <code title={destination}>{destination}</code>}
         </span>
-      </footer>
+      </footer>}
     </div>
   );
 }

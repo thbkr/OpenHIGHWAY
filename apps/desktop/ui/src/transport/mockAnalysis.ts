@@ -1,6 +1,7 @@
+import { browserTitle, popup } from "../windows";
 import type {
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse, AppEvent, FlowDiagnostic, RtlSimRequest,
-  RunLvsRequest, LvsResult, RtlLintIssue, RtlLintRequest, RtlSimResult, WaveformEdgeRequest,
+  OpenDetachedWindowRequest, RunLvsRequest, LvsResult, RtlLintIssue, RtlLintRequest, RtlSimResult, WaveformEdgeRequest,
   RunMetrics, SweepPoint, SweepRecord, SweepRequest, WaveformQueryRequest,
 } from "../contracts/protocol";
 import { isPackageOrHeader, simulationErrors } from "../hdl";
@@ -75,7 +76,28 @@ export abstract class MockAnalysis extends MockWorkspace {
       duration_ms: 400, issues, raw_output: issues.map(i => i.message).join("\n") };
   }
 
-  async runPostLvs({ project, gds_path }: RunLvsRequest): Promise<LvsResult> {
+  openDetachedWindow(req: OpenDetachedWindowRequest) { return popup(req, "mock"); }
+  setWindowTitle = browserTitle;
+  async closeDetachedWindow() { window.close(); }
+
+  private lvsJobs = new Map<string, AbortController>();
+
+  async cancelPostLvs(projectId: string) {
+    const job = this.lvsJobs.get(projectId);
+    job?.abort();
+    return { cancelled: !!job };
+  }
+
+  async runPostLvs(req: RunLvsRequest) {
+    const id = req.project.id;
+    if (this.lvsJobs.has(id)) throw new Error("LVS already running.");
+    const job = new AbortController();
+    this.lvsJobs.set(id, job);
+    try { return await this.checkLvs(req, job.signal); }
+    finally { this.lvsJobs.delete(id); }
+  }
+
+  private async checkLvs({ project, gds_path }: RunLvsRequest, signal: AbortSignal): Promise<LvsResult> {
     const mapping: Record<string, string> = { sky130A: "sky130A", sky130hd: "sky130A", sky130hs: "sky130A",
       gf180: "gf180mcuD", gf180mcuD: "gf180mcuD", "ihp-sg13g2": "ihp-sg13g2" };
     const pdk_mapped = mapping[project.pdk];
@@ -84,12 +106,24 @@ export abstract class MockAnalysis extends MockWorkspace {
     const gds = gds_path || (await this.listCheckpoints(project.id)).find(c => c.gds_path)?.gds_path;
     if (!gds) throw new Error("Run signoff to generate 6_final.gds.");
     await this.readWorkspaceFile(gds);
+    let seq = 0;
+    for (const text of ["Exporting power-pin netlist…", "Extracting layout with Magic…", "Comparing with Netgen…"]) {
+      if (signal.aborted) throw new Error("LVS cancelled.");
+      this.listeners.forEach(listener => listener({ event: "log_batch", run_id: "lvs-" + project.id,
+        lines: [{ timestamp: new Date().toISOString(), node_id: "lvs", seq, severity: "info", text }] }));
+      seq++;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(resolve, 350);
+        signal.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+      });
+    }
+    if (signal.aborted) throw new Error("LVS cancelled.");
     const report_path = "outputs/lvs/" + project.top_module + "_lvs.rpt";
     const detail = "Mock Netgen: Circuits match uniquely.";
     await this.writeWorkspaceFile(report_path, detail, true);
     this.recordLvs(project.id, 0);
     return { supported: true, passed: true, error_count: 0, mismatches: [], detail,
-      duration_ms: 320, pdk_mapped, matched_nets: 124, matched_devices: 210, report_path };
+      duration_ms: 1050, pdk_mapped, matched_nets: 124, matched_devices: 210, report_path };
   }
 
   private simulations = new Map<string, AbortController>();

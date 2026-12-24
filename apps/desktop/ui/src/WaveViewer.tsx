@@ -1,3 +1,4 @@
+import { Splitter } from "./Splitter";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, ChevronDown, Maximize, Minus, Plus, X } from "lucide-react";
 import type { EdgeDirection, WaveformInfo } from "./contracts/protocol";
@@ -29,6 +30,7 @@ const SignalBrowser = memo(function SignalBrowser({ info, primary, ids, select }
       <h3>Module Hierarchy</h3>
       <div className="scope-list">{tree(root)}</div>
     </section>
+    <Splitter pane="hierarchy" />
     <section>
       <h3 title={current?.path}><span>Signals · {current?.path || "root"}</span>
         <button disabled={!signals.some(s => !selected.has(s.id))}
@@ -160,8 +162,10 @@ export function WaveViewer({ info, client, top, active }: {
     {(error || notice) && <div className="error" role="alert">{error || notice}</div>}
     <div className="wave-grid">
       <SignalBrowser {...{ info, primary, ids, select }} />
+      <Splitter pane="browser" />
       <div className="wave-scroll" ref={scroll}>
         <div className="wave-sheet" style={{ height: ruler + rowHeight * ids.length }}>
+          <Splitter pane="gutter" />
           <div className="trace-sticky">
             <div className="wave-columns" style={{ height: ruler }}><b>Signal</b><b>@A</b><b>@B</b></div>
             <canvas ref={canvas} aria-label="Waveform traces" />

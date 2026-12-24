@@ -1,3 +1,4 @@
+import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
 import { useEffect, useRef, useState } from "react";
 import { EditorState } from "@codemirror/state";
@@ -102,8 +103,9 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ lint, location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
+export default function Sources({ lint, onDocument, location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
   location?: SourceLocation;
+  onDocument: (path?: string) => void;
   client: OpenHighwayClient;
   active: boolean;
   project: ProjectManifest;
@@ -131,6 +133,7 @@ export default function Sources({ lint, location, client, active, project, apply
   ])];
   const [entry, select] = useState<WorkspaceEntry>();
   const [buffer, setBuffer] = useState<Buffer>();
+  useEffect(() => onDocument(buffer?.path), [onDocument, buffer?.path]);
   const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
   const [revision, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
@@ -423,6 +426,7 @@ export default function Sources({ lint, location, client, active, project, apply
           )}
         </details>
       </aside>
+      <Splitter pane="sources" />
       <div className="editor">
         <div className="strip">
           <FileCode2 className="purple" />

@@ -1,3 +1,4 @@
+import { browserTitle, popup } from "../windows";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
@@ -18,6 +19,7 @@ import type {
   ProjectManifest,
   ViewportRequest,
   WaveformArtifact, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
+  CancelLvsResponse, OpenDetachedWindowRequest, DetachedWindowInfo,
   CancelSimResponse, WaveformEdgeRequest, WaveformEdgeResponse, RtlLintRequest, RtlLintResponse, RunLvsRequest, LvsResult,
   RtlSimRequest, RtlSimResult, SweepRecord, SweepRequest,
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse,
@@ -60,6 +62,10 @@ export interface OpenHighwayClient extends WorkspaceClient {
   listWaveforms(projectId: string): Promise<WaveformArtifact[]>;
   describeWaveform(documentId: string): Promise<WaveformInfo>;
   queryWaveform(req: WaveformQueryRequest): Promise<WaveformQueryResponse>;
+  cancelPostLvs(projectId: string): Promise<CancelLvsResponse>;
+  openDetachedWindow(req: OpenDetachedWindowRequest): Promise<DetachedWindowInfo>;
+  setWindowTitle(title: string): Promise<void>;
+  closeDetachedWindow(label: string): Promise<void>;
   cancelRtlSim(projectId: string): Promise<CancelSimResponse>;
   findWaveformEdge(req: WaveformEdgeRequest): Promise<WaveformEdgeResponse>;
   lintRtlProject(req: RtlLintRequest): Promise<RtlLintResponse>;
@@ -249,6 +255,18 @@ class TauriTransport implements OpenHighwayClient {
   }
   queryWaveform(req: WaveformQueryRequest) {
     return invoke<WaveformQueryResponse>("query_waveform", { req });
+  }
+  cancelPostLvs(projectId: string) {
+    return invoke<CancelLvsResponse>("cancel_post_lvs", { projectId });
+  }
+  openDetachedWindow(req: OpenDetachedWindowRequest) {
+    return invoke<DetachedWindowInfo>("open_detached_window", { req });
+  }
+  setWindowTitle(title: string) {
+    return invoke<void>("set_window_title", { title });
+  }
+  async closeDetachedWindow(label: string) {
+    if (!await invoke<boolean>("close_detached_window", { label })) throw new Error("Could not close panel.");
   }
   cancelRtlSim(projectId: string) {
     return invoke<CancelSimResponse>("cancel_rtl_sim", { projectId });
@@ -465,6 +483,12 @@ class HttpTransport implements OpenHighwayClient {
   queryWaveform(req: WaveformQueryRequest) {
     return this.json<WaveformQueryResponse>("/api/waveform/query", "POST", req);
   }
+  cancelPostLvs(projectId: string) {
+    return this.json<CancelLvsResponse>("/api/signoff/lvs/cancel/" + encodeURIComponent(projectId), "POST");
+  }
+  openDetachedWindow(req: OpenDetachedWindowRequest) { return popup(req, "http"); }
+  setWindowTitle = browserTitle;
+  async closeDetachedWindow() { window.close(); }
   cancelRtlSim(projectId: string) {
     return this.json<CancelSimResponse>("/api/sim/cancel/" + encodeURIComponent(projectId), "POST");
   }

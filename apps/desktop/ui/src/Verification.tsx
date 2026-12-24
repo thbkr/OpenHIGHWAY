@@ -10,7 +10,7 @@ export function hasFinalGds(checkpoints: StageCheckpoint[], documentId: string) 
 
 export function useVerification(client: OpenHighwayClient, project: ProjectManifest, revision: string,
   latest: string | undefined, record: (count: number) => void, jump: (location: SourceLocation) => void,
-  showSources: () => void) {
+  showSources: () => void, startLvs: () => void) {
   const [busy, setBusy] = useState<"lint" | "lvs">();
   const [lint, setLint] = useState<RtlLintResponse>();
   const [lvs, setLvs] = useState<LvsResult>();
@@ -34,7 +34,17 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
     catch (e) { lintFailed(String(e)); }
     finally { setBusy(undefined); }
   }
+  const [cancelling, setCancelling] = useState(false);
+  async function cancel() {
+    setCancelling(true);
+    try {
+      const response = await client.cancelPostLvs(project.id);
+      if (!response.cancelled) setCancelling(false);
+    } catch (e) { lvsFailed(String(e)); setCancelling(false); }
+  }
+
   async function runLvs() {
+    startLvs();
     setBusy("lvs");
     setLvs(undefined);
     lvsFailed("");
@@ -43,7 +53,7 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
       setLvs(result);
       if (result.supported) record(result.error_count);
     } catch (e) { lvsFailed(String(e)); }
-    finally { setBusy(undefined); }
+    finally { setBusy(undefined); setCancelling(false); }
   }
   return {
     busy: !!busy,
@@ -51,7 +61,7 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
       result: lint, error: lintError, busy: busy === "lint", run: lintRtl, jump,
     },
     lvs: project.backend_id !== "orfs" ? undefined : {
-      result: lvs, error: lvsError, busy: busy === "lvs", run: runLvs, jump,
+      result: lvs, error: lvsError, busy: busy === "lvs", run: runLvs, jump, cancel, cancelling,
     },
   };
 }

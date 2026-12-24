@@ -6,11 +6,11 @@ import { WaveViewer } from "./WaveViewer";
 
 const demo = "demo_waveform";
 
-export function Waveforms(props: RunnerProps & { sample: boolean; active: boolean }) {
+export function Waveforms(props: RunnerProps & { sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
   const { client, project, sample, active } = props;
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
-  const [path, setPath] = useState("");
-  const [document, setDocument] = useState<{ id: string; bench?: string }>({ id: sample ? demo : "" });
+  const [path, setPath] = useState(props.doc ?? "");
+  const [document, setDocument] = useState<{ id: string; bench?: string }>({ id: props.doc ?? (sample ? demo : "") });
   const [info, describe] = useState<WaveformInfo>();
   const [session, newSession] = useState(0);
   const [error, fail] = useState("");
@@ -33,7 +33,11 @@ export function Waveforms(props: RunnerProps & { sample: boolean; active: boolea
     }, e => { if (active) fail(String(e)); });
     return () => { active = false; };
   }, [client, document]);
-  function open(id: string, bench?: string) {
+  useEffect(() => {
+    if (props.doc && props.doc !== document.id) open(props.doc, undefined, true);
+  }, [props.doc]);
+  function open(id: string, bench?: string, synced = false) {
+    if (!synced) props.onDocument(id);
     if (id === demo && !sample) return fail("Choose a workspace waveform file.");
     if (!bench || (bench !== document.bench && id !== document.id)) { describe(undefined); newSession(n => n + 1); }
     fail("");

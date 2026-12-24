@@ -117,7 +117,7 @@ export function simulate(
         project_id: project.id,
         backend_id: project.backend_id,
         pdk: project.pdk,
-        label: project.name + " (simulated)",
+        label: project.name + (target ? " (to " + target + ")" : " (simulated)"),
         started_at: new Date(start).toISOString(),
         finished_at: new Date().toISOString(),
         duration_secs: (Date.now() - start) / 1000,
