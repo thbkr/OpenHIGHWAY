@@ -104,6 +104,12 @@ pub struct MacroLefInfo {
     pub class_name: Option<String>,
     #[serde(default)]
     pub pins: Vec<MacroPinGeometry>,
+    /// Power pins detected from LEF `PIN ... USE POWER` (e.g. `["vccd1"]`, `["VDD"]`).
+    #[serde(default)]
+    pub power_pins: Vec<String>,
+    /// Ground pins detected from LEF `PIN ... USE GROUND` (e.g. `["vssd1"]`, `["VSS"]`).
+    #[serde(default)]
+    pub ground_pins: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

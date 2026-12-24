@@ -261,6 +261,8 @@ impl<'a> Reader<'a> {
             height_um,
             class_name: class_name.filter(|class: &String| !class.is_empty()),
             pins,
+            power_pins: vec![],
+            ground_pins: vec![],
         })
     }
 

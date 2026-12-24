@@ -97,6 +97,7 @@ fn reference(name: &str) -> MacroReference {
         lib_path: Some(format!("ip/{name}.lib")),
         origin_um: None,
         orientation: None,
+        power: None,
     }
 }
 

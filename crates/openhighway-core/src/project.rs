@@ -67,6 +67,9 @@ pub struct MacroReference {
     pub lib_path: Option<String>,
     pub origin_um: Option<(f64, f64)>,
     pub orientation: Option<String>,
+    /// Optional power/ground pin mapping for automatic PDN generation (`PDN_TCL` / `PDN_MACRO_CONNECTIONS`).
+    #[serde(default)]
+    pub power: Option<crate::MacroPowerConfig>,
 }
 
 /// Declarative PDK descriptor loaded from `schemas/pdk/*.yaml` so contributors can add PDKs without Rust.

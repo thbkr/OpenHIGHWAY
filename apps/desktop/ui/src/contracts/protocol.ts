@@ -99,6 +99,7 @@ export interface MacroReference {
   lib_path?: string | null;
   origin_um?: [number, number] | null;
   orientation?: string | null;
+  power?: MacroPowerConfig | null;
 }
 
 export interface ProjectManifest {
@@ -915,6 +916,8 @@ export interface MacroLefInfo {
   height_um: number;
   class_name?: string | null;
   pins: MacroPinGeometry[];
+  power_pins?: string[];
+  ground_pins?: string[];
 }
 
 export interface FloorplanValidationRequest {
@@ -967,4 +970,12 @@ export interface ExternalViewerStatus {
   available: boolean;
   path?: string | null;
   hint: string;
+}
+
+// --- v0.4.1 Contracts (crates/openhighway-core/src/v041.rs) ---
+
+export interface MacroPowerConfig {
+  vdd_pin: string;
+  gnd_pin: string;
+  connect_pdn?: boolean;
 }
