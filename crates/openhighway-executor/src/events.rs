@@ -1,5 +1,7 @@
 use chrono::Utc;
-use openhighway_core::{AppEvent, FlowGraph, NodeStatus, RunMetrics, RunRecord, SweepRecord};
+use openhighway_core::{
+    AppEvent, FlowGraph, LogLine, NodeStatus, RunMetrics, RunRecord, SweepRecord,
+};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
 use tokio::sync::broadcast::{self, error::RecvError};
@@ -145,6 +147,21 @@ impl EventHub {
         state.apply(&mut event);
         // An error only means that nobody is subscribed right now.
         let _ = self.tx.send(event);
+    }
+
+    /// Publishes log lines of a run. Returns them with their numbers.
+    pub(crate) fn publish_log(&self, run_id: &str, lines: Vec<LogLine>) -> Vec<LogLine> {
+        let mut event = AppEvent::LogBatch {
+            run_id: run_id.into(),
+            lines,
+        };
+        let mut state = self.lock();
+        state.apply(&mut event);
+        let _ = self.tx.send(event.clone());
+        match event {
+            AppEvent::LogBatch { lines, .. } => lines,
+            _ => vec![],
+        }
     }
 
     pub(crate) fn subscribe(self: &Arc<Self>) -> EventStream {

@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::lexer::{after_group, is_identifier, split};
-use crate::preprocess::{Preprocessed, preprocess};
+use crate::preprocess::{Preprocessed, View, preprocess};
 
 /// A type as it is written, such as `logic [7:0]`.
 pub(crate) type Tokens<'a> = Vec<&'a str>;
@@ -51,6 +51,9 @@ pub(crate) struct Module<'a> {
     pub(crate) declarations: Declarations<'a>,
     /// Names that may be those of instantiated modules. Types of signals are among them.
     pub(crate) uses: HashSet<&'a str>,
+    /// What is instantiated for certain, in the order of the code: modules, interfaces, and
+    /// checkers of `bind` directives.
+    pub(crate) instances: Vec<&'a str>,
     /// Starts something at the beginning of a simulation, and ends it or records waveforms.
     pub(crate) controls_simulation: bool,
 }
@@ -71,6 +74,8 @@ pub(crate) struct Source<'a> {
     pub(crate) references: HashSet<&'a str>,
     pub(crate) includes: Vec<&'a str>,
     pub(crate) defines: HashMap<&'a str, Tokens<'a>>,
+    /// Macros that are used.
+    pub(crate) macros: HashSet<&'a str>,
     /// Modules of `bind` directives.
     pub(crate) binds: HashSet<&'a str>,
     pub(crate) has_concurrent_assertions: bool,
@@ -81,15 +86,17 @@ pub(crate) struct Source<'a> {
 }
 
 /// `code` is without comments.
-pub(crate) fn parse(code: &str) -> Source<'_> {
+pub(crate) fn parse(code: &str, view: View) -> Source<'_> {
     let Preprocessed {
         tokens,
         defines,
         includes,
-    } = preprocess(code);
+        macros,
+    } = preprocess(code, view);
     let mut source = Source {
         defines,
         includes,
+        macros,
         ..Source::default()
     };
     let is_assertion = |pair: &[&str]| pair == ["assert", "property"];
@@ -253,7 +260,81 @@ fn parse_module<'a>(name: &'a str, tokens: &[&'a str]) -> Module<'a> {
         }
     }
     module.controls_simulation = has_initial && has_control;
+    module.instances = instances(body);
     module
+}
+
+/// Keywords that may stand in such places. They are no names of modules.
+#[rustfmt::skip]
+const NO_MODULES: [&str; 184] = [
+    "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assert", "assign",
+    "assume", "automatic", "before", "begin", "bind", "bit", "break", "buf", "bufif0",
+    "bufif1", "byte", "case", "casex", "casez", "chandle", "checker", "class", "clocking",
+    "cmos", "config", "const", "constraint", "context", "continue", "cover", "covergroup",
+    "coverpoint", "cross", "deassign", "default", "defparam", "disable", "do", "edge", "else",
+    "end", "endcase", "endchecker", "endclass", "endclocking", "endfunction", "endgenerate",
+    "endgroup", "endinterface", "endproperty", "endsequence", "endtask", "enum", "event",
+    "expect", "export", "extends", "extern", "final", "first_match", "for", "force", "foreach",
+    "forever", "fork", "function", "generate", "genvar", "if", "iff", "import", "initial",
+    "inout", "input", "inside", "int", "integer", "interface", "intersect", "join", "join_any",
+    "join_none", "let", "local", "localparam", "logic", "longint", "modport", "module", "nand",
+    "negedge", "nettype", "new", "nmos", "nor", "not", "notif0", "notif1", "null", "or",
+    "output", "package", "packed", "parameter", "pmos", "posedge", "primitive", "priority",
+    "program", "property", "protected", "pulldown", "pullup", "pure", "rand", "randc",
+    "randcase", "rcmos", "real", "realtime", "ref", "reg", "release", "repeat", "restrict",
+    "return", "rnmos", "rpmos", "rtran", "rtranif0", "rtranif1", "sequence", "shortint",
+    "shortreal", "signed", "soft", "solve", "specify", "static", "string", "strong", "struct",
+    "super", "supply0", "supply1", "table", "task", "this", "throughout", "time",
+    "timeprecision", "timeunit", "tran", "tranif0", "tranif1", "tri", "tri0", "tri1", "triand",
+    "trior", "trireg", "typedef", "union", "unique", "unique0", "unsigned", "uwire", "var",
+    "virtual", "void", "wait", "wait_order", "wand", "weak", "while", "wire", "with", "within",
+    "wor", "xnor", "xor",
+];
+
+/// Finds `name #(…) instance [3:0] (`.
+fn instances<'a>(body: &[&'a str]) -> Vec<&'a str> {
+    let mut found: Vec<&str> = Vec::new();
+    for (i, name) in body.iter().enumerate() {
+        let before = i.checked_sub(1).map_or(";", |before| body[before]);
+        // Delays, events, results of functions, and parts of names.
+        const OTHER: [&str; 13] = [
+            "#",
+            "@",
+            "`",
+            ".",
+            "::",
+            "function",
+            "task",
+            "automatic",
+            "static",
+            "signed",
+            "void",
+            "virtual",
+            "new",
+        ];
+        if !is_identifier(name) || NO_MODULES.contains(name) || OTHER.contains(&before) {
+            continue;
+        }
+        let mut next = i + 1;
+        if body.get(next) == Some(&"#") {
+            next = match body.get(next + 1) {
+                Some(&"(") => after_group(body, next + 1),
+                _ => next + 2,
+            };
+        }
+        let instance = body.get(next);
+        if !instance.is_some_and(|t| is_identifier(t) && !NO_MODULES.contains(t)) {
+            continue;
+        }
+        next += 1;
+        while body.get(next) == Some(&"[") {
+            next = after_group(body, next);
+        }
+        if body.get(next) == Some(&"(") && !found.contains(name) {
+            found.push(name);
+        }
+    }
+    found
 }
 
 /// Without the brackets around a group.

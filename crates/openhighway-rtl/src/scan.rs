@@ -8,7 +8,7 @@ use crate::classify::{File, Kind, classify, dependencies, sort_by_dependency};
 use crate::lexer::without_comments;
 use crate::top;
 
-fn is_rtl(path: &str) -> bool {
+pub(crate) fn is_rtl(path: &str) -> bool {
     let extension = path
         .rsplit('/')
         .next()
@@ -44,16 +44,34 @@ pub fn scan(workspace: &Workspace, request: &RtlScanRequest) -> Result<RtlScanRe
 
     let mut texts = Vec::new();
     for path in &paths {
-        texts.push(match workspace.read_lossy(path) {
-            Ok(text) => without_comments(&text),
-            // Too large to be written by hand. Files may also disappear in the meantime.
-            Err(CoreError::Config(_) | CoreError::NotFound(_) | CoreError::Io(_)) => String::new(),
-            Err(e) => return Err(e),
-        });
+        texts.push(read(workspace, path)?);
     }
+    Ok(report(&paths, &texts, None))
+}
+
+/// Code of a file without comments. Empty if it is too large to be written by hand, or
+/// disappears in the meantime.
+pub(crate) fn read(workspace: &Workspace, path: &str) -> Result<String> {
+    match workspace.read_lossy(path) {
+        Ok(text) => Ok(without_comments(&text)),
+        Err(CoreError::Config(_) | CoreError::NotFound(_) | CoreError::Io(_)) => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Like [`scan`], for files that are given by path and text. `top_module` is what the user calls
+/// the top module, if they did.
+pub fn scan_files(files: &[(String, String)], top_module: Option<&str>) -> RtlScanReport {
+    let paths: Vec<String> = files.iter().map(|(path, _)| path.clone()).collect();
+    let texts = files.iter().map(|(_, text)| without_comments(text));
+    report(&paths, &texts.collect::<Vec<_>>(), top_module)
+}
+
+/// `texts` are without comments.
+fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlScanReport {
     let files: Vec<File> = paths
         .iter()
-        .zip(&texts)
+        .zip(texts)
         .map(|(p, t)| File::new(p, t))
         .collect();
     let dependencies = dependencies(&files);
@@ -75,8 +93,9 @@ pub fn scan(workspace: &Workspace, request: &RtlScanRequest) -> Result<RtlScanRe
             detected_modules.push(module.name.into());
         }
     }
-    let found = top::find_top(&design);
-    Ok(RtlScanReport {
+    let named = top_module.and_then(|name| top::find_module(&design, name));
+    let found = named.or_else(|| top::find_top(&design));
+    RtlScanReport {
         rtl_files: design.iter().map(|f| f.path.to_string()).collect(),
         package_files: names(&packages),
         testbench_files: names(&of_kind.clone()(Kind::Testbench).collect::<Vec<_>>()),
@@ -90,5 +109,5 @@ pub fn scan(workspace: &Workspace, request: &RtlScanRequest) -> Result<RtlScanRe
             .unwrap_or_default(),
         estimated_io_pins: found.map(|top| top::io_pins(top, &design, &HashMap::new())),
         detected_modules,
-    })
+    }
 }

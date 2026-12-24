@@ -3,6 +3,7 @@
 use openhighway_workspace::is_verilog_header;
 use std::collections::HashMap;
 
+use crate::preprocess::View;
 use crate::source::{Source, parse};
 
 pub(crate) struct File<'a> {
@@ -14,7 +15,11 @@ pub(crate) struct File<'a> {
 impl<'a> File<'a> {
     /// `code` is without comments.
     pub(crate) fn new(path: &'a str, code: &'a str) -> Self {
-        let source = parse(code);
+        Self::with_view(path, code, View::Synthesis)
+    }
+
+    pub(crate) fn with_view(path: &'a str, code: &'a str, view: View) -> Self {
+        let source = parse(code, view);
         Self { path, source }
     }
 
@@ -36,13 +41,13 @@ pub(crate) enum Kind {
 }
 
 /// Name of a file without its extension, in lower case.
-fn stem(path: &str) -> String {
+pub(crate) fn stem(path: &str) -> String {
     let name = file_name(path);
     let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
     stem.to_ascii_lowercase()
 }
 
-fn file_name(path: &str) -> &str {
+pub(crate) fn file_name(path: &str) -> &str {
     path.rsplit('/').next().unwrap_or(path)
 }
 
@@ -76,12 +81,8 @@ pub(crate) fn dependencies(files: &[File]) -> Vec<Vec<usize>> {
             .filter_map(|name| packages.get(name));
         needed.extend(used.flatten());
         for include in &source.includes {
-            let include = include.trim_start_matches("./").trim_start_matches("../");
             let candidates = names.get(file_name(include)).into_iter().flatten();
-            needed.extend(candidates.filter(|c| {
-                let before = files[**c].path.strip_suffix(include);
-                before.is_some_and(|before| before.is_empty() || before.ends_with('/'))
-            }));
+            needed.extend(candidates.filter(|c| is_included(files[**c].path, include)));
         }
         needed.retain(|n| *n != i);
         needed.sort_unstable();
@@ -89,6 +90,19 @@ pub(crate) fn dependencies(files: &[File]) -> Vec<Vec<usize>> {
         needed
     });
     dependencies.collect()
+}
+
+/// Whether an `include` may mean a file. Which directories are searched is not known here.
+pub(crate) fn is_included(path: &str, include: &str) -> bool {
+    let mut include = include;
+    while let Some(rest) = include
+        .strip_prefix("./")
+        .or_else(|| include.strip_prefix("../"))
+    {
+        include = rest;
+    }
+    let before = path.strip_suffix(include);
+    before.is_some_and(|before| before.is_empty() || before.ends_with('/'))
 }
 
 /// What a file looks like on its own.

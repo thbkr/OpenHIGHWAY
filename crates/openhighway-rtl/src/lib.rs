@@ -3,12 +3,17 @@
 //! - [`scan`]: sorts the files of a workspace into design and testbench, and finds the top module.
 //! - [`import_filelist`]: reads the `.f` files that simulators and synthesis tools use.
 //! - [`preflight`]: checks a project before its flow is run.
+//! - [`create_project`]: creates a project from sources that it sorts itself.
+//! - [`inspect_testbenches`]: finds testbenches, and the files needed to run them.
+//! - [`module_ports`]: the ports of a module with their widths.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
 
 mod classify;
+mod create;
 mod expr;
 mod filelist;
+mod inspect;
 pub mod lexer;
 mod preflight;
 mod preprocess;
@@ -16,9 +21,14 @@ mod scan;
 mod source;
 mod top;
 
+pub use create::create_project;
 pub use filelist::import_filelist;
+pub use inspect::{inspect_testbenches, testbench_top};
 pub use preflight::preflight;
-pub use scan::scan;
+pub use scan::{scan, scan_files};
+pub use top::module_ports;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v033_tests;

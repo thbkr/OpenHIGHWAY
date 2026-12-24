@@ -23,7 +23,7 @@ const GRAPH: &[(&str, &[&str])] = &[
 
 /// Scripted backend; what a node does is chosen through the project config (`node id -> action`).
 #[derive(Default)]
-struct FakeBackend {
+pub(crate) struct FakeBackend {
     executed: Mutex<Vec<String>>,
     corners: Option<Barrier>,
     blocked: Notify,
@@ -184,7 +184,7 @@ impl ExecutableBackend for FakeBackend {
     }
 }
 
-fn project(actions: &[(&str, &str)]) -> ProjectManifest {
+pub(crate) fn project(actions: &[(&str, &str)]) -> ProjectManifest {
     ProjectManifest {
         id: "p".into(),
         name: "Demo".into(),
@@ -206,9 +206,9 @@ fn project(actions: &[(&str, &str)]) -> ProjectManifest {
 }
 
 /// A manager with a workspace of its own, because finished runs are saved there.
-struct TestManager {
+pub(crate) struct TestManager {
     manager: RunManager,
-    workspace: PathBuf,
+    pub(crate) workspace: PathBuf,
 }
 
 impl std::ops::Deref for TestManager {
@@ -224,7 +224,7 @@ impl Drop for TestManager {
     }
 }
 
-fn manager(backend: &Arc<FakeBackend>) -> TestManager {
+pub(crate) fn manager(backend: &Arc<FakeBackend>) -> TestManager {
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     let count = COUNT.fetch_add(1, Ordering::Relaxed);
     let name = format!("openhighway-executor-{}-{count}", std::process::id());
@@ -245,7 +245,7 @@ async fn next(stream: &mut EventStream) -> AppEvent {
 }
 
 /// Collects events up to and including `RunFinished`.
-async fn collect(stream: &mut EventStream) -> (Vec<AppEvent>, RunRecord) {
+pub(crate) async fn collect(stream: &mut EventStream) -> (Vec<AppEvent>, RunRecord) {
     let mut events = Vec::new();
     loop {
         let event = next(stream).await;

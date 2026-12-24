@@ -51,6 +51,20 @@ pub fn is_systemverilog(path: &str) -> bool {
     has_extension(path, &["sv", "svh"])
 }
 
+/// Whether a path is named like something that is not used any more: one of the words in the names
+/// of its directories or of the file, such as `legacy/tb.sv` or `tb_top_old2.sv`.
+pub fn is_legacy(path: &str) -> bool {
+    let words = path.split(|c: char| !c.is_ascii_alphanumeric());
+    let mut words = words.map(|word| {
+        let word = word.trim_end_matches(|c: char| c.is_ascii_digit());
+        word.to_ascii_lowercase()
+    });
+    words.any(|word| {
+        let word = word.strip_suffix('s').unwrap_or(&word);
+        ["legacy", "old", "stub", "deprecated", "bak"].contains(&word)
+    })
+}
+
 /// Path with `/` on every platform, as used in all responses. The workspace itself is `""`.
 pub fn portable(path: &Path) -> String {
     let parts: Vec<_> = path

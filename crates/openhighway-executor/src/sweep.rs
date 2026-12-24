@@ -416,6 +416,8 @@ impl Point {
             graph,
             waves,
             target_node_id: self.target_node_id,
+            // There may be hundreds of points, whose layouts nobody looks at.
+            saves_outputs: false,
         };
         let index = self.index;
         let _ = updates.send(Update::Started { index, run_id }).await;

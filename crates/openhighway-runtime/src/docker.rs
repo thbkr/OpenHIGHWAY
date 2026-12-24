@@ -13,7 +13,7 @@ use tokio::process::Command;
 use tokio::sync::{OnceCell, mpsc};
 
 use crate::process::StreamedProcess;
-use crate::{ExecOutput, ExecRequest, ExecutionRuntime, LocalRuntime};
+use crate::{ExecOutput, ExecRequest, ExecutionRuntime, LocalRuntime, hide_console_window};
 
 /// Mount point of the project workspace inside every container.
 pub const CONTAINER_WORKSPACE: &str = "/workspace";
@@ -105,10 +105,15 @@ impl DockerRuntime {
 
     /// Lists installed images that can be selected automatically, preferred first.
     pub async fn detect_eda_images(&self) -> Result<Vec<String>> {
+        self.installed_images(self.auto_images).await
+    }
+
+    /// Lists installed images of some families.
+    pub async fn installed_images(&self, families: &[DockerImageFamily]) -> Result<Vec<String>> {
         let listing = self
             .docker(&["image", "ls", "--format", "{{.Repository}}:{{.Tag}}"])
             .await?;
-        Ok(known_eda_images(&listing, self.auto_images))
+        Ok(known_eda_images(&listing, families))
     }
 
     /// Version of the Docker daemon. Fails if it cannot be reached.
@@ -169,7 +174,9 @@ impl DockerRuntime {
 
     /// Runs a short `docker` management command and returns its stdout.
     async fn docker(&self, args: &[&str]) -> Result<String> {
-        let output = Command::new(&self.docker_bin)
+        let mut command = Command::new(&self.docker_bin);
+        hide_console_window(command.as_std_mut());
+        let output = command
             .args(args)
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true)
@@ -337,7 +344,8 @@ impl Drop for ContainerGuard {
             let docker_bin = self.docker_bin.clone();
             // Off-thread: drop may run on an async worker, or without any runtime at all.
             std::thread::spawn(move || {
-                let _ = std::process::Command::new(docker_bin)
+                let mut command = std::process::Command::new(docker_bin);
+                let _ = hide_console_window(&mut command)
                     .args(["rm", "-f", &container])
                     .stdin(std::process::Stdio::null())
                     .output();

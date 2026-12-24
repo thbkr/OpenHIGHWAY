@@ -8,6 +8,7 @@ mod backend;
 mod doctor;
 mod events;
 mod manager;
+mod odb;
 mod pareto;
 mod rtl_sim;
 mod run;
@@ -16,6 +17,9 @@ mod sweep;
 pub use backend::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};
+pub use odb::WRITE_DEF_TCL;
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod v033_tests;

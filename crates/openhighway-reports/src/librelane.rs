@@ -9,6 +9,9 @@ use crate::{Found, critical_paths, directories, modified, name, read, sta, yosys
 /// Liberty files of all PDKs that LibreLane supports use nanoseconds.
 const TIME_UNIT_NS: f64 = 1.0;
 
+/// Every run of a project replaces the one before.
+pub(crate) const RUN_DIR: &str = "runs/openhighway";
+
 /// Stage of a flow by a part of the name of its steps, the latest first.
 const STAGES: [(&str, &str); 7] = [
     ("stapostpnr", "signoff"),
@@ -21,16 +24,16 @@ const STAGES: [(&str, &str); 7] = [
 ];
 
 /// A numbered directory, such as `12-openroad-staprepnr`.
-struct Step {
+pub(crate) struct Step {
     number: u32,
-    name: String,
-    dir: PathBuf,
+    pub(crate) name: String,
+    pub(crate) dir: PathBuf,
 }
 
-pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
+/// Steps of the last run in their order.
+pub(crate) fn steps(run: &Path) -> Result<Vec<Step>> {
     let mut steps = Vec::new();
-    let run = work.join("runs/openhighway");
-    for dir in directories(&run)? {
+    for dir in directories(run)? {
         if let Some((number, step)) = name(&dir).split_once('-')
             && let Ok(number) = number.parse()
         {
@@ -39,7 +42,12 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
         }
     }
     steps.sort_by_key(|step| step.number);
+    Ok(steps)
+}
 
+pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
+    let run = work.join(RUN_DIR);
+    let steps = steps(&run)?;
     let mut report = DesignReport {
         backend_id: "librelane".into(),
         ..DesignReport::default()
@@ -90,6 +98,43 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
         .into_iter()
         .max()
         .map(|modified| Found { modified, report }))
+}
+
+/// Reports of some stages that are worth keeping.
+pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>> {
+    /// Of the signoff. The names depend on the version of LibreLane.
+    const SIGNOFF: [&str; 5] = [
+        "drc.magic.rpt",
+        "drc_violations.magic.rpt",
+        "drc.klayout.lyrdb",
+        "drc_violations.klayout.xml",
+        "lvs.netgen.rpt",
+    ];
+    let run = work.join(RUN_DIR);
+    let steps = steps(&run)?;
+    let is_wanted = |step: &Step| {
+        let stage = stage_of(&steps, step);
+        stage.is_some_and(|stage| nodes.contains(&stage))
+    };
+    let mut reports = Vec::new();
+    // The metrics are those of the last step.
+    if steps.last().is_some_and(is_wanted) {
+        reports.push(run.join("final/metrics.json"));
+    }
+    let mut timing = None;
+    for step in steps.iter().filter(|step| is_wanted(step)) {
+        if step.name.starts_with("yosys-synthesis") {
+            reports.push(step.dir.join("reports/stat.rpt"));
+        }
+        let names = SIGNOFF
+            .iter()
+            .map(|name| step.dir.join("reports").join(name));
+        reports.extend(names.chain(SIGNOFF.iter().map(|name| step.dir.join(name))));
+        let summary = step.dir.join("summary.rpt");
+        timing = modified(&summary).map(|_| summary).or(timing);
+    }
+    reports.extend(timing);
+    Ok(reports)
 }
 
 /// Directories with the results of a timing step: one for each corner, or just its own.

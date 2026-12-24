@@ -185,7 +185,7 @@ pub(crate) fn create(
 }
 
 /// File name for a project name: `My Chip (v2)` becomes `my_chip_v2`.
-fn file_stem(name: &str) -> Option<String> {
+pub(crate) fn file_stem(name: &str) -> Option<String> {
     let words = name.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
     let words: Vec<String> = words
         .map(|w| w.trim_matches('-').to_ascii_lowercase())
@@ -196,7 +196,7 @@ fn file_stem(name: &str) -> Option<String> {
 }
 
 /// Projects with the same id would share their results.
-fn unique_id(stem: &str) -> String {
+pub(crate) fn unique_id(stem: &str) -> String {
     static COUNTER: AtomicU32 = AtomicU32::new(0);
     let count = COUNTER.fetch_add(1, Ordering::Relaxed);
     let time = Utc::now().timestamp_millis();

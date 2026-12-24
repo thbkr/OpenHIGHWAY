@@ -36,7 +36,14 @@ pub(crate) async fn examine(
         ExecutionTargetConfig::Docker { image, mounts } => {
             let docker = DockerRuntime::new(image.clone(), mounts.clone(), workspace_root)
                 .with_auto_images(images);
-            check_docker(&docker, image, images).await
+            let mut checks = check_docker(&docker, image, images).await;
+            let is_reachable = checks
+                .iter()
+                .any(|c| c.id == DAEMON && c.status == DoctorStatus::Ok);
+            if is_reachable && matches!(backends, [backend] if backend.info().id == "orfs") {
+                checks.push(check_simulator_image(&docker).await);
+            }
+            checks
         }
         _ => vec![check_connection(target, &*runtime).await],
     };
@@ -92,12 +99,46 @@ fn failure(id: &str, label: &str, error: &CoreError) -> DoctorCheck {
     }
 }
 
+const DAEMON: &str = "docker_daemon";
+
+/// The images of ORFS have no simulators. Whoever only wants a layout does not need any.
+async fn check_simulator_image(docker: &DockerRuntime) -> DoctorCheck {
+    const ID: &str = "docker_sim_image";
+    const LABEL: &str = "RTL Simulator Image (optional)";
+    let family = DockerImageFamily::IicOsicTools;
+    let found = docker.installed_images(&[family]).await;
+    match found.map(|images| images.into_iter().next()) {
+        Ok(Some(image)) => success(
+            ID,
+            LABEL,
+            format!("{image} has Icarus Verilog, Verilator, LibreLane, and ngspice"),
+        ),
+        missing => DoctorCheck {
+            status: DoctorStatus::Warning,
+            hint: Some(
+                "Download it once if you want to simulate. It takes several gigabytes.".into(),
+            ),
+            command_hint: Some(format!("docker pull {}", family.default_image())),
+            ..success(
+                ID,
+                LABEL,
+                match missing {
+                    Err(e) => format!("The images cannot be listed: {e}"),
+                    Ok(_) => format!(
+                        "openroad/orfs handles synthesis and place & route. Run RTL Sim, LibreLane and SPICE need {}",
+                        family.default_image()
+                    ),
+                },
+            )
+        },
+    }
+}
+
 async fn check_docker(
     docker: &DockerRuntime,
     image: &str,
     families: &[DockerImageFamily],
 ) -> Vec<DoctorCheck> {
-    const DAEMON: &str = "docker_daemon";
     const IMAGE: &str = "docker_image";
     let mut checks = match docker.server_version().await {
         Ok(version) => vec![success(

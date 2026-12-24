@@ -1,7 +1,9 @@
 use super::*;
 use chrono::Utc;
 use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY, work_dir};
-use openhighway_core::{CoreError, ExecutionTargetConfig, OverlayKind, OverlayMarker};
+use openhighway_core::{
+    CoreError, DigitalMetrics, ExecutionTargetConfig, OverlayKind, OverlayMarker,
+};
 use serde_json::Value;
 
 const METADATA: &str = include_str!("fixtures/metadata.json");
@@ -426,6 +428,32 @@ fn partial_runs_ignore_leftovers_of_later_stages() {
 }
 
 #[test]
+fn synthesis_tells_the_area_and_the_flip_flops() {
+    let stat = include_str!("../../openhighway-reports/src/fixtures/orfs_synth_stat.txt");
+    let metrics = |metadata: &str, node| {
+        let raw = reports(&[("metadata.json", metadata), ("synth_stat.txt", stat)]);
+        reports::run_metrics(&raw, node).unwrap().digital.unwrap()
+    };
+    let numbers = |m: DigitalMetrics| (m.synth_area_um2, m.instance_count, m.sequential_count);
+    // This version of ORFS did not tell the area.
+    let known = (Some(5749.264), Some(267), Some(88));
+    assert_eq!(numbers(metrics(METADATA, "synth")), known);
+    // The area is still that of the synthesis at the end.
+    assert_eq!(numbers(metrics(METADATA, "finish")).0, known.0);
+    // Other versions of ORFS have fewer or other metrics.
+    assert_eq!(
+        numbers(metrics("{}", "synth")),
+        (Some(5749.264), Some(393), Some(88))
+    );
+    let other = r#"{"synth__design__instance__area": 7.5, "synth__design__instance__count__stdcell": 3,
+        "synth__design__instance__count__seq": 2}"#;
+    assert_eq!(
+        numbers(metrics(other, "synth")),
+        (Some(7.5), Some(3), Some(2))
+    );
+}
+
+#[test]
 fn converts_time_units_and_drops_unconstrained_slack() {
     let wns = |metadata: Value| {
         OrfsBackend::new()
@@ -656,6 +684,40 @@ mod flow {
         // This one has no database, which is not a problem of the stage.
         assert!(!results.join("5_route.def").exists());
         assert_eq!(done.statuses["cts"], NodeStatus::Succeeded);
+    }
+
+    #[tokio::test]
+    async fn results_are_copied_to_the_outputs_of_the_run() {
+        let ws = Workspace::new("outputs");
+        let outputs = |record: &RunRecord| -> Vec<String> {
+            let dir = ws.0.join("outputs").join(&record.run_id);
+            let files = std::fs::read_dir(dir).unwrap();
+            let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+            let mut names: Vec<String> = names.collect();
+            names.sort();
+            names
+        };
+        let finished = run(&ws, project(), None).await;
+        let all = outputs(&finished.record);
+        for name in [
+            "6_final.gds",
+            "6_final.def",
+            "6_final.def.cells",
+            "metadata.json",
+        ] {
+            assert!(all.iter().any(|n| n == name), "{name} is not in {all:?}");
+        }
+        let last = finished.logs.last().unwrap();
+        assert!(
+            last.text
+                .contains(&format!("outputs/{}", finished.record.run_id))
+        );
+
+        // The final layout is still there, but it is not a result of this run.
+        let partial = run(&ws, project(), Some("place")).await;
+        let some = outputs(&partial.record);
+        assert!(some.iter().any(|n| n == "3_place.def"), "{some:?}");
+        assert!(!some.iter().any(|n| n.starts_with("6_")), "{some:?}");
     }
 
     #[tokio::test]

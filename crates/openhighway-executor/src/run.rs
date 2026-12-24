@@ -3,17 +3,20 @@ use openhighway_core::{
     AnalogCornerMetrics, AppEvent, CoreError, FlowGraph, LogLine, LogSeverity, NodeStatus,
     ProjectManifest, Result, RunMetrics, RunRecord,
 };
+use openhighway_reports::key_reports;
 use openhighway_runtime::ExecutionRuntime;
+use openhighway_workspace::{OUTPUTS_DIR, RunLog, save_outputs, stage_checkpoints, work_dir};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::EventHub;
+use crate::manager::lock;
 use crate::{ExecContext, ExecutableBackend, NodeOutcome};
 
 /// Lines buffered between a tool and the event hub; a full buffer slows the tool down.
@@ -48,6 +51,8 @@ pub(crate) struct Run {
     pub(crate) graph: FlowGraph,
     pub(crate) waves: Vec<Vec<String>>,
     pub(crate) target_node_id: Option<String>,
+    /// Whether results are copied to where people look for them.
+    pub(crate) saves_outputs: bool,
 }
 
 impl Run {
@@ -62,12 +67,13 @@ impl Run {
             }
         }
         let run = Arc::new(self);
+        let log = Arc::new(LogFile::create(&run).await);
         run.hub.publish(AppEvent::RunStarted {
             run_id: run.run_id.clone(),
             graph: run.graph.clone(),
         });
 
-        let ready = match run.prepare().await {
+        let ready = match run.prepare(&log).await {
             Ok(()) => true,
             Err(CoreError::Cancelled) => false,
             Err(e) => {
@@ -82,11 +88,14 @@ impl Run {
         let mut metrics = RunMetrics::default();
         let mut statuses: HashMap<String, NodeStatus> = HashMap::new();
         for wave in &run.waves {
-            run.execute_wave(wave, ready, &mut statuses, &mut metrics)
+            run.execute_wave(wave, ready, &log, &mut statuses, &mut metrics)
                 .await;
         }
 
         let finished_at = Utc::now();
+        if run.saves_outputs {
+            run.save_outputs(&log, &statuses).await;
+        }
         RunRecord {
             run_id: run.run_id.clone(),
             label: match &run.target_node_id {
@@ -104,9 +113,44 @@ impl Run {
         }
     }
 
-    async fn prepare(self: &Arc<Self>) -> Result<()> {
+    /// Copies the latest layout and the reports of the stages that succeeded.
+    async fn save_outputs(&self, log: &LogFile, statuses: &HashMap<String, NodeStatus>) {
+        let succeeded = statuses.iter().filter(|(_, status)| is_success(**status));
+        let nodes: Vec<String> = succeeded.map(|(id, _)| id.clone()).collect();
+        if nodes.is_empty() {
+            return;
+        }
+        let (root, run_id) = (self.workspace_root.clone(), self.run_id.clone());
+        let project = Arc::clone(&self.project);
+        let saved = blocking(move || {
+            let files = output_files(&root, &project, &nodes)?;
+            save_outputs(&root, &run_id, &files)
+        });
+        let (severity, text) = match saved.await {
+            Ok(Some(dir)) => (
+                LogSeverity::Info,
+                format!("Layout and reports copied to {dir}"),
+            ),
+            Ok(None) => return,
+            // The results themselves are complete.
+            Err(e) => (
+                LogSeverity::Warning,
+                format!("Not all results were copied to {OUTPUTS_DIR}: {e}"),
+            ),
+        };
+        let line = LogLine {
+            seq: 0,
+            timestamp: Utc::now(),
+            node_id: None,
+            severity,
+            text,
+        };
+        log.add(&self.hub, &self.run_id, vec![line]).await;
+    }
+
+    async fn prepare(self: &Arc<Self>, log: &Arc<LogFile>) -> Result<()> {
         let run = Arc::clone(self);
-        self.supervise(None, async move |ctx| {
+        self.supervise(None, log, async move |ctx| {
             let status = run.runtime.health_check().await?;
             ctx.log(LogSeverity::Info, status).await;
             run.backend.prepare(&ctx).await
@@ -118,6 +162,7 @@ impl Run {
         self: &Arc<Self>,
         wave: &[String],
         ready: bool,
+        log: &Arc<LogFile>,
         statuses: &mut HashMap<String, NodeStatus>,
         metrics: &mut RunMetrics,
     ) {
@@ -148,12 +193,12 @@ impl Run {
 
             self.set_status(&node.id, NodeStatus::Running);
             let run = Arc::clone(self);
-            let node = node.clone();
+            let (node, log) = (node.clone(), Arc::clone(log));
             running.spawn(async move {
                 let id = node.id.clone();
                 let backend = Arc::clone(&run.backend);
                 let result = run
-                    .supervise(Some(id.clone()), async move |ctx| {
+                    .supervise(Some(id.clone()), &log, async move |ctx| {
                         backend.run_node(&ctx, &node).await
                     })
                     .await;
@@ -214,7 +259,12 @@ impl Run {
     ///
     /// All log lines of the step, including its error, are published before this returns, so
     /// they always precede the final status of the node.
-    async fn supervise<T, F, Fut>(&self, node_id: Option<String>, step: F) -> Result<T>
+    async fn supervise<T, F, Fut>(
+        &self,
+        node_id: Option<String>,
+        log: &Arc<LogFile>,
+        step: F,
+    ) -> Result<T>
     where
         T: Send + 'static,
         F: FnOnce(ExecContext) -> Fut,
@@ -224,6 +274,7 @@ impl Run {
         let pump = tokio::spawn(pump_logs(
             Arc::clone(&self.hub),
             self.run_id.clone(),
+            Arc::clone(log),
             log_rx,
         ));
         let ctx = ExecContext {
@@ -278,18 +329,101 @@ impl Run {
     }
 }
 
-async fn pump_logs(hub: Arc<EventHub>, run_id: String, mut rx: mpsc::Receiver<LogLine>) {
+/// The log of a run in the workspace. It is nice to have, so a run goes on without it.
+struct LogFile {
+    file: Mutex<Option<Arc<RunLog>>>,
+}
+
+impl LogFile {
+    async fn create(run: &Run) -> Self {
+        let (root, run_id) = (run.workspace_root.clone(), run.run_id.clone());
+        let log = LogFile {
+            file: Mutex::new(None),
+        };
+        match blocking(move || RunLog::create(&root, &run_id)).await {
+            Ok(file) => *lock(&log.file) = Some(Arc::new(file)),
+            Err(e) => log.give_up(&run.hub, &run.run_id, &e),
+        }
+        log
+    }
+
+    fn give_up(&self, hub: &EventHub, run_id: &str, error: &CoreError) {
+        *lock(&self.file) = None;
+        hub.publish(AppEvent::Error {
+            message: format!("the log of run '{run_id}' cannot be saved: {error}"),
+        });
+    }
+
+    /// Publishes lines, and adds them to the file.
+    async fn add(&self, hub: &EventHub, run_id: &str, lines: Vec<LogLine>) {
+        let lines = hub.publish_log(run_id, lines);
+        let Some(file) = lock(&self.file).clone() else {
+            return;
+        };
+        if let Err(e) = blocking(move || file.append(&lines)).await
+            // Nodes that run in parallel fail at the same time.
+            && lock(&self.file).is_some()
+        {
+            self.give_up(hub, run_id, &e);
+        }
+    }
+}
+
+/// Runs something that waits for the disk.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .unwrap_or_else(|e| Err(CoreError::Runtime(format!("internal error: {e}"))))
+}
+
+async fn pump_logs(
+    hub: Arc<EventHub>,
+    run_id: String,
+    log: Arc<LogFile>,
+    mut rx: mpsc::Receiver<LogLine>,
+) {
     loop {
         let mut lines = Vec::new();
         if rx.recv_many(&mut lines, LOG_BUFFER).await == 0 {
             break;
         }
-        hub.publish(AppEvent::LogBatch {
-            run_id: run_id.clone(),
-            lines,
-        });
+        log.add(&hub, &run_id, lines).await;
         tokio::time::sleep(LOG_INTERVAL).await;
     }
+}
+
+/// What to copy: the path in the workspace, and the name of the copy.
+fn output_files(
+    workspace_root: &Path,
+    project: &ProjectManifest,
+    nodes: &[String],
+) -> Result<Vec<(PathBuf, String)>> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    let checkpoints = stage_checkpoints(workspace_root, &project.id)?;
+    let reached = checkpoints
+        .iter()
+        .rev()
+        .filter(|checkpoint| nodes.contains(&checkpoint.node_id));
+    let (mut gds, mut def) = (None, None);
+    for checkpoint in reached {
+        gds = gds.or(checkpoint.gds_path.as_ref());
+        def = def.or(checkpoint.def_path.as_ref());
+    }
+    files.extend(gds.map(PathBuf::from));
+    if let Some(def) = def {
+        // The viewer needs the sizes of the cells.
+        files.extend([def.into(), format!("{def}.cells").into()]);
+    }
+    let work = workspace_root.join(work_dir(&project.id));
+    for report in key_reports(&work, &project.backend_id, nodes)? {
+        files.extend(report.strip_prefix(workspace_root).map(PathBuf::from));
+    }
+    let name = |path: &PathBuf| Some(path.file_name()?.to_str()?.to_string());
+    let files = files.into_iter();
+    let named = files.filter_map(|path| name(&path).map(|name| (path, name)));
+    Ok(named.collect())
 }
 
 fn is_success(status: NodeStatus) -> bool {
