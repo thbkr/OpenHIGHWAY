@@ -693,3 +693,10 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
   .sim-setup { grid-template-columns: minmax(0,1fr) }
   .sim-setup section { padding: 0; border: 0 }
 }
+
+.scan-badge { align-self: flex-start; padding: 4px 8px; border-radius: 4px; background: #302c43; color: #c7baff; font: 12px var(--mono) }
+.scan-summary > div { min-width: 0; overflow-wrap: anywhere }
+.sdc-warning, .rtl-actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; overflow-wrap: anywhere }
+.rtl-actions button { white-space: normal }
+.sdc-warning, .modal > .primary { margin-block: 10px }
+.sdc-warning .primary, .modal > .primary, .rtl-actions .primary, .source-tools .primary { padding: 7px 10px; background: #ac95ff; color: #151128; border-radius: 5px }

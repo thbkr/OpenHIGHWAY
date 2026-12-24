@@ -26,6 +26,7 @@ folders = ["sources", "sim", "constraints", "outputs", "logs"]
 files = sources + [tb, helper, "constraints/board.xdc"]
 stages = ["1_synth", "2_floorplan", "3_place"]
 responses = {
+    "/api/viewers/status": [],
     "/api/hw": dict(device_class="cpu_fallback"),
     "/api/backends": [dict(id="orfs", supported_domains=["digital"], supported_pdks=["sky130hd"]),
                       dict(id="spice", supported_domains=["analog"], supported_pdks=["sky130A"])],

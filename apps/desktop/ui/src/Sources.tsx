@@ -1,3 +1,4 @@
+import type { GenerateSdc } from "./RtlActions";
 import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
 import { useEffect, useRef, useState } from "react";
@@ -22,7 +23,7 @@ import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
 import { ArrowDown, ArrowUp, ChevronDown, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
-import type { ProjectManifest, WorkspaceEntry } from "./contracts/protocol";
+import type { ProjectManifest, RtlScanReport, WorkspaceEntry } from "./contracts/protocol";
 import { inside, parentDir, workspacePath } from "./transport/workspace";
 import { SourceTools } from "./SourceTools";
 import type { OpenHighwayClient } from "./transport/client";
@@ -52,7 +53,7 @@ const colors = syntaxHighlighting(
   ]),
 );
 
-export type SourceLocation = { path: string; line?: number | null; column?: number | null };
+export type SourceLocation = { path: string; generated?: boolean; line?: number | null; column?: number | null };
 type Buffer = { location?: SourceLocation; path: string; saved: string; text: string };
 type Action = "Add Sim Files" | "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
@@ -103,14 +104,16 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ lint, onDocument, location, client, active, project, apply, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
+export default function Sources({ lint, onDocument, location, client, active, project, apply, generate, clocks, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
   location?: SourceLocation;
   onDocument: (path?: string) => void;
   client: OpenHighwayClient;
   active: boolean;
   project: ProjectManifest;
   cleanRevision: number;
-  apply: (next: ProjectManifest, modules?: string[]) => void;
+  generate: GenerateSdc;
+  clocks: string[];
+  apply: (next: ProjectManifest, report?: RtlScanReport) => void;
   projectPath: string;
   locked: boolean;
   update: (files: string[]) => void;
@@ -181,7 +184,8 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   useEffect(() => {
     const path = location?.path ?? sources[0];
     if (!path) return;
-    if (path === buffer?.path) {
+    if (location?.generated) refresh(n => n + 1);
+    if (!location?.generated && path === buffer?.path) {
       reveal({ path, name: path.split("/").pop()!, is_dir: false });
       setBuffer({ ...buffer, location });
       return;
@@ -340,7 +344,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   return (
     <div className="sources">
       <div className="source-header">
-        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
+        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply, generate, clocks }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
         <LintPanel lint={lint} />
       </div>
       <aside>

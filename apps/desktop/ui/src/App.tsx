@@ -1,3 +1,5 @@
+import { needsSdc, sdcKey } from "./rtlTools";
+import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import {
   Activity, ExternalLink, PanelLeftOpen, Columns2,
@@ -21,7 +23,7 @@ import type {
   ConfigSchema, DetachedPanelKind,
   FlowGraph,
   GeneratedConfigBundle,
-  ProjectManifest,
+  ProjectManifest, RtlScanReport,
   QuickFixAction,
   OpenedProject,
   StageCheckpoint,
@@ -188,7 +190,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [location, goTo] = useState<SourceLocation | undefined>(
     detached === "sources" && route?.doc ? { path: route.doc } : undefined);
   const [sourceDoc, setSourceDoc] = useState<string>();
-  const [modules, setModules] = useState<string[]>([]);
+  const [scan, setScan] = useState<RtlScanReport>();
   const [preflight, check] = useState<{ target?: string; auto: boolean }>();
   const [cleanRevision, bumpCleanRevision] = useState(0);
   const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
@@ -206,6 +208,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectError, setProjectError] = useState("");
   const [project, setProject] = useState(first);
+  const clocks = scan?.suggested_top_module === project.top_module ? scan.detected_clocks ?? [] : [];
   const [targets, setTargets] = useState<Record<string, ProjectManifest["target"] | undefined>>({});
   const [editing, edit] = useState<ConfigurableTarget>();
   const [schema, setSchema] = useState<ConfigSchema>();
@@ -384,7 +387,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     if (!visible("Flow Config") || project.domain === "analog") return;
     let active = true;
     client.scanRtlProject({ paths: project.source_files }).then(
-      result => { if (active) setModules(result.detected_modules); },
+      result => { if (active) setScan(result); },
       () => { /* Top Module remains editable when scan is unavailable. */ },
     );
     return () => { active = false; };
@@ -504,9 +507,26 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     fail("");
     setStage(undefined);
     check(undefined);
-    if (project.source_files !== next.source_files) setModules([]);
+    if (project.source_files !== next.source_files) setScan(undefined);
     setProject(next);
     if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...profileUpdate } });
+  }
+
+  async function generate() {
+    if (sourceDirty) throw new Error("Save your source edits before generating constraints.");
+    setProjectBusy(true);
+    try {
+      const { path } = await client.generateStarterSdc({ project });
+      change({ ...project, config: { ...project.config, [sdcKey(project)]: path } });
+      jump({ path, generated: true });
+    } finally {
+      setProjectBusy(false);
+    }
+  }
+
+  function applyRtl(next: ProjectManifest, report?: RtlScanReport) {
+    change(next);
+    if (report) setScan(report);
   }
 
   async function importProject(file: File) {
@@ -702,7 +722,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           {hardware[hw.device_class]}
         </div>
       </header>
-      {preflight && <Preflight client={client} project={project} {...preflight} disabled={disabled}
+      {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={disabled}
         close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} />}
       {editing && !flow.running && (
         <TargetSettings
@@ -813,6 +833,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           </div>}
           {visible("Layout") && <div {...pane("Layout")}>
             <Layout
+              update={change} locked={locked}
               onDocument={doc => {
                 setArtifact(doc);
                 if (detached) link.send({ type: "layout", doc });
@@ -834,10 +855,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
                 <Sources
                   key={opened} onDocument={setSourceDoc} location={location} client={client} active={visible("Sources")} project={project}
                   cleanRevision={cleanRevision}
-                  apply={(next, names) => {
-                    change(next);
-                    if (names) setModules(names);
-                  }}
+                  apply={applyRtl} generate={generate} clocks={clocks}
                   lint={verification.lint} projectPath={projectPath}
                   locked={flow.running || projectBusy || simBusy || verification.busy}
                   dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
@@ -855,7 +873,14 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               key={project.id + backend.id}
               schema={schema}
               project={project}
-              modules={modules}
+              modules={scan?.detected_modules ?? []}
+              scanTools={project.domain !== "analog" && <div className="strip rtl-actions">
+                <DeepScan {...{ client, project, generate }} disabled={locked} apply={applyRtl} />
+                {needsSdc(project, clocks) && <>
+                  <small className="amber">Clocks · {clocks.join(", ")}</small>
+                  <SdcButton generate={generate} disabled={locked} />
+                </>}
+              </div>}
               rename={name => change({ ...project, name })}
               topError={topError}
               updateTop={(top_module) => change({ ...project, top_module })}
