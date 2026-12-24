@@ -78,8 +78,8 @@ impl Fixture {
             force_refresh,
         };
         let scan = DeepScan::new(request, self.0.clone())?;
-        scan.run(slang.map(Path::to_path_buf), &CancellationToken::new())
-            .await
+        let native = slang.map(Path::to_path_buf).into_iter().collect();
+        scan.run(native, &CancellationToken::new()).await
     }
 
     /// The arguments of every start of the compiler.
@@ -232,6 +232,22 @@ async fn failures_of_the_compiler_are_explained() {
         );
         assert!(faulty.warnings[0].contains("rtl/dma.sv:9:1: error: oops"));
     }
+}
+
+/// Such as a bundled one that needs a newer system.
+#[tokio::test]
+async fn another_compiler_replaces_a_broken_one() {
+    let fixture = Fixture::new("broken");
+    fixture.put("broken/slang", "not a program");
+    let native = vec![fixture.0.join("broken/slang"), fixture.slang()];
+    let request = DeepScanRequest {
+        project: fixture.project(),
+        force_refresh: false,
+    };
+    let scan = DeepScan::new(request, fixture.0.clone()).unwrap();
+    let scan = scan.run(native, &CancellationToken::new()).await.unwrap();
+    assert_eq!(scan.engine, "slang_native");
+    assert_eq!(fixture.starts().len(), 1);
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
-//! Finds the exact pins, parameters, modules and clocks of a design with the compiler `slang`: one
-//! on this computer, or one on the execution target. Without any, the sources are only read like
+//! Finds the exact pins, parameters, modules and clocks of a design with the compiler `slang`: the one
+//! that came with OpenHIGHWAY, another one on this computer, or one on the execution target. Without any, the sources are only read like
 //! [`scan_files`] does. What a compiler found is kept until the design changes.
 
 use openhighway_core::{
@@ -189,10 +189,11 @@ impl DeepScan {
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    /// `native` is a compiler on this computer, see [`native_slang`].
+    /// `native` are the compilers on this computer, see [`native_slang`]. The first one that works is
+    /// used.
     pub(crate) async fn run(
         self,
-        native: Option<PathBuf>,
+        native: Vec<PathBuf>,
         cancel: &CancellationToken,
     ) -> Result<DeepScanResponse> {
         let started = self.started;
@@ -205,10 +206,13 @@ impl DeepScan {
         }
         let mut problems: Vec<String> = Vec::new();
         let mut found = None;
-        if let Some(program) = native.filter(|_| self.key.is_some()) {
-            match self.run_native(&program, cancel).await? {
+        for program in native.iter().filter(|_| self.key.is_some()) {
+            match self.run_native(program, cancel).await? {
                 Outcome::Unusable(problem) => problems.extend(problem),
-                outcome => found = Some(("slang_native", outcome)),
+                outcome => {
+                    found = Some(("slang_native", outcome));
+                    break;
+                }
             }
         }
         // Programs of this computer were looked for already.
@@ -549,18 +553,39 @@ impl Drop for Output {
     }
 }
 
-/// `slang` next to this program, below the tool location of the target, or on `PATH`.
-pub(crate) fn native_slang(target: &ExecutionTargetConfig) -> Option<PathBuf> {
-    let name = format!("slang{}", std::env::consts::EXE_SUFFIX);
-    let own = std::env::current_exe().ok();
-    let own = own.as_deref().and_then(Path::parent).map(Path::to_path_buf);
-    let root = Some(script::tool_root(target)).filter(|root| !root.is_empty());
+/// Where release packages have their files, relative to the directory of the program. Builds of
+/// developers have no compiler there.
+const BUNDLE_DIRS: [&str; 5] = [
+    // Archives, and the installer for Windows.
+    "",
+    "resources",
+    // Applications of macOS.
+    "../Resources",
+    // `.deb` and AppImage.
+    "../lib/OpenHIGHWAY",
+    "../share/openhighway",
+];
+
+/// All `slang` on this computer, the best one first: that of the release package, whose version is
+/// known to work, then those below the tool location of the target and on `PATH`.
+pub(crate) fn native_slang(target: &ExecutionTargetConfig) -> Vec<PathBuf> {
+    let program = std::env::current_exe().ok();
+    slang_for(program.as_deref(), script::tool_root(target))
+}
+
+/// `program` is the running one, and `tool_root` may be empty.
+pub(crate) fn slang_for(program: Option<&Path>, tool_root: &str) -> Vec<PathBuf> {
+    let bundled = program.and_then(Path::parent).into_iter();
+    let bundled = bundled.flat_map(|dir| BUNDLE_DIRS.map(|path| dir.join(path)));
+    let root = Some(tool_root).filter(|root| !root.is_empty());
     let root = root.map(PathBuf::from).into_iter();
     let root = root.flat_map(|root| [root.join("bin"), root]);
-    let mut files = own.into_iter().chain(root).map(|dir| dir.join(&name));
-    files
-        .find(|file| file.is_file())
-        .or_else(|| find_program("slang", &[]))
+    let name = format!("slang{}", std::env::consts::EXE_SUFFIX);
+    let files = bundled.chain(root).map(|dir| dir.join(&name));
+    let files = files.filter(|file| file.is_file());
+    let mut found: Vec<PathBuf> = files.chain(find_program("slang", &[])).collect();
+    found.dedup();
+    found
 }
 
 /// The most telling line: `rtl/top.sv:3:5: error: use of undeclared identifier 'x'`
@@ -685,4 +710,54 @@ fn included_files(
         }
     }
     found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_bundled_compiler_comes_first() {
+        let root = format!("openhighway-bundle-{}", std::process::id());
+        let root = std::env::temp_dir().join(root);
+        let slang = format!("slang{}", std::env::consts::EXE_SUFFIX);
+        let program = root.join("bin").join("openhighway-server");
+        let tools = root.join("tools");
+        let tool_root = tools.to_string_lossy().into_owned();
+        // Others may be on the PATH of this computer.
+        let found = || {
+            let mut found = slang_for(Some(&program), &tool_root);
+            found.retain(|path| path.starts_with(&root));
+            found
+        };
+        let put = |dir: PathBuf| {
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join(&slang), "").unwrap();
+            dir.join(&slang)
+        };
+        // As in a build of a developer.
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        assert!(found().is_empty());
+        assert_eq!(slang_for(None, ""), slang_for(Some(&program), ""));
+
+        let bin = root.join("bin");
+        let mut expected = vec![put(tools.join("bin")), put(tools)];
+        assert_eq!(found(), expected);
+        // Whatever is added comes before the others.
+        for dir in [
+            "../share/openhighway",
+            "../lib/OpenHIGHWAY",
+            "../Resources",
+            "resources",
+            "",
+        ] {
+            expected.insert(0, put(bin.join(dir)));
+            assert_eq!(found(), expected, "{dir}");
+        }
+        // Only files count.
+        std::fs::remove_file(&expected[0]).unwrap();
+        std::fs::create_dir(&expected[0]).unwrap();
+        assert_eq!(found(), expected[1..]);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 }
