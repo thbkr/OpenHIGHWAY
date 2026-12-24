@@ -25,3 +25,7 @@ The boundary between Rust and TypeScript is defined by TWO mirrored files:
 ## Verification Gates
 - Backend changes must pass: `cargo test --workspace`
 - UI changes must pass: `cd apps/desktop/ui && npm run build`
+
+## Language Policy
+- Write all repository and GitHub-facing content strictly in **English** so international contributors and users can read it: commit messages, PR titles and descriptions, issue comments, release notes, documentation (`README.md`, `docs/**`), and code comments.
+
