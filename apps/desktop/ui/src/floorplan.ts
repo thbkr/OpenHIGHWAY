@@ -1,5 +1,5 @@
 import type {
-  FloorplanIssue, FloorplanPlan, IoPinGroup, MacroInstancePlacement, MacroLefInfo, ProjectManifest,
+  FloorplanIssue, FloorplanPlan, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, MacroReference, ProjectManifest,
 } from "./contracts/protocol";
 
 export type Rect = [number, number, number, number];
@@ -44,21 +44,75 @@ export function reorder(group: IoPinGroup, index: number, offset: number) {
 }
 
 export function parseRect(value: unknown): Rect | undefined {
-  const coords = String(value ?? "").trim().split(/[\s,]+/).map(Number);
-  if (coords.length === 4 && coords.every(Number.isFinite) && coords[2] > coords[0] && coords[3] > coords[1])
-    return coords as Rect;
+  let coords: unknown[];
+  if (Array.isArray(value)) coords = value;
+  else if (typeof value === "string") {
+    const text = value.trim().replace(/^\[(.*)\]$/, "$1").trim();
+    coords = text.split(/\s*,\s*|\s+/).map(n => n ? Number(n) : NaN);
+  } else return;
+  if (coords.length !== 4 || !coords.every(Number.isFinite)) return;
+  const [x, y, right, top] = coords as Rect;
+  if (right > x && top > y) return [x, y, right, top];
 }
 
-export function editorPlan({ floorplan, config, backend_id }: ProjectManifest): FloorplanPlan & {
+export function insetCore([x, y, right, top]: Rect): Rect {
+  const margin = Math.min(right - x, top - y) * 0.05;
+  return [x + margin, y + margin, right - margin, top - margin].map(n => +n.toPrecision(12)) as Rect;
+}
+
+function areaKeys(backend: string) {
+  return backend === "librelane" ? ["DIE_AREA", "CORE_AREA"] : ["die_area", "core_area"];
+}
+
+export function projectBounds({ floorplan, config, backend_id }: ProjectManifest) {
+  const [dieKey, coreKey] = areaKeys(backend_id);
+  return {
+    die: parseRect(floorplan?.die_area_um) ?? parseRect(config[dieKey]),
+    core: parseRect(floorplan?.core_area_um) ?? parseRect(config[coreKey]),
+  };
+}
+
+export function applyBounds(project: ProjectManifest, die: Rect, core: Rect): ProjectManifest {
+  const config = { ...project.config };
+  const [dieKey, coreKey] = areaKeys(project.backend_id);
+  // Explicit config entries take priority over the plan during backend generation.
+  if (config[dieKey]) config[dieKey] = die.join(" ");
+  if (config[coreKey]) config[coreKey] = core.join(" ");
+  return { ...project, config, floorplan: patchPlan(project, { die_area_um: die, core_area_um: core }) };
+}
+
+export function layoutSources(documents: string[], workspace: string[]) {
+  const layout = /\.(def|gds|gdsii)$/i;
+  const stage = /(?:^|[\\/])([2-6])_(floorplan|place|cts|route|final)\.(def|gds|gdsii)$/i;
+  const priority = (path: string) => Number(path.match(stage)?.[1] ?? 0) * 2 + Number(/\.def$/i.test(path));
+  const latest = (a: string, b: string) => priority(b) - priority(a);
+  // Project checkpoints come before loose workspace artifacts. Exclude library GDS files.
+  return [...new Set([...documents.filter(path => layout.test(path)).sort(latest),
+    ...workspace.filter(path => stage.test(path)).sort(latest)])];
+}
+
+export function detectedPower(info: MacroLefInfo): MacroPowerConfig | undefined {
+  const vdd_pin = info.power_pins?.[0], gnd_pin = info.ground_pins?.[0];
+  if (vdd_pin && gnd_pin) return { vdd_pin, gnd_pin, connect_pdn: true };
+}
+
+export function seedPower(macros: MacroReference[], abstracts: Map<string, MacroLefInfo | string>) {
+  return macros.map(m => {
+    const info = abstracts.get(m.lef_path);
+    if (m.power || !info || typeof info === "string") return m;
+    const power = detectedPower(info);
+    return power ? { ...m, power } : m;
+  });
+}
+
+export function editorPlan(project: ProjectManifest): FloorplanPlan & {
   die_area_um: Rect; core_area_um: Rect; snap_grid_um: number;
 } {
-  const libre = backend_id === "librelane";
+  const { floorplan } = project;
   const grid = floorplan?.snap_grid_um;
-  const die: Rect = parseRect(floorplan?.die_area_um) ?? parseRect(config[libre ? "DIE_AREA" : "die_area"]) ?? [0, 0, 1000, 1000];
-  const [x, y, right, top] = die;
-  const margin = Math.min(right - x, top - y) * 0.05;
-  const core: Rect = parseRect(floorplan?.core_area_um) ?? parseRect(config[libre ? "CORE_AREA" : "core_area"])
-    ?? [x + margin, y + margin, right - margin, top - margin];
+  const bounds = projectBounds(project);
+  const die: Rect = bounds.die ?? [0, 0, 1000, 1000];
+  const core = bounds.core ?? insetCore(die);
   return {
     die_area_um: die, core_area_um: core,
     snap_grid_um: grid && grid > 0 ? grid : 1,

@@ -72,6 +72,27 @@ export abstract class MockWorkspace implements WorkspaceClient {
 END sram`);
     this.put("macros/sram.gds", "Mock GDS");
     this.put("macros/sram.lib", "Mock Liberty");
+    this.put("macros/ram_pdn.lef", `MACRO ram_pdn
+  CLASS BLOCK ;
+  SIZE 80 BY 60 ;
+  PIN vccd1
+    DIRECTION INOUT ;
+    USE POWER ;
+    PORT
+      LAYER met4 ;
+      RECT 2 54 78 58 ;
+    END
+  END vccd1
+  PIN vssd1
+    DIRECTION INOUT ;
+    USE GROUND ;
+    PORT
+      LAYER met4 ;
+      RECT 2 2 78 6 ;
+    END
+  END vssd1
+END ram_pdn`);
+    this.put("macros/ram_pdn.gds", "Mock GDS");
     this.put("design.f", "+incdir+rtl\n+define+SIM -DWIDTH=8\nrtl/counter_pkg.sv\napps/desktop/ui/examples/rtl/counter.v\n");
     this.put("project.json", JSON.stringify(projects[0], null, 2));
     this.put("demo.sch", "v {xschem version=3.4.5 file_version=1.2}\n");

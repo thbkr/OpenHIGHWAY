@@ -140,7 +140,7 @@ nav .split-toggle { color: #c4b7ff; margin-inline: auto 3px }
   .metric { padding-inline: 8px; overflow-wrap: anywhere }
   .metric strong { font-size: 16px; white-space: normal }
   .dash-head, .checks { gap: 6px }
-  .viewer-actions button, .source-tools button { padding-inline: 5px; font-size: 11px }
+  .viewer-actions button, .source-tools > button { padding-inline: 5px; font-size: 11px }
   .panel-title { height: auto; min-height: 40px; flex-wrap: wrap; gap: 6px; padding: 6px }
   .trend button { margin-left: 0; font-size: 10px }
   .document-picker { gap: 4px; padding-inline: 6px }
@@ -162,7 +162,7 @@ nav .split-toggle { color: #c4b7ff; margin-inline: auto 3px }
   .waveforms .strip { gap: 4px; padding-inline: 6px }
   .waveforms .sim-runner select:first-child { max-width: 50% }
   .sim-runner .actions { margin: 0 }
-  .source-tools .lucide { display: none }
+  .source-tools > button > .lucide { display: none }
   .waveforms .wave-controls code { margin: 0 }
   .comparison .panel-title { gap: 7px }
   .comparison table, .comparison tbody, .comparison thead { display: block }

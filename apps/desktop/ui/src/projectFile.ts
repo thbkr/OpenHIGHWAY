@@ -30,11 +30,14 @@ function validTarget(target: ExecutionTargetConfig) {
 
 function validMacro(macro: MacroReference) {
   const origin = macro?.origin_um;
+  const power = macro?.power;
   return (
     macro &&
     strings([macro.name, macro.lef_path, macro.gds_path]) &&
     optionalText(macro.lib_path) &&
     optionalText(macro.orientation) &&
+    (power == null || (strings([power.vdd_pin, power.gnd_pin]) &&
+      (power.connect_pdn === undefined || typeof power.connect_pdn === "boolean"))) &&
     (origin == null || (Array.isArray(origin) && origin.length === 2 && origin.every(Number.isFinite)))
   );
 }

@@ -1,9 +1,12 @@
-import { useEffect, useId, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
-  FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, PinEdge, ProjectManifest,
+  FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest,
 } from "./contracts/protocol";
-import { edges, editorPlan, orient, orientations, parseRect, patchPlan, reorder, snap, transform, type Rect } from "./floorplan";
+import {
+  applyBounds, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations,
+  parseRect, patchPlan, projectBounds, reorder, seedPower, snap, transform, type Rect,
+} from "./floorplan";
 import { FloorplanCanvas } from "./FloorplanCanvas";
 import type { OpenHighwayClient } from "./transport/client";
 import "./floorplan.css";
@@ -13,6 +16,7 @@ type Props = {
   project: ProjectManifest;
   update: (project: ProjectManifest) => void;
   locked: boolean;
+  documents: string[];
 };
 
 function useValidation(client: OpenHighwayClient, project: ProjectManifest) {
@@ -42,8 +46,12 @@ function ValidationBar({ result, error }: ReturnType<typeof useValidation>) {
       <strong>Macro coverage · {result.macro_coverage_pct == null ? "—" : result.macro_coverage_pct.toFixed(1) + "%"}</strong>
       <span className={errors ? "red" : "green"}>{errors} errors</span>
       <span className={warnings ? "amber" : "muted"}>{warnings} warnings</span>
-      {issues.map((issue, i) => <span key={i} title={issue.message}
-        className={issue.severity === "error" ? "red" : "amber"}>{issue.code} {issue.instance_name}</span>)}
+      {issues.map((issue, i) => <span key={i} title={issue.message} data-code={issue.code}
+        className={issue.severity === "error" ? "red" : "amber"}>
+        {issue.code === "macro_missing_power_pins"
+          ? <>{issue.instance_name && issue.instance_name + " · "}Set VDD and GND pins in Library</>
+          : <>{issue.code} {issue.instance_name}</>}
+      </span>)}
     </>}
   </div>;
 }
@@ -59,23 +67,79 @@ function NumberField({ name, value, change, min }: {
     }} onBlur={() => setDraft(undefined)} /></label>;
 }
 
-function Bounds({ plan, patch }: { plan: ReturnType<typeof editorPlan>; patch: (p: Partial<FloorplanPlan>) => void }) {
-  const [die, setDie] = useState(plan.die_area_um.join(" "));
-  const [core, setCore] = useState(plan.core_area_um.join(" "));
-  const d = parseRect(die), c = parseRect(core);
+function Bounds({ plan, client, documents, locked, patch, apply }: Pick<Props, "client" | "documents" | "locked"> & {
+  plan: ReturnType<typeof editorPlan>;
+  patch: (p: Partial<FloorplanPlan>) => void;
+  apply: (die: Rect, core: Rect) => void;
+}) {
+  const [die, setDie] = useState<string>();
+  const [core, setCore] = useState<string>();
+  const [chosen, choose] = useState<string>();
+  const [request, load] = useState("");
+  const [error, fail] = useState("");
+  const path = chosen ?? documents[0] ?? "";
+  const listId = useId();
+  const d = parseRect(die ?? plan.die_area_um), c = parseRect(core ?? plan.core_area_um);
   const valid = d && c && d[0] <= c[0] && d[1] <= c[1] && d[2] >= c[2] && d[3] >= c[3];
+
+  function commit(outer: Rect, inner: Rect) {
+    apply(outer, inner);
+    setDie(undefined);
+    setCore(undefined);
+    fail("");
+  }
+
+  // Apply to the latest project, including edits made in the other split pane.
+  const imported = useEffectEvent((bounds: Rect) => {
+    const rect = parseRect(bounds);
+    if (!rect) throw new Error("This layout has no usable die bounds.");
+    if (!locked) commit(rect, insetCore(rect));
+  });
+  useEffect(() => {
+    if (!request) return;
+    let active = true;
+    client.describeLayout(request).then(info => {
+      if (active) imported(info.bounds_um);
+    }).catch(e => { if (active) fail(String(e)); })
+      .finally(() => { if (active) load(""); });
+    return () => { active = false; };
+  }, [request, client]);
+
   return <form onSubmit={e => {
     e.preventDefault();
-    if (valid) patch({ die_area_um: d, core_area_um: c });
+    if (valid && !request) commit(d, c);
   }}>
     <h3>Die & core</h3>
-    <small>Enter lower-left and upper-right coordinates in µm (X₀ Y₀ X₁ Y₁).</small>
-    <label>Die area<input value={die} onChange={e => setDie(e.target.value)} /></label>
-    <label>Core area<input value={core} onChange={e => setCore(e.target.value)} /></label>
+    <label>Layout document<input list={listId} value={path} title={path} disabled={!!request}
+      placeholder="Workspace DEF or GDS path" onChange={e => { choose(e.target.value); fail(""); }} /></label>
+    <datalist id={listId}>{documents.map(doc => <option key={doc} value={doc} />)}</datalist>
+    <button type="button" className="purple" disabled={!!request || !path.trim()}
+      onClick={() => { fail(""); load(path.trim()); }}>{request ? "Reading layout…" : "Import Bounds from Layout"}</button>
+    {error && <small className="red" role="alert">{error}</small>}
+    <small>Import sets the die and a 5% core inset. Coordinates are in µm (X₀ Y₀ X₁ Y₁).</small>
+    <label>Die area<input disabled={!!request} value={die ?? plan.die_area_um.join(" ")} onChange={e => setDie(e.target.value)} /></label>
+    <label>Core area<input disabled={!!request} value={core ?? plan.core_area_um.join(" ")} onChange={e => setCore(e.target.value)} /></label>
     {!valid && <small className="red">Use positive dimensions with the core inside the die.</small>}
-    <button disabled={!valid}>Apply bounds</button>
+    <button disabled={!valid || !!request}>Apply bounds</button>
     <NumberField name="Snap grid (µm)" min={0.000001} value={plan.snap_grid_um} change={snap_grid_um => patch({ snap_grid_um })} />
   </form>;
+}
+
+function PowerPins({ power, change }: {
+  power?: MacroPowerConfig | null;
+  change: (power: MacroPowerConfig) => void;
+}) {
+  const pins = power ?? { vdd_pin: "", gnd_pin: "", connect_pdn: true };
+  return <>
+    <div className="fp-pair">
+      <label>VDD Pin<input spellCheck={false} value={pins.vdd_pin}
+        onChange={e => change({ ...pins, vdd_pin: e.target.value })} /></label>
+      <label>GND Pin<input spellCheck={false} value={pins.gnd_pin}
+        onChange={e => change({ ...pins, gnd_pin: e.target.value })} /></label>
+    </div>
+    <label className="fp-lock"><input type="checkbox" checked={pins.connect_pdn !== false}
+      onChange={e => change({ ...pins, connect_pdn: e.target.checked })} /> Auto-connect PDN</label>
+  </>;
 }
 
 function PinEditor({ groups, save }: { groups: IoPinGroup[]; save: (groups: IoPinGroup[]) => void }) {
@@ -170,7 +234,7 @@ function Inspector({ instances, selected, select, change, remove }: {
 
 const panels = ["Library", "Inspector", "IO pins", "Bounds"] as const;
 
-export function FloorplanEditor({ client, project, update, locked }: Props) {
+export function FloorplanEditor({ client, project, update, locked, documents }: Props) {
   const editor = useRef<HTMLDivElement>(null);
   const [panel, show] = useState<typeof panels[number]>("Library");
   const [selected, select] = useState(0);
@@ -184,6 +248,7 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
   const listId = useId();
   const validation = useValidation(client, project);
   const plan = editorPlan(project);
+  const layouts = layoutSources(documents, paths);
   const instances = plan.macro_placements;
   const current = instances[selected];
   const draft = abstracts.get(lef);
@@ -197,7 +262,7 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
     let active = true;
     fail("");
     client.listWorkspaceTree().then(files => {
-      if (active) setPaths(files.filter(f => !f.is_dir && /\.(lef|gds|gdsii|lib)$/i.test(f.path)).map(f => f.path));
+      if (active) setPaths(files.filter(f => !f.is_dir && /\.(lef|gds|gdsii|lib|def)$/i.test(f.path)).map(f => f.path));
     }, e => { if (active) fail(String(e)); });
     return () => { active = false; };
   }, [client, revision]);
@@ -218,6 +283,12 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
     }, 100);
     return () => { active = false; clearTimeout(timer); };
   }, [client, project.macros, lef, revision]);
+
+  useEffect(() => {
+    if (locked) return;
+    const macros = seedPower(project.macros, abstracts);
+    if (macros.some((m, i) => m !== project.macros[i])) update({ ...project, macros });
+  }, [abstracts, project, locked, update]);
 
   function patch(changes: Partial<FloorplanPlan>) {
     update({ ...project, floorplan: patchPlan(project, changes) });
@@ -271,6 +342,10 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
         {panel === "Library" && <>
           <h3>Macro library<button className="push" title="Refresh workspace and LEFs"
             onClick={() => { setAbstracts(new Map()); refresh(r => r + 1); }}><RefreshCw /></button></h3>
+          {!projectBounds(project).die && layouts.length > 0 &&
+            <button className="purple" title={layouts[0]} onClick={() => show("Bounds")}>
+              Use {layouts[0].split(/[\\/]/).pop()} in Bounds
+            </button>}
           {project.macros.map((m, i) => {
             const info = library.get(m.name);
             const used = instances.some(p => p.macro_name === m.name);
@@ -280,6 +355,9 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
                   aria-label={"Remove " + m.name} onClick={() => update({ ...project, macros: project.macros.filter(v => v !== m) })}><X /></button></div>
               {info ? <small>{info.width_um} × {info.height_um} µm · {info.pins.length} pins</small>
                 : <small className="amber">{String(abstracts.get(m.lef_path) ?? "Reading LEF…")}</small>}
+              <PowerPins power={m.power} change={power => update({
+                ...project, macros: project.macros.map((macro, index) => index === i ? { ...macro, power } : macro),
+              })} />
               <button className="purple" disabled={!info} onClick={() => info && place(m.name, info)}>+ Place Instance</button>
             </div>;
           })}
@@ -293,7 +371,9 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
           <button className="purple" disabled={!draft || typeof draft === "string" || !!duplicate || !/\.gds(ii)?$/i.test(gds) || (!!lib && !/\.lib$/i.test(lib))}
             onClick={() => {
               if (!draft || typeof draft === "string") return;
-              update({ ...project, macros: [...project.macros, { name: draft.macro_name, lef_path: lef, gds_path: gds, lib_path: lib || null }] });
+              update({ ...project, macros: [...project.macros, {
+                name: draft.macro_name, lef_path: lef, gds_path: gds, lib_path: lib || null, power: detectedPower(draft),
+              }] });
               setLef(""); setGds(""); setLib("");
             }}>+ Add Macro</button>
           {!project.floorplan?.die_area_um && <small>Review die and core in Bounds before placing. The first placement saves these dimensions.</small>}
@@ -302,7 +382,8 @@ export function FloorplanEditor({ client, project, update, locked }: Props) {
           change={fields => move(selected, { ...current, ...fields })}
           remove={() => { patch({ macro_placements: instances.filter((_, i) => i !== selected) }); select(0); show("Library"); }} />}
         {panel === "IO pins" && <PinEditor groups={plan.io_pin_groups} save={io_pin_groups => patch({ io_pin_groups })} />}
-        {panel === "Bounds" && <Bounds {...{ plan, patch }} />}
+        {panel === "Bounds" && <Bounds {...{ plan, patch, client, locked }} documents={layouts}
+          apply={(die, core) => update(applyBounds(project, die, core))} />}
       </fieldset>
     </div>
     <ValidationBar {...validation} />
