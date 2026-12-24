@@ -158,3 +158,60 @@ Shared Rust types live in `crates/openhighway-core/src/v050.rs` (plus additive `
    - **Claude (`feat/v050-analog-ade-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/desktop/src-tauri`, `apps/cli`). Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v050.rs`.
    - **GPT (`feat/v050-analog-ade-ui`):** `apps/desktop/ui/**` only. Never touches Rust files, `apps/desktop/ui/src/contracts/protocol.ts`, or `Layout.tsx` core rendering.
    - **Language Policy:** Write ALL commit messages, PR titles/descriptions, documentation updates, and code comments strictly in **English**.
+
+---
+
+## 7. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above. Checked with ngspice 42 and 47, with Xschem 3.4.4 and 3.4.8RC, and with the PDKs `sky130A`, `gf180mcuD` and `ihp-sg13g2` in `hpretl/iic-osic-tools`.
+
+### 7.1 Analyses and measurements
+- **Bare subcircuits:** if the netlists have configured analyses but no device outside of a subcircuit, the usual amplifier testbench is put around the top module. Otherwise the netlist has to bring its sources.
+- **Analysis cards of the netlist** (`.ac`, `.tran`, ...) are replaced by the configured analyses. This is logged as a warning.
+- **`.meas` only exists for `ac`, `tran` and `dc`.** For `op` and `noise`, ngspice rejects it, so these measurements are commands. They can be an expression (`v(out)`), `find <expression>`, and for spectra also `find <expression> at=<frequency>`, `max <expression>` and `min <expression>`. Other forms are errors.
+- A measurement needs an analysis of its kind, and a name that no other one has. Several analyses of the same kind are written to `tran.raw`, `tran_2.raw` and so on.
+- **Preflight** reports a setup that is not valid as `invalid_config`, with the same text as `generate_config`.
+- **Gain margin:** `gain_margin_db` stays empty if the phase never gets to -180° within the sweep, as in amplifiers with one stage. A specification for a value that was not measured is not met, as before.
+- **Noise:** `integrated_noise_uvrms` is `onoise_total`, or `inoise_total` if there is no other. Both are in `custom_specs` as well, in volts. The PDKs have resistors that ngspice considers free of noise. With a configured noise analysis, `set enable_noisy_r` in `.spiceinit` changes that.
+
+### 7.2 Operating points of devices
+- `altshow` and `show m,n,q,d,v,i` print every parameter with the full name of its device. OSDI models (`ihp-sg13g2`) are in the group `n`.
+- **Signs:** all values are positive in normal operation, for N and P devices alike. A negative `vds_v` means that source and drain are swapped.
+- PSP103 calls its values `ids` and `vdss`, and tells the type in `ctype`. VBIC has `ic`, `vbe`, `go`. For bipolar transistors, `vgs_v` is Vbe, `vds_v` is Vce, `gm_us` and `gds_us` are gm and go, and what they do not have is empty.
+- `id_ua` contains the multiplier `m`.
+- Until the first operating point is simulated, the report is `404`.
+
+### 7.3 Overlay
+- Waveforms of Monte Carlo trials come last in the list of waveforms, so that the limit of 1000 files never hides a corner.
+- `x_bounds` of `tran` are in ns, as in the single view.
+- A project with the ID `overlay` cannot list its waveforms over HTTP, because `/api/waveforms/overlay` has the same path. The desktop application does not have this limit.
+- **For the UI:** the first dB signal of a file is often the input. `output_node` of the AC analysis in `analog_setup` tells which one is the output.
+
+### 7.4 Monte Carlo
+- **Seeds:** `set seed` changes nothing for `gauss()` and `agauss()` in netlists and models, because they are evaluated before any command. Each deck has `.options seed=<seed>` instead. It is the first card, because ngspice takes the first seed it finds, and this way one in the netlist cannot make all trials equal. ngspice accepts 1 to 2147483647. The trial `i` gets `seed + i`, wrapped into this range.
+- The same seed gives the same results, no matter how many trials run at the same time.
+- **Models** (`load_pdk_models`):
+
+| PDK | `mismatch` | `process` | `both` |
+| :--- | :--- | :--- | :--- |
+| `sky130*` | `<process>_mm` | `mc` | `mc`, `mc_mm_switch=1` |
+| `gf180mcu*` | sections of the corner, `sw_stat_mismatch=1` | `statistical`, `bjt_statistical`, `res_statistical`, `mimcap_statistical`, `diode_typical`, `moscap_typical`, `sw_stat_global=1` | as for `process`, and `sw_stat_mismatch=1` |
+| `ihp-sg13g2` | `mos_<process>_mismatch`, and `hbt_`, `res_`, `cap_` with `typ`, `wcs` or `bcs` and `_mismatch` | `mos_tt_stat`, `hbt_typ_stat`, `res_stat`, `cap_typ_stat` | as for `process`, but `res_stat_mismatch`, the devices of the mismatch models, and the `*_var_mm` parameters of `hbt_typ_mismatch` |
+
+- The PDKs describe the variation of the process around the typical point only. With `process` and `both`, corners other than `tt` keep their voltage and temperature, and there is a warning.
+- **`ihp-sg13g2` needs `mm_ok=1`** on each device that should have mismatch. The Xschem symbols of the PDK set it, netlists written by hand often do not. The PDK of `gf180mcu*` has no mismatch of resistors.
+- `start` answers `200` with the new record. More than 1000 trials are reduced to 1000, and at most 64 run at the same time.
+- `cancel` waits until all simulators are stopped, and answers with the final record. This is also the answer if the analysis ended just before. Trials that were stopped are not in `trials`.
+- `trials[].measurements` also has the usual metrics (`dc_gain_db`, `ugbw_hz`, `power_mw`, ...). Trials that fail count in `completed_trials`, but not in the statistics.
+- `warning` can have several sentences: no variation, specifications that no trial measured, corners without a meaning, waveforms that were not kept.
+- The waveforms of all trials together can take 4 GB. Those of later trials are deleted after they were measured, and their `raw_paths` are empty.
+- `monte_carlo.json` has the last 20 analyses, and stays when a project is cleaned with its history.
+- **Tauri:** `cancel_monte_carlo` takes `{ mc_id }` and `list_monte_carlo_runs` takes `{ project_id }`, both in snake case (`rename_all = "snake_case"`).
+
+### 7.5 Schematic preview
+- **Command:** `--svg --plotfile` draws before the view fits the schematic, and gives an empty picture. The preview uses `--command 'xschem zoom_full; xschem print svg $env(SCHEMATIC_SVG)'` instead.
+- Xschem also ends with exit code 0 if symbols are missing or if the file is not a schematic. Both are in `warnings`, and the missing symbols are drawn as boxes. Such pictures are not cached, because installing a PDK would not change the key.
+- The key also covers symbols in other directories that the schematic refers to, and `pdk_root`.
+- The PDK of the project is preferred. If it is not installed, the usual one of the foundry is taken, for example `sky130A` for `sky130hd`.
+- **Sanitizing** works with a list of allowed elements and attributes. Everything else is dropped. Pictures from the cache are checked as well. A `viewBox` is added so that the picture can be scaled. The style sheet in it has short class names such as `.l4`, so use the SVG as an image (as the UI does) and not inline.
+- Schematics can contain Tcl that Xschem runs when it draws them. Drawing a schematic is as safe as opening it in Xschem, so only draw those that you trust, or use a container.
