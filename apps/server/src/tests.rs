@@ -973,3 +973,142 @@ async fn floorplans_constraints_scans_and_viewers_are_served() {
     assert!(names.eq(expected.iter()), "{viewers}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Same shapes as in `protocol.ts`.
+#[tokio::test]
+async fn analog_results_are_served() {
+    let root = new_workspace("server-analog");
+    let app = app_in(root.clone(), flow_backends());
+    let work = root.join(".openhighway-work/p1");
+    for (corner, gain) in [("ss_125c", 40), ("tt_25c", 60)] {
+        let dir = work.join(format!("sim_{corner}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let table = "supply_v = 1.8\ntemperature_c = 25\nm.xm1.mn:\n    model = nfet\n    \
+                     type = 1\n    vds = 0.5\n    vdsat = 0.1\n    id = 1e-05\n";
+        std::fs::write(dir.join("devices_op.txt"), table).unwrap();
+        let wave = format!("time,v(out)\n0,0\n1e-9,{gain}\n2e-9,1\n");
+        std::fs::write(dir.join("tran.csv"), wave).unwrap();
+    }
+
+    let (status, report) =
+        post_json(&app, "/api/analog/op-report", json!({ "project_id": "p1" })).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["corner"], "tt_25c");
+    assert_eq!(report["available_corners"], json!(["ss_125c", "tt_25c"]));
+    assert_eq!(report["devices"][0]["instance"], "m.xm1.mn");
+    for body in [
+        json!({ "project_id": "p2" }),
+        json!({ "project_id": "p1", "corner": "ff_m40c" }),
+    ] {
+        let (status, reply) = post_json(&app, "/api/analog/op-report", body).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{reply}");
+    }
+
+    let path = |corner: &str| format!(".openhighway-work/p1/sim_{corner}/tran.csv");
+    let uri = format!("/api/waveform/info?id={}", path("tt_25c"));
+    let (_, info) = call(&app, "GET", &uri, None).await;
+    let source = |path: String| json!({ "path": path, "label": "corner", "signal_id": info["signals"][0]["id"] });
+    let overlay = |sources: Value| {
+        let body = json!({ "project_id": "p1", "sources": sources, "max_buckets": 1 });
+        let app = app.clone();
+        async move { post_json(&app, "/api/waveforms/overlay", body).await }
+    };
+    let both = json!([source(path("tt_25c")), source(path("ss_125c"))]);
+    let (status, reply) = overlay(both).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["y_bounds"], json!([0.0, 60.0]));
+    assert_eq!(reply["traces"].as_array().unwrap().len(), 2);
+    for (sources, expected) in [
+        (json!([]), 400),
+        (json!([source("../secret.csv".into())]), 400),
+        (json!([source(path("ff_m40c"))]), 404),
+    ] {
+        let (status, reply) = overlay(sources).await;
+        assert_eq!(status.as_u16(), expected, "{reply}");
+    }
+
+    let mut project = project();
+    project["backend_id"] = json!("spice");
+    project["pdk"] = json!("sky130A");
+    let preview = json!({ "project": project, "schematic_path": "a.sym" });
+    let (status, reply) = post_json(&app, "/api/analog/schematic-preview", preview).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn monte_carlo_runs_are_started_cancelled_and_listed() {
+    let root = new_workspace("server-monte-carlo");
+    let app = app_in(root.clone(), flow_backends());
+    let mut project = project();
+    project["backend_id"] = json!("spice");
+    // Fails after the start, whether ngspice is installed or not.
+    project["source_files"] = json!(["missing.spice"]);
+    project["config"] = json!({ "load_pdk_models": false });
+    let request = |backend: &str, trials: u32| {
+        let mut project = project.clone();
+        project["backend_id"] = json!(backend);
+        json!({
+            "project": project, "trials": trials, "seed": 42, "corner": "tt_25c",
+            "mode": "mismatch",
+        })
+    };
+    let start = "/api/analog/monte-carlo/start";
+    for (backend, trials, expected) in [("spice", 1, 400), ("orfs", 5, 400), ("none", 5, 404)] {
+        let (status, reply) = post_json(&app, start, request(backend, trials)).await;
+        assert_eq!(status.as_u16(), expected, "{reply}");
+    }
+    let (status, run) = post_json(&app, start, request("spice", 5)).await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    assert_eq!(
+        (&run["total_trials"], &run["completed"]),
+        (&json!(5), &json!(false))
+    );
+
+    let uri = |id: &Value| format!("/api/analog/monte-carlo/{}/cancel", id.as_str().unwrap());
+    let (status, last) = call(&app, "POST", &uri(&run["mc_id"]), None).await;
+    assert_eq!(status, StatusCode::OK, "{last}");
+    assert_eq!(
+        (&last["mc_id"], &last["completed"]),
+        (&run["mc_id"], &json!(true))
+    );
+    let (status, _) = call(&app, "POST", &uri(&json!("mc-none")), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let list = "/api/analog/monte-carlo?project_id=p1";
+    let (status, runs) = call(&app, "GET", list, None).await;
+    assert_eq!(status, StatusCode::OK, "{runs}");
+    assert_eq!(runs, json!([last]));
+    let (_, none) = call(&app, "GET", "/api/analog/monte-carlo?project_id=p2", None).await;
+    assert_eq!(none, json!([]));
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn settings_of_analog_projects_are_checked_before_a_run() {
+    let root = new_workspace("server-analog-preflight");
+    let app = app_in(root.clone(), flow_backends());
+    std::fs::write(root.join("amplifier.spice"), "* empty\n").unwrap();
+    let mut project = project();
+    project["domain"] = json!("analog");
+    project["backend_id"] = json!("spice");
+    project["source_files"] = json!(["amplifier.spice"]);
+    project["config"] = json!({});
+    for (stop, ready) in [(1e9, true), (0.5, false)] {
+        let sweep = json!({
+            "kind": "ac", "sweep_type": "dec", "points": 10, "start_hz": 1.0, "stop_hz": stop,
+        });
+        project["analog_setup"] = json!({ "analyses": [sweep] });
+        let body = json!({ "project": project });
+        let (status, checked) = post_json(&app, "/api/project/preflight", body).await;
+        assert_eq!(status, StatusCode::OK, "{checked}");
+        assert_eq!(checked["ready"], ready, "{checked}");
+        if !ready {
+            let issue = &checked["issues"][0];
+            assert_eq!(issue["code"], "invalid_config");
+            let detail = issue["detail"].as_str().unwrap();
+            assert!(detail.starts_with("invalid AC sweep"), "{detail}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
