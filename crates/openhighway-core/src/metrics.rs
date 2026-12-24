@@ -38,7 +38,16 @@ pub struct AnalogCornerMetrics {
     pub dc_gain_db: Option<f64>,
     pub ugbw_hz: Option<f64>,
     pub phase_margin_deg: Option<f64>,
+    /// Small-signal AC gain margin in dB (positive indicates stable margin at -180 deg).
+    #[serde(default)]
+    pub gain_margin_db: Option<f64>,
     pub power_mw: Option<f64>,
+    /// Integrated output/input RMS noise in microvolts when `.noise` analysis is enabled.
+    #[serde(default)]
+    pub integrated_noise_uvrms: Option<f64>,
+    /// Number of MOSFETs operating outside saturation (cutoff/linear) in `.op` analysis.
+    #[serde(default)]
+    pub non_sat_mosfets: Option<u32>,
     pub passed: bool,
     pub custom_specs: BTreeMap<String, f64>,
 }

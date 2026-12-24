@@ -116,6 +116,7 @@ export interface ProjectManifest {
   config: Record<string, unknown>;
   macros: MacroReference[];
   floorplan?: FloorplanPlan | null;
+  analog_setup?: AnalogSetupConfig | null;
   created_at: string;
   updated_at: string;
 }
@@ -180,7 +181,10 @@ export interface AnalogCornerMetrics {
   dc_gain_db?: number | null;
   ugbw_hz?: number | null;
   phase_margin_deg?: number | null;
+  gain_margin_db?: number | null;
   power_mw?: number | null;
+  integrated_noise_uvrms?: number | null;
+  non_sat_mosfets?: number | null;
   passed: boolean;
   custom_specs: Record<string, number>;
 }
@@ -282,6 +286,7 @@ export type AppEvent =
   | { event: "run_metrics_updated"; run_id: string; metrics: RunMetrics }
   | { event: "run_finished"; record: RunRecord }
   | { event: "sweep_updated"; sweep: SweepRecord }
+  | { event: "monte_carlo_updated"; run: MonteCarloRecord }
   | { event: "error"; message: string };
 
 // --- v0.2 Contracts (crates/openhighway-core/src/workspace.rs & protocol.rs) ---
@@ -978,4 +983,240 @@ export interface MacroPowerConfig {
   vdd_pin: string;
   gnd_pin: string;
   connect_pdn?: boolean;
+}
+
+// --- v0.5.0 Contracts (crates/openhighway-core/src/v050.rs) ---
+
+export type AcSweepType = "dec" | "oct" | "lin";
+
+export type AnalogAnalysisSpec =
+  | {
+      kind: "op";
+      include_device_table?: boolean;
+    }
+  | {
+      kind: "ac";
+      sweep_type: AcSweepType;
+      points: number;
+      start_hz: number;
+      stop_hz: number;
+      output_node?: string | null;
+    }
+  | {
+      kind: "tran";
+      step_ns: number;
+      stop_ns: number;
+      start_ns?: number | null;
+      max_step_ns?: number | null;
+    }
+  | {
+      kind: "dc";
+      source: string;
+      start: number;
+      stop: number;
+      step: number;
+      second_source?: string | null;
+      second_start?: number | null;
+      second_stop?: number | null;
+      second_step?: number | null;
+    }
+  | {
+      kind: "noise";
+      output_node: string;
+      reference_node?: string | null;
+      input_source: string;
+      sweep_type: AcSweepType;
+      points: number;
+      start_hz: number;
+      stop_hz: number;
+    };
+
+export interface AnalogMeasurementSpec {
+  name: string;
+  analysis: string;
+  expression: string;
+  unit?: string | null;
+}
+
+export type MonteCarloMode = "mismatch" | "process" | "both";
+
+export interface MonteCarloConfig {
+  trials: number;
+  seed: number;
+  corner: string;
+  mode: MonteCarloMode;
+  max_parallel?: number | null;
+}
+
+export interface AnalogSetupConfig {
+  analyses?: AnalogAnalysisSpec[];
+  measurements?: AnalogMeasurementSpec[];
+  monte_carlo?: MonteCarloConfig | null;
+}
+
+export type AnalogDeviceType = "nmos" | "pmos" | "npn" | "pnp" | "diode" | "other";
+
+export type OperatingRegion =
+  | "cutoff"
+  | "subthreshold"
+  | "linear"
+  | "saturation"
+  | "forward_active"
+  | "reverse"
+  | "unknown";
+
+export interface DeviceOpEntry {
+  instance: string;
+  model: string;
+  device_type: AnalogDeviceType;
+  region: OperatingRegion;
+  id_ua?: number | null;
+  vgs_v?: number | null;
+  vds_v?: number | null;
+  vth_v?: number | null;
+  vdsat_v?: number | null;
+  vov_v?: number | null;
+  headroom_v?: number | null;
+  gm_us?: number | null;
+  gds_us?: number | null;
+  gm_id?: number | null;
+  ro_kohm?: number | null;
+  cgg_ff?: number | null;
+}
+
+export interface AnalogOpReportRequest {
+  project_id: string;
+  corner?: string | null;
+}
+
+export interface AnalogOpReport {
+  project_id: string;
+  corner: string;
+  available_corners: string[];
+  supply_v?: number | null;
+  temperature_c?: number | null;
+  total_power_mw?: number | null;
+  devices: DeviceOpEntry[];
+  warnings?: string[];
+}
+
+export interface OverlayTraceSource {
+  path: string;
+  label: string;
+  signal_id: string;
+}
+
+export interface WaveformOverlayRequest {
+  project_id: string;
+  sources: OverlayTraceSource[];
+  x_range?: [number, number] | null;
+  max_buckets: number;
+}
+
+export interface BodeStabilityMarkers {
+  dc_gain_db?: number | null;
+  ugbw_hz?: number | null;
+  phase_margin_deg?: number | null;
+  gain_margin_db?: number | null;
+  phase_crossover_hz?: number | null;
+}
+
+export interface OverlayTraceSeries {
+  label: string;
+  path: string;
+  signal_id: string;
+  unit?: string | null;
+  y_bounds: [number, number];
+  buckets: AnalogBucket[];
+  bode_markers?: BodeStabilityMarkers | null;
+}
+
+export interface WaveformOverlayResponse {
+  x_axis_label: string;
+  x_unit: string;
+  x_is_log: boolean;
+  x_bounds: [number, number];
+  x_range: [number, number];
+  y_bounds: [number, number];
+  traces: OverlayTraceSeries[];
+}
+
+export interface MonteCarloRequest {
+  project: ProjectManifest;
+  trials: number;
+  seed: number;
+  corner: string;
+  mode: MonteCarloMode;
+  max_parallel?: number | null;
+}
+
+export interface MonteCarloTrial {
+  index: number;
+  seed: number;
+  succeeded: boolean;
+  passed: boolean;
+  error?: string | null;
+  measurements: Record<string, number>;
+  raw_paths?: string[];
+}
+
+export interface MonteCarloHistogramBin {
+  low: number;
+  high: number;
+  count: number;
+  pass_count: number;
+}
+
+export interface MonteCarloSpecStats {
+  name: string;
+  unit?: string | null;
+  sample_count: number;
+  mean: number;
+  std_dev: number;
+  min: number;
+  max: number;
+  p05: number;
+  median: number;
+  p95: number;
+  sigma3_low: number;
+  sigma3_high: number;
+  limit_min?: number | null;
+  limit_max?: number | null;
+  passed_count: number;
+  yield_pct: number;
+  worst_trial_index?: number | null;
+  bins: MonteCarloHistogramBin[];
+}
+
+export interface MonteCarloRecord {
+  mc_id: string;
+  project_id: string;
+  corner: string;
+  mode: MonteCarloMode;
+  seed: number;
+  total_trials: number;
+  completed_trials: number;
+  passed_trials: number;
+  overall_yield_pct: number;
+  started_at: string;
+  finished_at?: string | null;
+  completed: boolean;
+  cancelled: boolean;
+  warning?: string | null;
+  stats: MonteCarloSpecStats[];
+  trials: MonteCarloTrial[];
+}
+
+export interface SchematicPreviewRequest {
+  project: ProjectManifest;
+  schematic_path: string;
+  force_refresh?: boolean;
+}
+
+export interface SchematicPreviewResponse {
+  schematic_path: string;
+  svg: string;
+  cache_hit: boolean;
+  duration_ms: number;
+  warnings?: string[];
 }

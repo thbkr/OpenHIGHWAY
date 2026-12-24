@@ -121,7 +121,10 @@ pub(crate) fn corner_metrics(
         ),
         ugbw_hz: field(UGBW, crossover.map(|(frequency, _)| frequency)),
         phase_margin_deg: field(PHASE_MARGIN, crossover.map(|(_, margin)| margin)),
+        gain_margin_db: None,
         power_mw: field(POWER, None),
+        integrated_noise_uvrms: None,
+        non_sat_mosfets: None,
         passed: false,
         custom_specs: BTreeMap::new(),
     };

@@ -55,6 +55,9 @@ pub struct ProjectManifest {
     /// Optional interactive macro & IO pin floorplan configuration persisted in `.ohw`.
     #[serde(default)]
     pub floorplan: Option<crate::FloorplanPlan>,
+    /// Optional ADE-style multi-analysis, measurement, and Monte Carlo setup persisted in `.ohw`.
+    #[serde(default)]
+    pub analog_setup: Option<crate::AnalogSetupConfig>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

@@ -202,6 +202,7 @@ pub(crate) fn project(actions: &[(&str, &str)]) -> ProjectManifest {
             .collect(),
         macros: vec![],
         floorplan: None,
+        analog_setup: None,
         created_at: Utc::now(),
         updated_at: Utc::now(),
     }

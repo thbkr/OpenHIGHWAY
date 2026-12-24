@@ -129,5 +129,6 @@ pub enum AppEvent {
     RunMetricsUpdated { run_id: String, metrics: RunMetrics },
     RunFinished { record: RunRecord },
     SweepUpdated { sweep: crate::SweepRecord },
+    MonteCarloUpdated { run: crate::MonteCarloRecord },
     Error { message: String },
 }

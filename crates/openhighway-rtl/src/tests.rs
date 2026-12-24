@@ -537,6 +537,7 @@ fn project(backend_id: &str, sources: &[&str], config: Value) -> ProjectManifest
         config,
         macros: vec![],
         floorplan: None,
+        analog_setup: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     }
