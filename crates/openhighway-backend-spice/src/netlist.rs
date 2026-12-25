@@ -100,6 +100,72 @@ impl Contents {
     }
 }
 
+/// Whether the parameter `VDD`, which has the supply of the corner, has an effect on a circuit. A node
+/// with that name does not count, and neither does a definition such as `.param VDD=1.8`.
+pub(crate) fn uses_supply(netlist: &str) -> bool {
+    let mut in_control = false;
+    statements(netlist).iter().any(|statement| {
+        let line = statement.text.to_ascii_lowercase();
+        let (card, line) = line.split_once(char::is_whitespace).unwrap_or((&line, ""));
+        match card {
+            ".control" => in_control = true,
+            ".endc" => in_control = false,
+            _ => {}
+        }
+        let names_files = [".lib", ".include", ".inc"].contains(&card);
+        // Measurements do not change anything.
+        if in_control || names_files || card.starts_with(".meas") {
+            return false;
+        }
+        // After the nodes of a source, everything belongs to its value.
+        let is_source = card.starts_with(['v', 'i']);
+        let has_nodes = |before: &str| before.split_whitespace().count() >= 2;
+        occurrences(line, "vdd").any(|at| {
+            let (before, after) = (&line[..at], line[at + 3..].trim_start());
+            let is_defined = after.starts_with('=') && !after.starts_with("==");
+            // `v(vdd)` or `v(out,vdd)`
+            let is_node = before
+                .rsplit_once("v(")
+                .is_some_and(|(_, inside)| !inside.contains(['(', ')', '{', '}']));
+            let count = |c: char| before.matches(c).count();
+            let assignment = before.trim_end().rsplit(char::is_whitespace).next();
+            let is_expression = card == ".param"
+                || (is_source && has_nodes(before))
+                || count('{') > count('}')
+                || count('\'') % 2 == 1
+                || count('"') % 2 == 1
+                || assignment.is_some_and(|word| word.contains('='));
+            is_expression && !is_defined && !is_node
+        })
+    })
+}
+
+/// Where a name occurs that is not a part of a longer one.
+fn occurrences<'a>(text: &'a str, name: &'a str) -> impl Iterator<Item = usize> + 'a {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || "_.#:".contains(c);
+    text.match_indices(name)
+        .map(|(at, _)| at)
+        .filter(move |at| {
+            !text[..*at].ends_with(is_part) && !text[at + name.len()..].starts_with(is_part)
+        })
+}
+
+/// Whether a circuit has a voltage source that can be its supply. The input of a small-signal analysis
+/// has no voltage of its own.
+pub(crate) fn has_supply(netlist: &str) -> bool {
+    statements(netlist).iter().any(|statement| {
+        let line = statement.text.to_ascii_lowercase().replace(['=', '('], " ");
+        let mut words = line.split_whitespace();
+        let is_source = words.next().is_some_and(|card| card.starts_with('v'));
+        let value = words.skip(2).find(|word| *word != "dc");
+        let is_zero = |value: &str| {
+            let number = value.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            number.parse() == Ok(0.0)
+        };
+        is_source && value.is_some_and(|v| v != "ac" && v != "sin" && !is_zero(v))
+    })
+}
+
 pub(crate) fn unquoted(word: &str) -> &str {
     word.trim_matches(['"', '\''])
 }

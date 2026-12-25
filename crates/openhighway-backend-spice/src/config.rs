@@ -156,8 +156,14 @@ impl Sweep {
             check(file, "source file path", is_plain_path)?;
         }
 
-        let vdd_v = settings.number("vdd_v")?;
-        let tolerance = settings.number("supply_tolerance_pct")?;
+        let (usual_vdd_v, usual_tolerance) = usual_supply(&project.pdk);
+        let vdd_v = settings.optional_number("vdd_v")?.unwrap_or(usual_vdd_v);
+        let tolerance = settings.optional_number("supply_tolerance_pct")?;
+        let tolerance = tolerance.unwrap_or(if vdd_v == usual_vdd_v {
+            usual_tolerance
+        } else {
+            DEFAULT_TOLERANCE_PCT
+        });
         let mut corners: Vec<Corner> = Vec::new();
         for name in list(&settings.text("corners")?) {
             let corner = Corner::parse(name, vdd_v, tolerance)?;
@@ -206,9 +212,41 @@ impl Sweep {
         })
     }
 
+    /// Warns about corners with other supplies than each other, for a circuit that has the same one in
+    /// all of them.
+    pub(crate) fn fixed_supply(corners: &[Corner]) -> Option<String> {
+        let mut supplies: Vec<f64> = corners.iter().map(|corner| corner.voltage_v).collect();
+        supplies.sort_by(f64::total_cmp);
+        supplies.dedup();
+        (supplies.len() > 1).then(|| {
+            let supplies: Vec<String> = supplies.iter().map(|v| format!("{v} V")).collect();
+            format!(
+                "The corners have different supplies ({}), but the netlist does not use the parameter VDD, so that the circuit has the same supply in all of them. Give its supply source the value {{VDD}}.",
+                supplies.join(", ")
+            )
+        })
+    }
+
+    /// The corner of the usual supply.
+    pub(crate) fn nominal(&self) -> Result<Corner> {
+        self.corner("tt_25c")
+    }
+
     /// Any operating condition, whether it is one of the corners of the project or not.
     pub(crate) fn corner(&self, name: &str) -> Result<Corner> {
         Corner::parse(name.trim(), self.vdd_v, self.supply_tolerance_pct)
+    }
+}
+
+const DEFAULT_TOLERANCE_PCT: f64 = 10.0;
+
+/// The nominal supply in V, and how far the corners are from it in percent, unless the project tells.
+fn usual_supply(pdk: &str) -> (f64, f64) {
+    if pdk.starts_with("gf180mcu") {
+        // The devices are for 3.3 V, and characterized from 3.0 V to 3.6 V.
+        (3.3, 100.0 * 0.3 / 3.3)
+    } else {
+        (1.8, DEFAULT_TOLERANCE_PCT)
     }
 }
 

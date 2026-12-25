@@ -38,7 +38,7 @@ const MAX_NAMED: usize = 8;
 pub struct DeviceTable {
     pub supply_v: Option<f64>,
     pub temperature_c: Option<f64>,
-    /// Delivered by all independent sources together.
+    /// Delivered by all voltage sources together. Ideal current sources do not count.
     pub total_power_mw: Option<f64>,
     pub devices: Vec<DeviceOpEntry>,
 }
@@ -128,12 +128,7 @@ pub fn parse_device_table(text: &str) -> DeviceTable {
             (None, _) => {}
         }
     }
-    let is_source = |device: &&Parameters| ['v', 'i'].contains(&device.letter());
-    // Positive if a source absorbs it.
-    let powers = found.iter().filter(is_source).filter_map(|s| s.get("p"));
-    let powers: Vec<f64> = powers.collect();
-    // Without the sign of a zero.
-    table.total_power_mw = (!powers.is_empty()).then(|| 0.0 - powers.iter().sum::<f64>() * 1e3);
+    table.total_power_mw = supply_power_mw(&found);
     table.devices = found
         .iter()
         .filter_map(|device| describe(device, &known_types))
@@ -142,6 +137,17 @@ pub fn parse_device_table(text: &str) -> DeviceTable {
         .devices
         .sort_by(|a, b| natural(&a.instance).cmp(&natural(&b.instance)));
     table
+}
+
+/// What the voltage sources deliver. Those that absorb power do not make up for it, and neither do
+/// ideal current sources, which take the place of a circuit that would need power as well. Unknown
+/// without any voltage source.
+fn supply_power_mw(found: &[Parameters]) -> Option<f64> {
+    let sources = found.iter().filter(|device| device.letter() == 'v');
+    // Positive if the source absorbs it.
+    let powers: Vec<f64> = sources.filter_map(|source| source.get("p")).collect();
+    let delivered = powers.iter().filter(|watts| **watts < 0.0);
+    (!powers.is_empty()).then(|| delivered.fold(0.0, |sum, watts| sum - watts * 1e3))
 }
 
 /// For sorting: `xm10` comes after `xm9`.

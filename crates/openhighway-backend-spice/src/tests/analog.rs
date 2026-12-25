@@ -486,8 +486,15 @@ mod flow {
             .start_monte_carlo(request(ws.project(&[]), 3, 1))
             .unwrap();
         let run = finish(&mut events).await;
-        assert_eq!((run.passed_trials, run.overall_yield_pct), (3, 100.0));
-        assert!(run.warning.unwrap().contains("no statistical variation"));
+        // Nothing can fail without a specification, so there is no yield either.
+        assert_eq!((run.passed_trials, run.overall_yield_pct), (3, 0.0));
+        let warning = run.warning.unwrap();
+        assert!(warning.contains("no statistical variation"), "{warning}");
+        assert!(
+            warning
+                .starts_with("No specification limits configured; overall yield is not evaluated."),
+            "{warning}"
+        );
 
         let project = ws.project(&[("ngspice_home", json!("/does/not/exist"))]);
         manager.start_monte_carlo(request(project, 2, 1)).unwrap();
@@ -495,13 +502,28 @@ mod flow {
         assert_eq!((run.completed_trials, run.overall_yield_pct), (2, 0.0));
         let error = run.trials[0].error.as_ref().unwrap();
         assert!(error.contains("ngspice not found"), "{error}");
-        assert!(run.warning.unwrap().starts_with("2 of 2 trials failed"));
+        assert!(run.warning.unwrap().contains("2 of 2 trials failed"));
 
         for (trials, corner) in [(1, "tt_25c"), (10, "../x")] {
             let mut request = request(ws.project(&[]), trials, 1);
             request.corner = corner.into();
             let error = manager.start_monte_carlo(request).unwrap_err();
             assert!(matches!(error, CoreError::Config(_)), "{error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trials_warn_about_a_supply_that_is_not_the_one_of_the_corner() {
+        let ws = Workspace::new("mc-supply", super::super::flow::FIXED_SUPPLY);
+        let manager = ws.manager();
+        let mut events = manager.subscribe();
+        for (corner, is_warned) in [("tt_25c", false), ("ss_125c", true)] {
+            let mut request = request(ws.project(&[]), 2, 1);
+            request.corner = corner.into();
+            manager.start_monte_carlo(request).unwrap();
+            let warning = finish(&mut events).await.warning.unwrap_or_default();
+            let has_warning = warning.contains("different supplies (1.62 V, 1.8 V)");
+            assert_eq!(has_warning, is_warned, "{corner}: {warning}");
         }
     }
 
@@ -529,6 +551,9 @@ mod flow {
             last.completed && last.cancelled && last.trials.is_empty(),
             "{last:?}"
         );
+        let warning = last.warning.unwrap();
+        let partial = "Cancelled after 0 of 30 trials; yield reflects completed trials only.";
+        assert!(warning.contains(partial), "{warning}");
         assert!(finish(&mut events).await.cancelled);
         // Once more, as when two clients do it.
         assert!(

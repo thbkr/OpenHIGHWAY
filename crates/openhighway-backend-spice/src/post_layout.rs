@@ -184,6 +184,11 @@ struct Design {
     references: Vec<Vec<Reference>>,
 }
 
+/// Netlists with everything of the workspace that they include.
+pub(crate) async fn with_included(ctx: &ExecContext, sources: &[Source]) -> Result<Vec<Source>> {
+    Ok(Design::read(ctx, sources.to_vec()).await?.files)
+}
+
 impl Design {
     async fn read(ctx: &ExecContext, sources: Vec<Source>) -> Result<Self> {
         let mut known: BTreeSet<String> = sources.iter().map(|s| s.path.clone()).collect();

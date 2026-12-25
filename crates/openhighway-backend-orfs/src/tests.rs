@@ -651,6 +651,32 @@ fn parses_metadata_of_a_real_run() {
     }
 }
 
+/// Names and values are those of a design with two clocks on sky130hd.
+#[test]
+fn the_slowest_clock_limits_the_design() {
+    let fmax = |metadata: serde_json::Value, node: &str| {
+        let raw = reports(&[("metadata.json", &metadata.to_string())]);
+        let metrics = reports::run_metrics(&raw, node).unwrap().digital;
+        metrics.unwrap().fmax_mhz
+    };
+    let metadata = json!({
+        "cts__timing__fmax": 5.0e8,
+        "cts__timing__fmax__clock:clk_a": 5.0e8,
+        "cts__timing__fmax__clock:clk_b": 2.5e8,
+        "finish__timing__fmax": 3.447e8,
+        "finish__timing__fmax__clock:clk_a": 3.447e8,
+        "finish__timing__fmax__clock:clk_b": 1.342e8,
+        // Without a path, there is no frequency.
+        "finish__timing__fmax__clock:clk_c": 0.0,
+        "finish__timing__fmax__clock:clk_d": "N/A",
+    });
+    assert_eq!(fmax(metadata.clone(), "finish"), Some(134.2));
+    assert_eq!(fmax(metadata, "cts"), Some(250.0));
+    // Earlier versions of ORFS do not tell the clocks.
+    let metadata = json!({ "finish__timing__fmax": 3.0e8 });
+    assert_eq!(fmax(metadata, "finish"), Some(300.0));
+}
+
 #[test]
 fn partial_runs_ignore_leftovers_of_later_stages() {
     let raw = reports(&[("metadata.json", METADATA)]);

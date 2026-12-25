@@ -263,17 +263,16 @@ impl MonteCarlo {
 
     /// Calculates everything that depends on the trials.
     fn evaluate(&mut self) {
+        let has_limits = has_limits(self.plan.specs.values().map(|spec| (spec.min, spec.max)));
+        let yield_warnings = evaluate_yield(&mut self.record, has_limits);
         let record = &mut self.record;
-        if record.completed_trials > 0 {
-            record.overall_yield_pct =
-                100.0 * f64::from(record.passed_trials) / f64::from(record.completed_trials);
-        }
         let project = &self.job.project;
         record.stats = statistics(&record.trials, &self.plan.specs, |name| {
             self.job.backend.quantity_unit(project, name)
         });
 
-        let mut warnings = self.notes.clone();
+        let mut warnings = yield_warnings;
+        warnings.extend(self.notes.iter().cloned());
         let mut failed = record.trials.iter().filter(|trial| !trial.succeeded);
         if let Some(first) = failed.next() {
             warnings.push(format!(
@@ -290,10 +289,7 @@ impl MonteCarlo {
             let missing = self.plan.specs.keys().filter(|name| !measured(name));
             let missing: Vec<&str> = missing.map(String::as_str).collect();
             if !missing.is_empty() {
-                warnings.push(format!(
-                    "Specifications that no trial measured: {}.",
-                    missing.join(", ")
-                ));
+                warnings.push(format!("{UNMEASURED}: {}.", missing.join(", ")));
             }
             if record.stats.iter().all(|stats| stats.std_dev == 0.0) {
                 warnings.push(format!(
@@ -324,6 +320,35 @@ impl MonteCarlo {
             });
         }
     }
+}
+
+const UNMEASURED: &str = "Specifications that no trial measured";
+const NO_LIMITS: &str = "No specification limits configured; overall yield is not evaluated.";
+
+/// Whether anything can fail its specification. Limits are the lowest and the highest value.
+fn has_limits(mut specs: impl Iterator<Item = (Option<f64>, Option<f64>)>) -> bool {
+    specs.any(|(min, max)| min.is_some() || max.is_some())
+}
+
+/// Calculates the yield. Returns warnings if it does not mean what it seems to.
+fn evaluate_yield(record: &mut MonteCarloRecord, has_limits: bool) -> Vec<String> {
+    let is_evaluated = has_limits && record.completed_trials > 0;
+    record.overall_yield_pct = if is_evaluated {
+        100.0 * f64::from(record.passed_trials) / f64::from(record.completed_trials)
+    } else {
+        0.0
+    };
+    let mut warnings = Vec::new();
+    if !has_limits {
+        warnings.push(NO_LIMITS.to_string());
+    }
+    if record.cancelled && record.completed_trials < record.total_trials {
+        warnings.push(format!(
+            "Cancelled after {} of {} trials; yield reflects completed trials only.",
+            record.completed_trials, record.total_trials
+        ));
+    }
+    warnings
 }
 
 impl Job {
@@ -437,6 +462,20 @@ fn raw_files(workspace_root: &Path, dir: &str) -> std::io::Result<Vec<String>> {
     Ok(paths)
 }
 
+/// Evaluates the yield of a saved analysis again, for those that were interrupted, and those of
+/// versions that reported 100 % without any limit.
+fn update_yield(run: &mut MonteCarloRecord) {
+    let warning = run.warning.take().unwrap_or_default();
+    // Statistics only have what was measured.
+    let is_limited = run.stats.is_empty()
+        || warning.contains(UNMEASURED)
+        || has_limits(run.stats.iter().map(|s| (s.limit_min, s.limit_max)));
+    let mut warnings = evaluate_yield(run, is_limited);
+    warnings.retain(|new| !warning.contains(new));
+    warnings.extend((!warning.is_empty()).then_some(warning));
+    run.warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+}
+
 /// Analyses of a project, the latest one last. `active` must have been read before the saved ones.
 pub(crate) fn saved_monte_carlo(
     workspace_root: &Path,
@@ -450,6 +489,7 @@ pub(crate) fn saved_monte_carlo(
             run.completed = true;
             run.cancelled = true;
         }
+        update_yield(run);
     }
     for current in active {
         runs.retain(|run| run.mc_id != current.mc_id);
