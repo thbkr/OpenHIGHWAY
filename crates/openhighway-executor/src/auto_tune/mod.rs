@@ -130,7 +130,12 @@ fn default_knob(project: &ProjectManifest, field: &ConfigField) -> Option<AutoTu
             let period = configured(project, field).filter(|period| *period > 0.0)?;
             let step = round_step(period / 50.0).max(1e-3);
             let on_grid = |value: f64| ((value / step).round() * step * 1e6).round() / 1e6;
-            [on_grid(period * 0.3).max(step), on_grid(period * 4.0), step]
+            // First guesses can be far too fast.
+            [
+                on_grid(period * 0.3).max(step),
+                on_grid(period * 10.0),
+                step,
+            ]
         }
         Role::Utilization => UTILIZATION_RANGE,
         Role::Other => return None,

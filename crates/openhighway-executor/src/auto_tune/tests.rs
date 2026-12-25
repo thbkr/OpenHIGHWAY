@@ -146,6 +146,21 @@ fn missing_time_and_space_are_added_together() {
 }
 
 #[test]
+fn a_period_at_its_limit_is_told() {
+    let knobs = vec![clock(1.0, 5.0, 0.1, 4.0)];
+    let search = search(AutoTuneObjective::CloseTiming, knobs);
+    let outcome = solve(search, 8, |point| chip(&[point[0], 40.0]));
+    assert_eq!(outcome.points, [[4.0], [5.0]]);
+    let relaxed = "relax Clock Period from 4 ns to 5 ns (its upper limit)";
+    assert!(
+        outcome.rationales[1].ends_with(relaxed),
+        "{:?}",
+        outcome.rationales
+    );
+    assert!(!outcome.converged && outcome.best.is_none());
+}
+
+#[test]
 fn a_search_that_cannot_succeed_gives_up() {
     // The clock can only be 5 ns, and no space makes the design faster.
     let knobs = vec![

@@ -333,7 +333,13 @@ impl Search {
                 if let Some(missed) = missed(metrics.wns_ns) {
                     problems.push(format!("misses setup timing by {} ns", rounded(missed)));
                     let period = self.period(index);
-                    let reason = " (the missing time and a margin)";
+                    let is_enough =
+                        |index: usize| last.point[index] + missed <= self.knobs[index].max;
+                    let reason = if clock.is_none_or(is_enough) {
+                        " (the missing time and a margin)"
+                    } else {
+                        " (its upper limit)"
+                    };
                     let relaxed = relax(missed + period * CLOCK_MARGIN, reason);
                     match relaxed.filter(|(knob, value, _)| *value > last.point[*knob]) {
                         Some(change) => changes.push(change),

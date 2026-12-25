@@ -394,15 +394,15 @@ async fn knobs_suit_the_project() {
     let period = |limits| ("clock_period_ns".to_string(), limits);
     assert_eq!(
         start(timing, json!({})).await,
-        [period([3.0, 40.0, 0.2]), percent()]
+        [period([3.0, 100.0, 0.2]), percent()]
     );
     assert_eq!(
         start(timing, json!({"clock_period_ns": "0.8"})).await,
-        [period([0.24, 3.2, 0.01]), percent()]
+        [period([0.24, 8.0, 0.01]), percent()]
     );
     // The utilization means nothing for a die of a given size.
     let fixed = || json!({"die_area": "0 0 100 100"});
-    assert_eq!(start(timing, fixed()).await, [period([3.0, 40.0, 0.2])]);
+    assert_eq!(start(timing, fixed()).await, [period([3.0, 100.0, 0.2])]);
     let text = lab.refuses(request(area, fixed())).await;
     assert!(
         text.contains("minimum area needs the core utilization"),
