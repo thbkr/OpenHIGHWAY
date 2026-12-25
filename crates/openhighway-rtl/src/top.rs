@@ -124,6 +124,20 @@ fn clock_rank(name: &str) -> Option<u8> {
     }
 }
 
+/// Whether a name looks like that of a reset.
+pub(crate) fn is_reset_name(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let is_reset = |part: &str| {
+        let ends = [
+            "rst", "rstn", "rstb", "reset", "resetn", "resetb", "nrst", "nreset",
+        ];
+        // `rst0`, `srst`, `porb`
+        let part = part.trim_end_matches(|c: char| c.is_ascii_digit());
+        ends.iter().any(|end| part.ends_with(end)) || ["por", "porb", "clr", "clrn"].contains(&part)
+    };
+    name.split('_').any(is_reset)
+}
+
 pub(crate) fn parameters(module: &Module) -> Vec<RtlParameterInfo> {
     let parameters = module.parameters.iter().map(|p| RtlParameterInfo {
         name: p.name.into(),

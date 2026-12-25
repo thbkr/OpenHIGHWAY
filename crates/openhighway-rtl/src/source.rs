@@ -164,7 +164,7 @@ pub(crate) fn parse(code: &str, view: View) -> Source<'_> {
 }
 
 /// Position after the next `;` that is not inside of brackets.
-fn statement_end(tokens: &[&str], start: usize) -> usize {
+pub(crate) fn statement_end(tokens: &[&str], start: usize) -> usize {
     let mut i = start;
     while i < tokens.len() {
         match tokens[i] {
@@ -266,7 +266,7 @@ fn parse_module<'a>(name: &'a str, tokens: &[&'a str]) -> Module<'a> {
 
 /// Keywords that may stand in such places. They are no names of modules.
 #[rustfmt::skip]
-const NO_MODULES: [&str; 184] = [
+pub(crate) const NO_MODULES: [&str; 184] = [
     "alias", "always", "always_comb", "always_ff", "always_latch", "and", "assert", "assign",
     "assume", "automatic", "before", "begin", "bind", "bit", "break", "buf", "bufif0",
     "bufif1", "byte", "case", "casex", "casez", "chandle", "checker", "class", "clocking",
@@ -338,7 +338,7 @@ fn instances<'a>(body: &[&'a str]) -> Vec<&'a str> {
 }
 
 /// Without the brackets around a group.
-fn inside<'t, 'a>(group: &'t [&'a str]) -> &'t [&'a str] {
+pub(crate) fn inside<'t, 'a>(group: &'t [&'a str]) -> &'t [&'a str] {
     let inside = group.get(1..).unwrap_or_default();
     match inside {
         [inside @ .., ")" | "]" | "}"] => inside,
@@ -388,7 +388,7 @@ fn assignment<'a>(tokens: &[&'a str]) -> Option<(&'a str, Tokens<'a>)> {
 }
 
 /// The name that ends a declaration, before its dimensions. Gives its position as well.
-fn name_of<'a>(declaration: &[&'a str]) -> Option<(&'a str, usize)> {
+pub(crate) fn name_of<'a>(declaration: &[&'a str]) -> Option<(&'a str, usize)> {
     let mut name = None;
     let mut i = 0;
     while i < declaration.len() {
@@ -476,7 +476,7 @@ fn complete_ports<'a>(body: &[&'a str], ports: &mut [Port<'a>]) {
     }
 }
 
-fn skip_to(tokens: &[&str], start: usize, end: &str) -> usize {
+pub(crate) fn skip_to(tokens: &[&str], start: usize, end: &str) -> usize {
     let length = tokens[start..].iter().position(|t| *t == end);
     length.map_or(tokens.len(), |length| start + length + 1)
 }
