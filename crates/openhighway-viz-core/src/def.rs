@@ -11,10 +11,15 @@ use std::io::BufRead;
 use crate::gds::{Library, RawCell, RawRef};
 use crate::geometry::{DbuRect, Point, decompose};
 
+mod design;
 mod layers;
 mod sizes;
 mod statements;
 
+pub use design::{NetTerminal, PlacedDesign, PlacedInstance, PlacedNet, PlacedPin, Wire};
+
+use design::Names;
+pub(crate) use design::middle;
 pub(crate) use layers::{CELLS, CORE, DIE, FILLERS, MACROS, PINS};
 pub(crate) use sizes::{TechSizes, cells_path};
 use statements::{Statements, Tokens};
@@ -26,6 +31,8 @@ type LayerKey = (u16, u16);
 const NAMED: u16 = u16::MAX;
 
 const IDENTITY: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+
+const ORIENTATIONS: [&str; 8] = ["N", "S", "W", "E", "FN", "FS", "FW", "FE"];
 
 fn orientation(name: &str) -> Option<[f64; 4]> {
     Some(match name {
@@ -39,6 +46,13 @@ fn orientation(name: &str) -> Option<[f64; 4]> {
         "FE" => [0.0, -1.0, -1.0, 0.0],
         _ => return None,
     })
+}
+
+/// The reverse of [`orientation`], whatever the scale.
+pub(crate) fn orientation_name(matrix: [f64; 4]) -> Option<&'static str> {
+    let signs = matrix.map(|v| if v.abs() < 1e-9 { 0.0 } else { v.signum() });
+    let mut names = ORIENTATIONS.into_iter();
+    names.find(|name| orientation(name) == Some(signs))
 }
 
 fn turned(rect: DbuRect, m: [f64; 4], origin: [i32; 2]) -> DbuRect {
@@ -64,6 +78,15 @@ fn ordered(a: [i32; 2], b: [i32; 2]) -> DbuRect {
         a[1].min(b[1]),
         a[0].max(b[0]),
         a[1].max(b[1]),
+    ]
+}
+
+fn enclosing(a: DbuRect, b: DbuRect) -> DbuRect {
+    [
+        a[0].min(b[0]),
+        a[1].min(b[1]),
+        a[2].max(b[2]),
+        a[3].max(b[3]),
     ]
 }
 
@@ -99,6 +122,8 @@ struct Reader {
     pitches: HashMap<u16, f64>,
     /// Wire widths of non-default rules by layer.
     rules: HashMap<String, HashMap<u16, f64>>,
+    /// Box around the die.
+    die: Option<DbuRect>,
     rows: Vec<Row>,
     masters: Vec<String>,
     master_ids: HashMap<String, u32>,
@@ -109,40 +134,46 @@ struct Reader {
     via_ids: HashMap<String, u32>,
     /// Stand-ins for vias defined in the LEF, by layer and width.
     contact_ids: HashMap<(u16, i32), u32>,
+    /// Only collected for a [`PlacedDesign`].
+    names: Option<Names>,
 }
 
 /// Reads a DEF. `sizes` has what it does not contain, as far as that is known.
 pub(crate) fn read(input: impl BufRead, sizes: TechSizes) -> Result<Library> {
-    let mut statements = Statements::new(input);
-    let mut reader = Reader {
+    let reader = Reader {
         sizes,
         ..Reader::default()
     };
-    let mut section = String::new();
-    while let Some(tokens) = statements.next()? {
-        reader.statement(&mut section, tokens).map_err(|e| {
-            CoreError::Runtime(format!(
-                "invalid DEF data near line {}: {e}",
-                statements.line()
-            ))
-        })?;
-    }
-    if reader.dbu_per_um == 0.0 || reader.design.is_empty() {
-        return Err(CoreError::Runtime(
-            "invalid DEF data: DESIGN or UNITS is missing".into(),
-        ));
-    }
-    if !section.is_empty() {
-        return Err(CoreError::Runtime(format!(
-            "invalid DEF data: the file ends within {section}"
-        )));
-    }
-    Ok(reader.finish())
+    Ok(reader.read(input)?.finish())
 }
 
 type Parsed<T> = std::result::Result<T, String>;
 
 impl Reader {
+    fn read(mut self, input: impl BufRead) -> Result<Self> {
+        let mut statements = Statements::new(input);
+        let mut section = String::new();
+        while let Some(tokens) = statements.next()? {
+            self.statement(&mut section, tokens).map_err(|e| {
+                CoreError::Runtime(format!(
+                    "invalid DEF data near line {}: {e}",
+                    statements.line()
+                ))
+            })?;
+        }
+        if self.dbu_per_um == 0.0 || self.design.is_empty() {
+            return Err(CoreError::Runtime(
+                "invalid DEF data: DESIGN or UNITS is missing".into(),
+            ));
+        }
+        if !section.is_empty() {
+            return Err(CoreError::Runtime(format!(
+                "invalid DEF data: the file ends within {section}"
+            )));
+        }
+        Ok(self)
+    }
+
     fn statement(&mut self, section: &mut String, mut t: Tokens) -> Parsed<()> {
         let Some(keyword) = t.next() else {
             return Ok(());
@@ -173,6 +204,8 @@ impl Reader {
             }
             "DIEAREA" => {
                 let points = t.points()?;
+                let corners = points.iter().map(|[x, y]| [*x, *y, *x, *y]);
+                self.die = corners.reduce(enclosing);
                 self.polygon(DIE, &points);
             }
             "ROW" => self.row(t)?,
@@ -362,15 +395,19 @@ impl Reader {
 
     fn component(&mut self, mut t: Tokens) -> Parsed<()> {
         // - instance master + SOURCE DIST + PLACED ( 1380 2720 ) N
-        let (_instance, master) = (t.word()?, t.word()?);
+        let (instance, master) = (t.word()?, t.word()?);
         let mut is_filler = false;
         while let Some(word) = t.next() {
             match word {
                 "SOURCE" => is_filler = t.word()? == "DIST",
                 "PLACED" | "FIXED" | "COVER" => {
                     let origin = t.point()?;
-                    let m = orientation(t.word()?).ok_or("invalid orientation")?;
+                    let name = t.word()?;
+                    let m = orientation(name).ok_or("invalid orientation")?;
                     let master = self.master(master);
+                    if let Some(names) = &mut self.names {
+                        names.add_instance(instance, name);
+                    }
                     self.components.push(Component {
                         master,
                         origin,
@@ -397,27 +434,34 @@ impl Reader {
     }
 
     fn pin(&mut self, mut t: Tokens) -> Parsed<()> {
-        let _name = t.word()?;
+        let name = t.word()?;
+        let (mut net, mut port_layer) = (None, None);
         let mut port = RawCell::default();
         let mut placed = Vec::new();
         while let Some(word) = t.next() {
             match word {
                 // These cover whole power straps, which the special nets contain anyway.
                 "USE" if matches!(t.peek(), Some("POWER" | "GROUND")) => return Ok(()),
+                "NET" => net = Some(t.word()?),
                 "PORT" => port.shapes.clear(),
                 "LAYER" => {
-                    let _layer = t.word()?;
+                    port_layer = Some(t.word()?);
                     polygon(&mut port, PINS, &t.points_after_mask(2)?);
                 }
                 "POLYGON" => {
-                    let _layer = t.word()?;
+                    port_layer = Some(t.word()?);
                     polygon(&mut port, PINS, &t.points_after_mask(usize::MAX)?);
                 }
                 "PLACED" | "FIXED" | "COVER" => {
                     let origin = t.point()?;
                     let m = orientation(t.word()?).ok_or("invalid orientation")?;
                     let shapes = port.shapes.remove(&PINS).unwrap_or_default();
-                    placed.extend(shapes.into_iter().map(|rect| turned(rect, m, origin)));
+                    let shapes = shapes.into_iter().map(|rect| turned(rect, m, origin));
+                    let shapes: Vec<DbuRect> = shapes.collect();
+                    if let Some(names) = &mut self.names {
+                        names.add_pin(name, net, port_layer, origin, &shapes);
+                    }
+                    placed.extend(shapes);
                 }
                 _ => {}
             }
@@ -450,8 +494,21 @@ impl Reader {
         Ok(())
     }
 
+    fn net(&mut self, t: Tokens, is_special: bool) -> Parsed<()> {
+        let Some(mut names) = self.names.take() else {
+            return self.wires(t, is_special);
+        };
+        names.add_net(t.clone(), is_special)?;
+        // Nothing but the shapes of this net is of interest from here on.
+        self.top = RawCell::default();
+        self.wires(t, is_special)?;
+        names.add_wires(&mut self.top);
+        self.names = Some(names);
+        Ok(())
+    }
+
     /// Wires of a net, and shapes given directly.
-    fn net(&mut self, mut t: Tokens, is_special: bool) -> Parsed<()> {
+    fn wires(&mut self, mut t: Tokens, is_special: bool) -> Parsed<()> {
         let _name = t.word()?;
         let mut rule: Option<&str> = None;
         let mut path: Option<Path> = None;
@@ -638,7 +695,9 @@ impl Reader {
 
     fn finish(mut self) -> Library {
         let row_height = self.row_height();
-        self.add_core(row_height);
+        if let Some(core) = self.core(row_height) {
+            self.add(CORE, core);
+        }
         self.add_components(row_height);
         self.top.name = std::mem::take(&mut self.design);
         self.cells.push(self.top);
@@ -673,7 +732,7 @@ impl Reader {
     }
 
     /// The core is the area with rows for standard cells.
-    fn add_core(&mut self, row_height: i32) {
+    fn core(&self, row_height: i32) -> Option<DbuRect> {
         let bounds = self.rows.iter().filter(|r| r.width > 0).map(|r| {
             let [x, y] = r.origin;
             [
@@ -683,39 +742,29 @@ impl Reader {
                 y.saturating_add(row_height),
             ]
         });
-        let core = bounds.reduce(|a, b| {
-            [
-                a[0].min(b[0]),
-                a[1].min(b[1]),
-                a[2].max(b[2]),
-                a[3].max(b[3]),
-            ]
+        bounds.reduce(enclosing)
+    }
+
+    /// Width and height of each master in its usual orientation.
+    fn master_sizes(&self, row_height: i32) -> Vec<[i32; 2]> {
+        let guessed = self.guess_widths(row_height);
+        let sizes = self.masters.iter().zip(guessed);
+        let sizes = sizes.map(|(name, width)| match self.sizes.masters.get(name) {
+            Some(size) => size.map(|s| to_dbu(s * self.dbu_per_um).max(1)),
+            None => [width, row_height],
         });
-        if let Some(core) = core {
-            self.add(CORE, core);
-        }
+        sizes.collect()
     }
 
     fn add_components(&mut self, row_height: i32) {
-        let guessed = self.guess_widths(row_height);
-        let sizes: Vec<[i32; 2]> = self
-            .masters
-            .iter()
-            .zip(guessed)
-            .map(|(name, width)| match self.sizes.masters.get(name) {
-                Some(size) => size.map(|s| to_dbu(s * self.dbu_per_um).max(1)),
-                None => [width, row_height],
-            })
-            .collect();
+        let sizes = self.master_sizes(row_height);
         let mut cells: HashMap<(u32, bool, bool), u32> = HashMap::new();
         for c in std::mem::take(&mut self.components) {
             let id = cells
                 .entry((c.master, c.turned, c.is_filler))
                 .or_insert_with(|| {
                     let [mut w, mut h] = sizes[c.master as usize];
-                    // Standard cells are one or a few rows high. The class in the LEF does not
-                    // help: some libraries declare standard cells as blocks.
-                    let layer = if h > row_height.saturating_mul(4) {
+                    let layer = if is_macro(h, row_height) {
                         MACROS
                     } else if c.is_filler {
                         FILLERS
@@ -765,6 +814,12 @@ impl Reader {
         }
         widths
     }
+}
+
+/// Standard cells are one or a few rows high. The class in the LEF does not help: some libraries
+/// declare standard cells as blocks.
+fn is_macro(height: i32, row_height: i32) -> bool {
+    height > row_height.saturating_mul(4)
 }
 
 struct Path {

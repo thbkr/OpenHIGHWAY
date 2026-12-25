@@ -7,11 +7,16 @@
 //! - [`create_project`]: creates a project from sources that it sorts itself.
 //! - [`inspect_testbenches`]: finds testbenches, and the files needed to run them.
 //! - [`gate_level_sources`]: finds what a testbench needs besides the netlist of its design.
+//! - [`cdc_audit`]: finds signals that change their clock or reset domain without a synchronizer.
+//! - [`audit_constraints`]: finds what the timing constraints of a project miss.
 //! - [`module_ports`]: the ports of a module with their widths.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
 
+mod cdc;
+mod changes;
 mod classify;
+mod constraints;
 mod create;
 mod expr;
 mod filelist;
@@ -25,6 +30,9 @@ mod selection;
 mod source;
 mod top;
 
+pub use cdc::{ORFS_RTL_NETLIST, cdc_audit};
+pub use changes::changed_since;
+pub use constraints::{SetupChecks, audit_constraints};
 pub use create::create_project;
 pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};

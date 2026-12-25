@@ -10,6 +10,7 @@ openhighway-backend-common.workspace = true
 openhighway-core.workspace = true
 openhighway-executor.workspace = true
 openhighway-reports.workspace = true
+openhighway-rtl.workspace = true
 openhighway-runtime.workspace = true
 serde_json.workspace = true
 

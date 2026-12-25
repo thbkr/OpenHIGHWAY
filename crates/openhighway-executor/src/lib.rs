@@ -29,6 +29,7 @@ pub mod spice;
 mod svg;
 mod sweep;
 mod tapeout;
+mod trr;
 
 pub use backend::{
     ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions, SpecLimits, ToolCheck,

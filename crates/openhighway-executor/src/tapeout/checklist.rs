@@ -12,7 +12,7 @@ use crate::lec::SavedLec;
 const MAX_IR_DROP_PCT: f64 = 10.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Status {
+pub(crate) enum Status {
     Pass,
     Warn,
     Fail,
@@ -20,42 +20,42 @@ enum Status {
 }
 
 /// A proof that a netlist does the same as the RTL.
-pub(super) struct Proof {
-    pub(super) saved: SavedLec,
+pub(crate) struct Proof {
+    pub(crate) saved: SavedLec,
     /// Whether netlist and RTL are still the same.
-    pub(super) is_current: bool,
+    pub(crate) is_current: bool,
 }
 
 /// What is known about the final layout.
 #[derive(Default)]
-pub(super) struct Evidence {
-    /// Path and size of the layout.
-    pub(super) layout: (String, u64),
+pub(crate) struct Evidence {
+    /// Path and size of the layout, if there is one.
+    pub(crate) layout: Option<(String, u64)>,
     /// Why the layout is not that of the project as it is now.
-    pub(super) outdated: Option<String>,
+    pub(crate) outdated: Option<String>,
     /// The run that made the layout.
-    pub(super) run: Option<RunRecord>,
+    pub(crate) run: Option<RunRecord>,
     /// None if the reports are about an earlier stage.
-    pub(super) report: Option<DesignReport>,
+    pub(crate) report: Option<DesignReport>,
     /// The one of the final netlist first.
-    pub(super) proofs: Vec<Proof>,
+    pub(crate) proofs: Vec<Proof>,
 }
 
 /// Whether the package counts as ready.
-pub(super) fn is_ready(checklist: &[TapeoutChecklistItem]) -> bool {
+pub(crate) fn is_ready(checklist: &[TapeoutChecklistItem]) -> bool {
     let has = |status| checklist.iter().any(|item| item.status == name_of(status));
     let layout = checklist.first();
     layout.is_some_and(|item| item.status == name_of(Status::Pass)) && !has(Status::Fail)
 }
 
 /// Checks that nobody has made.
-pub(super) fn missing(checklist: &[TapeoutChecklistItem]) -> Vec<&str> {
+pub(crate) fn missing(checklist: &[TapeoutChecklistItem]) -> Vec<&str> {
     let missing = checklist.iter();
     let missing = missing.filter(|item| item.status == name_of(Status::Missing));
     missing.map(|item| item.name.as_str()).collect()
 }
 
-fn name_of(status: Status) -> &'static str {
+pub(crate) fn name_of(status: Status) -> &'static str {
     match status {
         Status::Pass => "pass",
         Status::Warn => "warn",
@@ -66,7 +66,7 @@ fn name_of(status: Status) -> &'static str {
 
 impl Evidence {
     /// All checks, in the order of the contract.
-    pub(super) fn checklist(&self) -> Vec<TapeoutChecklistItem> {
+    pub(crate) fn checklist(&self) -> Vec<TapeoutChecklistItem> {
         let digital = self
             .run
             .as_ref()
@@ -114,10 +114,13 @@ impl Evidence {
     }
 
     fn layout(&self) -> (Status, String) {
-        match &self.outdated {
-            Some(outdated) => (Status::Fail, outdated.clone()),
-            None => {
-                let (path, size) = &self.layout;
+        match (&self.outdated, &self.layout) {
+            (_, None) => (
+                Status::Missing,
+                "There is no final GDSII layout yet. Run the flow to its last step.".into(),
+            ),
+            (Some(outdated), _) => (Status::Fail, outdated.clone()),
+            (None, Some((path, size))) => {
                 let size = *size as f64 / 1e6;
                 (Status::Pass, format!("{path} ({size:.1} MB)"))
             }
@@ -142,7 +145,7 @@ impl Evidence {
     }
 
     /// Number of errors by tool. Only LibreLane tells them apart.
-    fn drc_counts(&self) -> Vec<(&'static str, u64)> {
+    pub(crate) fn drc_counts(&self) -> Vec<(&'static str, u64)> {
         let extra = self.run.as_ref().map(|run| &run.metrics.extra);
         let signoff = extra.and_then(|extra| extra.get("signoff"));
         let tools = [
@@ -168,7 +171,7 @@ impl Evidence {
     }
 
     /// The router only knows the rules of the metal layers that it uses.
-    pub(super) fn has_no_foundry_drc(&self) -> bool {
+    pub(crate) fn has_no_foundry_drc(&self) -> bool {
         let digital = self
             .run
             .as_ref()
@@ -205,7 +208,7 @@ impl Evidence {
     }
 
     /// The one that counts.
-    pub(super) fn proof(&self) -> Option<&Proof> {
+    pub(crate) fn proof(&self) -> Option<&Proof> {
         let current = self.proofs.iter().find(|proof| proof.is_current);
         current.or(self.proofs.first())
     }
@@ -349,7 +352,7 @@ mod tests {
             },
         });
         Evidence {
-            layout: ("top.gds".into(), 2_500_000),
+            layout: Some(("top.gds".into(), 2_500_000)),
             run: Some(serde_json::from_value(run).unwrap()),
             report: Some(DesignReport {
                 sta_corners: vec![corner("ss", 0.5, 0.2), corner("ff", 1.0, 0.0)],
@@ -392,7 +395,12 @@ mod tests {
 
     #[test]
     fn without_results_checks_are_missing() {
-        let evidence = Evidence::default();
+        assert_eq!(statuses(&Evidence::default()), ["missing"; 7]);
+        assert!(!is_ready(&Evidence::default().checklist()));
+        let evidence = Evidence {
+            layout: clean().layout,
+            ..Evidence::default()
+        };
         let expected = [
             "pass", "missing", "missing", "missing", "missing", "missing", "missing",
         ];

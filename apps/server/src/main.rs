@@ -40,12 +40,13 @@ mod v040;
 mod v050;
 mod v051;
 mod v060;
+mod v070;
 mod workspace;
 
 struct AppState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
-    layouts: LayoutStore,
+    layouts: Arc<LayoutStore>,
     waveforms: WaveformStore,
     runs: RunManager,
     projects: ProjectStore,
@@ -61,7 +62,7 @@ impl AppState {
         Self {
             renderer: select_render_backend(&hardware),
             hardware,
-            layouts: LayoutStore::new(workspace.clone()),
+            layouts: Arc::new(LayoutStore::new(workspace.clone())),
             waveforms: WaveformStore::new(workspace.clone()),
             projects: ProjectStore::new(workspace.clone(), ProjectScope::Workspace, recent),
             runs: RunManager::new(workspace, backends),
@@ -138,6 +139,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(v050::routes())
         .merge(v051::routes())
         .merge(v060::routes())
+        .merge(v070::routes())
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)

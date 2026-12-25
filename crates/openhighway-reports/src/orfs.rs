@@ -3,17 +3,27 @@
 use openhighway_core::{DesignReport, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 use crate::corners::Corner;
 use crate::ir_drop::IrDrop;
-use crate::{Found, ReportedPath, critical_paths, directories, modified, name, read};
-use crate::{platform_time_unit_ns, sta, time_unit_ns, yosys};
+use crate::{CriticalPath, Found, ReportedPath, critical_paths, directories, modified, name, read};
+use crate::{platform_time_unit_ns, sta, time_unit_ns, timing, yosys};
 
 /// Written by our ORFS backend after the last stage. The reports of ORFS itself have only the worst
 /// path of each kind.
 pub const TIMING_REPORT: &str = "6_openhighway_timing.rpt";
 const FINISH_REPORT: &str = "6_finish.rpt";
+/// Violations that the detailed router left.
+pub(crate) const ROUTE_DRC: &str = "5_route_drc.rpt";
+/// Written by `check_antennas` after the routing.
+pub(crate) const ROUTE_ANTENNAS: &str = "drt_antennas.log";
+/// What OpenSTA finds missing in the constraints. Written by our ORFS backend like [`TIMING_REPORT`].
+pub const SETUP_CHECKS: &str = "6_openhighway_check_setup.rpt";
+/// Start of the names of files with the voltages on a supply net: `6_openhighway_voltage_VDD.csv`.
+/// Also written by our ORFS backend.
+pub const VOLTAGES: &str = "6_openhighway_voltage_";
 /// Metrics of all stages, collected after the last one.
 pub(crate) const METADATA: &str = "metadata.json";
 pub(crate) const SYNTH_STAT: &str = "synth_stat.txt";
@@ -52,8 +62,29 @@ pub fn stage_reports(stage: &str) -> &'static [&'static str] {
     stage.map_or(&[], |(_, reports)| reports)
 }
 
+/// Names of the other reports of a stage: those for [`crate::layout_overlays`] and
+/// [`crate::sdc_audit`]. The voltages come in addition, see [`VOLTAGES`].
+pub fn layout_reports(stage: &str) -> &'static [&'static str] {
+    match stage {
+        "route" => &[ROUTE_DRC, ROUTE_ANTENNAS],
+        "finish" => &[SETUP_CHECKS],
+        _ => &[],
+    }
+}
+
+/// Files with voltages by the name of the net.
+pub(crate) fn voltage_maps(reports: &Path) -> Result<Vec<(String, String)>> {
+    let files = crate::layout::files(reports)?;
+    let maps = files.iter().filter_map(|file| {
+        let file = name(file);
+        let net = file.strip_prefix(VOLTAGES)?.strip_suffix(".csv")?;
+        Some((net.to_string(), file.clone()))
+    });
+    Ok(maps.collect())
+}
+
 /// Directory with the latest reports, their age, and the platform.
-fn latest(work: &Path) -> Result<Option<(SystemTime, PathBuf, String)>> {
+pub(crate) fn latest(work: &Path) -> Result<Option<(SystemTime, PathBuf, String)>> {
     let mut latest: Option<(SystemTime, PathBuf, String)> = None;
     for platform in directories(&work.join("reports"))? {
         for design in directories(&platform)? {
@@ -73,9 +104,13 @@ fn latest(work: &Path) -> Result<Option<(SystemTime, PathBuf, String)>> {
 }
 
 pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
-    Ok(latest(work)?.map(|(modified, dir, platform)| Found {
-        modified,
-        report: read_report(&dir, &platform),
+    Ok(latest(work)?.map(|(modified, dir, platform)| {
+        let (report, paths) = read_report(&dir, &platform);
+        Found {
+            modified,
+            report,
+            paths,
+        }
     }))
 }
 
@@ -90,13 +125,13 @@ pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>>
             names.extend(files);
         }
         if stage == "route" && nodes.iter().any(|node| node == stage) {
-            names.push("5_route_drc.rpt");
+            names.push(ROUTE_DRC);
         }
     }
     Ok(names.into_iter().map(|name| dir.join(name)).collect())
 }
 
-fn read_report(dir: &Path, platform: &str) -> DesignReport {
+fn read_report(dir: &Path, platform: &str) -> (DesignReport, Vec<CriticalPath>) {
     let mut report = DesignReport {
         backend_id: "orfs".into(),
         ..DesignReport::default()
@@ -112,7 +147,7 @@ fn read_report(dir: &Path, platform: &str) -> DesignReport {
         }
     }
     let Some((stage, files)) = current else {
-        return report;
+        return (report, vec![]);
     };
     report.stage = Some(stage.into());
 
@@ -142,7 +177,14 @@ fn read_report(dir: &Path, platform: &str) -> DesignReport {
         let Some(text) = read(&path) else { continue };
         // Not of several reports: they round the same path differently.
         if paths.is_empty() {
-            paths = sta::timing_paths(&text);
+            let file = Rc::from(path);
+            let found = sta::timing_paths(&text).into_iter();
+            paths.extend(found.map(|path| ReportedPath {
+                path,
+                unit,
+                corner: Some(CORNER.into()),
+                file: Rc::clone(&file),
+            }));
         }
         report.power = report.power.or_else(|| sta::power(&text));
         if *file != TIMING_REPORT {
@@ -157,16 +199,12 @@ fn read_report(dir: &Path, platform: &str) -> DesignReport {
         "default" => CORNER.into(),
         corner => corner.into(),
     });
-    let paths = paths.into_iter().map(|path| ReportedPath {
-        path,
-        unit,
-        corner: Some(CORNER.into()),
-    });
-    report.critical_paths = critical_paths(paths.collect());
+    let paths = critical_paths(paths);
+    report.critical_paths = timing(&paths);
     if let Some(text) = read(&dir.join(SYNTH_STAT)) {
         report.hierarchy_area = yosys::hierarchy_area(&text);
     }
-    report
+    (report, paths)
 }
 
 /// Timing after a stage, in the time unit of the platform.

@@ -32,6 +32,7 @@ mod v040;
 mod v050;
 mod v051;
 mod v060;
+mod v070;
 mod windows;
 mod workspace;
 
@@ -49,7 +50,7 @@ const LAUNCH_PROJECT_EVENT: &str = "launch-project";
 struct DesktopState {
     hardware: HardwareProfile,
     renderer: Box<dyn RenderBackend>,
-    layouts: LayoutStore,
+    layouts: Arc<LayoutStore>,
     waveforms: WaveformStore,
     runs: RunManager,
     projects: ProjectStore,
@@ -68,7 +69,7 @@ impl DesktopState {
         Self {
             hardware,
             renderer,
-            layouts: LayoutStore::new(workspace.clone()),
+            layouts: Arc::new(LayoutStore::new(workspace.clone())),
             waveforms: WaveformStore::new(workspace.clone()),
             runs: RunManager::new(
                 workspace.clone(),
@@ -351,6 +352,11 @@ fn main() {
             v060::cancel_rtl_regression,
             v060::list_rtl_regressions,
             v060::export_tapeout_package,
+            v070::get_layout_overlays,
+            v070::inspect_layout_point,
+            v070::run_cdc_audit,
+            v070::run_sdc_audit,
+            v070::generate_trr_report,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,

@@ -17,6 +17,8 @@ pub struct Path {
     pub slack: f64,
     /// Data path cells in signal order, without the launching clock tree.
     pub instances: Vec<String>,
+    /// Where it starts in the report, from 1.
+    pub line: u32,
 }
 
 impl Path {
@@ -32,7 +34,7 @@ pub fn timing_paths(report: &str) -> Vec<Path> {
     let mut paths: Vec<Path> = Vec::new();
     let mut known = HashSet::new();
     let mut current: Option<Path> = None;
-    for line in report.lines() {
+    for (number, line) in (1..).zip(report.lines()) {
         let line = line.trim();
         if let Some(name) = line.strip_prefix("Startpoint:") {
             current = Some(Path {
@@ -44,6 +46,7 @@ pub fn timing_paths(report: &str) -> Vec<Path> {
                 required: f64::NAN,
                 slack: f64::NAN,
                 instances: vec![],
+                line: number,
             });
             continue;
         }

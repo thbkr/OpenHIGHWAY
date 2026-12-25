@@ -3,9 +3,10 @@ use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{
-    DiagnosticSeverity, LecRequest, LecTargetStage, PreflightRequest, RegressionRequest,
-    RegressionTestItem, RtlLintRequest, RtlScanRequest, RtlSimRequest, RtlSimulator, RunLvsRequest,
-    SimBuildProfile, SimMode, SweepAxis, SweepRequest, TapeoutExportRequest,
+    CdcAuditRequest, DiagnosticSeverity, LayoutInspectRequest, LecRequest, LecTargetStage,
+    PreflightRequest, RegressionRequest, RegressionTestItem, RtlLintRequest, RtlScanRequest,
+    RtlSimRequest, RtlSimulator, RunLvsRequest, SdcAuditRequest, SimBuildProfile, SimMode,
+    SweepAxis, SweepRequest, TapeoutExportRequest, TrrReportRequest,
 };
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
@@ -18,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod analog;
+mod review;
 mod run;
 mod signoff;
 mod sim;
@@ -197,6 +199,74 @@ enum Commands {
         /// Add the RTL, the constraints and the settings
         #[arg(long)]
         sources: bool,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Write a report for the review before a tapeout: one .html file with the checklist, a picture of
+    /// the layout, all results and audits. Fails if a check has failed, but the file is written all
+    /// the same
+    Trr {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// The report (.html) [default: outputs/<top module>_trr_<time>.html]
+        #[arg(long, value_name = "FILE")]
+        output: Option<String>,
+        /// Leave out the picture of the layout
+        #[arg(long)]
+        no_snapshot: bool,
+        /// Leave out the audit of clock and reset domains
+        #[arg(long)]
+        no_cdc: bool,
+        /// Leave out the audit of the constraints
+        #[arg(long)]
+        no_sdc: bool,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find signals that go from one clock or reset domain to another without a synchronizer
+    Cdc {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Find ports and clocks that the timing constraints (.sdc) of a project have forgotten
+    Sdc {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the violations, critical paths and heatmaps of the latest layout of a project
+    Overlays {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Tell what is at a point of a layout
+    Inspect {
+        /// Layout (.gds, .gds.gz or .def), relative to the project directory
+        layout: String,
+        /// In micrometers
+        #[arg(allow_negative_numbers = true)]
+        x: f64,
+        /// In micrometers
+        #[arg(allow_negative_numbers = true)]
+        y: f64,
+        /// Also look this far around the point, in micrometers
+        #[arg(long, value_name = "UM")]
+        radius: Option<f64>,
         #[command(flatten)]
         workspace: WorkspaceArgs,
         #[arg(long)]
@@ -530,6 +600,68 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                 include_sources: sources,
             };
             return signoff::tapeout(&run_manager(workspace.root()?), request, json).await;
+        }
+        Commands::Trr {
+            project,
+            output,
+            no_snapshot,
+            no_cdc,
+            no_sdc,
+            workspace,
+            json,
+        } => {
+            let request = TrrReportRequest {
+                project: read_project(&project)?,
+                output_path: output,
+                include_layout_snapshot: !no_snapshot,
+                include_cdc_audit: !no_cdc,
+                include_sdc_audit: !no_sdc,
+            };
+            let root = workspace.root()?;
+            let runs = run_manager(root.clone());
+            return review::trr(root, &runs, request, json).await;
+        }
+        Commands::Cdc {
+            project,
+            workspace,
+            json,
+        } => {
+            let project = read_project(&project)?;
+            return review::cdc(workspace.root()?, &CdcAuditRequest { project }, json);
+        }
+        Commands::Sdc {
+            project,
+            workspace,
+            json,
+        } => {
+            let project = read_project(&project)?;
+            return review::sdc(workspace.root()?, &SdcAuditRequest { project }, json);
+        }
+        Commands::Overlays {
+            project,
+            workspace,
+            json,
+        } => {
+            let project = read_project(&project)?;
+            return review::overlays(workspace.root()?, &project.id, json);
+        }
+        Commands::Inspect {
+            layout,
+            x,
+            y,
+            radius,
+            workspace,
+            json,
+        } => {
+            let request = LayoutInspectRequest {
+                document_id: layout,
+                project_id: None,
+                x_um: x,
+                y_um: y,
+                radius_um: radius,
+                visible_layers: vec![],
+            };
+            return review::inspect(workspace.root()?, &request, json);
         }
         Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {

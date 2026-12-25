@@ -1306,3 +1306,97 @@ async fn digital_signoff_is_served() {
     assert_eq!(clean().await, StatusCode::OK);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[tokio::test]
+async fn layouts_are_reviewed_before_a_tapeout() {
+    let root = new_workspace("server-review");
+    let app = app_in(root.clone(), [Arc::new(OrfsBackend::new()) as _]);
+    let write = |path: &str, content: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    };
+
+    // --- Overlays
+    let overlays =
+        async |id: &str| call(&app, "GET", &format!("/api/viz/overlays/{id}"), None).await;
+    let empty = json!({ "project_id": "p1", "markers": [], "heatmaps": [], "warnings": [] });
+    assert_eq!(overlays("p1").await, (StatusCode::OK, empty));
+    let base = "sky130hd/counter/base";
+    let layout = format!(".openhighway-work/p1/results/{base}/6_final.def");
+    write(
+        &layout,
+        "VERSION 5.8 ;\nDESIGN counter ;\nUNITS DISTANCE MICRONS 1000 ;\n\
+         DIEAREA ( 0 0 ) ( 10000 10000 ) ;\nCOMPONENTS 1 ;\n- u1 inv + PLACED ( 6000 6000 ) N ;\n\
+         END COMPONENTS\nPINS 1 ;\n\
+         - d + NET d + DIRECTION INPUT + USE SIGNAL + LAYER met2 ( 0 0 ) ( 500 500 )\n\
+         + PLACED ( 2000 2000 ) N ;\nEND PINS\nNETS 1 ;\n- d ( u1 A ) ( PIN d ) ;\n\
+         END NETS\nEND DESIGN\n",
+    );
+    write(
+        &format!("{layout}.cells"),
+        "MACRO inv\n  SIZE 2 BY 1 ;\nEND inv\n",
+    );
+    let reports = format!(".openhighway-work/p1/reports/{base}");
+    write(
+        &format!("{reports}/4_cts_final.rpt"),
+        "worst slack max 0.25\n",
+    );
+    write(
+        &format!("{reports}/5_route_drc.rpt"),
+        "violation type: Short\n\tsrcs: net:a net:b\n\tbbox = (1.0, 2.0) - (1.5, 2.5) on Layer met1\n",
+    );
+    let (status, reply) = overlays("p1").await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["markers"][0]["kind"], "drc_violation", "{reply}");
+    assert_eq!(
+        reply["markers"][0]["bounds_um"],
+        json!([1.0, 2.0, 1.5, 2.5])
+    );
+    let kinds = reply["heatmaps"].as_array().unwrap().iter();
+    let kinds: Vec<&str> = kinds.map(|map| map["kind"].as_str().unwrap()).collect();
+    assert_eq!(kinds, ["density", "congestion"]);
+
+    // --- Inspector
+    let inspect = "/api/viz/inspect-point";
+    let point = |id: &str| json!({ "document_id": id, "x_um": 2.2, "y_um": 2.2 });
+    let (status, reply) = post_json(&app, inspect, point(&layout)).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["hits"][0]["kind"], "pin", "{reply}");
+    let (status, _) = post_json(&app, inspect, point("missing.def")).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // --- Audits
+    write(
+        "counter.v",
+        "module counter(input clk, input clk_b, input d, output reg q);\nreg r;\n\
+         always @(posedge clk) r <= d;\nalways @(posedge clk_b) q <= r;\nendmodule\n",
+    );
+    let mut project = project();
+    project["config"] = json!({ "clock_port": "clk", "clock_period_ns": 10.0 });
+    let request = json!({ "project": project });
+    let (status, reply) = post_json(&app, "/api/rtl/cdc-audit", request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["clocks"], json!(["clk", "clk_b"]));
+    assert_eq!(reply["matrix"][0]["violation_count"], 1);
+    let (status, reply) = post_json(&app, "/api/digital/sdc-audit", request).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        reply["defined_clocks"][0]["ports"],
+        json!(["clk"]),
+        "{reply}"
+    );
+
+    // --- Report
+    let trr = "/api/digital/trr-report";
+    let to = |path: &str| json!({ "project": project, "output_path": path });
+    let (status, _) = post_json(&app, trr, to("../review.html")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (status, reply) = post_json(&app, trr, to("review.html")).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["html_path"], "review.html");
+    assert_eq!(reply["ready_for_tapeout"], false);
+    let html = std::fs::read_to_string(root.join("review.html")).unwrap();
+    assert!(html.contains("data:image/png;base64,") && html.contains("cdc_unsync_single_bit"));
+    std::fs::remove_dir_all(root).unwrap();
+}

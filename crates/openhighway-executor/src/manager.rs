@@ -7,9 +7,10 @@ use openhighway_core::{
     ProjectManifest, RegressionRecord, RegressionRequest, Result, RtlLintRequest, RtlLintResponse,
     RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SchematicPreviewRequest,
     SchematicPreviewResponse, SweepRecord, SweepRequest, TapeoutExportRequest,
-    TapeoutExportResponse,
+    TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
+use openhighway_viz_core::LayoutStore;
 use openhighway_workspace::{Workspace, append_run, clean_work_dir, load_runs, set_lvs_errors};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -36,6 +37,7 @@ use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 use crate::tapeout::Tapeout;
+use crate::trr::Trr;
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
 /// otherwise the current directory.
@@ -714,23 +716,7 @@ impl RunManager {
         let backend = Arc::clone(self.backend(&request.project.backend_id)?);
         let images = backend.docker_images();
         let cancel = self.stopping.child_token();
-        let packing = {
-            // It would replace the files meanwhile.
-            let active = lock(&self.active);
-            if active.values().any(|run| run.project_id == project_id) {
-                return Err(CoreError::Conflict(format!(
-                    "project '{project_id}' has an active run; wait for its end before the export"
-                )));
-            }
-            let mut packing = lock(&self.packing);
-            self.require_not_cleaning(&project_id)?;
-            if packing.contains_key(&project_id) {
-                return Err(CoreError::Conflict(format!(
-                    "project '{project_id}' is already being exported"
-                )));
-            }
-            JobClaim::new(&self.packing, &mut packing, &project_id, &cancel)
-        };
+        let packing = self.claim_results(&project_id, &cancel)?;
         let tapeout = blocking(move || {
             // What an older run has made can be packed even if the settings are wrong by now.
             let rtl = backend.rtl_options(&request.project).ok();
@@ -739,6 +725,53 @@ impl RunManager {
             Tapeout::new(request, rtl, config, root)
         });
         tapeout.await?.run(images, cancel, packing).await
+    }
+
+    /// Writes a report with everything that is known about a design into one HTML file. Works at any
+    /// time, but only a final layout can be ready for tapeout. `layouts` keeps what was read for the
+    /// picture of the layout.
+    pub async fn generate_trr_report(
+        &self,
+        request: TrrReportRequest,
+        layouts: Arc<LayoutStore>,
+    ) -> Result<TrrReportResponse> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let backend = Arc::clone(self.backend(&request.project.backend_id)?);
+        let cancel = self.stopping.child_token();
+        let claim = self.claim_results(&project_id, &cancel)?;
+        blocking(move || {
+            let _claim = claim;
+            let rtl = backend.rtl_options(&request.project).ok();
+            let config = backend.generate_config(&request.project);
+            let config = config.map(|config| config.files).unwrap_or_default();
+            Trr::new(request, rtl, config, root, layouts)?.write()
+        })
+        .await
+    }
+
+    /// Keeps the results of a project as they are while they are read.
+    fn claim_results(&self, project_id: &str, cancel: &CancellationToken) -> Result<JobClaim> {
+        // A run would replace the files meanwhile.
+        let active = lock(&self.active);
+        if active.values().any(|run| run.project_id == project_id) {
+            return Err(CoreError::Conflict(format!(
+                "project '{project_id}' has an active run; wait for its end"
+            )));
+        }
+        let mut packing = lock(&self.packing);
+        self.require_not_cleaning(project_id)?;
+        if packing.contains_key(project_id) {
+            return Err(CoreError::Conflict(format!(
+                "project '{project_id}' is already being exported"
+            )));
+        }
+        Ok(JobClaim::new(
+            &self.packing,
+            &mut packing,
+            project_id,
+            cancel,
+        ))
     }
 
     /// Makes a DEF of an OpenROAD database, unless there is one that is up to date. Dropping the

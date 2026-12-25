@@ -173,6 +173,14 @@ impl<'s, 'a> Scope<'s, 'a> {
         base.checked_mul(size)
     }
 
+    /// What a type of this name stands for, in a package if one is given.
+    pub(crate) fn named_type(&self, package: Option<&str>, name: &str) -> Option<&'s Tokens<'a>> {
+        match package {
+            Some(package) => self.packages.get(package)?.types.get(name),
+            None => self.find(|d| d.types.get(name)),
+        }
+    }
+
     /// Looks for a declaration where the language does, then in all packages.
     fn find<T>(&self, get: impl Fn(&'s Declarations<'a>) -> Option<&'s T>) -> Option<&'s T> {
         let own = self.declarations.iter().find_map(|d| get(d));
@@ -205,7 +213,7 @@ impl<'s, 'a> Scope<'s, 'a> {
         (expression.at == tokens.len()).then_some(value)
     }
 
-    #[cfg(test)]
+    /// Value of a constant expression. None if it depends on something else.
     pub(crate) fn evaluate(&self, tokens: &[&str]) -> Option<i64> {
         self.budget.set(BUDGET);
         self.value(tokens, 0)

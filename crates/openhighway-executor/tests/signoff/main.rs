@@ -1,4 +1,5 @@
-//! Tapeout packages, and LEC with a stand-in for Yosys, or with the real one where it is installed.
+//! Tapeout packages, reports for the review before them, and LEC with a stand-in for Yosys, or with
+//! the real one where it is installed.
 #![cfg(unix)]
 
 use chrono::Utc;
@@ -17,6 +18,8 @@ use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
+
+mod trr;
 
 const RESULTS: &str = ".openhighway-work/p/results/sky130hd/dut/base";
 const REPORTS: &str = ".openhighway-work/p/reports/sky130hd/dut/base";

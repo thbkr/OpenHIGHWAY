@@ -12,6 +12,10 @@ use crate::geometry::{
 };
 use crate::index::{Children, NodeId, PackedTree, fold_levels, sort_spatially};
 
+mod hits;
+
+pub(crate) use hits::distance;
+
 /// Real designs have around ten levels. The limit protects the recursion below.
 const MAX_DEPTH: u32 = 200;
 /// Thin shapes are at least drawn this strongly, so that wires do not disappear.

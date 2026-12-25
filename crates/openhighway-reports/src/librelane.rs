@@ -3,16 +3,22 @@
 use openhighway_core::{DesignReport, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 
 use crate::corners::{Corner, corner_in_report};
 use crate::ir_drop::IrDrop;
-use crate::{Found, ReportedPath, critical_paths, directories, modified, name, read, sta, yosys};
+use crate::{Found, ReportedPath, critical_paths, directories, modified, name, read, sta};
+use crate::{timing, yosys};
 
 /// Liberty files of all PDKs that LibreLane supports use nanoseconds.
 const TIME_UNIT_NS: f64 = 1.0;
 
 /// Every run of a project replaces the one before.
 pub(crate) const RUN_DIR: &str = "runs/openhighway";
+
+/// Names of the reports of a step. They depend on the version of LibreLane.
+pub(crate) const MAGIC_DRC: [&str; 2] = ["drc.magic.rpt", "drc_violations.magic.rpt"];
+pub(crate) const KLAYOUT_DRC: [&str; 2] = ["drc.klayout.lyrdb", "drc_violations.klayout.xml"];
 
 /// Stage of a flow by a part of the name of its steps, the latest first.
 const STAGES: [(&str, &str); 7] = [
@@ -55,6 +61,7 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
         ..DesignReport::default()
     };
     let mut times = Vec::new();
+    let mut critical = Vec::new();
     // Steps may be repeated. The last one that has a report counts.
     let stat = steps.iter().rev().find_map(|step| {
         let path = step.dir.join("reports/stat.rpt");
@@ -103,12 +110,15 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
             report
                 .sta_corners
                 .extend(summary(dir, &corner, &metrics, [&setup.1, &hold.1]));
-            let found = setup.1.into_iter().chain(hold.1);
-            paths.extend(found.map(|path| ReportedPath {
-                path,
-                unit: TIME_UNIT_NS,
-                corner: Some(corner.clone()),
-            }));
+            for (file, found) in [("max.rpt", setup.1), ("min.rpt", hold.1)] {
+                let file = Rc::from(dir.join(file));
+                paths.extend(found.into_iter().map(|path| ReportedPath {
+                    path,
+                    unit: TIME_UNIT_NS,
+                    corner: Some(corner.clone()),
+                    file: Rc::clone(&file),
+                }));
+            }
         }
         // In the order of the configuration, which starts with the typical ones.
         let order = config.get("STA_CORNERS").and_then(Value::as_array);
@@ -122,29 +132,25 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
             let position = position(&corner.corner_name);
             (position.unwrap_or(order.len()), corner.corner_name.clone())
         });
-        report.critical_paths = critical_paths(paths);
+        critical = critical_paths(paths);
+        report.critical_paths = timing(&critical);
         report.power = power(&config, &corners);
         break;
     }
     if let Some(drop) = ir_drop(&run, &steps) {
         report.ir_drop = drop.summaries(|corner| corner.into());
     }
-    Ok(times
-        .into_iter()
-        .max()
-        .map(|modified| Found { modified, report }))
+    Ok(times.into_iter().max().map(|modified| Found {
+        modified,
+        report,
+        paths: critical,
+    }))
 }
 
 /// Reports of some stages that are worth keeping.
 pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>> {
-    /// Of the signoff. The names depend on the version of LibreLane.
-    const SIGNOFF: [&str; 5] = [
-        "drc.magic.rpt",
-        "drc_violations.magic.rpt",
-        "drc.klayout.lyrdb",
-        "drc_violations.klayout.xml",
-        "lvs.netgen.rpt",
-    ];
+    let signoff = MAGIC_DRC.into_iter().chain(KLAYOUT_DRC);
+    let signoff: Vec<&str> = signoff.chain(["lvs.netgen.rpt"]).collect();
     let run = work.join(RUN_DIR);
     let steps = steps(&run)?;
     let is_wanted = |step: &Step| {
@@ -161,10 +167,9 @@ pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>>
         if step.name.starts_with("yosys-synthesis") {
             reports.push(step.dir.join("reports/stat.rpt"));
         }
-        let names = SIGNOFF
-            .iter()
-            .map(|name| step.dir.join("reports").join(name));
-        reports.extend(names.chain(SIGNOFF.iter().map(|name| step.dir.join(name))));
+        for dir in [step.dir.join("reports"), step.dir.clone()] {
+            reports.extend(signoff.iter().map(|name| dir.join(name)));
+        }
         let summary = step.dir.join("summary.rpt");
         timing = modified(&summary).map(|_| summary).or(timing);
     }

@@ -1,9 +1,7 @@
 //! What the flow backends have in common: reading project settings, and turning results of the
 //! tools into markers and layouts for the viewer.
 
-use openhighway_core::{
-    CoreError, LogSeverity, OverlayKind, OverlayMarker, ProjectManifest, Result, RunMetrics,
-};
+use openhighway_core::{CoreError, LogSeverity, ProjectManifest, Result, RunMetrics};
 use openhighway_executor::ExecContext;
 
 mod power;
@@ -25,8 +23,6 @@ pub const SLANG_SINGLE_UNIT: &str = "--single-unit";
 pub const OVERLAY_MARKERS_KEY: &str = "overlay_markers";
 /// `RunMetrics::extra` key holding the `document_id` of the final layout.
 pub const LAYOUT_DOCUMENT_KEY: &str = "layout_document";
-/// Broken routing can produce a million violations. The metrics still have the full count.
-pub const MAX_DRC_MARKERS: usize = 2000;
 
 /// Only a missing file counts as absent. Taking a failed connection for one would make `prepare`
 /// keep the results of an outdated configuration.
@@ -75,41 +71,4 @@ pub async fn publish_layout(ctx: &ExecContext, gds: &str, metrics: &mut RunMetri
         .await;
     metrics.extra.insert(LAYOUT_DOCUMENT_KEY.into(), gds.into());
     Ok(())
-}
-
-/// Parses TritonRoute (OpenROAD detailed routing) violations. Returns capped markers and the total violation count.
-pub fn drc_markers(report: &str) -> (Vec<OverlayMarker>, u64) {
-    let mut markers = Vec::new();
-    let mut total = 0u64;
-    let (mut rule, mut sources) = ("", "");
-    for line in report.lines().map(str::trim) {
-        if let Some(value) = line.strip_prefix("violation type:") {
-            (rule, sources) = (value.trim(), "");
-        } else if let Some(value) = line.strip_prefix("srcs:") {
-            sources = value.trim();
-        } else if let Some(value) = line.strip_prefix("bbox =") {
-            total += 1;
-            if markers.len() == MAX_DRC_MARKERS {
-                continue;
-            }
-            let (coords, layer) = value.split_once(" on Layer ").unwrap_or((value, "?"));
-            if let [x1, y1, x2, y2] = numbers(coords)[..] {
-                markers.push(OverlayMarker {
-                    id: format!("drc-{total}"),
-                    kind: OverlayKind::DrcViolation,
-                    label: format!("{rule} ({})", layer.trim()),
-                    bounds_um: [x1.min(x2), y1.min(y2), x1.max(x2), y1.max(y2)],
-                    details: Some(sources.replace('\\', "")).filter(|s| !s.is_empty()),
-                });
-            }
-        }
-    }
-    (markers, total)
-}
-
-/// All numbers in a text, whatever separates them.
-pub fn numbers(text: &str) -> Vec<f64> {
-    text.split(|c: char| !(c.is_ascii_digit() || "+-.eE".contains(c)))
-        .filter_map(|t| t.parse().ok())
-        .collect()
 }

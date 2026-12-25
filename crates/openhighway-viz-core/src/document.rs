@@ -13,7 +13,7 @@ use crate::gds::{self, Library, RawCell};
 use crate::geometry::{Bounds, DbuRect, EMPTY};
 use crate::hierarchy::{Hierarchy, PIXELS_PER_DETAIL, Query};
 use crate::overlay;
-use crate::pdk::{LayerNames, Pdk};
+use crate::pdk::{Category, LayerNames, Pdk};
 use crate::scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};
 use crate::store::DEMO_DOCUMENT_ID;
 
@@ -34,6 +34,7 @@ pub struct LayoutDocument {
     hierarchy: Hierarchy,
     pdk: Option<&'static Pdk>,
     layer_names: BTreeMap<(u16, u16), String>,
+    is_def: bool,
     scenes: Mutex<VecDeque<(SceneKey, Arc<SceneGeometry>)>>,
 }
 
@@ -60,6 +61,28 @@ pub struct LayerInfo {
     /// Layer category for quick UI presets: "routing", "via", "device", "cells", "boundary", "other".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub category: Option<String>,
+}
+
+/// What is close to a point of a layout.
+pub(crate) struct Nearby {
+    pub(crate) cells: Vec<NearbyCell>,
+    pub(crate) shapes: Vec<NearbyShape>,
+}
+
+pub(crate) struct NearbyCell {
+    pub(crate) name: String,
+    pub(crate) bounds_um: Bounds,
+    /// As in DEF. None for angles that it does not have.
+    pub(crate) orientation: Option<&'static str>,
+    pub(crate) distance_um: f64,
+}
+
+pub(crate) struct NearbyShape {
+    pub(crate) layer: (u16, u16),
+    pub(crate) name: String,
+    pub(crate) category: Option<Category>,
+    pub(crate) bounds_um: Bounds,
+    pub(crate) distance_um: f64,
 }
 
 /// Scenes are extracted for steps of zoom and position instead of the exact viewport. That makes
@@ -153,16 +176,63 @@ impl LayoutDocument {
             overlays,
             pdk: Pdk::detect(path, &hierarchy.layers),
             layer_names,
+            is_def: path.is_some_and(is_def),
             hierarchy,
             scenes: Mutex::default(),
         })
     }
 
-    pub fn info(&self) -> LayoutInfo {
-        let names = LayerNames {
+    fn names(&self) -> LayerNames<'_> {
+        LayerNames {
             pdk: self.pdk,
             own: Some(&self.layer_names),
-        };
+        }
+    }
+
+    /// Whether it was made from a DEF, which has the outlines of cells instead of their contents.
+    pub fn is_def(&self) -> bool {
+        self.is_def
+    }
+
+    /// Cells at any depth and shapes that are no further from a point than `radius_um`.
+    pub(crate) fn nearby(
+        &self,
+        at_um: [f64; 2],
+        radius_um: f64,
+        is_visible: impl Fn((u16, u16)) -> bool,
+    ) -> Nearby {
+        let um = self.hierarchy.um_per_dbu;
+        let layers = &self.hierarchy.layers;
+        let visible: Vec<bool> = layers.iter().map(|layer| is_visible(*layer)).collect();
+        let at = at_um.map(|v| v / um);
+        let (cells, shapes) = self.hierarchy.hits(at, radius_um / um, &visible);
+        let names = self.names();
+        let cells = cells.into_iter().map(|hit| NearbyCell {
+            name: self.hierarchy.cell_name(hit.what.0).into(),
+            bounds_um: hit.bounds.map(|v| v * um),
+            orientation: def::orientation_name(hit.what.1),
+            distance_um: hit.distance * um,
+        });
+        let shapes = shapes.into_iter().map(|hit| {
+            let layer = layers[usize::from(hit.what)];
+            let described = names.describe(layer);
+            let number = || format!("{}/{}", layer.0, layer.1);
+            NearbyShape {
+                layer,
+                category: described.as_ref().map(|(_, category)| *category),
+                name: described.map_or_else(number, |(name, _)| name),
+                bounds_um: hit.bounds.map(|v| v * um),
+                distance_um: hit.distance * um,
+            }
+        });
+        Nearby {
+            cells: cells.collect(),
+            shapes: shapes.collect(),
+        }
+    }
+
+    pub fn info(&self) -> LayoutInfo {
+        let names = self.names();
         let layers = self.hierarchy.used_layers().map(|(layer, datatype)| {
             let c = default_layer_color((layer, datatype));
             let (name, category) = names.describe((layer, datatype)).unzip();
