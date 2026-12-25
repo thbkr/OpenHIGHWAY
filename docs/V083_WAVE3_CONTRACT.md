@@ -71,3 +71,41 @@ Address ALL remaining backend P2 items cleanly:
   - SKY130 Monte Carlo `process` sigma vs `combined` PVT corner speed
   - Spot-check of key P2 fixes (422 JSON, custom netlist LEC isolation, `PL_MACRO_HALO` warning gone, Co-Sim `dig_*` signals, `clean_project_work(false)` removing trial dirs, `vdd_v = 0` clean error, swapped-S/D OP classification).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be written strictly in **English**.
+
+---
+
+## 5. Backend Notes
+
+What the items of sections 1 to 3 do not tell, and where the tools needed something else than planned. Checked with ORFS (Yosys 0.68, OpenSTA) in `openroad/orfs`, and with LibreLane 3.1, Yosys 0.71, Verilator 5.054, Icarus Verilog and ngspice 47 in `hpretl/iic-osic-tools`. No route, command or type has changed.
+
+### 5.1 LEC
+- **Order of the proofs:** registers with the same name are compared first. The rest are paired by their values (see below), then by induction, and what is still open is proven over time. Every pair has to pass a proof, whoever has proposed it.
+- **Pairs by value (§1.1):** both designs are simulated with the same random inputs after a reset, 64 patterns at a time, with unknown values as a third state. Registers whose values are the same in every cycle, or always the opposite, are candidates. If several registers cannot be told apart, the equivalence classes of ABC decide. The registers that ORFS makes from the memory outputs of `ethmac` are found this way: 10,553 of 10,553 signals are proven in 73 s. v0.8.2 left 146 open after 598 s.
+- **Recoded state machines (§1.2):** what is left after the combinational proof goes to PDR of ABC, together with the logic in front of it, for at most 120 s. It starts from the state after a reset, so that these signals are proven for all cycles after a reset, but not for states that cannot be reached. The message and the report say so, and name the signals and the reset. A design without a reset has no such proof, and its signals stay open.
+- **New checks:** a register of the netlist whose clock is none of the RTL, for example because of a wrong clock pin, fails even if the values agree. So does a loop of logic that only the netlist has. Before, both could be hidden by names that agree.
+- **Which files (`P2-3`):** a comparison with a netlist that someone chose goes to `lec/lec_custom.rpt` and `lec/lec_custom.json`. The tapeout and the TRR only read `lec_post_synth` and `lec_post_pnr`.
+- **Errors (`P2-2`):** a chosen netlist that is missing, cannot be opened, or that Yosys cannot read is a `400`. If Yosys cannot read the netlist of the flow, it is still a result with `succeeded: false`, since the request has no mistake.
+- **Known limits:** a register whose value never matters can be reported as a difference, which is a false FAIL. Of 84 netlists with one changed gate or pin each, 73 behave differently or are invalid, and none of them passed. The other 11 do the same as before, and one of these failed.
+
+### 5.2 Models for Monte Carlo analyses (§2)
+- `process` and `both` use `libs.tech/ngspice` if the PDK has it. `mismatch` and all corners use `libs.tech/combined`. The log of the run names the library, and there is a warning if `process` or `both` has to use the combined one.
+- Five-transistor amplifier on sky130A, `process`, 60 trials: the sigma of the bandwidth is 0.84 % instead of 0.32 %, and that of the DC gain is 1.40 % instead of 0.49 %. Three corners of the same circuit take 4.7 s with the combined library, and 13 to 18 s with the full one, so trials take about three times as long as well.
+
+### 5.3 Analog and mixed signal
+- **Analyses that do not converge (`P2-49`):** the results of the analyses before are kept, with the error next to them. The corner has `passed: false`, and its node is `failed`.
+- **Output node (`P2-42`):** there is a warning if the AC output node is not in the `.raw` file.
+- **Regions of transistors (`P2-43`, `P2-44`):** if the voltage says that source and drain are swapped, they are taken the other way around. A transistor whose terminals are tied together is `unknown`, and is not counted as one that is not in saturation. The table of corners and the operating points use the same function.
+- **Signals of a co-simulation (`P2-41`):** the viewer recognizes these files by their title. `dig_*` signals have two states, or are unknown at half of the range, and buses have their value. They are digital signals of the kind `wire`, so that the steps from edge to edge work. If the circuit itself has nodes with that prefix, `dig2_` is used instead.
+- **Supply (`P2-45`):** has to be above 0 V, and at most 1000 V.
+- **Packaged macros (`P2-46`):** go to `<project directory>/macros/<name>/`, or to `macros/<project>_<name>/` if the project has no directory of its own. If the request names a directory with files of another project, or with files that someone wrote by hand, these get the extension `.bak`, and there is a warning. The comment at `output_dir` in `openhighway-core` still has the old place.
+- **Another PDK (`P2-47`):** packaging, DRC, LVS and extraction compare the layers of the layout with those of the PDK. If hardly any of them exist there, the message names the PDK that they fit.
+
+### 5.4 Digital flow
+- **Instance counts (`P2-8`):** `instance_count` has the cells of the logic, including buffers that place and route adds, and no fill, tap, antenna and end cap cells. `RunMetrics.extra.instance_counts` has all of them as `{ total, logic, physical: { fill_cell, tap_cell, … } }`, and the log, the CLI and the TRR show them. The Netlist Inspector still shows the netlist of the synthesis, so that the difference is the buffers. Before the last stage, ORFS does not tell the classes, and the tap cells are taken from the log of the floorplan.
+- **Constraints (`P2-11`, `P2-12`):** without an SDC file, the audit shows the clock that the flow would make, with 10 ns if the project has no period. A `#` that does not begin a command is an argument for OpenSTA. `set_clock_groups` and `set_false_path` go on with a warning and without what follows, and all other commands end the script. The audit reports `misplaced_comment` accordingly, `broken_command` if a line begins with an option, and `incomplete_clock_groups` without `-group` or without the kind of groups.
+- **Gate-level simulation (`P2-13`, `P2-15`, `P2-16`):** Verilator is refused before it compiles if the models of the used flip-flops get their clock from a `specify` block. This is the case for ihp-sg13g2, and also for asap7. `auto` does not fall back to it either. The hint for unknown values is only added to simulations of a netlist that have failed, and only if a value with `x` is in the output. For nangate45 and sky130hs, no image is recommended, since none has the models.
+- **Coverage (`P2-14`):** files that no test uses are in the list with 0 % and without a number of lines, since only Verilator knows what there is to cover. They are not in the totals. The warning says how many files the totals are about.
+- **Origins of macros (`P2-48`):** `origin_um` is used if the floorplan has no place for the macro, the RTL has exactly one instance of it, and no setting of the backend places it. Otherwise there is a warning (`macro_origin_ignored`), in Preflight and in the log of the run. The preview of the configuration does not have these places.
+- **Pads (`P2-38`):** the warning `missing_bondpad_cell` is for LibreLane only, since the platform of ORFS has the cell.
+- **Cleaning (`P2-33`):** the directories of tuner trials are found by the exact name of the project, so that those of a project with a longer name stay. The directories of sweeps are kept as before.
+- **Errors of the server (`P2-39`):** everything that axum refuses itself is JSON now, with the same status as before (`400`, `413`, `415`, `422`).
