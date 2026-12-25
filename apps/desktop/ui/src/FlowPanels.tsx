@@ -54,7 +54,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
-  lint, locked, collapse, run, cancelled,
+  lint, locked, collapse, run, cancelled, pdk, action, live,
   nodes,
   selected,
   select,
@@ -64,6 +64,9 @@ export function Navigator({
   open,
 }: Selection & Pick<Verification, "lint"> & {
   run?: RunRecord;
+  pdk: string;
+  action: string;
+  live: boolean;
   cancelled?: boolean;
   locked: boolean;
   collapse: () => void;
@@ -135,6 +138,7 @@ export function Navigator({
         ))}
       </div>
       <div className="progress">
+        {!run && !live && <p className="run-hint amber">No {pdk} run yet — click {action}</p>}
         <div>
           <span>{current ? "Running" : stopped ? "Cancelled" : failed ? "Flow failed" : complete ? "Flow complete" : "Flow progress"}</span>
           <code className="push">

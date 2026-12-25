@@ -2,11 +2,15 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LayoutInspectHit, LayoutInspectRequest, LayoutSignoffOverlays, OverlayKind, SignoffOverlayMarker,
 } from "./contracts/protocol";
+import { pathPdk } from "./flowHistory";
 import type { OpenHighwayClient } from "./transport/client";
 
 export type Camera = { x: number; y: number; zoom: number };
 export type ViewOptions = {
   projectId: string;
+  activePdk?: string;
+  artifactPdk?: string;
+  overlayPdk?: string;
   focus?: SignoffOverlayMarker;
   synced: boolean;
   setSynced: (enabled: boolean) => void;
@@ -137,9 +141,17 @@ export function useSignoff(client: OpenHighwayClient, options: ViewOptions, fall
   const visible = useMemo(() => path == null ? filtered :
     filtered.filter(m => m.kind !== "timing_path" || m.id === path), [filtered, path]);
   const scene = useMemo(() => ({ markers: show ? visible : [], heatmap, hit }), [show, visible, heatmap, hit]);
+  const { activePdk, artifactPdk } = options;
+  const overlayPdk = data?.markers.map(m => pathPdk(m.source_file)).find(Boolean) ?? options.overlayPdk;
+  const mismatch = activePdk && ((artifactPdk && artifactPdk !== activePdk) ||
+    (overlayPdk && overlayPdk !== activePdk));
   const controls = <section className="overlay-controls" aria-label="Signoff Overlays">
     <h3>Signoff Overlays <small className="push">{show ? visible.length : 0}/{markers.length}</small></h3>
     <small>Latest project artifacts</small>
+    {mismatch && <small className="amber overlay-pdk">
+      {artifactPdk && <span>Layout {artifactPdk} · </span>}
+      {overlayPdk && <span>Overlays {overlayPdk} · </span>}Active PDK {activePdk}
+    </small>}
     <label><input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} />Show markers</label>
     <div>{(Object.keys(kinds) as (keyof typeof kinds)[]).map(key =>
       <label key={key}><input type="checkbox" disabled={!show} checked={!hidden.includes(key)} onChange={e =>

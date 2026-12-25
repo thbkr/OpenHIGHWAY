@@ -191,7 +191,7 @@ function Trend({
           ))}
           {hover != null && records[hover] && (
             <div className="tooltip" style={{ left: Math.min(x(hover), 70) + "%" }}>
-              Run #{hover + 1} · {records[hover].label}
+              Run #{hover + 1} · {records[hover].pdk} · {records[hover].label}
               {series.map(([key, label, color]) => (
                 <div key={key} style={{ color }}>
                   {label} {fmt(records[hover].metrics.digital?.[key])} ns
@@ -344,7 +344,7 @@ export function Dashboard({
   documentId,
   project, locked, lec, progress, command, openReport,
   reportRevision,
-  runs, outcomes,
+  runs, outcomes, activeRun,
   metrics,
   selected,
   selectRun,
@@ -363,6 +363,7 @@ export function Dashboard({
   runs: RunRecord[];
   metrics?: RunMetrics;
   selected?: RunRecord;
+  activeRun?: RunRecord;
   selectRun: (id?: string) => void;
   live: boolean;
 }) {
@@ -389,7 +390,9 @@ export function Dashboard({
   const audits = digital && <Audits key={reportRevision} {...{ project, client, locked, jump, generate }} />;
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
-  const latest = !selected || selected.run_id === runs.at(-1)?.run_id;
+  const latest = selected === activeRun;
+  const missing = !live && !activeRun;
+  const reviewingOther = selected && selected.pdk !== project.pdk;
   const result = latest ? lvs?.result : undefined;
   const data = metrics?.digital ?? {};
   const corners = metrics?.analog_corners ?? [];
@@ -402,6 +405,7 @@ export function Dashboard({
     <div className={analog ? "dashboard analog" : compact ? "dashboard compact" : "dashboard"}>
       <div className="dash-head">
         <h2>Run overview</h2>
+        <span className="pdk-pill">{selected?.pdk ?? project.pdk}</span>
         <label className="selector">
           <Activity />
           <select
@@ -412,11 +416,11 @@ export function Dashboard({
             onChange={(e) => select(+e.target.value)}
           >
             {live && <option value={-1}>Live run</option>}
-            {!live && !runs.length && <option value={-1}>No runs yet</option>}
+            {missing && <option value={-1}>No runs for {project.pdk} yet</option>}
             {runs
               .map((r, i) => (
                 <option value={i} key={r.run_id}>
-                  Run #{i + 1} · {r.label}
+                  Run #{i + 1} · {r.pdk} · {r.label}
                 </option>
               ))
               .reverse()}
@@ -448,6 +452,12 @@ export function Dashboard({
             </button>}
           </div>
         )}
+        {reviewingOther ? <div className="pdk-notice amber" role="status">
+          Viewing {selected.pdk} run (active PDK: {project.pdk})
+          <button className="purple" onClick={() => selectRun(undefined)}>Return to {project.pdk}</button>
+        </div> : missing && <div className="pdk-notice amber" role="status">
+          No runs for {project.pdk} yet — click {analog ? "Run PVT" : "Run to GDSII"}{runs.length ? ", or pick a previous run below" : ""}
+        </div>}
       </div>
       {analog ? (
         <>
@@ -543,7 +553,7 @@ export function Dashboard({
                             #{i + 1}
                           </button>
                         </td>
-                        <td>{label}</td>
+                        <td><span className="pdk-pill">{run.pdk}</span> <span>{label}</span></td>
                         <td>{fmt(d.instance_count, 0)}</td>
                         <td>{fmt(d.sequential_count, 0)}</td>
                         <td>{fmt(d.synth_area_um2)}</td>

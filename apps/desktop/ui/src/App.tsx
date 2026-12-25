@@ -50,7 +50,7 @@ import { useSignoff } from "./useSignoff";
 import { useFlow } from "./useFlow";
 import { PanelBar } from "./PanelBar";
 import { Splitter, resetLayout } from "./Splitter";
-import { hydrateStages } from "./flowHistory";
+import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, sameTarget } from "./flowHistory";
 import { channelName, usePanelLink, type Context, type Action } from "./panelSync";
 import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
@@ -255,9 +255,12 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [cleanRevision, bumpCleanRevision] = useState(0);
   const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
   const [showSources, setShowSources] = useState(false);
-  const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
+  const [openedTarget, setOpenedTarget] = useState(first);
+  const [allCheckpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
-  const [{ artifact, focus }, setLayoutTarget] = useState<{ artifact?: string; focus?: SignoffOverlayMarker }>({
+  const [{ artifact: manual, fallback, focus }, setLayoutTarget] = useState<{
+    artifact?: string; fallback?: string; focus?: SignoffOverlayMarker;
+  }>({
     artifact: detached === "layout" ? route?.doc : undefined,
   });
   const [waveform, setWaveform] = useState(detached === "waveforms" ? route?.doc : undefined);
@@ -349,19 +352,39 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     void lec.command(stage);
   }
   const verification = useVerification(client, manifest, opened + ":" + cleanRevision,
-    flow.runs.at(-1)?.run_id, flow.recordLvs, jump, () => setTab("Sources"), beginVerification);
+    flow.latest?.run_id, flow.recordLvs, jump, () => setTab("Sources"), beginVerification);
   const locked = !!lecState.active || !!signoff.active || remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   const metrics = remote?.active ? remote.metrics : flow.metrics;
-  const documentId = layoutDocument(metrics, sample);
+  const checkpoints = useMemo(() => checkpointsFor(allCheckpoints, flow.projectRuns, project, openedTarget),
+    [allCheckpoints, flow.projectRuns, openedTarget, project.backend_id, project.pdk]);
+  const documentId = layoutDocument(metrics, sample && !!sampleSession);
+  // Keep the dashboard preview tied to its run. The full viewer may also show
+  // an earlier layout when the latest run ended before producing one.
+  const layouts = useMemo(() => flow.runs.flatMap(run => {
+    const path = layoutDocument(run.metrics);
+    return path ? [{ path, run }] : [];
+  }).reverse(), [flow.runs]);
+  const existing = layouts.find(({ run }) => sameTarget(run, project));
+  const checkpoint = checkpoints.filter(cp => cp.gds_path || cp.def_path).at(-1);
+  const checkpointFile = checkpoint?.gds_path || checkpoint?.def_path || "";
+  // Legacy unscoped checkpoints remain opt-in on initial open.
+  const layoutResult = documentId || existing?.path || (fallback !== undefined || pathPdk(checkpointFile) ? checkpointFile : "");
+  const artifact = manual ?? (layoutResult ? undefined : fallback || layouts[0]?.path);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
-  const outcome = flow.selected && flow.outcomes.get(flow.selected.run_id);
+  const navigatorRun = flow.navigatorRun;
+  const outcome = navigatorRun && flow.outcomes.get(navigatorRun.run_id);
   const nodes = useMemo(() => {
     if (remote?.active) return remote.nodes;
-    if (!flow.reviewing && (flow.running || flow.runId || sampleSession)) return flow.nodes;
-    return hydrateStages(sameDesign ? plan.graph.nodes : flow.nodes, checkpoints, flow.selected, flow.runs.at(-1) === flow.selected, outcome);
-  }, [remote, sameDesign, plan, flow.nodes, checkpoints, flow.selected, flow.runs, flow.running, flow.reviewing, flow.runId, sampleSession, outcome]);
+    if (sameDesign && !flow.reviewing && (flow.running || flow.runId || sampleSession)) return flow.nodes;
+    const planned = plan?.project.id === project.id && plan.project.backend_id === project.backend_id ? plan.graph.nodes : [];
+    if (navigatorRun) return hydrateStages(planned, checkpoints, navigatorRun, flow.latest === navigatorRun, outcome);
+    return planned.map(node => node.status === "pending" ? node : {
+      ...node, status: "pending" as const, started_at: null, finished_at: null, produced_artifacts: [],
+    });
+  }, [remote, project.id, project.backend_id, sameDesign, plan, flow.nodes, checkpoints, navigatorRun, flow.latest,
+    flow.running, flow.reviewing, flow.runId, sampleSession, outcome]);
   const selected = nodes.find(n => n.id === stage);
   const lvsBusy = !!verification.lvs?.busy;
   const verificationMode = !!flow.verificationLogs;
@@ -401,8 +424,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setRemote(value);
     if (flow.review !== value.review || (value.project.id !== project.id && value.review)) flow.selectRun(value.review);
     setStage(value.stage);
-    const switched = value.project.id !== project.id;
-    if (value.artifact !== artifact && (switched || (!synced && remote?.artifact !== value.artifact))) {
+    const switched = value.project.id !== project.id || !sameTarget(value.project, project);
+    if (switched || (value.artifact !== artifact && !synced && remote?.artifact !== value.artifact)) {
       setLayoutTarget({ artifact: value.artifact });
       setLayoutRevision(n => n + 1);
     }
@@ -455,7 +478,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   function pop(panel: DetachedPanelKind) {
     void client.openDetachedWindow({
       panel, title: windowTitle(manifest.name, false, panel), project_id: project.id, project_path: projectPath || undefined,
-      document_id: panel === "layout" ? artifact ?? documentId :
+      document_id: panel === "layout" ? artifact ?? layoutResult :
         panel === "waveforms" ? waveform : panel === "sources" ? sourceDoc : undefined,
     }).catch(e => setProjectError(String(e)));
   }
@@ -505,8 +528,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
 
   function probe(marker: SignoffOverlayMarker) {
     if (detached) return link.send({ type: "probe", marker });
-    const latest = layoutDocument(flow.runs.at(-1)?.metrics);
-    const checkpoint = [...checkpoints].reverse().find(c => c.def_path || c.gds_path);
+    const latest = layoutDocument(flow.latest?.metrics);
     const path = latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
     if (!path) return setProjectError("No physical layout is available for this marker.");
     viewArtifact(path, true, marker);
@@ -547,6 +569,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setSynced(false);
     setCompareSync(false);
     remember(next, path);
+    setOpenedTarget(next);
     setSnapshot(next);
     goTo(undefined);
     setSourceDoc(undefined);
@@ -610,6 +633,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     fail("");
     setStage(undefined);
     check(undefined);
+    if (publish && project.id === next.id && project.backend_id === next.backend_id && project.pdk !== next.pdk) {
+      setLayoutTarget({ fallback: artifact || layoutResult });
+    }
     if (project.source_files !== next.source_files) setScan(undefined);
     setProject(next);
     if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
@@ -728,8 +754,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }
   const selection = { nodes, selected, select };
   const comparing = tab === "Layout" && right === "Layout";
+  const overlayPdk = useMemo(() => artifactTarget(allCheckpoints.flatMap(checkpointPaths), flow.projectRuns)?.pdk,
+    [allCheckpoints, flow.projectRuns]);
   const layoutProps = {
-    client, project, update: change, locked, documentId, checkpoints, checkpointError, metrics,
+    client, project, update: change, locked, documentId: layoutResult, checkpoints: allCheckpoints, checkpointError,
+    metrics: layoutResult === documentId ? metrics : existing?.run.metrics,
     refresh: () => reloadCheckpoints(n => n + 1),
     runs: flow.runs,
   };
@@ -848,7 +877,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       {navHidden ?
         <button className="restore-nav" title="Expand Flow Navigator" onClick={() => hideNav(false)}><PanelLeftOpen /></button>
         : <>
-          <Navigator run={flow.selected} cancelled={outcome?.stopped} collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
+          <Navigator run={navigatorRun} pdk={project.pdk} live={flow.running}
+            action={project.backend_id === "spice" ? "Run PVT" : "Run to GDSII"} cancelled={outcome?.stopped}
+            collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
             {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
           <Splitter pane="navigator" />
         </>}
@@ -917,11 +948,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   run={command => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command)} />
               </Suspense>}
               lvs={lvs} lvsProgress={liveVerification ? displayLogs.at(-1)?.text : undefined}
-              lvsEnabled={!locked && hasFinalGds(checkpoints, documentId)}
-              key={opened + project.id + project.backend_id}
+              lvsEnabled={!locked && hasFinalGds(checkpoints, layoutDocument(flow.latest?.metrics))}
+              key={opened + project.id + project.backend_id + project.pdk}
               documentId={documentId}
               reportRevision={cleanRevision}
-              runs={flow.runs} outcomes={flow.outcomes}
+              runs={flow.runs} outcomes={flow.outcomes} activeRun={flow.latest}
               metrics={metrics}
               selected={remote?.active && !remote.review ? undefined : flow.selected}
               selectRun={selectRun}
@@ -964,18 +995,18 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           </div>}
           {visible("Layout") && <div {...pane("Layout")}>
             <Layout {...layoutProps}
-              view={{ projectId: project.id, focus, synced, setSynced }}
+              view={{ projectId: project.id, overlayPdk, focus, synced, setSynced }}
               onDocument={doc => {
                 setLayoutTarget({ artifact: doc });
                 if (detached && !synced) link.send({ type: "layout", doc });
               }}
-              key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}:${layoutRevision}`}
+              key={`${project.id}:${project.backend_id}:${project.pdk}:${flow.selected?.run_id ?? flow.runId}:${layoutResult}:${layoutRevision}`}
               artifact={artifact}
             />
           </div>}
           {comparing && <div className="workspace" data-pane="Layout comparison" style={{ gridColumn: 3 }}>
-            <Layout {...layoutProps} key={opened + ":" + cleanRevision}
-              view={{ projectId: project.id, synced: compareSync, setSynced: setCompareSync }}
+            <Layout {...layoutProps} key={opened + ":" + cleanRevision + ":" + project.pdk}
+              view={{ projectId: project.id, overlayPdk, synced: compareSync, setSynced: setCompareSync }}
               artifact={artifact} onDocument={() => {}} />
           </div>}
           {(visible("Sources") || showSources) && (
@@ -1034,7 +1065,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
         fresh={!liveVerification && !remote?.active && flow.fresh}
-        openHistory={flow.runs.length ? () => selectRun(flow.runs.at(-1)?.run_id) : undefined}
+        openHistory={flow.latest ? () => selectRun(flow.latest?.run_id) : undefined}
         archivedId={liveVerification ? undefined : flow.archivedId}
         loading={!liveVerification && !link.remote && flow.loadingLogs}
         logs={displayLogs}
