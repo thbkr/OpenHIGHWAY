@@ -53,7 +53,7 @@ export class MockTuner {
 
     const launch = (values: Record<string, number>, rationale: string) => {
       visited.add(JSON.stringify(values));
-      const trial: AutoTuneTrial = { index: run.trials.length, overrides: values, rationale, status: "running", constraints_met: false };
+      const trial: AutoTuneTrial = { index: run.trials.length + 1, overrides: values, rationale, status: "running", constraints_met: false };
       run.trials.push(trial);
       this.timers.set(run.tune_id, setTimeout(() => {
         const options = { ...config, ...values };

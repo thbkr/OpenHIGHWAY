@@ -136,7 +136,7 @@ test("adaptive trials stream immutable progress, close timing, retain history an
   const final = await done;
   assert.equal(events[0].completed_trials, 0);
   assert.ok(final.completed && final.best_overrides.clock_period_ns > 10);
-  assert.ok(final.trials[final.best_trial_index].constraints_met);
+  assert.ok(final.trials.find(t => t.index === final.best_trial_index)?.constraints_met);
   assert.equal(new Set(final.trials.map(t => JSON.stringify(t.overrides))).size, final.trials.length);
   await c.cleanProjectWork(project.id, true);
   assert.deepEqual(await c.listAutoTunes(project.id), [final, cancelled]);

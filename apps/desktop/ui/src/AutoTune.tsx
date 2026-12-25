@@ -122,7 +122,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
         <tbody>{run.trials.map(t => {
           const m = t.metrics?.digital;
           return <tr key={t.index} className={t.index === run.best_trial_index ? "current" : ""}>
-            <td data-label="Trial">{t.index === run.best_trial_index && "★ "}{t.index + 1} · {t.status}</td>
+            <td data-label="Trial">{t.index === run.best_trial_index && "★ "}{t.index} · {t.status}</td>
             <td data-label="Overrides">{settings(t.overrides) || "Baseline"}</td>
             <td data-label="Rationale">{t.rationale}{t.error && <div className="red">{t.error}</div>}</td>
             <td data-label="Score">{fmt(t.score)}</td>
