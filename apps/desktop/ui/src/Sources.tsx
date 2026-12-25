@@ -354,13 +354,13 @@ export default function Sources({ lint, onDocument, location, client, active, pr
       <aside>
         <details open className="compile-order">
           <summary><ChevronDown />Design Sources <small>({sources.length})</small></summary>
-          <div className="order-tools">
+          {project.domain !== "analog" && <div className="order-tools">
             <small>Compile Order</small>
             <button className="push" title="Move packages and headers to the front"
               disabled={disabled || sources.length < 2} onClick={() => update(packagesFirst(sources))}>
               Packages First
             </button>
-          </div>
+          </div>}
           {!sources.length && <small>Add design files from the folder browser.</small>}
           <ol>
             {sources.map((path, i) => {

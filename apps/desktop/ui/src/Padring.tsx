@@ -4,7 +4,7 @@ import type { PadPlacement, PadRole, PadringPlan, PadringGenerateResponse, PinEd
 import type { OpenHighwayClient } from "./transport/client";
 import { edges } from "./floorplan";
 import { scanProjectTop } from "./rtlTools";
-import { addPad, importRtlPorts, initialRing, movePad, onEdge } from "./padringModel";
+import { addPad, importRtlPorts, initialRing, movePad, onEdge, padCenters } from "./padringModel";
 
 const roles: Record<PadRole, string> = {
   digital_in: "Digital In", digital_out: "Digital Out", digital_inout: "Digital Inout", analog_io: "Analog IO",
@@ -44,12 +44,14 @@ function RingDiagram({ plan }: { plan: PadringPlan }) {
         </rect>))}
       {edges.map(edge => {
         const row = onEdge(pads, edge);
+        if (!row.length) return null;
         const vertical = edge === "east" || edge === "west";
         const length = vertical ? height : width;
-        const pitch = Math.min(plan.pad_pitch_um && plan.pad_pitch_um > 0 ? plan.pad_pitch_um * scale : 36, (length - 2 * corner) / row.length);
-        const size = Math.min(pitch * .84, 28, margin * .86);
+        const pitch = plan.pad_pitch_um && plan.pad_pitch_um > 0 ? plan.pad_pitch_um * scale : undefined;
+        const size = Math.min((pitch || Infinity) * .84, (length - 2 * corner) / row.length * .84, 28, margin * .86);
+        const centers = padCenters(length, row.length, corner, size, pitch);
         return row.map((p, i) => {
-          const pos = length / 2 + (i - (row.length - 1) / 2) * pitch;
+          const pos = centers[i];
           const x = vertical ? edge === "east" ? width - corner / 2 : corner / 2 : pos;
           const y = vertical ? height - pos : edge === "north" ? corner / 2 : height - corner / 2;
           return <g key={edge + i} transform={"translate(" + x + "," + y + ")"} data-role={p.role}>

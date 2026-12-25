@@ -7,7 +7,11 @@ import type { ImportFilelistResponse, ImportFilesResponse, ProjectManifest, RtlS
 import type { OpenHighwayClient } from "./transport/client";
 import { Modal } from "./Modal";
 
-type Panel = "Import Files" | "Import Folder" | "Import .f Filelist" | "Auto-Detect RTL" | "Reveal in Explorer/Finder";
+type Panel = "Import Files" | "Import Folder" | "Import .f Filelist" | "Auto-Detect RTL" | "Reveal";
+
+export function revealLabel(platform: string) {
+  return "Reveal in " + (/^Win/i.test(platform) ? "Explorer" : /^Mac/i.test(platform) ? "Finder" : "File Manager");
+}
 
 function Paths({ title, paths }: { title: string; paths: string[] }) {
   return <section className="import-paths">
@@ -37,6 +41,8 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
   const [defines, setUseDefines] = useState(false);
   const [scan, setScan] = useState<RtlScanReport>();
   const [revealed, setRevealed] = useState("");
+  const digital = project.domain !== "analog";
+  const reveal = revealLabel(navigator.platform);
   const libre = project.backend_id === "librelane";
   const paths = input.split(/\r?\n/).map(s => s.trim()).filter(Boolean);
 
@@ -73,7 +79,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
         setFilelists([]);
         const files = await client.listWorkspaceTree();
         setFilelists(files.filter(e => !e.is_dir && /\.f$/i.test(e.path)).map(e => e.path));
-      } else if (next === "Reveal in Explorer/Finder") {
+      } else if (next === "Reveal") {
         const result = await client.revealInFileManager(selected ?? "");
         if (!result.revealed) throw new Error("Could not reveal the selected path.");
         if (client.mode === "mock") setRevealed(result.path || "Workspace root");
@@ -114,14 +120,16 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
       {lint && <button disabled={disabled} onClick={lint.run}>{lint.busy ? "Linting…" : "Lint RTL"}</button>}
       <button disabled={disabled} onClick={() => start("Import Files")}><Files />Import Files…</button>
       <button disabled={disabled} onClick={() => start("Import Folder")}><FolderInput />Import Folder…</button>
-      <button disabled={disabled} onClick={() => start("Import .f Filelist")}><FileInput />Import .f Filelist</button>
-      <button className="purple" disabled={disabled} onClick={() => start("Auto-Detect RTL")}><ScanSearch />Auto-Detect RTL</button>
-      {project.domain !== "analog" && <DeepScan {...{ client, project, apply, disabled, generate }} />}
-      {needsSdc(project, clocks) && <SdcButton {...{ generate, disabled }} />}
+      {digital && <>
+        <button disabled={disabled} onClick={() => start("Import .f Filelist")}><FileInput />Import .f Filelist</button>
+        <button className="purple" disabled={disabled} onClick={() => start("Auto-Detect RTL")}><ScanSearch />Auto-Detect RTL</button>
+        <DeepScan {...{ client, project, apply, disabled, generate }} />
+        {needsSdc(project, clocks) && <SdcButton {...{ generate, disabled }} />}
+      </>}
       <button className="push" disabled={disabled} title={selected || "Workspace root"}
-        onClick={() => start("Reveal in Explorer/Finder")}><FolderOpen />Reveal in Explorer/Finder</button>
+        onClick={() => start("Reveal")}><FolderOpen />{reveal}</button>
     </div>
-    {panel && <Modal title={panel} busy={busy} close={() => show(undefined)}>
+    {panel && <Modal title={panel === "Reveal" ? reveal : panel} busy={busy} close={() => show(undefined)}>
       {busy && <p role="status">Working…</p>}
       {error && <div className="error" role="alert">{error}</div>}
       {revealed && <code>Simulated reveal · {revealed}</code>}
@@ -131,15 +139,15 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
           {!!imported.skipped.length && <Paths title="Skipped" paths={imported.skipped} />}
           <div className="actions">
             <button className="cancel" onClick={() => show(undefined)}>Done</button>
-            <button className="primary" disabled={!imported.imported_paths.length}
-              onClick={() => void perform(() => detect(imported.imported_paths))}>Auto-Detect RTL</button>
+            {digital && <button className="primary" disabled={!imported.imported_paths.length}
+              onClick={() => void perform(() => detect(imported.imported_paths))}>Auto-Detect RTL</button>}
           </div>
         </> : <form onSubmit={e => { e.preventDefault(); void perform(() => copy(paths)); }}>
           <label>{client.mode === "tauri" ? "Host" : "Workspace-relative"} paths · one per line
             <textarea rows={4} value={input} onChange={e => edit(e.target.value)}
               placeholder={panel === "Import Folder" ? "apps/desktop/ui/examples/rtl" : "apps/desktop/ui/examples/rtl/counter.v"} />
           </label>
-          <small>Copy into {sourceDir}/ and review detected sources before updating the project.</small>
+          <small>Copy into {sourceDir}/ and review the files before updating the project.</small>
           <div className="actions"><button className="primary" disabled={!paths.length}>Copy to {sourceDir}/</button></div>
         </form>
       )}

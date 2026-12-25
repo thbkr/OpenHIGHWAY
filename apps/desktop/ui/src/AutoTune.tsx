@@ -34,7 +34,8 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   const unused = numeric.filter(f => !knobs.some(k => k.key === f.key));
   const active = tunes.find(r => !r.completed && !r.cancelled);
   const run = tunes.find(r => r.tune_id === selected) ?? active ?? tunes[0];
-  const best = run?.best_overrides;
+  const noValidTrial = run?.completed && !run.cancelled && !run.converged && run.best_trial_index == null;
+  const best = noValidTrial ? undefined : run?.best_overrides;
   const compatible = run?.backend_id === project.backend_id && run.pdk === project.pdk;
   const valid = validKnobs(knobs);
 
@@ -107,9 +108,10 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
         <progress aria-label="Trial progress" value={run.completed_trials} max={run.max_trials} />
         <span>{run.completed_trials} / {run.max_trials}</span>
         <span role="status" className={"ade-badge" + (run.converged ? " saturation" : "")}>
-          {run.cancelled ? "Cancelled" : run.converged ? "Converged" : run.completed ? "Completed" : "Running"}
+          {run.cancelled ? "Cancelled" : run.converged ? "Converged" : noValidTrial ? "No valid trial" : run.completed ? "Completed" : "Running"}
         </span>
       </div>
+      {noValidTrial && <small className="amber">No trial met the constraints. Review failed trials or relax the constraints before retrying.</small>}
       <div className="ade-row">
         <h3>Trial Trajectory</h3>
         {best && <code className="green">{settings(best)}</code>}

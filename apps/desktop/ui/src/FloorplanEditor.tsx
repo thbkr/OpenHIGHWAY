@@ -292,7 +292,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     let active = true;
     fail("");
     client.listWorkspaceTree().then(files => {
-      if (active) setPaths(files.filter(f => !f.is_dir && /\.(lef|gds|gdsii|lib|def)$/i.test(f.path)).map(f => f.path));
+      if (active) setPaths(files.filter(f => !f.is_dir && /\.(lef|gds|gdsii|lib(?:\.gz)?|def)$/i.test(f.path)).map(f => f.path));
     }, e => { if (active) fail(String(e)); });
     return () => { active = false; };
   }, [client, revision]);
@@ -347,6 +347,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     return <label>{label}<input list={id} value={value} placeholder={"Workspace path · ." + suffix}
       onChange={e => set(e.target.value)} autoComplete="off" spellCheck={false} />
       <datalist id={id}>{paths.filter(path => path.toLowerCase().endsWith("." + suffix)
+        || (suffix === "lib" && /\.lib\.gz$/i.test(path))
         || (suffix === "gds" && /\.gdsii$/i.test(path))).map(path => <option key={path} value={path} />)}</datalist>
     </label>;
   }
@@ -376,7 +377,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
       <div className="fp-tabs">{panels.map(p => <button key={p} aria-pressed={panel === p} onClick={() => show(p)}>{p}</button>)}</div>
       <fieldset className="fp-body" key={panel} disabled={locked}>
         {panel === "Library" && <>
-          <PackageMacro {...{ client, project, update, locked }} />
+          {project.domain !== "digital" && <PackageMacro {...{ client, project, update, locked }} />}
           <h3>Macro library<button className="push" title="Refresh workspace and LEFs"
             onClick={() => { setAbstracts(new Map()); refresh(r => r + 1); }}><RefreshCw /></button></h3>
           {!projectBounds(project).die && layouts.length > 0 &&
@@ -407,7 +408,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
               {duplicate && " · Already in library"}</small>}
           {pick("GDS layout", "gds", gds, setGds)}
           {pick("Liberty (optional)", "lib", lib, setLib)}
-          <button className="purple" disabled={!draft || typeof draft === "string" || !!duplicate || !/\.gds(ii)?$/i.test(gds) || (!!lib && !/\.lib$/i.test(lib))}
+          <button className="purple" disabled={!draft || typeof draft === "string" || !!duplicate || !/\.gds(ii)?$/i.test(gds) || (!!lib && !/\.lib(?:\.gz)?$/i.test(lib))}
             onClick={() => {
               if (!draft || typeof draft === "string") return;
               update({ ...project, macros: [...project.macros, {

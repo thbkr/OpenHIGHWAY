@@ -548,8 +548,9 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .import-paths { padding: 12px 0; border-bottom: 1px solid var(--line) }
 .import-paths h3 { justify-content: space-between }
 .import-paths ol { max-height: 20vh; overflow: auto; margin: 6px 0 0; padding-left: 26px; color: #c1c8dc }
+.sdc-note { grid-column: 1 / -1; overflow-wrap: anywhere; white-space: normal }
 .preflight-issue { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 5px }
-.preflight-issue small { text-transform: uppercase; font-weight: 600 }
+.preflight-issue small { white-space: nowrap; flex-shrink: 0; text-transform: uppercase; font-weight: 600 }
 .preflight-issue p { margin: 5px 0; line-height: 1.5 }
 
 /* Detailed project artifacts */

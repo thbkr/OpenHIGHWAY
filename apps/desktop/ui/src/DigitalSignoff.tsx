@@ -55,17 +55,21 @@ export function FormalLec({ lec, progress, locked, command, openReport }: Omit<D
 const num = (value?: number | null) => value == null ? "—" : value.toLocaleString("en-US", { maximumSignificantDigits: 5 });
 const pair = (a?: number | null, b?: number | null) => num(a) + " / " + num(b);
 
+export function StaCorners({ corners }: { corners: DesignReport["sta_corners"] }) {
+  return corners?.length ? <DigitalTable title="Multi-Corner STA"
+    columns={["Corner", "Status", "Setup WNS/TNS (ns)", "Hold WNS/TNS (ns)", "Max Slew/Cap violations", "Power (mW)"]}
+    rows={corners.map(c => [c.corner_name, <Badge status={c.passed ? "Pass" : "Fail"} />,
+      pair(c.setup_wns_ns, c.setup_tns_ns), pair(c.hold_wns_ns, c.hold_tns_ns),
+      pair(c.max_slew_violations, c.max_cap_violations), num(c.total_power_mw)])} />
+    : <p>No timing corners reported.</p>;
+}
+
 export function SignoffTables({ report }: { report: DesignReport }) {
   const { sta_corners: corners, ir_drop: nets } = report;
   return <>
     <section className="panel">
       <h3 className="panel-title">Multi-Corner STA</h3>
-      {corners?.length ? <DigitalTable title="Multi-Corner STA"
-        columns={["Corner", "Status", "Setup WNS/TNS (ns)", "Hold WNS/TNS (ns)", "Max Slew/Cap violations", "Power (mW)"]}
-        rows={corners.map(c => [c.corner_name, <Badge status={c.passed ? "Pass" : "Fail"} />,
-          pair(c.setup_wns_ns, c.setup_tns_ns), pair(c.hold_wns_ns, c.hold_tns_ns),
-          pair(c.max_slew_violations, c.max_cap_violations), num(c.total_power_mw)])} />
-        : <p>No timing corners reported.</p>}
+      <StaCorners corners={corners} />
     </section>
     <section className="panel">
       <h3 className="panel-title">Static IR Drop (PSM)<small className="push">Limit ≤ 5%</small></h3>

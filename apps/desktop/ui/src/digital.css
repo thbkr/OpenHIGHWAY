@@ -100,6 +100,7 @@ span.digital-badge { text-transform: capitalize }
 .overlay-controls > div:first-of-type { display: flex; flex-wrap: wrap; gap: 0 12px }
 .layers .overlay-controls label { padding: 4px 0; gap: 6px }
 .layers :is(.overlay-controls,.cell-inspector) select { font-size: 12px; max-width: 100%; padding: 4px 6px }
+.overlay-controls .diagnostics button[aria-pressed=true] { background: #302b49; box-shadow: inset 3px 0 var(--accent) }
 .overlay-controls .diagnostics { margin-top: 8px; max-height: 155px; grid-template-columns: minmax(0,1fr) }
 .cell-inspector strong { display: block; color: var(--mint); margin-top: 6px }
 .cell-inspector dl { margin: 6px 0 0 }

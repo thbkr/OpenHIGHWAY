@@ -14,31 +14,52 @@ export type ViewOptions = {
 
 export function useCamera(initial: Camera, { synced, projectId }: ViewOptions) {
   const [camera, setCamera] = useState(initial);
+  const [linked, setLinked] = useState(false);
   const current = useRef(camera);
   const remote = useRef<Camera | undefined>(undefined);
   const channel = useRef<BroadcastChannel | null>(null);
   useEffect(() => {
+    setLinked(false);
     if (!synced || typeof BroadcastChannel === "undefined") return;
     const port = new BroadcastChannel("openhighway-camera:" + projectId);
     channel.current = port;
-    port.onmessage = ({ data }: MessageEvent<Camera | "join">) => {
-      if (data === "join") return port.postMessage(current.current);
-      if (!data || ![data.x, data.y, data.zoom].every(Number.isFinite) || data.zoom < .25 || data.zoom > 128) return;
+    const id = crypto.randomUUID?.() ?? String(Math.random());
+    const peers = new Set<string>();
+    const leave = () => port.postMessage({ type: "leave", id });
+    port.onmessage = ({ data }: MessageEvent<Camera | { type: "join" | "present" | "leave"; id: string }>) => {
+      if (!data || typeof data !== "object") return;
+      if ("type" in data) {
+        if (data.type === "leave") peers.delete(data.id);
+        else peers.add(data.id);
+        setLinked(peers.size > 0);
+        if (data.type === "join") {
+          port.postMessage({ type: "present", id });
+          port.postMessage(current.current);
+        }
+        return;
+      }
+      if (![data.x, data.y, data.zoom].every(Number.isFinite) || data.zoom < .25 || data.zoom > 128) return;
       const { x, y, zoom } = current.current;
       if (x === data.x && y === data.y && zoom === data.zoom) return;
       // Remote updates never go through move, so two synced viewers cannot echo one another.
       current.current = remote.current = data;
       setCamera(data);
     };
-    port.postMessage("join");
-    return () => { port.close(); channel.current = null; };
+    port.postMessage({ type: "join", id });
+    window.addEventListener("pagehide", leave);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      leave();
+      port.close();
+      channel.current = null;
+    };
   }, [synced, projectId]);
   const move = useCallback((next: Camera) => {
     current.current = next;
     setCamera(next);
     channel.current?.postMessage(next);
   }, []);
-  return { camera, move, remoteCamera: remote.current };
+  return { camera, move, linked, remoteCamera: remote.current };
 }
 
 export function useOverlays(client: OpenHighwayClient, projectId: string, revision = 0) {
@@ -103,39 +124,54 @@ const kinds = { drc_violation: "DRC", antenna_violation: "Antenna", timing_path:
 const maps = { ir_drop: "IR Drop", congestion: "Congestion", density: "Density" };
 
 export function useSignoff(client: OpenHighwayClient, options: ViewOptions, fallback: SignoffOverlayMarker[],
-  hit: LayoutInspectHit | undefined, focus: (marker: SignoffOverlayMarker) => void) {
+  hit: LayoutInspectHit | undefined, focus: (marker: SignoffOverlayMarker) => void, linked: boolean) {
   const { projectId, synced, setSynced } = options;
   const { data, error } = useOverlays(client, projectId);
   const [hidden, hide] = useState<OverlayKind[]>([]);
   const [show, setShow] = useState(true);
-  const [kind, choose] = useState("");
+  const [mapIndex, choose] = useState("");
+  const [path, isolate] = useState<string>();
   const markers = data?.markers.length ? data.markers : fallback;
-  const heatmap = data?.heatmaps?.find(m => m.kind === kind);
+  const heatmap = mapIndex === "" ? undefined : data?.heatmaps?.[Number(mapIndex)];
   const filtered = useMemo(() => markers.filter(m => !hidden.includes(m.kind)), [markers, hidden]);
-  const scene = useMemo(() => ({ markers: show ? filtered : [], heatmap, hit }), [show, filtered, heatmap, hit]);
+  const visible = useMemo(() => path == null ? filtered :
+    filtered.filter(m => m.kind !== "timing_path" || m.id === path), [filtered, path]);
+  const scene = useMemo(() => ({ markers: show ? visible : [], heatmap, hit }), [show, visible, heatmap, hit]);
   const controls = <section className="overlay-controls" aria-label="Signoff Overlays">
-    <h3>Signoff Overlays <small className="push">{show ? filtered.length : 0}/{markers.length}</small></h3>
+    <h3>Signoff Overlays <small className="push">{show ? visible.length : 0}/{markers.length}</small></h3>
     <small>Latest project artifacts</small>
     <label><input type="checkbox" checked={show} onChange={e => setShow(e.target.checked)} />Show markers</label>
     <div>{(Object.keys(kinds) as (keyof typeof kinds)[]).map(key =>
       <label key={key}><input type="checkbox" disabled={!show} checked={!hidden.includes(key)} onChange={e =>
         hide(e.target.checked ? hidden.filter(k => k !== key) : [...hidden, key])} />{kinds[key]}</label>)}</div>
-    <label>Heatmap<select value={kind} onChange={e => choose(e.target.value)}>
+    {path != null && <button className="purple" onClick={() => {
+      isolate(undefined);
+      setShow(true);
+      hide(hidden.filter(k => k !== "timing_path"));
+    }}>Show all paths</button>}
+    <label>Heatmap<select value={mapIndex} onChange={e => choose(e.target.value)}>
       <option value="">None</option>
-      {Object.entries(maps).map(([key, label]) =>
-        <option value={key} key={key} disabled={!data?.heatmaps?.some(m => m.kind === key)}>{label}</option>)}
+      {data?.heatmaps?.map((map, i) =>
+        <option value={i} key={i}>{map.label || maps[map.kind]}</option>)}
     </select></label>
     <label title="Enable in both Layout views to compare different checkpoints">
       <input type="checkbox" checked={synced} disabled={typeof BroadcastChannel === "undefined"}
         onChange={e => setSynced(e.target.checked)} />Sync Camera
     </label>
+    {synced && !linked && <small>Enable Sync Camera in a split or detached Layout view to sync</small>}
     {error && <small className="amber">Overlays unavailable · {error}</small>}
     {data?.warnings?.map((message, i) => <small className="amber" key={i}>{message}</small>)}
     <div className="diagnostics">
       {!filtered.length && <small>{markers.length ? "All markers hidden" : "No signoff markers"}</small>}
       {filtered.map(marker => {
         const [a, b, c, d] = marker.bounds_um;
-        return <button key={marker.id} title={marker.details || marker.label} onClick={() => { setShow(true); focus(marker); }}>
+        return <button key={marker.id} title={marker.details || marker.label}
+          aria-pressed={marker.kind === "timing_path" ? path === marker.id : undefined}
+          onClick={() => {
+            if (marker.kind === "timing_path") isolate(marker.id);
+            setShow(true);
+            focus(marker);
+          }}>
           <span className={marker.severity === "error" ? "red" : "amber"}>
             {marker.kind === "macro_boundary" ? "Macro" : kinds[marker.kind]}
           </span>{marker.label}

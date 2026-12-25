@@ -1,3 +1,4 @@
+import { runDuration, runOutcome } from "./flowHistory";
 import type { Verification } from "./Verification";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
@@ -24,7 +25,7 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { FlowNode, LogLine, NodeStatus, StageCheckpoint } from "./contracts/protocol";
+import type { FlowNode, LogLine, NodeStatus, RunRecord, StageCheckpoint } from "./contracts/protocol";
 
 const icons = {
   pending: Circle,
@@ -41,7 +42,7 @@ function NodeIcon({ status }: { status: NodeStatus }) {
   return <Icon aria-label={status.replaceAll("_", " ")} className={status} />;
 }
 function elapsed(node: FlowNode, now: number) {
-  return node.started_at
+  return node.started_at && (node.finished_at || node.status === "running")
     ? Math.max(0, (node.finished_at ? Date.parse(node.finished_at) : now) - Date.parse(node.started_at))
     : 0;
 }
@@ -53,7 +54,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
-  lint, locked, collapse,
+  lint, locked, collapse, run, cancelled,
   nodes,
   selected,
   select,
@@ -62,6 +63,8 @@ export function Navigator({
   checkpoints,
   open,
 }: Selection & Pick<Verification, "lint"> & {
+  run?: RunRecord;
+  cancelled?: boolean;
   locked: boolean;
   collapse: () => void;
   start: (id: string) => void;
@@ -77,6 +80,9 @@ export function Navigator({
     return () => clearInterval(timer);
   }, [current]);
   const count = nodes.filter((n) => n.status.startsWith("succeeded")).length;
+  const stopped = cancelled ?? (run && runOutcome(run).stopped);
+  const failed = run?.succeeded === false || nodes.some(n => n.status === "failed");
+  const total = runDuration(run) ?? nodes.reduce((ms, n) => ms + elapsed(n, now), 0);
   const complete = count > 0 && count === nodes.length;
   const groups = [...new Set(nodes.map((n) => n.group))];
   return (
@@ -105,7 +111,8 @@ export function Navigator({
                   >
                     <NodeIcon status={n.status} />
                     <span>{n.label.replace(/ \(KLayout\)$/, "")}</span>
-                    <code>{n.started_at ? duration(elapsed(n, now)) : "—"}</code>
+                    {n.status === "failed" ? <strong className="red push">Failed</strong>
+                      : <code>{n.started_at ? duration(elapsed(n, now)) : "—"}</code>}
                   </button>
                   {checkpoints.filter((cp) => cp.node_id === n.id).map((cp) => (
                     <div className="stage-files" key={cp.label}>
@@ -129,7 +136,7 @@ export function Navigator({
       </div>
       <div className="progress">
         <div>
-          <span>{current ? "Running" : complete ? "Flow complete" : "Flow progress"}</span>
+          <span>{current ? "Running" : stopped ? "Cancelled" : failed ? "Flow failed" : complete ? "Flow complete" : "Flow progress"}</span>
           <code className="push">
             {count} / {nodes.length}
           </code>
@@ -141,7 +148,7 @@ export function Navigator({
         </div>
         <div>
           <Clock3 /> Total runtime{" "}
-          <code className="push">{duration(nodes.reduce((ms, n) => ms + elapsed(n, now), 0))}</code>
+          <code className="push">{total > 0 && total < 1000 ? Math.round(total) + " ms" : duration(total)}</code>
         </div>
       </div>
     </aside>

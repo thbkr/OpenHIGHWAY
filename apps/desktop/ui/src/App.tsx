@@ -272,8 +272,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const lecState = remote?.lec ?? lec.state;
   const physical = useSignoff(client, project, opened + ":" + cleanRevision, change);
   const signoff = remote?.physical ?? physical.state;
-  const flow = useFlow(client, project, current ? plan.graph : undefined, initial.runs,
-    demo?.projects[0] === project ? demo.sampleSession : undefined, physical.onLog);
+  const sameDesign = plan?.project.id === project.id && plan.project.backend_id === project.backend_id && plan.project.pdk === project.pdk;
+  const sampleSession = demo?.projects[0].id === project.id && !projectPath &&
+    project.backend_id === demo.projects[0].backend_id && project.pdk === demo.projects[0].pdk ? demo.sampleSession : undefined;
+  const flow = useFlow(client, project, sameDesign ? plan.graph : undefined, initial.runs, sampleSession, physical.onLog);
   const sample = !!demo && demo.projects.some(p => p.id === project.id);
   const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
     flow.nodes.find(n => n.status === "failed")?.id, flow.running,
@@ -303,15 +305,16 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const documentId = layoutDocument(metrics, sample);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
+  const outcome = flow.selected && flow.outcomes.get(flow.selected.run_id);
   const nodes = useMemo(() => {
     if (remote?.active) return remote.nodes;
-    if (!flow.reviewing && (flow.running || flow.runId || sample)) return flow.nodes;
-    return hydrateStages(current ? plan.graph.nodes : flow.nodes, checkpoints, flow.selected, flow.runs.at(-1) === flow.selected);
-  }, [remote, current, plan, flow.nodes, checkpoints, flow.selected, flow.runs, flow.running, flow.reviewing, flow.runId, sample]);
+    if (!flow.reviewing && (flow.running || flow.runId || sampleSession)) return flow.nodes;
+    return hydrateStages(sameDesign ? plan.graph.nodes : flow.nodes, checkpoints, flow.selected, flow.runs.at(-1) === flow.selected, outcome);
+  }, [remote, sameDesign, plan, flow.nodes, checkpoints, flow.selected, flow.runs, flow.running, flow.reviewing, flow.runId, sampleSession, outcome]);
   const selected = nodes.find(n => n.id === stage);
   const lvsBusy = !!verification.lvs?.busy;
   const verificationMode = !!flow.verificationLogs;
-  const dockLogs = flow.verificationLogs ?? flow.logs;
+  const dockLogs = flow.dockLogs;
   const context = useMemo<Context>(() => ({
     project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
@@ -386,8 +389,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
   function clearLogs() {
     if (link.remote) link.send({ type: "clear" });
-    else if (flow.verificationLogs) flow.setVerificationLogs([]);
-    else flow.clear();
+    else {
+      flow.setVerificationLogs(undefined);
+      flow.clear();
+    }
   }
   function selectRun(id?: string) {
     if (detached) link.send({ type: "review", id });
@@ -790,7 +795,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       {navHidden ?
         <button className="restore-nav" title="Expand Flow Navigator" onClick={() => hideNav(false)}><PanelLeftOpen /></button>
         : <>
-          <Navigator collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
+          <Navigator run={flow.selected} cancelled={outcome?.stopped} collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
             {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
           <Splitter pane="navigator" />
         </>}
@@ -863,7 +868,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               key={opened + project.id + project.backend_id}
               documentId={documentId}
               reportRevision={cleanRevision}
-              runs={flow.runs}
+              runs={flow.runs} outcomes={flow.outcomes}
               metrics={metrics}
               selected={remote?.active && !remote.review ? undefined : flow.selected}
               selectRun={selectRun}

@@ -167,8 +167,14 @@ def verification(page, url):
     expect(bar.get_by_text("Cancel")).to_be_visible()
     sockets[-1].send(json.dumps(dict(event="log_batch", run_id="sim-mychip", lines=[dict(text="Compiling", node_id="sim")])))
     expect(bar).to_contain_text("Compiling")
+    sockets[-1].send(json.dumps(dict(event="log_batch", run_id="sim-mychip",
+        lines=[dict(text="the simulation was cancelled", node_id="sim", severity="error")])))
     bar.get_by_text("Cancel", exact=True).click()
-    expect(modal.locator(".sim-console")).to_contain_text("Cancelled")
+    expect(bar.get_by_role("status")).to_have_text("Cancelled")
+    expect(modal).to_have_count(0)
+    expect(page.get_by_text("Cancelled", exact=True)).to_have_count(1)
+    click("Configure")
+    expect(modal.locator(".sim-console")).not_to_contain_text("cancelled")
     hold = False
     sim.update(succeeded=False, stderr="%Error: /work/sources/frontend_core.sv:44:2: syntax error")
     click("Run simulation")

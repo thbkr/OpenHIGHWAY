@@ -110,7 +110,7 @@ export function Regression({ suite, client, project, locked, jump, benches, load
         <label>Regression history
           <select value={current.reg_id} onChange={e => select(e.target.value)} disabled={busy}>
             {regressions.map(r => <option key={r.reg_id} value={r.reg_id}>
-              {new Date(r.started_at).toLocaleString()} · {status(r)} · {r.reg_id.slice(0, 8)}
+              {new Date(r.started_at).toLocaleString()} · {status(r)} · {r.reg_id}
             </option>)}
           </select>
         </label>

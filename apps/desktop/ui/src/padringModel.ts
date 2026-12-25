@@ -12,6 +12,14 @@ export function initialRing(project: ProjectManifest): PadringPlan {
   };
 }
 
+// Work in edge-local coordinates. With no pitch, split spare space into
+// equal gaps before, between and after the pads, as in the backend row.
+export function padCenters(length: number, count: number, corner: number, width: number, pitch?: number | null) {
+  const gap = Math.max(0, length - 2 * corner - count * width) / (count + 1);
+  const step = pitch != null && pitch > 0 ? pitch : width + gap;
+  return Array.from({ length: count }, (_, i) => length / 2 + (i - (count - 1) / 2) * step);
+}
+
 export function onEdge(pads: PadPlacement[], edge: PinEdge) {
   return pads.filter(p => p.edge === edge).sort((a, b) => a.order - b.order);
 }
