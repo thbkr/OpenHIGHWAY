@@ -35,10 +35,10 @@ import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
 import type { SourceLocation } from "./Sources";
 import { hasFinalGds, useVerification } from "./Verification";
-import { Sweep } from "./Sweep";
 import { Dashboard } from "./Dashboard";
 import { Dock, Navigator } from "./FlowPanels";
 import { Layout, layoutDocument } from "./Layout";
+import { Slurm } from "./Slurm";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
@@ -54,9 +54,11 @@ import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
 import "./docking.css";
 import "./analog.css";
+import "./lab.css";
 import "./physical.css";
 import "./digital.css";
 
+const Sweep = lazy(async () => ({ default: (await import("./Sweep")).Sweep }));
 const Waveforms = lazy(async () => ({ default: (await import("./Waveforms")).Waveforms }));
 const MonteCarlo = lazy(async () => ({ default: (await import("./MonteCarlo")).MonteCarlo }));
 const AnalogSignoff = lazy(() => import("./AnalogSignoff"));
@@ -401,7 +403,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   function dockBack() {
     if (!detached) return;
     link.send({ type: "dock", panel: detached });
-    void client.closeDetachedWindow("panel-" + detached).catch(e => setProjectError(String(e)));
+    const close = () => void client.closeDetachedWindow("panel-" + detached).catch(e => setProjectError(String(e)));
+    // Let the browser dispatch the dock action and finish the click before destroying the popup.
+    if (client.mode === "tauri") close();
+    else window.setTimeout(close, 50);
   }
   const title = windowTitle(project.name, dirty || sourceDirty, detached);
   useEffect(() => { void client.setWindowTitle(title).catch(e => setProjectError(String(e))); }, [client, title]);
@@ -678,10 +683,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         <ProjectTools resetLayout={reset} backends={backends}
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
-          sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
+          sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.tunes, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
           cleaned={() => {
             setLayoutTarget({});
-            flow.resetRegressions();
+            flow.resetJobs();
             bumpCleanRevision(n => n + 1);
             reloadCheckpoints(n => n + 1);
             setLayoutRevision(n => n + 1);
@@ -748,6 +753,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
             </button>
           )}
         </fieldset>
+        {target.kind !== "docker" && <Slurm key={JSON.stringify(target)} {...{ client, target }} />}
         <div className="actions">
           <button
             className="primary"
@@ -869,7 +875,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           {(visible("Waveforms") || showWaves) && (
             <div {...pane("Waveforms")}>
               <Suspense fallback="Opening waveforms…">
-                <Waveforms regressions={flow.regressions} merge={flow.mergeRegressionRuns} connected={flow.connected}
+                <Waveforms cosimLogs={flow.cosimLogs} clearCosim={flow.clearCosim} regressions={flow.regressions} merge={flow.mergeRegressionRuns} connected={flow.connected}
                   sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
                   doc={waveform} onDocument={doc => {
                     setWaveform(doc);
@@ -881,7 +887,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
             </div>
           )}
           {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
-            <Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
+            <Suspense fallback="Loading sweep…"><Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
+              tune={{ tunes: flow.tunes, mergeTunes: flow.mergeAutoTunes, connected: flow.connected }}
               monteCarlo={project.backend_id === "spice" && <Suspense fallback="Loading Monte Carlo…">
                 <MonteCarlo {...{ client, schema, project }}
                   locked={disabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />
@@ -890,7 +897,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               apply={overrides => {
                 change({ ...project, config: { ...project.config, ...overrides } });
                 setTab("Flow Config");
-              }} />
+              }} /></Suspense>
           </div>}
           {visible("Layout") && <div {...pane("Layout")}>
             <Layout {...layoutProps}

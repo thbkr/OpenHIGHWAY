@@ -1,3 +1,4 @@
+import { Cosim, type CosimStream } from "./Cosim";
 import type { RegressionProps } from "./Regression";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
 import { cornerArtifacts } from "./overlayModel";
@@ -9,8 +10,9 @@ import { WaveViewer } from "./WaveViewer";
 const CornerOverlay = lazy(() => import("./CornerOverlay"));
 const demo = "demo_waveform";
 
-export function Waveforms(props: RunnerProps & RegressionProps & { sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
+export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & { sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
   const { client, project, sample, active } = props;
+  const [cosim, showCosim] = useState(false);
   const [suite, showSuite] = useState(false);
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
   const corners = useMemo(() => cornerArtifacts(files), [files]);
@@ -49,6 +51,7 @@ export function Waveforms(props: RunnerProps & RegressionProps & { sample: boole
     if (props.doc && props.doc !== document.id) open(props.doc, undefined, true);
   }, [props.doc]);
   function open(id: string, bench?: string, synced = false) {
+    showCosim(false);
     showSuite(false);
     switchMode("single");
     if (!synced) props.onDocument(id);
@@ -58,7 +61,14 @@ export function Waveforms(props: RunnerProps & RegressionProps & { sample: boole
     setPath(id === demo ? "" : id);
     setDocument({ id, bench });
   }
-  return <div className="waveforms" data-overlay={overlay} data-suite={suite}>
+  return <div className="waveforms" data-cosim={cosim} data-overlay={overlay} data-suite={suite}>
+    {project.domain !== "digital" && <>
+      <div className="ade ade-row wave-modes">
+        <button aria-pressed={!cosim} onClick={() => showCosim(false)}>Waveform Viewer</button>
+        <button aria-pressed={cosim} onClick={() => showCosim(true)}>Co-Simulation</button>
+      </div>
+      <Cosim {...props} open={id => { open(id); refresh(n => n + 1); }} />
+    </>}
     {project.domain !== "analog" && <SimulationRunner {...props} suite={suite} toggle={() => showSuite(!suite)} open={(id, bench) => { open(id, bench); refresh(n => n + 1); }} />}
     {!suite && corners.length > 0 && <div className="strip ade">
       <button aria-pressed={!overlay} onClick={() => switchMode("single")}>Single View</button>
@@ -77,7 +87,7 @@ export function Waveforms(props: RunnerProps & RegressionProps & { sample: boole
       <button disabled={!path.trim()}>Open</button>
     </form>
     {(listError || (!overlay && error)) && <div className="error" role="alert">{listError || error}</div>}
-    {info ? <WaveViewer key={session} info={info} client={client} top={project.top_module} active={active && !overlay && !suite} /> : !overlay && !suite &&
+    {info ? <WaveViewer key={session} info={info} client={client} top={project.top_module} active={active && !cosim && !overlay && !suite} /> : !overlay && !suite &&
       <div className="layout-message">{!error && (document.id ? "Opening waveform…" : "Select a waveform or run a simulation.")}</div>}
   </div>;
 }

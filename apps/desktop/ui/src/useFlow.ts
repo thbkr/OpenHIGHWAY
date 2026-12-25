@@ -1,7 +1,8 @@
+import { mergeTunes } from "./autoTuneModel";
 import { mergeRegressions } from "./regressionModel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type {
-  AppEvent,
+  AppEvent, AutoTuneRecord,
   FlowGraph,
   FlowNode,
   LogLine,
@@ -67,14 +68,21 @@ function update(session: Session, event: AppEvent, now: string): Session {
 export function useFlow(client: OpenHighwayClient, project: ProjectManifest, graph: FlowGraph | undefined,
   initialRuns: RunRecord[], sampleSession?: (graph: FlowGraph) => Session,
   onPhysicalLog?: (kind: "verify" | "pex", text?: string) => void) {
+  const [tunes, setTunes] = useState<AutoTuneRecord[]>([]);
+  const [cosimLogs, setCosimLogs] = useState<LogLine[]>([]);
   const [regressions, setRegressions] = useState<RegressionRecord[]>([]);
-  const regressionProject = useRef(project.id);
+  const activeProject = useRef(project.id);
   useEffect(() => {
-    regressionProject.current = project.id;
+    activeProject.current = project.id;
     setRegressions([]);
+    setTunes([]);
+    setCosimLogs([]);
+  }, [project.id]);
+  const mergeAutoTunes = useCallback((records: AutoTuneRecord[]) => {
+    if (activeProject.current === project.id) setTunes(prev => mergeTunes(prev, records, project.id));
   }, [project.id]);
   const mergeRegressionRuns = useCallback((records: RegressionRecord[]) => {
-    if (regressionProject.current !== project.id) return;
+    if (activeProject.current !== project.id) return;
     setRegressions(prev => mergeRegressions(prev, records.filter(r => r.project_id === project.id)));
   }, [project.id]);
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
@@ -104,6 +112,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   useEffect(() => {
     setError("");
     function handleAuxiliaryEvent(event: AppEvent) {
+      if (event.event === "auto_tune_updated") {
+        if (event.run.project_id === project.id) mergeAutoTunes([event.run]);
+        return true;
+      }
       if (event.event === "regression_updated") {
         if (event.run.project_id === project.id) mergeRegressionRuns([event.run]);
         return true;
@@ -113,6 +125,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         return true;
       }
       if (event.event !== "log_batch") return false;
+      if (event.run_id === "cosim-" + project.id) {
+        setCosimLogs(prev => prev.concat(event.lines).slice(-1000));
+        return true;
+      }
       for (const kind of ["verify", "pex"] as const) {
         if (event.run_id === "analog-" + kind + "-" + project.id) {
           onPhysicalLog?.(kind, event.lines.at(-1)?.text);
@@ -201,7 +217,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, project, sampleSession, onPhysicalLog, mergeRegressionRuns]);
+  }, [client, graph, project, sampleSession, onPhysicalLog, mergeRegressionRuns, mergeAutoTunes]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
@@ -256,9 +272,13 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const loaded = archive?.key === key ? archive : undefined;
   return {
     ...session,
+    tunes: tunes.filter(r => r.project_id === project.id),
+    mergeAutoTunes,
+    cosimLogs,
+    clearCosim: () => setCosimLogs([]),
     regressions,
     mergeRegressionRuns,
-    resetRegressions: () => setRegressions([]),
+    resetJobs: () => { setRegressions([]); setTunes([]); setCosimLogs([]); },
     simStream,
     review,
     reviewing: !!review,

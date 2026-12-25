@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  MixedSignalCosimRequest, MixedSignalCosimResult, PadringGenerateRequest, PadringGenerateResponse,
+  SlurmStatusRequest, SlurmClusterStatus, SlurmCancelRequest, SlurmCancelResponse, AutoTuneRequest, AutoTuneRecord,
   LayoutSignoffOverlays, LayoutInspectRequest, LayoutInspectResponse, CdcAuditRequest, CdcAuditResponse,
   SdcAuditRequest, SdcAuditResponse, TrrReportRequest, TrrReportResponse,
   LecRequest, LecResult, RegressionRequest, RegressionRecord, TapeoutExportRequest, TapeoutExportResponse,
@@ -64,6 +66,14 @@ export interface OpenHighwayClient extends WorkspaceClient {
   inspectTestbenches(req: InspectTestbenchesRequest): Promise<InspectTestbenchesResponse>;
   getNetlistSummary(projectId: string): Promise<NetlistSummary>;
   extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
+  runMixedSignalCosim(req: MixedSignalCosimRequest): Promise<MixedSignalCosimResult>;
+  cancelMixedSignalCosim(projectId: string): Promise<CancelLvsResponse>;
+  generatePadring(req: PadringGenerateRequest): Promise<PadringGenerateResponse>;
+  getSlurmStatus(req: SlurmStatusRequest): Promise<SlurmClusterStatus>;
+  cancelSlurmJob(req: SlurmCancelRequest): Promise<SlurmCancelResponse>;
+  startAutoTune(req: AutoTuneRequest): Promise<AutoTuneRecord>;
+  cancelAutoTune(tuneId: string): Promise<AutoTuneRecord>;
+  listAutoTunes(projectId: string): Promise<AutoTuneRecord[]>;
   runFormalLec(req: LecRequest): Promise<LecResult>;
   cancelFormalLec(projectId: string): Promise<CancelLvsResponse>;
   startRtlRegression(req: RegressionRequest): Promise<RegressionRecord>;
@@ -264,6 +274,30 @@ class TauriTransport implements OpenHighwayClient {
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return invoke<ExtractOdbDefResponse>("extract_odb_def", { req });
+  }
+  runMixedSignalCosim(req: MixedSignalCosimRequest) {
+    return invoke<MixedSignalCosimResult>("run_mixed_signal_cosim", { req });
+  }
+  cancelMixedSignalCosim(projectId: string) {
+    return invoke<CancelLvsResponse>("cancel_mixed_signal_cosim", { project_id: projectId });
+  }
+  generatePadring(req: PadringGenerateRequest) {
+    return invoke<PadringGenerateResponse>("generate_padring", { req });
+  }
+  getSlurmStatus(req: SlurmStatusRequest) {
+    return invoke<SlurmClusterStatus>("get_slurm_status", { req });
+  }
+  cancelSlurmJob(req: SlurmCancelRequest) {
+    return invoke<SlurmCancelResponse>("cancel_slurm_job", { req });
+  }
+  startAutoTune(req: AutoTuneRequest) {
+    return invoke<AutoTuneRecord>("start_auto_tune", { req });
+  }
+  cancelAutoTune(tuneId: string) {
+    return invoke<AutoTuneRecord>("cancel_auto_tune", { tune_id: tuneId });
+  }
+  listAutoTunes(projectId: string) {
+    return invoke<AutoTuneRecord[]>("list_auto_tunes", { project_id: projectId });
   }
   runFormalLec(req: LecRequest) {
     return invoke<LecResult>("run_formal_lec", { req });
@@ -572,6 +606,30 @@ class HttpTransport implements OpenHighwayClient {
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return this.json<ExtractOdbDefResponse>("/api/viz/extract-odb", "POST", req);
+  }
+  runMixedSignalCosim(req: MixedSignalCosimRequest) {
+    return this.json<MixedSignalCosimResult>("/api/ams/cosim", "POST", req);
+  }
+  cancelMixedSignalCosim(projectId: string) {
+    return this.json<CancelLvsResponse>("/api/ams/cosim/cancel", "POST", { project_id: projectId });
+  }
+  generatePadring(req: PadringGenerateRequest) {
+    return this.json<PadringGenerateResponse>("/api/floorplan/generate-padring", "POST", req);
+  }
+  getSlurmStatus(req: SlurmStatusRequest) {
+    return this.json<SlurmClusterStatus>("/api/hpc/slurm/status", "POST", req);
+  }
+  cancelSlurmJob(req: SlurmCancelRequest) {
+    return this.json<SlurmCancelResponse>("/api/hpc/slurm/cancel", "POST", req);
+  }
+  startAutoTune(req: AutoTuneRequest) {
+    return this.json<AutoTuneRecord>("/api/autotune/start", "POST", req);
+  }
+  cancelAutoTune(tuneId: string) {
+    return this.json<AutoTuneRecord>(`/api/autotune/${encodeURIComponent(tuneId)}/cancel`, "POST");
+  }
+  listAutoTunes(projectId: string) {
+    return this.json<AutoTuneRecord[]>(`/api/autotune?project_id=${encodeURIComponent(projectId)}`);
   }
   runFormalLec(req: LecRequest) {
     return this.json<LecResult>("/api/digital/lec", "POST", req);

@@ -124,7 +124,7 @@ export function editorPlan(project: ProjectManifest): FloorplanPlan & {
 export function patchPlan(project: ProjectManifest, changes: Partial<FloorplanPlan>): FloorplanPlan {
   const current = project.floorplan ?? { macro_placements: [], io_pin_groups: [] };
   const placing = changes.macro_placements?.length && !current.macro_placements.length;
-  return { ...(placing ? editorPlan(project) : current), ...changes };
+  return { ...current, ...(placing ? editorPlan(project) : {}), ...changes };
 }
 
 export function keepout(p: MacroInstancePlacement, width: number, height: number): Rect {

@@ -46,19 +46,22 @@ export function describe(document_id: string): WaveformInfo {
     x_unit: ac ? "Hz" : "ns", x_axis_label: ac ? "Frequency" : "Time", x_is_log: ac };
 }
 
-export function query(req: WaveformQueryRequest): WaveformQueryResponse {
+export type CosimTrace = { info: WaveformInfo; vdd_v: number };
+export function query(req: WaveformQueryRequest, trace?: CosimTrace): WaveformQueryResponse {
   const { document_id, signal_ids, x_range } = req;
   const [lo, hi] = x_range;
   const n = Math.max(64, Math.min(4096, Math.ceil(req.max_buckets)));
-  const { signals, x_is_log } = describe(document_id);
+  const { signals, x_is_log } = trace?.info ?? describe(document_id);
+  const period = trace ? trace.info.x_bounds[1] / 8 : 0;
   const series = signal_ids.map((signal_id): WaveformSeries => {
     const signal = signals.find(s => s.id === signal_id);
     if (!signal) throw new Error("Unknown signal: " + signal_id);
     const { name, bit_width } = signal;
     if (signal.domain === "digital") {
-      const step = name === "clk" ? 5 : name === "valid" ? 0.125 : 10;
+      const step = trace ? period : name === "clk" ? 5 : name === "valid" ? 0.125 : 10;
       function logic(t: number) {
         const tick = Math.floor(t / step);
+        if (trace) return String(tick % 2).repeat(bit_width);
         if (name === "count" && t < 20) return t < 10 ? "xxxxxxxx" : "zzzzzzzz";
         if (name === "rst_n" && t < 10) return "x";
         if (name === "valid" && t < 10) return "z";
@@ -84,6 +87,7 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
     const c = cornerFor(document_id);
     const speed = c.ugbw_hz! / 24e6;
     const sample = (x: number) => {
+      if (trace) return trace.vdd_v * (.5 - .5 * Math.tanh(6 * Math.sin(x * Math.PI / period)));
       if (signal.scope === "noise1") return (name.startsWith("o") ? 5e-8 : 2e-9) * Math.sqrt(1 + 500 / x) / speed;
       if (signal.scope === "dc1") return name === "v(in)" ? x : c.voltage_v / (1 + Math.exp(16 * (x - c.voltage_v / 2)));
       if (signal.scope === "ac1") {
@@ -118,9 +122,9 @@ export function query(req: WaveformQueryRequest): WaveformQueryResponse {
 
 // The entire demo is 240 ns with a shortest step of 0.125 ns. At 4096
 // buckets every transition is distinct, independent of the displayed range.
-export function findEdge({ document_id, signal_id, from_x, direction }: WaveformEdgeRequest) {
-  const { x_bounds } = describe(document_id);
-  const [series] = query({ document_id, signal_ids: [signal_id], x_range: x_bounds, max_buckets: 4096 }).series;
+export function findEdge({ document_id, signal_id, from_x, direction }: WaveformEdgeRequest, trace?: CosimTrace) {
+  const { x_bounds } = trace?.info ?? describe(document_id);
+  const [series] = query({ document_id, signal_ids: [signal_id], x_range: x_bounds, max_buckets: 4096 }, trace).series;
   if (series.domain !== "digital") return { found: false };
   const edges = series.transitions;
   let lo = 0, hi = edges.length;

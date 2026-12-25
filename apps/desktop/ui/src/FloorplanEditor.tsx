@@ -1,5 +1,5 @@
 import { PackageMacro } from "./PackageMacro";
-import { useEffect, useEffectEvent, useId, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
   FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest,
@@ -11,6 +11,8 @@ import {
 import { FloorplanCanvas } from "./FloorplanCanvas";
 import type { OpenHighwayClient } from "./transport/client";
 import "./floorplan.css";
+
+const Padring = lazy(async () => ({ default: (await import("./Padring")).Padring }));
 
 type Props = {
   client: OpenHighwayClient;
@@ -237,6 +239,7 @@ const panels = ["Library", "Inspector", "IO pins", "Bounds"] as const;
 
 export function FloorplanEditor({ client, project, update, locked, documents }: Props) {
   const editor = useRef<HTMLDivElement>(null);
+  const [ring, showRing] = useState(false);
   const [panel, show] = useState<typeof panels[number]>("Library");
   const [selected, select] = useState(0);
   const [paths, setPaths] = useState<string[]>([]);
@@ -320,6 +323,9 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
   }
   const duplicate = draft && typeof draft !== "string" && project.macros.some(m => m.name === draft.macro_name);
 
+  if (ring) return <Suspense fallback="Loading padring…">
+    <Padring {...{ project, client, locked }} save={padring => patch({ padring })} close={() => showRing(false)} />
+  </Suspense>;
   return <div className="floorplan" ref={editor} tabIndex={-1} onKeyDown={e => {
     if (locked || !current || current.locked || e.ctrlKey || e.metaKey || e.altKey || e.repeat ||
       (e.target as Element).closest("input,select,textarea")) return;
@@ -330,7 +336,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     }
   }}>
     <div className="fp-stage">
-      <div className="fp-legend"><span>µm · Snap {plan.snap_grid_um}</span>
+      <div className="fp-legend"><button className="purple" onClick={() => showRing(true)}>I/O Padring</button><span>µm · Snap {plan.snap_grid_um}</span>
         <span className="green">┄ Core</span><span className="amber">■ IO</span>
         <span>{instances.length} {instances.length === 1 ? "instance" : "instances"}</span>
         {current && <code className="purple">{current.instance_name} · {current.orientation}{current.locked && " · Locked"}</code>}</div>
