@@ -24,6 +24,7 @@ openhighway-executor.workspace = true
 openhighway-hw-probe.workspace = true
 openhighway-reports.workspace = true
 openhighway-rtl.workspace = true
+openhighway-viz-core.workspace = true
 openhighway-waveform.workspace = true
 openhighway-workspace.workspace = true
 serde.workspace = true
