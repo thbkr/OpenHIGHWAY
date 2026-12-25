@@ -7,6 +7,7 @@
 //! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
 //! - [`load_monte_carlo`], [`save_monte_carlo`]: the same for its Monte Carlo analyses.
 //! - [`load_regressions`], [`save_regression`]: the same for its regressions.
+//! - [`load_auto_tunes`], [`save_auto_tune`]: the same for its auto-tuner.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
@@ -16,6 +17,7 @@
 //! - [`external_viewers`]: which viewers are installed.
 
 mod atomic;
+mod auto_tunes;
 mod checkpoints;
 mod clean;
 mod create;
@@ -35,6 +37,7 @@ mod sweeps;
 mod templates;
 mod viewer;
 
+pub use auto_tunes::{load_auto_tunes, save_auto_tune};
 pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
 pub use create::RtlScanner;

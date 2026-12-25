@@ -33,6 +33,7 @@ mod v050;
 mod v051;
 mod v060;
 mod v070;
+mod v080;
 mod windows;
 mod workspace;
 
@@ -357,6 +358,14 @@ fn main() {
             v070::run_cdc_audit,
             v070::run_sdc_audit,
             v070::generate_trr_report,
+            v080::run_mixed_signal_cosim,
+            v080::cancel_mixed_signal_cosim,
+            v080::generate_padring,
+            v080::get_slurm_status,
+            v080::cancel_slurm_job,
+            v080::start_auto_tune,
+            v080::cancel_auto_tune,
+            v080::list_auto_tunes,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,

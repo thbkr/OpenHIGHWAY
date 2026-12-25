@@ -12,8 +12,6 @@ use crate::top;
 
 /// If neither the request nor the project has a period.
 const DEFAULT_PERIOD_NS: f64 = 10.0;
-/// Earlier versions of a file that are kept.
-const MAX_BACKUPS: usize = 100;
 
 /// SDC files have no unit of their own. ASAP7 libraries use picoseconds, those of the other platforms
 /// nanoseconds.
@@ -79,7 +77,7 @@ pub fn generate_starter_sdc(
     match workspace.read_lossy(&path) {
         Ok(existing) if existing == content => {}
         Ok(_) => {
-            keep(workspace, &path)?;
+            workspace.keep(&path)?;
             workspace.write(&path, &content, true)?;
         }
         Err(CoreError::NotFound(_)) => _ = workspace.write(&path, &content, true)?,
@@ -94,23 +92,6 @@ pub fn generate_starter_sdc(
 
 fn invalid<T>(message: String) -> Result<T> {
     Err(CoreError::Config(message))
-}
-
-/// Renames a file, so that nobody loses what they wrote.
-fn keep(workspace: &Workspace, path: &str) -> Result<()> {
-    for i in 1..=MAX_BACKUPS {
-        let backup = match i {
-            1 => format!("{path}.bak"),
-            i => format!("{path}.bak{i}"),
-        };
-        match workspace.rename(path, &backup) {
-            Err(CoreError::Conflict(_)) => {}
-            result => return result.map(|_| ()),
-        }
-    }
-    Err(CoreError::Conflict(format!(
-        "'{path}' exists, and there are too many earlier versions of it"
-    )))
 }
 
 fn find_clocks(workspace: &Workspace, project: &ProjectManifest) -> Result<Vec<String>> {

@@ -1400,3 +1400,200 @@ async fn layouts_are_reviewed_before_a_tapeout() {
     assert!(html.contains("data:image/png;base64,") && html.contains("cdc_unsync_single_bit"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// With stand-ins for Verilator, which does not end by itself, and for the commands of Slurm.
+#[cfg(unix)]
+#[tokio::test]
+async fn chips_with_analog_parts_and_clusters_are_served() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = new_workspace("server-v080");
+    let app = app_in(root.clone(), flow_backends());
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let block = format!(": > '{}/started'\nsleep 60", root.display());
+    for (tool, script) in [
+        ("verilator", block.as_str()),
+        ("ngspice", "echo ngspice-47"),
+        ("g++", ""),
+        ("sinfo", "echo 'eda*|up|2|1/1/0/2|4/4/0/8|infinite'"),
+        (
+            "squeue",
+            "echo '7|demo|student|eda|RUNNING|0:10|1:00|1|4|node1'",
+        ),
+        ("scontrol", "echo 'ClusterName = lab'"),
+        (
+            "scancel",
+            "echo 'scancel: error: Access/permission denied' >&2; exit 1",
+        ),
+    ] {
+        let path = format!("tools/bin/{tool}");
+        write(&path, &format!("#!/bin/sh\n{script}\n"));
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.join(path), executable).unwrap();
+    }
+    let rtl = "module counter(input clk, output q); assign q = clk; endmodule\n";
+    write("counter.v", rtl);
+    write("filter.spice", "R1 q out 1k\nC1 out 0 1p\n");
+    let mut project = project();
+    let target = json!({ "kind": "local", "tool_root": root.join("tools").to_str() });
+    project["target"] = target.clone();
+    let request = |more: Value| {
+        let mut request = json!({ "project": project });
+        let more = more.as_object().unwrap().clone();
+        request.as_object_mut().unwrap().extend(more);
+        request
+    };
+
+    // --- Co-simulation
+    let path = "/api/ams/cosim";
+    let simulate = |port: &str| {
+        request(json!({
+            "digital_top": "counter", "analog_netlist": "filter.spice",
+            "bridges": [{ "name": port, "analog_node": "q", "direction": "digital_to_analog" }],
+            "tran_step_ns": 1, "tran_stop_ns": 10,
+        }))
+    };
+    let (status, reply) = post_json(&app, path, simulate("none")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let pending = tokio::spawn({
+        let (app, request) = (app.clone(), simulate("q"));
+        async move { post_json(&app, path, request).await }
+    });
+    while !root.join("started").exists() {
+        assert!(!pending.is_finished(), "{:?}", pending.await);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let (status, reply) = post_json(&app, path, simulate("q")).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    let (status, _) = post_json(&app, "/api/project/p1/clean", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for (project_id, cancelled) in [("p2", false), ("p1", true), ("p1", false)] {
+        let id = json!({ "project_id": project_id });
+        let (_, reply) = post_json(&app, "/api/ams/cosim/cancel", id).await;
+        assert_eq!(reply, json!({ "cancelled": cancelled }));
+    }
+    let (status, reply) = pending.await.unwrap();
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+
+    // --- Padring
+    let path = "/api/floorplan/generate-padring";
+    let (status, reply) = post_json(&app, path, request(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let pads = json!([
+        { "instance_name": "u_clk", "edge": "west", "order": 0, "role": "digital_in",
+          "signal_name": "clk" },
+        { "instance_name": "u_clk", "edge": "west", "order": 1, "role": "digital_out",
+          "signal_name": "q" },
+    ]);
+    let padring = json!({
+        "die_width_um": 1000, "die_height_um": 1000, "pad_ring_margin_um": 250, "pads": pads,
+    });
+    let (status, reply) = post_json(&app, path, request(json!({ "padring": padring }))).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        (&reply["valid"], &reply["pad_count"]),
+        (&json!(false), &json!(2))
+    );
+    let issues = reply["issues"].as_array().unwrap().iter();
+    let codes: Vec<_> = issues.map(|issue| &issue["code"]).collect();
+    assert!(
+        codes.contains(&&json!("duplicate_pad_instance")),
+        "{codes:?}"
+    );
+    assert!(codes.contains(&&json!("missing_power_pad")), "{codes:?}");
+
+    // --- Slurm
+    let path = "/api/hpc/slurm/status";
+    let (status, reply) = post_json(&app, path, json!({ "target": target })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        (&reply["available"], &reply["cluster_name"]),
+        (&json!(true), &json!("lab"))
+    );
+    assert_eq!(reply["partitions"][0]["cpus_idle"], 4);
+    assert_eq!(reply["jobs"][0]["job_id"], "7");
+    let docker = json!({ "kind": "docker", "image": "openroad/orfs", "mounts": [] });
+    let (status, reply) = post_json(&app, path, json!({ "target": docker })).await;
+    assert_eq!(
+        (status, &reply["available"]),
+        (StatusCode::OK, &json!(false))
+    );
+    let path = "/api/hpc/slurm/cancel";
+    let cancel = |id: &str| json!({ "target": target, "job_id": id });
+    let (status, reply) = post_json(&app, path, cancel("7")).await;
+    assert_eq!(
+        (status, &reply["cancelled"]),
+        (StatusCode::OK, &json!(false))
+    );
+    assert!(
+        reply["detail"].as_str().unwrap().contains("denied"),
+        "{reply}"
+    );
+    let (status, reply) = post_json(&app, path, cancel("7;id")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
+async fn auto_tuners_are_streamed_and_listed() {
+    let root = new_workspace("server-auto-tuners");
+    let backend = Arc::new(WaitingBackend(OrfsBackend::new()));
+    let app = app_in(root.clone(), [backend as _]);
+    let addr = serve(app.clone()).await;
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/api/events"))
+        .await
+        .unwrap();
+    let start = "/api/autotune/start";
+    let mut request = json!({ "project": project(), "objective": "balanced_ppa" });
+    let (status, started) = post_json(&app, start, request.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    assert_eq!(started["max_trials"], 8);
+    let (status, _) = post_json(&app, start, request.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let (status, _) = post_json(&app, "/api/project/p1/clean", json!({})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+
+    let cancel = |id: &str| format!("/api/autotune/{id}/cancel");
+    let id = started["tune_id"].as_str().unwrap();
+    let run = loop {
+        let message = tokio::time::timeout(Duration::from_secs(10), ws.next());
+        let message = message.await.expect("timed out").unwrap().unwrap();
+        let event: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+        assert_eq!(event["event"], "auto_tune_updated");
+        let run = event["run"].clone();
+        if run["completed"] == true {
+            break run;
+        }
+        if run["trials"][0]["status"] == "running" {
+            let (status, reply) = post_json(&app, &cancel(id), Value::Null).await;
+            assert_eq!(
+                (status, &reply["cancelled"]),
+                (StatusCode::OK, &json!(true))
+            );
+        }
+    };
+    assert_eq!(run["trials"][0]["rationale"], "Baseline configuration");
+    let list = async |query: &str| {
+        let uri = format!("/api/autotune{query}");
+        let request = Request::get(uri).body(Body::empty()).unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        let status = response.status();
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+        let reply: Value = serde_json::from_slice(&bytes.unwrap()).unwrap_or_default();
+        (status, reply)
+    };
+    assert_eq!(list("?project_id=p1").await, (StatusCode::OK, json!([run])));
+    assert_eq!(list("?project_id=p2").await, (StatusCode::OK, json!([])));
+    assert_eq!(list("").await.0, StatusCode::BAD_REQUEST);
+
+    let (status, _) = post_json(&app, &cancel("tune-0"), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    request["knobs"] =
+        json!([{ "key": "clock_period_ns", "label": "", "min": 2, "max": 1, "step": 1 }]);
+    let (status, reply) = post_json(&app, start, request).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    std::fs::remove_dir_all(root).unwrap();
+}

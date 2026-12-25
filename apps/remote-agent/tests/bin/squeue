@@ -1,0 +1,7 @@
+#!/bin/sh
+# The queue is a file with a line for every job.
+echo "squeue $*" >> "$HOME/launches"
+case "$*" in
+  *" -j "*) grep "^$3|" "$HOME/queue" | cut -d '|' -f 5 ;;
+  *) cat "$HOME/queue" ;;
+esac

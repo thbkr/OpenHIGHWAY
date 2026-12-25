@@ -872,6 +872,7 @@ fn cleaning_keeps_the_history() {
         fixture.put(&format!("{work}/runs.json"), "[]");
         fixture.put(&format!("{work}/sweeps.json"), "[ ]");
         fixture.put(&format!("{work}/regressions.json"), "[]");
+        fixture.put(&format!("{work}/autotune.json"), "[]");
         fixture.put(&format!("{work}/regressions/reg-1/w.fst"), "");
         fixture.put(&format!("{work}/config.mk"), "12345");
         fixture.put(&format!("{work}/results/6_final.gds"), "1234567");
@@ -888,11 +889,11 @@ fn cleaning_keeps_the_history() {
     let cleaned = clean(true);
     assert!(cleaned.cleaned && cleaned.removed_bytes >= 12);
     let left = std::fs::read_dir(fixture.root.join(&work)).unwrap();
-    assert_eq!(left.count(), 3);
+    assert_eq!(left.count(), 4);
     assert!(fixture.base.join("outside/secret.txt").exists());
 
     put_all();
-    assert_eq!(clean(false).removed_bytes, 19);
+    assert_eq!(clean(false).removed_bytes, 21);
     assert!(!fixture.root.join(&work).exists());
     assert!(fixture.root.join(".openhighway-work/p2/config.mk").exists());
 }

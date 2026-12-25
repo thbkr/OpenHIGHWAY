@@ -214,10 +214,11 @@ impl Script<'_> {
         let Ok((exit, (mut finished, began, before))) =
             tokio::time::timeout(self.timeout, run).await
         else {
-            return Err(CoreError::Runtime(format!(
-                "stopped after {} minutes",
-                self.timeout.as_secs() / 60
-            )));
+            let time = match self.timeout.as_secs() {
+                seconds if seconds < 120 => format!("{seconds} seconds"),
+                seconds => format!("{} minutes", seconds / 60),
+            };
+            return Err(CoreError::Runtime(format!("stopped after {time}")));
         };
         finished.exit_code = exit?.exit_code;
         if !began {

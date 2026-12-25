@@ -27,7 +27,7 @@ struct Placed<'a> {
 }
 
 #[derive(Default)]
-struct Issues(Vec<FloorplanIssue>);
+pub(super) struct Issues(pub(super) Vec<FloorplanIssue>);
 
 impl Issues {
     fn add(
@@ -45,11 +45,11 @@ impl Issues {
         });
     }
 
-    fn error(&mut self, code: &str, instance: Option<&str>, message: String) {
+    pub(super) fn error(&mut self, code: &str, instance: Option<&str>, message: String) {
         self.add(DiagnosticSeverity::Error, code, instance, message);
     }
 
-    fn warning(&mut self, code: &str, instance: Option<&str>, message: String) {
+    pub(super) fn warning(&mut self, code: &str, instance: Option<&str>, message: String) {
         self.add(DiagnosticSeverity::Warning, code, instance, message);
     }
 }

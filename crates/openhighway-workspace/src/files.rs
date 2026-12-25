@@ -22,6 +22,8 @@ use crate::paths::portable;
 const MAX_TEXT_BYTES: u64 = 16 * 1024 * 1024;
 /// Entries listed at most. Upper levels are complete first.
 const MAX_TREE_ENTRIES: usize = 20_000;
+/// Earlier versions of a file that are kept.
+const MAX_BACKUPS: usize = 100;
 /// Listed, but only opened when asked for: they have many files that nobody edits.
 pub(crate) const CLOSED_DIRS: [&str; 5] = [
     ".git",
@@ -314,6 +316,23 @@ impl Workspace {
             renamed.map_err(failed(to))?;
         }
         self.entry(&target, to)
+    }
+
+    /// Renames a file to a free name next to it, so that nobody loses what they wrote.
+    pub fn keep(&self, path: &str) -> Result<()> {
+        for i in 1..=MAX_BACKUPS {
+            let backup = match i {
+                1 => format!("{path}.bak"),
+                i => format!("{path}.bak{i}"),
+            };
+            match self.rename(path, &backup) {
+                Err(CoreError::Conflict(_)) => {}
+                result => return result.map(|_| ()),
+            }
+        }
+        Err(CoreError::Conflict(format!(
+            "'{path}' exists, and there are too many earlier versions of it"
+        )))
     }
 
     /// Deletes a file, a link (not what it points to), or a directory. Directories with content

@@ -6,7 +6,9 @@
 
 mod analog;
 mod ast;
+mod auto_tune;
 mod backend;
+mod cosim;
 mod deep_scan;
 mod doctor;
 mod events;
@@ -25,6 +27,7 @@ mod rtl_sim;
 mod run;
 mod schematic;
 mod script;
+mod slurm;
 pub mod spice;
 mod svg;
 mod sweep;
@@ -32,8 +35,8 @@ mod tapeout;
 mod trr;
 
 pub use backend::{
-    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions, SpecLimits, ToolCheck,
-    Trial, TrialOutcome,
+    DeviceModels, ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions,
+    SpecLimits, ToolCheck, Trial, TrialOutcome,
 };
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};

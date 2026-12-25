@@ -131,3 +131,72 @@ Shared Rust types live in `crates/openhighway-core/src/v080.rs` (plus additive `
    - **Claude (`feat/v080-ams-hpc-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/cli`, `apps/remote-agent`, `apps/desktop/src-tauri`) and `docs/V080_CONTRACT.md` §6 Backend Implementation Notes if needed. Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v080.rs`.
    - **GPT (`feat/v080-ams-hpc-ui`):** `apps/desktop/ui/**` only. Never touches Rust files, `apps/desktop/ui/src/contracts/protocol.ts`, `Layout.tsx` core rendering, or `WaveViewer.tsx` core rendering.
    - **Language Policy:** Write ALL commits, PR text, docs, and code comments strictly in **English**.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above. Checked with ngspice 47, Verilator 5.054, Yosys, OpenROAD and LibreLane 3 in `hpretl/iic-osic-tools`, ORFS in `openroad/orfs`, a real Slurm 23.11 cluster (also over SSH), and with the UI of this version against a real server.
+
+### 6.1 Mixed-signal co-simulation
+- **Failures of the tools are a result:** `200` with `succeeded: false` and `error`. If ngspice stops in the middle, the waveform up to there is still offered. `400` is for requests that cannot work: an unknown module or port, a wrong width or direction, a port with two bridges, a node that is driven by two ports, more than 10 million time steps, paths outside of the workspace.
+- **Cancelling:** the pending request fails with `400` (`cancelled`), as for LVS and LEC. Closing its connection cancels it, too.
+- **Files** in `.openhighway-work/<project_id>/cosim/`: `cosim_wrapper.spice`, `analog.spice` (a copy of the circuit), `<top>_cosim.v`, `.f` and `.so`, `ngspice.log`, `cosim.raw`. The next co-simulation of the project replaces them.
+- **RTL** is compiled by `ngspice vlnggen`, which calls Verilator. Our own module around `digital_top` gives every bit a port of its own. RTL with delays is compiled with `--timing`.
+- **The circuit is a testbench:** it has the sources, and may have `.param`, `.meas`, `.ic` and `.options`. The request says what to simulate, so an own `.tran` is not run, and `.control` sections are left out with a warning.
+- **Schematics** (`.sch`) are exported with Xschem first.
+- **Bus bits** are the nodes `<node>[i]` if the circuit has such nodes, and `<node>_<i>` otherwise.
+- **Inputs of the RTL without a bridge** are 0, and `warnings` names them. Outputs without one are left open.
+- **PDK models:** `load_pdk_models` turns them on or off. A project without this setting (such as an ORFS one) loads them only if the circuit uses devices that it does not define. If the circuit loads the models of the PDK itself, those of the chosen corner replace them.
+- **`corner`** also sets the temperature. If it has a supply (`ss_125c_1v62`), that one replaces `vdd_v` for the bridges and for the parameter `VDD`. `vdd_v` of a pin scales its thresholds as well.
+- **Edges** of `dac_bridge` take 0.1 ns by default. The bridges themselves delay a signal by 1 ps.
+- **Names in the `.raw`:** `v(dig_<port>)` is what the RTL sees or drives, as a voltage from 0 V to the supply. A bus has `v(dig_<port>_<i>)` for its bits, and `dig_<port>` for its value as a number. `digital_signals` and `analog_signals` have exactly the names in the file.
+- **`.meas`** results that ngspice could not find are named in `warnings`.
+- **ORFS projects:** `openroad/orfs` has neither ngspice nor Verilator, so an image with these tools is used if there is one.
+
+### 6.2 I/O padring
+- **`enabled`** is not looked at. Whoever asks for the files gets them.
+- **Coordinates:** `order` goes from left to right (north, south) and from bottom to top (west, east). Without `pad_pitch_um`, pads are spread evenly. With it, they are centered on the edge, and the pitch is the distance between their centers. Positions are multiples of the width of the I/O site.
+- **Pads with the role `corner`** are ignored with a warning, since every ring gets its four corners. A `spacer` without a cell leaves a gap for the fillers.
+- **`write_files: true` with errors** in `issues` writes nothing. Files of the same name that somebody else has written are kept as `<name>.bak`.
+- **Wrapper:** the core is instantiated with the ports that the RTL has. Pads for a bit of a bus have a signal such as `data[3]`. `digital_inout` needs separate ports of the core: `<signal>_in`, `<signal>_out` and `<signal>_oe`, or common variants of these names (`_i`, `_o`, `_oen`, ...). A warning tells if the output enable is missing. Supply pins are in the wrapper only inside of `` `ifdef USE_POWER_PINS ``.
+- **`padring.tcl`** is made for `FOOTPRINT_TCL` of ORFS, or for a script that has loaded the LEF files and the netlist. It finds out by itself what the I/O site is called.
+- **`padring_pin_map.json`** counts the pads counterclockwise from the upper end of the west edge, as the pins of a package are. Positions of the bond pad openings come from the I/O cells.
+- **sky130:** pads are from `sky130_ef_io`. The ring needs connections between some of its rails, which the slices next to supply pads make. Without analog supplies, `VDDA`/`VSSA` are connected to the I/O supply.
+- **gf180mcu:** the core and the I/O have the same supply, so `vdd_core` and `vdd_io` are the same net (`shared_supply_rail`). There is no analog rail; `avdd` and `avss` use the analog pad.
+- **ihp-sg13g2:** the bond pad is a cell of its own (`bondpad_70x70`), which not all versions of the PDK have. There is no analog rail, as above. Verilator 5.054 rejects the PDK's own `sg13g2_io.v`, but not the wrapper.
+- **Other PDKs** get generic cells (`generic_io_in`, ...), which have to be replaced by `cell_name`. The wrapper has models of them, so that it can be simulated.
+- **Issue codes:**
+
+| Severity | Codes |
+| :--- | :--- |
+| error | `invalid_die_size`, `invalid_pad_ring_margin`, `empty_core_area`, `invalid_pad_pitch`, `padring_edge_overflow`, `duplicate_pad_instance`, `duplicate_pad_signal`, `invalid_pad_instance`, `invalid_pad_signal`, `invalid_pad_cell`, `pad_cell_mismatch`, `pad_width_mismatch`, `pad_direction_mismatch` |
+| warning | `missing_power_pad`, `missing_pad_signal`, `corner_pad_ignored`, `unknown_pad_cell`, `shared_supply_rail`, `padring_off_grid`, `pad_pitch_too_small`, `pad_ring_margin_too_small`, `missing_ring_connection`, `unknown_io_library`, `unknown_core_ports`, `unknown_core_port`, `inout_core_port`, `missing_output_enable`, `unconnected_core_input`, `unconnected_core_output` |
+
+### 6.3 Slurm
+- **`available: false` with a `detail`** is the answer for everything that goes wrong: Docker targets, no Slurm, a controller that does not answer, a failed SSH login. Only an invalid `job_id` is `400`.
+- **Commands run on the login node itself.** `slurm_partition` and `apptainer_image` of the target do not matter here. They are given up after 90 s.
+- **`cancelled: false`** if Slurm refuses it (somebody else's job), and if the job is not in the queue. `scancel` itself reports success for jobs that have ended long ago, so the queue is asked first.
+- **`cancelled: true`** means that Slurm took the request. The job may still be listed as `COMPLETING` for some seconds.
+- **Array jobs:** `123_4` is one task. Waiting tasks are listed in one line such as `123_[5-9]`, which is not a valid ID to cancel. `123` cancels the whole array; the error says so.
+- **OpenHIGHWAY jobs** come first. At most 2,000 jobs are listed, and `detail` tells how many there are.
+- **`max_time`** is given as Slurm prints it (`infinite`, `7-00:00:00`).
+
+### 6.4 Auto-tuner
+- **Backends:** those with a clock period or a core utilization, which are ORFS (`clock_period_ns`, `core_utilization`) and LibreLane (`CLOCK_PERIOD`, `FP_CORE_UTIL`). Others are `400`.
+- **Default knobs:** the clock from 0.3 to 10 times the current period in about 50 steps for one period, and the utilization from 10 % to 80 % in steps of 5 %. Settings without any effect in the project are left out, such as the utilization with a fixed die area, or the period with an own SDC file. They are `400` if asked for.
+- **Objectives need their knob:** `max_fmax` the clock, `min_area` the utilization. Otherwise, the request is `400`. Other numeric settings can be knobs, too. They are varied one step at a time once nothing else helps.
+- **Clock relaxation** is the missing time and 2 % of the period, rounded up to the next step. Tools stop optimizing once the timing is met, so a path that gets longer with the period needs a second step at times.
+- **`max_fmax`** follows the length of the longest path if this gains more than 10 %, tries 10 % less otherwise, and then halves the interval between the last period that works and the first that does not.
+- **DRC violations** lower the utilization by 10 %, or by 20 % from 100 violations on. **Hold violations** lower it by 10 %, since buffers need space.
+- **A failed flow** lowers the utilization by 20 %. After three failures in a row, or if the first stage has failed, the auto-tuner stops, since the settings are not the reason then.
+- **`score`** is 1 for a baseline that meets the constraints and grows with every improvement. It is below 0 if they are not met. Scores of different runs cannot be compared.
+- **`best_trial_index` is one of `trials[].index`,** which start at 1. It is `null`, and `best_overrides` is empty, as long as no trial meets the constraints. `converged` is then `false` in the end, also if the auto-tuner stopped early because nothing can help.
+- **`require_timing_clean: false`** has no effect on `close_timing` and `max_fmax`.
+- **Missing results:** with `target_node_id`, violations that nobody has looked for yet do not count. Without it, a trial without a DRC count does not meet the constraints, and its `error` says so.
+- **`min_power`** only slows the clock down if the clock was asked for as a knob. Otherwise, the slowest clock would always win.
+- **Directories:** a trial has a directory of its own, `.openhighway-work/<project_id>-<tune_id>-<index>/`, with its layout and its `run.log`. Like those of sweeps, they are not removed with the project's results.
+- **After a restart,** an auto-tuner that was active is shown as cancelled.
+
+### 6.5 Command line
+`openhighway cosim`, `padring`, `slurm` and `autotune` do the same without a server, each with `--json`. Ctrl-C cancels a co-simulation or an auto-tuner.

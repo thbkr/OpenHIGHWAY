@@ -1,7 +1,7 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, FlowGraph, LogLine, MonteCarloRecord, NodeStatus, RegressionRecord, RunMetrics,
-    RunRecord, SweepRecord,
+    AppEvent, AutoTuneRecord, FlowGraph, LogLine, MonteCarloRecord, NodeStatus, RegressionRecord,
+    RunMetrics, RunRecord, SweepRecord,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -21,6 +21,8 @@ const FINISHED_HISTORY: usize = 64;
 const FINISHED_MONTE_CARLO: usize = 8;
 /// The same for regressions, which can have many tests.
 const FINISHED_REGRESSIONS: usize = 8;
+/// The same for the auto-tuner, which can have many trials.
+const FINISHED_AUTO_TUNES: usize = 8;
 
 struct LiveRun {
     graph: FlowGraph,
@@ -38,6 +40,8 @@ struct HubState {
     finished_monte_carlo: VecDeque<MonteCarloRecord>,
     live_regressions: BTreeMap<String, RegressionRecord>,
     finished_regressions: VecDeque<RegressionRecord>,
+    live_auto_tunes: BTreeMap<String, AutoTuneRecord>,
+    finished_auto_tunes: VecDeque<AutoTuneRecord>,
 }
 
 fn remember<T>(finished: &mut VecDeque<T>, record: T, limit: usize) {
@@ -124,6 +128,16 @@ impl HubState {
                     self.live_regressions.insert(id, run.clone());
                 }
             }
+            AppEvent::AutoTuneUpdated { run } => {
+                if run.completed {
+                    self.live_auto_tunes.remove(&run.tune_id);
+                    let finished = &mut self.finished_auto_tunes;
+                    remember(finished, run.clone(), FINISHED_AUTO_TUNES);
+                } else {
+                    let id = run.tune_id.clone();
+                    self.live_auto_tunes.insert(id, run.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -149,6 +163,8 @@ impl HubState {
         events.extend(monte_carlo.map(|run| AppEvent::MonteCarloUpdated { run }));
         let regressions = self.live_regressions.values().cloned();
         events.extend(regressions.map(|run| AppEvent::RegressionUpdated { run }));
+        let auto_tunes = self.live_auto_tunes.values().cloned();
+        events.extend(auto_tunes.map(|run| AppEvent::AutoTuneUpdated { run }));
         events
     }
 }
@@ -214,6 +230,13 @@ impl EventHub {
         finished.find(|run| run.reg_id == reg_id).cloned()
     }
 
+    /// An auto-tuner that ended recently.
+    pub(crate) fn finished_auto_tune(&self, tune_id: &str) -> Option<AutoTuneRecord> {
+        let state = self.lock();
+        let mut finished = state.finished_auto_tunes.iter();
+        finished.find(|run| run.tune_id == tune_id).cloned()
+    }
+
     pub(crate) fn subscribe(self: &Arc<Self>) -> EventStream {
         let state = self.lock();
         EventStream {
@@ -223,6 +246,7 @@ impl EventHub {
             open_sweeps: HashSet::new(),
             open_monte_carlo: HashSet::new(),
             open_regressions: HashSet::new(),
+            open_auto_tunes: HashSet::new(),
             hub: Arc::clone(self),
         }
     }
@@ -232,9 +256,9 @@ impl EventHub {
 ///
 /// It starts with a `RunStarted` (current node statuses included) for every run already in
 /// progress, a `SweepUpdated` for every active sweep, a `MonteCarloUpdated` for every active Monte
-/// Carlo analysis, and a `RegressionUpdated` for every active regression. A client too slow to keep up
-/// loses buffered events, gets an `Error` event saying so, and is then brought up to date the same
-/// way, so it never misses that a run has ended.
+/// Carlo analysis, a `RegressionUpdated` for every active regression, and an `AutoTuneUpdated` for every
+/// active auto-tuner. A client too slow to keep up loses buffered events, gets an `Error` event saying
+/// so, and is then brought up to date the same way, so it never misses that a run has ended.
 pub struct EventStream {
     hub: Arc<EventHub>,
     rx: broadcast::Receiver<AppEvent>,
@@ -247,6 +271,8 @@ pub struct EventStream {
     open_monte_carlo: HashSet<String>,
     /// The same for regressions.
     open_regressions: HashSet<String>,
+    /// The same for auto-tuners.
+    open_auto_tunes: HashSet<String>,
 }
 
 impl EventStream {
@@ -288,6 +314,12 @@ impl EventStream {
                 }
                 AppEvent::RegressionUpdated { run } => {
                     self.open_regressions.insert(run.reg_id.clone());
+                }
+                AppEvent::AutoTuneUpdated { run } if run.completed => {
+                    self.open_auto_tunes.remove(&run.tune_id);
+                }
+                AppEvent::AutoTuneUpdated { run } => {
+                    self.open_auto_tunes.insert(run.tune_id.clone());
                 }
                 _ => {}
             }
@@ -346,6 +378,10 @@ impl EventStream {
         let ended = regressions.filter(|run| self.open_regressions.contains(&run.reg_id));
         self.pending
             .extend(ended.map(|run| AppEvent::RegressionUpdated { run: run.clone() }));
+        let auto_tunes = state.finished_auto_tunes.iter();
+        let ended = auto_tunes.filter(|run| self.open_auto_tunes.contains(&run.tune_id));
+        self.pending
+            .extend(ended.map(|run| AppEvent::AutoTuneUpdated { run: run.clone() }));
         self.pending.extend(state.snapshot());
     }
 }

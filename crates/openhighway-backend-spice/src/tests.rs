@@ -253,6 +253,22 @@ fn adapts_xschem_netlists_to_corners() {
     );
 }
 
+#[test]
+fn tells_others_the_models_of_a_corner() {
+    let models = config::device_models("gf180mcuD", " ss_125c_2v97 ", "pdk").unwrap();
+    assert_eq!(models.files, ["design.ngspice", "sm141064.ngspice"]);
+    assert_eq!((models.temperature_c, models.supply_v), (125.0, Some(2.97)));
+    let mos = ".lib \"pdk/libs.tech/ngspice/sm141064.ngspice\" ss";
+    assert!(models.cards.iter().any(|card| card == mos), "{models:?}");
+    // The supply is somebody else's if the corner has none.
+    let models = config::device_models("sky130A", "tt_25c", "pdk").unwrap();
+    assert_eq!((models.cards.len(), models.supply_v), (1, None));
+    // Unknown PDKs have none.
+    let models = config::device_models("asap7", "tt_25c", "pdk").unwrap();
+    assert!(models.cards.is_empty() && models.files.is_empty());
+    assert!(config::device_models("sky130A", "warm", "pdk").is_err());
+}
+
 fn evaluate(
     log: &str,
     ac_raw: Option<&str>,

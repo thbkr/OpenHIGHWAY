@@ -1,8 +1,8 @@
 //! Turns ngspice logs and waveforms into `AnalogCornerMetrics`.
 
-use openhighway_backend_common::is_identifier;
 use openhighway_core::{AnalogCornerMetrics, BodeStabilityMarkers};
 use openhighway_reports::DeviceTable;
+use openhighway_reports::ngspice::{failed_measurement, is_fatal, measurement};
 use openhighway_waveform::bode_markers;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -12,15 +12,6 @@ use crate::setup::SETUP_MARK;
 
 /// Names of internal quantities of the generated testbench.
 pub(crate) const INTERNAL_PREFIX: &str = "tb_";
-
-/// Printed when a simulation fails. The exit code is not enough: a `.control` section that ends
-/// with `quit` hides the failure.
-const FATAL: [&str; 4] = [
-    "simulation(s) aborted",
-    "Simulation interrupted due to error",
-    "there aren't any circuits loaded",
-    "no circuit loaded",
-];
 
 /// Results of `.meas` cards, and of `meas` and `print` commands.
 #[derive(Debug, Default, PartialEq)]
@@ -48,7 +39,7 @@ impl Measurements {
 pub(crate) fn parse_log(log: &str) -> Measurements {
     let mut found = Measurements::default();
     for line in log.lines().map(str::trim) {
-        if found.fatal.is_none() && FATAL.iter().any(|text| line.contains(text)) {
+        if found.fatal.is_none() && is_fatal(line) {
             found.fatal = Some(line.into());
         }
         if let Some(name) = failed_measurement(line) {
@@ -65,25 +56,6 @@ pub(crate) fn parse_log(log: &str) -> Measurements {
         }
     }
     found
-}
-
-/// `vm  =  8.09e-01 from=  0.0e+00 to=  1.0e-07` -> `("vm", 0.809)`
-fn measurement(line: &str) -> Option<(String, f64)> {
-    let (name, rest) = line.split_once('=')?;
-    let name = name.trim().to_ascii_lowercase();
-    let mut words = rest.split_whitespace();
-    let value: f64 = words.next()?.parse().ok()?;
-    // Only details such as `from=`, `at=` or `targ=` may follow, otherwise this is some message.
-    let details = words.next().is_none_or(|word| word.contains('='));
-    (is_identifier(&name) && details && value.is_finite()).then_some((name, value))
-}
-
-/// `.meas ac ugbw_hz when vdb(out)=0 fall=1 failed!` -> `ugbw_hz`
-fn failed_measurement(line: &str) -> Option<String> {
-    let words: Vec<&str> = line.strip_suffix("failed!")?.split_whitespace().collect();
-    let command = words.first()?.trim_start_matches('.').to_ascii_lowercase();
-    let name = words.get(2)?.to_ascii_lowercase();
-    command.starts_with("meas").then_some(name)
 }
 
 /// Common names of a quantity that `AnalogCornerMetrics` has a field for, each with the factor

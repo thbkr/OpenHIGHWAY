@@ -19,10 +19,14 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod analog;
+mod autotune;
+mod cosim;
+mod padring;
 mod review;
 mod run;
 mod signoff;
 mod sim;
+mod slurm;
 mod sweep;
 mod verify;
 
@@ -272,6 +276,15 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Simulate RTL together with a circuit, with Verilator and ngspice. Ctrl-C cancels it
+    Cosim(cosim::CosimArgs),
+    /// Check the I/O padring of a chip, and generate its Verilog wrapper, the script that places it, and
+    /// a map of the pads
+    Padring(padring::PadringArgs),
+    /// Look for better settings of a flow, one run after the other
+    Autotune(autotune::AutoTuneArgs),
+    /// Show the queue of a Slurm cluster, or cancel a job
+    Slurm(slurm::SlurmArgs),
     /// Check, extract and package the layouts of analog circuits
     #[command(subcommand)]
     Analog(analog::AnalogCommands),
@@ -663,6 +676,10 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             };
             return review::inspect(workspace.root()?, &request, json);
         }
+        Commands::Cosim(args) => return cosim::run(args).await,
+        Commands::Padring(args) => return padring::run(args),
+        Commands::Autotune(args) => return autotune::run(args).await,
+        Commands::Slurm(args) => return slurm::run(args).await,
         Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {
             waveform,

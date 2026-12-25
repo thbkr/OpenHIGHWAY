@@ -1,12 +1,14 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
-    DeepScanResponse, DesignDomain, DiagnosticSeverity, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, LecRequest, LecResult, LvsResult,
-    MonteCarloRecord, MonteCarloRequest, PreflightIssue, PreflightRequest, PreflightResponse,
-    ProjectManifest, RegressionRecord, RegressionRequest, Result, RtlLintRequest, RtlLintResponse,
-    RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SchematicPreviewRequest,
-    SchematicPreviewResponse, SweepRecord, SweepRequest, TapeoutExportRequest,
+    AppEvent, AutoTuneRecord, AutoTuneRequest, CancelLvsResponse, CancelSimResponse,
+    CleanWorkResponse, CoreError, DeepScanRequest, DeepScanResponse, DesignDomain,
+    DiagnosticSeverity, DoctorReport, ExecutionTargetConfig, ExtractOdbDefRequest,
+    ExtractOdbDefResponse, LecRequest, LecResult, LogSeverity, LvsResult, MixedSignalCosimRequest,
+    MixedSignalCosimResult, MonteCarloRecord, MonteCarloRequest, PreflightIssue, PreflightRequest,
+    PreflightResponse, ProjectManifest, RegressionRecord, RegressionRequest, Result,
+    RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
+    SchematicPreviewRequest, SchematicPreviewResponse, SlurmCancelRequest, SlurmCancelResponse,
+    SlurmClusterStatus, SlurmStatusRequest, SweepRecord, SweepRequest, TapeoutExportRequest,
     TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
@@ -22,6 +24,8 @@ use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
 use crate::analog::AnalogJobs;
+use crate::auto_tune::{ActiveAutoTunes, AutoTune, saved_auto_tunes};
+use crate::cosim::{self, Cosim};
 use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
@@ -35,6 +39,7 @@ use crate::regression::{ActiveRegressions, Regression, saved_regressions};
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
+use crate::slurm;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 use crate::tapeout::Tapeout;
 use crate::trr::Trr;
@@ -76,6 +81,7 @@ pub struct RunManager {
     sweeps: ActiveSweeps,
     monte_carlo: ActiveMonteCarlo,
     regressions: ActiveRegressions,
+    auto_tunes: ActiveAutoTunes,
     simulating: ActiveJobs,
     /// Projects with a database that is being read.
     extracting: Projects,
@@ -85,6 +91,8 @@ pub struct RunManager {
     proving: ActiveJobs,
     /// Projects with a layout that is being packed.
     packing: ActiveJobs,
+    /// Projects with RTL that is being simulated together with a circuit.
+    cosimulating: ActiveJobs,
     /// Projects with an analog layout that is being worked on.
     pub(crate) analog: AnalogJobs,
     /// OpenROAD needs much memory, so databases are read one after the other.
@@ -170,11 +178,13 @@ impl RunManager {
             sweeps: ActiveSweeps::default(),
             monte_carlo: ActiveMonteCarlo::default(),
             regressions: ActiveRegressions::default(),
+            auto_tunes: ActiveAutoTunes::default(),
             simulating: ActiveJobs::default(),
             extracting: Projects::default(),
             comparing: ActiveJobs::default(),
             proving: ActiveJobs::default(),
             packing: ActiveJobs::default(),
+            cosimulating: ActiveJobs::default(),
             analog: AnalogJobs::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
@@ -547,6 +557,78 @@ impl RunManager {
         blocking(move || saved_regressions(&root, &project_id, active)).await
     }
 
+    /// Validates the request, then runs the flow in the background with settings that depend on the
+    /// results so far. `AutoTuneUpdated` events tell about its progress. Returns the record as it is at
+    /// the start.
+    pub async fn start_auto_tune(&self, request: AutoTuneRequest) -> Result<AutoTuneRecord> {
+        let project_id = request.project.id.clone();
+        let backend = Arc::clone(self.backend(&request.project.backend_id)?);
+        // Before the project is examined, and again in the end.
+        self.require_no_auto_tune(&lock(&self.auto_tunes), &project_id)?;
+        let (root, hub) = (self.workspace_root(), Arc::clone(&self.hub));
+        let tune = blocking(move || {
+            let images = backend.docker_images();
+            let runtime = build_runtime(&request.project.target, root.clone(), images);
+            backend.check_files(&request.project, &Workspace::open(&root)?)?;
+            AutoTune::new(request, backend, Arc::from(runtime), root, hub)
+        })
+        .await?;
+        let record = tune.record().clone();
+        {
+            let mut active = lock(&self.auto_tunes);
+            self.require_no_auto_tune(&active, &project_id)?;
+            self.require_not_cleaning(&project_id)?;
+            if self.tasks.is_closed() {
+                return Err(CoreError::Runtime("shutting down".into()));
+            }
+            active.insert(record.tune_id.clone(), tune.handle());
+        }
+        self.tasks.spawn(tune.execute(Arc::clone(&self.auto_tunes)));
+        Ok(record)
+    }
+
+    fn require_no_auto_tune(
+        &self,
+        active: &BTreeMap<String, crate::auto_tune::Handle>,
+        project_id: &str,
+    ) -> Result<()> {
+        let mut active = active.iter();
+        match active.find(|(_, tune)| tune.project_id == project_id) {
+            Some((id, _)) => Err(CoreError::Conflict(format!(
+                "project '{project_id}' already has an active auto-tuner ('{id}')"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops an auto-tuner, and waits until its trial is stopped and the next one can be started. Returns
+    /// the final record, also if it has just ended by itself.
+    pub async fn cancel_auto_tune(&self, tune_id: &str) -> Result<AutoTuneRecord> {
+        let tune = lock(&self.auto_tunes).get(tune_id).cloned();
+        let Some(tune) = tune else {
+            let finished = self.hub.finished_auto_tune(tune_id);
+            return finished
+                .ok_or_else(|| CoreError::NotFound(format!("active auto-tuner '{tune_id}'")));
+        };
+        tune.cancel.cancel();
+        // Processes that do not react are stopped in the end, too.
+        let _ = tokio::time::timeout(CANCEL_WAIT, tune.ended.cancelled()).await;
+        let record = lock(&tune.record).clone();
+        Ok(record)
+    }
+
+    /// Runs of the auto-tuner of a project including an active one, the latest one last.
+    pub async fn list_auto_tunes(&self, project_id: String) -> Result<Vec<AutoTuneRecord>> {
+        let root = self.workspace_root();
+        // Before reading the file: one is saved before it is removed here.
+        let active: Vec<AutoTuneRecord> = {
+            let active = lock(&self.auto_tunes);
+            let own = active.values().filter(|tune| tune.project_id == project_id);
+            own.map(|tune| lock(&tune.record).clone()).collect()
+        };
+        blocking(move || saved_auto_tunes(&root, &project_id, active)).await
+    }
+
     /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
     /// the tools are part of it, and so is a cancellation. Its output is published while it runs,
     /// as the log of a run with the id `sim-<project id>`. Dropping the future stops the simulation.
@@ -583,6 +665,94 @@ impl RunManager {
         CancelSimResponse {
             cancelled: cancel_job(&self.simulating, project_id).await,
         }
+    }
+
+    /// Simulates RTL together with a circuit: Verilator compiles the RTL into a library that ngspice
+    /// loads. Failures of the tools are part of the result. Its progress is published while it runs, as the
+    /// log of a run with the id `cosim-<project id>`. Fails with `Cancelled` if it is cancelled. Dropping
+    /// the future stops it.
+    pub async fn run_mixed_signal_cosim(
+        &self,
+        request: MixedSignalCosimRequest,
+    ) -> Result<MixedSignalCosimResult> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let backend = self.backend(&request.project.backend_id).cloned().ok();
+        // Whatever the project is made with, this one knows the devices of the PDK.
+        let simulator = self.backends.get("spice").cloned();
+        let cancel = self.stopping.child_token();
+        let _cosimulating = {
+            let mut cosimulating = lock(&self.cosimulating);
+            self.require_not_cleaning(&project_id)?;
+            if cosimulating.contains_key(&project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' already has a running co-simulation"
+                )));
+            }
+            JobClaim::new(&self.cosimulating, &mut cosimulating, &project_id, &cancel)
+        };
+        let own_root = root.clone();
+        let cosim = blocking(move || {
+            let rtl = backend.and_then(|backend| backend.rtl_options(&request.project).ok());
+            Cosim::new(request, rtl, simulator.as_deref(), own_root)
+        })
+        .await?;
+        let hub = Arc::clone(&self.hub);
+        let mut log = LiveLog::create(cosim::NODE, hub, &project_id, root).await;
+        let result = cosim.run(&cancel, &mut log).await;
+        // Whatever happens after it was cancelled is the consequence of that.
+        let result = match cancel.is_cancelled() {
+            true => Err(CoreError::Cancelled),
+            false => result,
+        };
+        let (severity, text) = match &result {
+            Ok(result) => match &result.error {
+                None => {
+                    let seconds = result.duration_ms as f64 / 1e3;
+                    let text = format!("Co-simulation finished after {seconds:.1} s");
+                    (LogSeverity::Info, text)
+                }
+                Some(error) => (LogSeverity::Error, error.clone()),
+            },
+            Err(CoreError::Cancelled) => {
+                (LogSeverity::Warning, "Co-simulation was cancelled".into())
+            }
+            Err(e) => (LogSeverity::Error, e.to_string()),
+        };
+        log.end(severity, text).await;
+        result
+    }
+
+    /// Stops the co-simulation of a project, and waits until the next one can be started. Tells whether
+    /// there was one. The pending [`Self::run_mixed_signal_cosim`] fails with `Cancelled`.
+    pub async fn cancel_mixed_signal_cosim(&self, project_id: &str) -> CancelLvsResponse {
+        CancelLvsResponse {
+            cancelled: cancel_job(&self.cosimulating, project_id).await,
+        }
+    }
+
+    /// Partitions and jobs of the Slurm cluster of a target. Not having one is no failure. Dropping the
+    /// future stops it.
+    pub async fn slurm_status(&self, request: SlurmStatusRequest) -> SlurmClusterStatus {
+        slurm::status(
+            &request,
+            self.workspace_root(),
+            &self.stopping.child_token(),
+        )
+        .await
+    }
+
+    /// Cancels a Slurm job. Fails only if this is not the ID of a job.
+    pub async fn cancel_slurm_job(
+        &self,
+        request: SlurmCancelRequest,
+    ) -> Result<SlurmCancelResponse> {
+        slurm::cancel(
+            &request,
+            self.workspace_root(),
+            &self.stopping.child_token(),
+        )
+        .await
     }
 
     /// Checks the RTL of a project, or some files, with a linter. Dropping the future stops it.
@@ -833,7 +1003,7 @@ impl RunManager {
     }
 
     /// Deletes the results of a project, by default except for its history of runs, sweeps, Monte Carlo
-    /// analyses and regressions. Fails with `Conflict` while something runs, and nothing can start before it
+    /// analyses, regressions and auto-tuners. Fails with `Conflict` while something runs, and nothing can start before it
     /// is done.
     pub async fn clean_project(
         &self,
@@ -845,11 +1015,13 @@ impl RunManager {
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
             let regressions = lock(&self.regressions);
+            let auto_tunes = lock(&self.auto_tunes);
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
             let comparing = lock(&self.comparing);
             let proving = lock(&self.proving);
             let packing = lock(&self.packing);
+            let cosimulating = lock(&self.cosimulating);
             let analog = self.analog.all().map(|(what, jobs)| (what, lock(jobs)));
             let mut analog = analog.iter();
             let running = if active.values().any(|r| r.project_id == project_id) {
@@ -860,6 +1032,8 @@ impl RunManager {
                 Some("Monte Carlo analysis")
             } else if regressions.values().any(|r| r.project_id == project_id) {
                 Some("regression")
+            } else if auto_tunes.values().any(|t| t.project_id == project_id) {
+                Some("auto-tuner")
             } else if simulating.contains_key(&project_id) {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
@@ -870,6 +1044,8 @@ impl RunManager {
                 Some("LEC")
             } else if packing.contains_key(&project_id) {
                 Some("export")
+            } else if cosimulating.contains_key(&project_id) {
+                Some("co-simulation")
             } else {
                 let job = analog.find(|(_, jobs)| jobs.contains_key(&project_id));
                 job.map(|(what, _)| *what)
@@ -902,12 +1078,14 @@ impl RunManager {
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
             let regressions = lock(&self.regressions);
+            let auto_tunes = lock(&self.auto_tunes);
             self.tasks.close();
             self.stopping.cancel();
             active.values().for_each(|run| run.cancel.cancel());
             sweeps.values().for_each(|sweep| sweep.cancel.cancel());
             monte_carlo.values().for_each(|run| run.cancel.cancel());
             regressions.values().for_each(|run| run.cancel.cancel());
+            auto_tunes.values().for_each(|tune| tune.cancel.cancel());
         }
         self.tasks.wait().await;
         // They belong to whoever asked for them, but their containers would outlive the application.
@@ -916,6 +1094,7 @@ impl RunManager {
             &self.comparing,
             &self.proving,
             &self.packing,
+            &self.cosimulating,
         ];
         let analog = self.analog.all().map(|(_, jobs)| jobs);
         let ended: Vec<CancellationToken> = jobs

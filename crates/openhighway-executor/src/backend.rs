@@ -146,6 +146,12 @@ pub trait ExecutableBackend: FlowBackend {
     ) -> Result<TrialOutcome> {
         Err(no_monte_carlo(&request.project))
     }
+
+    /// How a netlist loads the devices of a PDK of a foundry for a corner such as `tt_25c`. `dir` is the
+    /// directory of the PDK, seen from the netlist. None if the backend does not simulate circuits.
+    fn device_models(&self, _pdk: &str, _corner: &str, _dir: &str) -> Result<Option<DeviceModels>> {
+        Ok(None)
+    }
 }
 
 fn no_monte_carlo(project: &ProjectManifest) -> CoreError {
@@ -153,6 +159,18 @@ fn no_monte_carlo(project: &ProjectManifest) -> CoreError {
         "backend '{}' has no Monte Carlo analysis",
         project.backend_id
     ))
+}
+
+/// The operating condition of a circuit, and the models of its devices.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DeviceModels {
+    /// Lines of a netlist that load the models. Empty if none are known for the PDK.
+    pub cards: Vec<String>,
+    /// Names of the files that they load, without directories.
+    pub files: Vec<String>,
+    pub temperature_c: f64,
+    /// In volts, if the name of the corner tells it: `ss_125c_1v62`
+    pub supply_v: Option<f64>,
 }
 
 /// What a backend knows about a Monte Carlo analysis before it runs.

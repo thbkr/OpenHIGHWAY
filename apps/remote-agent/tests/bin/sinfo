@@ -1,2 +1,5 @@
 #!/bin/sh
-case "$*" in *--partition=eda*) echo eda ;; esac
+case "$*" in
+  *--partition=eda*) echo eda ;;
+  "-h -o %P|%a|%D|%F|%C|%l") echo 'eda*|up|2|1/1/0/2|16/48/0/64|1-00:00:00' ;;
+esac

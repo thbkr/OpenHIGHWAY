@@ -863,6 +863,35 @@ async fn lagging_subscriber_learns_that_a_sweep_has_ended() {
 }
 
 #[tokio::test]
+async fn lagging_subscriber_learns_that_an_auto_tuner_has_ended() {
+    let hub = Arc::new(EventHub::with_capacity(2));
+    let update = |id: &str, completed| {
+        let record = serde_json::json!({
+            "tune_id": id, "project_id": "p", "backend_id": "", "pdk": "",
+            "objective": "close_timing", "knobs": [], "max_trials": 8, "completed_trials": 0,
+            "best_trial_index": null, "converged": false, "started_at": Utc::now(),
+            "finished_at": null, "completed": completed, "cancelled": false, "trials": [],
+        });
+        let run = serde_json::from_value(record).unwrap();
+        AppEvent::AutoTuneUpdated { run }
+    };
+    let mut stream = hub.subscribe();
+    hub.publish(update("ends", false));
+    next(&mut stream).await;
+    hub.publish(update("ends", true));
+    for _ in 0..4 {
+        hub.publish(update("live", false));
+    }
+    assert!(matches!(next(&mut stream).await, AppEvent::Error { .. }));
+    for expected in [("ends", true), ("live", false)] {
+        let AppEvent::AutoTuneUpdated { run } = next(&mut stream).await else {
+            panic!("expected an auto-tuner")
+        };
+        assert_eq!((&*run.tune_id, run.completed), expected);
+    }
+}
+
+#[tokio::test]
 async fn results_are_only_cleaned_while_nothing_runs() {
     use serde_json::json;
     let backend = Arc::new(FakeBackend::default());
