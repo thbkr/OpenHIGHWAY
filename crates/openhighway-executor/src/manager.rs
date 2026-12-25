@@ -6,7 +6,8 @@ use openhighway_core::{
     MixedSignalCosimRequest, MixedSignalCosimResult, MonteCarloRecord, MonteCarloRequest,
     PreflightIssue, PreflightRequest, PreflightResponse, ProjectManifest, RegressionRecord,
     RegressionRequest, Result, RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult,
-    RunLvsRequest, RunRecord, SchematicPreviewRequest, SchematicPreviewResponse, SweepRecord,
+    RunLvsRequest, RunRecord, SchematicPreviewRequest, SchematicPreviewResponse,
+    SlurmCancelRequest, SlurmCancelResponse, SlurmClusterStatus, SlurmStatusRequest, SweepRecord,
     SweepRequest, TapeoutExportRequest, TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
@@ -36,6 +37,7 @@ use crate::regression::{ActiveRegressions, Regression, saved_regressions};
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
+use crate::slurm;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 use crate::tapeout::Tapeout;
 use crate::trr::Trr;
@@ -651,6 +653,30 @@ impl RunManager {
         CancelLvsResponse {
             cancelled: cancel_job(&self.cosimulating, project_id).await,
         }
+    }
+
+    /// Partitions and jobs of the Slurm cluster of a target. Not having one is no failure. Dropping the
+    /// future stops it.
+    pub async fn slurm_status(&self, request: SlurmStatusRequest) -> SlurmClusterStatus {
+        slurm::status(
+            &request,
+            self.workspace_root(),
+            &self.stopping.child_token(),
+        )
+        .await
+    }
+
+    /// Cancels a Slurm job. Fails only if this is not the ID of a job.
+    pub async fn cancel_slurm_job(
+        &self,
+        request: SlurmCancelRequest,
+    ) -> Result<SlurmCancelResponse> {
+        slurm::cancel(
+            &request,
+            self.workspace_root(),
+            &self.stopping.child_token(),
+        )
+        .await
     }
 
     /// Checks the RTL of a project, or some files, with a linter. Dropping the future stops it.

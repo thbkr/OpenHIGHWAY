@@ -25,6 +25,7 @@ mod review;
 mod run;
 mod signoff;
 mod sim;
+mod slurm;
 mod sweep;
 mod verify;
 
@@ -279,6 +280,8 @@ enum Commands {
     /// Check the I/O padring of a chip, and generate its Verilog wrapper, the script that places it, and
     /// a map of the pads
     Padring(padring::PadringArgs),
+    /// Show the queue of a Slurm cluster, or cancel a job
+    Slurm(slurm::SlurmArgs),
     /// Check, extract and package the layouts of analog circuits
     #[command(subcommand)]
     Analog(analog::AnalogCommands),
@@ -672,6 +675,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
         }
         Commands::Cosim(args) => return cosim::run(args).await,
         Commands::Padring(args) => return padring::run(args),
+        Commands::Slurm(args) => return slurm::run(args).await,
         Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {
             waveform,

@@ -26,6 +26,7 @@ mod rtl_sim;
 mod run;
 mod schematic;
 mod script;
+mod slurm;
 pub mod spice;
 mod svg;
 mod sweep;
