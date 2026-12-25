@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 
 use crate::LibreLaneBackend;
 use crate::config::{self, CONFIG_JSON, input_files, tool_settings};
-use crate::floorplan::{macro_lefs, stub_file};
+use crate::floorplan::{library_copy, macro_lefs, stub_file, without_short_transitions};
 use crate::reports::{self, METRICS};
 use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
@@ -309,8 +309,10 @@ impl ExecutableBackend for LibreLaneBackend {
                 views.remove("vh");
             }
         }
-        files.insert(CONFIG_JSON.into(), config::to_text(&config)?);
+        // Also those that the flow only gets a copy of, since the copy depends on them.
         let sources = input_files(&config);
+        self.relax_libraries(ctx, &mut config, &mut files).await?;
+        files.insert(CONFIG_JSON.into(), config::to_text(&config)?);
         let uploaded = ctx.runtime.sync_inputs(&sources).await?;
         if uploaded > 0 {
             let text = format!("Uploaded {uploaded} of {} source files", sources.len());
@@ -372,6 +374,46 @@ impl ExecutableBackend for LibreLaneBackend {
 }
 
 impl LibreLaneBackend {
+    /// Replaces Liberty files that LibreLane would stop because of. See [`without_short_transitions`].
+    async fn relax_libraries(
+        &self,
+        ctx: &ExecContext,
+        config: &mut Value,
+        files: &mut BTreeMap<String, String>,
+    ) -> Result<()> {
+        if !ctx.project.pdk.starts_with("sky130") {
+            return Ok(());
+        }
+        for reference in &ctx.project.macros {
+            let Some(path) = &reference.lib_path else {
+                continue;
+            };
+            // Another one may come from the additional settings.
+            let views = config["MACROS"].get_mut(&reference.name);
+            let library = views.and_then(|views| views.get_mut("lib"));
+            let Some(library) = library.filter(|library| **library == json!({ "*": [path] }))
+            else {
+                continue;
+            };
+            let texts = ctx.texts(vec![path.clone()]).await?;
+            let Some(relaxed) = texts
+                .first()
+                .and_then(|(_, t)| without_short_transitions(t))
+            else {
+                continue;
+            };
+            let copy = library_copy(&reference.name);
+            *library = json!({ "*": [format!("dir::{copy}")] });
+            files.insert(copy, relaxed);
+            let text = format!(
+                "'{path}' limits transitions to less than any cell can drive, which would stop the flow (RSZ-0090). It gets a copy without these limits, so those of LibreLane count for the pins of '{}'",
+                reference.name
+            );
+            ctx.log(LogSeverity::Warning, text).await;
+        }
+        Ok(())
+    }
+
     /// Runs the steps of a stage and collects what they left.
     async fn run_stage(
         &self,

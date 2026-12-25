@@ -1,5 +1,6 @@
 use openhighway_core::{
-    DiagnosticSeverity, PreflightIssue, PreflightRequest, ProjectManifest, RtlScanReport,
+    DiagnosticSeverity, PreflightIssue, PreflightRequest, ProjectManifest, QuickFixAction,
+    RtlScanReport,
 };
 use openhighway_workspace::Workspace;
 use serde_json::json;
@@ -389,6 +390,33 @@ fn preflight_finds_missing_modules() {
     let (nangate45, asap7) = (on("nangate45"), on("asap7"));
     assert!(nangate45.contains("INVx1_ASAP7_75t_R") && !nangate45.contains("INV_X4"));
     assert!(!asap7.contains("INVx1_ASAP7_75t_R") && asap7.contains("INV_X4"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn macros_of_orfs_have_no_parameters() {
+    let (dir, workspace) = sram_workspace("parameters");
+    let rtl = "module top (input clk);\n sky130_sram_tiny #(.VERBOSE(0), .DELAY(3)) u_ram (.clk0(clk));\nendmodule\n";
+    std::fs::write(dir.join("top.v"), rtl).unwrap();
+    let project = sram_project("orfs", &[]);
+    let found = issues(&workspace, &project);
+    assert_eq!(codes(&found), [("macro_parameters", true)]);
+    assert!(found[0].detail.contains("VERBOSE, DELAY of the macro"));
+    let fix = &found[0].quick_fix.as_ref().unwrap().action;
+    let QuickFixAction::SetConfig { key, value, .. } = fix else {
+        panic!("{fix:?}");
+    };
+
+    // slang takes them, and LibreLane gets a module that has them.
+    let mut slang = project.clone();
+    slang.config.insert(key.clone(), value.clone());
+    assert_eq!(codes(&issues(&workspace, &slang)), []);
+    let mut auto = project.clone();
+    std::fs::write(dir.join("p.sv"), "package p; endpackage\n").unwrap();
+    auto.source_files.push("p.sv".into());
+    assert_eq!(codes(&issues(&workspace, &auto)), []);
+    let librelane = sram_project("librelane", &[("u_ram", "N")]);
+    assert_eq!(codes(&issues(&workspace, &librelane)), []);
     std::fs::remove_dir_all(dir).unwrap();
 }
 

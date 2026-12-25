@@ -260,7 +260,7 @@ fn lef(name: &str) -> String {
 
 #[test]
 fn memories_come_with_all_their_files() {
-    let top = format!("module top (input clk); {RAM} #(.VERBOSE(0)) u_ram (.clk0(clk)); endmodule");
+    let top = format!("module top (input clk); {RAM} u_ram (.clk0(clk)); endmodule");
     let model =
         format!("module {RAM} (input clk0); always @(posedge clk0) #1 $display(1); endmodule");
     let lefs = [lef(RAM), lef("unused")];

@@ -425,8 +425,13 @@ pub(crate) fn missing_modules(
                 "Add the file that defines it, or register it as a macro if it is a hard block"
             }
         };
+        // Such as an instance in a branch of a generate block that is not taken.
+        let doubt = match is_certain {
+            true => "",
+            false => ". Not all of the design could be evaluated here, so it may not need this module",
+        };
         let message = format!(
-            "No source file has the module '{module}' of {}. {hint}",
+            "No source file has the module '{module}' of {}. {hint}{doubt}",
             quoted(&users)
         );
         MacroProblem::new(is_certain, "missing_module", None, message)

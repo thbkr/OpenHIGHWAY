@@ -245,11 +245,14 @@ impl ExecContext {
     /// Path and text of the Verilog sources, as far as they are in the workspace. Others are on the
     /// execution target only.
     pub async fn sources(&self) -> Result<Vec<(String, String)>> {
-        let (root, mut files) = (
-            self.workspace_root.clone(),
-            self.project.source_files.clone(),
-        );
+        let mut files = self.project.source_files.clone();
         files.retain(|file| is_verilog(file) || is_verilog_header(file));
+        self.texts(files).await
+    }
+
+    /// Path and text of those files that are in the workspace.
+    pub async fn texts(&self, files: Vec<String>) -> Result<Vec<(String, String)>> {
+        let root = self.workspace_root.clone();
         let read = move || {
             let texts = files.into_iter().filter_map(|file| {
                 let bytes = std::fs::read(root.join(&file)).ok()?;

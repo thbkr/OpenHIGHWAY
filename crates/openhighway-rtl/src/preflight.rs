@@ -4,7 +4,7 @@ use openhighway_core::{
     CoreError, DesignDomain, DiagnosticSeverity, ExecutionTargetConfig, PreflightIssue,
     PreflightRequest, PreflightResponse, ProjectManifest, QuickFix, QuickFixAction, Result,
 };
-use openhighway_workspace::{Workspace, is_circuit, map_setting};
+use openhighway_workspace::{Workspace, is_circuit, is_systemverilog, map_setting};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -14,7 +14,8 @@ use crate::macro_checks::{
     MacroProblem, behavioral_models, design as design_of, instance_problems, missing_modules,
     missing_stubs, power_problems, unplaced_problems,
 };
-use crate::macro_pins::listed;
+use crate::macro_pins::{given_parameters, listed};
+use crate::selection::defines_module;
 use crate::top::{self, Top};
 
 /// With this many pins, an area that is calculated from the cells is often too small for them.
@@ -255,7 +256,9 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     checks.add_macro_problems(power_problems(workspace, project));
     if is_complete {
         let sources = paths.iter().map(|path| path.to_string()).zip(texts.clone());
-        if let Some(design) = design_of(project, &sources.collect::<Vec<_>>()) {
+        let sources: Vec<(String, String)> = sources.collect();
+        check_macro_parameters(project, &sources, &mut checks);
+        if let Some(design) = design_of(project, &sources) {
             checks.add_macro_problems(missing_modules(project, &files, &design));
             checks.add_macro_problems(missing_stubs(workspace, project, &design));
             checks.add_macro_problems(instance_problems(project, &design.instances));
@@ -549,6 +552,58 @@ fn check_models(project: &ProjectManifest, files: &[File], checks: &mut Checks) 
             action: QuickFixAction::OpenFile {
                 path: path.into(),
                 line: None,
+            },
+        });
+    }
+}
+
+/// ORFS makes the modules of macros from their Liberty files, which know no parameters. Yosys then stops at
+/// instances that set some, as those of memories from OpenRAM often do. slang does not mind.
+fn check_macro_parameters(
+    project: &ProjectManifest,
+    sources: &[(String, String)],
+    checks: &mut Checks,
+) {
+    const KEY: &str = "hdl_frontend";
+    let extra = map_setting(project, "extra_mk_vars").unwrap_or_default();
+    let uses_slang = match text(project, KEY).as_str() {
+        "" | "auto" => project.source_files.iter().any(|f| is_systemverilog(f)),
+        frontend => frontend == "slang",
+    };
+    if project.backend_id != "orfs" || uses_slang || extra.contains_key("SYNTH_HDL_FRONTEND") {
+        return;
+    }
+    for reference in &project.macros {
+        let name = &reference.name;
+        let has_library = reference
+            .lib_path
+            .as_ref()
+            .is_some_and(|path| !path.trim().is_empty());
+        if !has_library || sources.iter().any(|(_, text)| defines_module(text, name)) {
+            continue;
+        }
+        let parameters = given_parameters(name, sources);
+        if parameters.is_empty() {
+            continue;
+        }
+        let detail = format!(
+            "The RTL sets {} of the macro '{name}', but ORFS knows it from its Liberty file, which has no parameters. Yosys stops at this. Read the sources with slang, or remove the parameters.",
+            parameters.join(", ")
+        );
+        let issue = checks.add(
+            DiagnosticSeverity::Error,
+            "macro_parameters",
+            "Macro has no parameters",
+            detail,
+        );
+        issue.quick_fix = Some(QuickFix {
+            id: "use_slang_frontend".into(),
+            label: "Read the sources with slang".into(),
+            description: format!("Sets '{KEY}' to 'slang'."),
+            action: QuickFixAction::SetConfig {
+                key: KEY.into(),
+                value: json!("slang"),
+                rerun_from_node: None,
             },
         });
     }

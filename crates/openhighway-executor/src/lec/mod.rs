@@ -5,6 +5,7 @@ use openhighway_core::{
     LogSeverity, Result,
 };
 use openhighway_rtl::lexer::is_identifier;
+use openhighway_rtl::macro_pins::given_parameters;
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{Workspace, is_plain_path, work_dir};
 use sha2::{Digest, Sha256};
@@ -15,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 use crate::RtlOptions;
 use crate::live_log::LiveLog;
 use crate::lvs::{MAGIC, WRITABLE_DIR, black_boxes};
+use crate::macro_stubs::{MacroModule, macro_modules};
 use crate::odb;
 use crate::pdk;
 use crate::results::{netlists, newest, newest_on_target};
@@ -253,7 +255,7 @@ impl Lec {
         // Before the tools read it. If it changes while they work, the result is not about the new one.
         let (rtl, root) = (self.rtl.clone(), self.workspace_root.clone());
         let rtl_sha256 = blocking(move || Ok(rtl_digest(&rtl, &root))).await?;
-        let macros = self.macro_libraries();
+        let macros = self.macro_views(&*runtime, cancel).await?;
         let files = self.rtl.files.iter().chain(&macros).chain(&self.netlist);
         // What is on the server only does not have to be sent there.
         let local = files.filter(|path| self.workspace_root.join(path).is_file());
@@ -291,15 +293,51 @@ impl Lec {
         Ok(result)
     }
 
-    /// Liberty files of the macros, which are black boxes.
-    fn macro_libraries(&self) -> Vec<String> {
-        let macros = self.request.project.macros.iter();
-        let files = macros.filter_map(|reference| reference.lib_path.as_deref());
-        let files = files.map(str::trim).filter(|file| is_plain_path(file));
-        let mut files: Vec<String> = files.filter(|f| !f.is_empty()).map(String::from).collect();
-        files.sort();
-        files.dedup();
-        files
+    /// Files that tell the ports of the macros, which are black boxes: their Liberty files, or empty modules.
+    /// Liberty files know no parameters, and Yosys stops at instances that set some.
+    async fn macro_views(
+        &self,
+        runtime: &dyn ExecutionRuntime,
+        cancel: &CancellationToken,
+    ) -> Result<Vec<String>> {
+        let project = &self.request.project;
+        if project.macros.is_empty() {
+            return Ok(vec![]);
+        }
+        let (root, files) = (self.workspace_root.clone(), self.rtl.files.clone());
+        let read = move || {
+            let texts = files.into_iter().filter_map(|file| {
+                let bytes = std::fs::read(root.join(&file)).ok()?;
+                Some((file, String::from_utf8_lossy(&bytes).into_owned()))
+            });
+            Ok(texts.collect::<Vec<_>>())
+        };
+        let sources = blocking(read).await?;
+        let (root, tool_root) = (&self.workspace_root, script::tool_root(&project.target));
+        let modules = macro_modules(project, &sources, root, runtime, tool_root, cancel).await?;
+        let mut views = Vec::new();
+        for (reference, (name, module)) in project.macros.iter().zip(modules) {
+            let library = reference.lib_path.as_deref().map(str::trim);
+            let library = library.filter(|file| !file.is_empty() && is_plain_path(file));
+            let has_parameters =
+                self.rtl.slang.is_none() && !given_parameters(&name, &sources).is_empty();
+            match module {
+                MacroModule::Stub(text) if library.is_none() || has_parameters => {
+                    let path = format!("{}/lec/{name}.bb.v", work_dir(&project.id));
+                    let file = self.workspace_root.join(&path);
+                    let write = move || {
+                        std::fs::create_dir_all(file.parent().expect("is in a directory"))?;
+                        Ok(std::fs::write(file, text)?)
+                    };
+                    blocking(write).await?;
+                    views.push(path);
+                }
+                _ => views.extend(library.map(String::from)),
+            }
+        }
+        views.sort();
+        views.dedup();
+        Ok(views)
     }
 
     fn setting(&self, key: &str) -> &str {

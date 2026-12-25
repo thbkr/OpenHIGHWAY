@@ -88,8 +88,10 @@ pub(crate) fn power_grid(cx: &Context) -> Vec<FlowDiagnostic> {
             "Power grid does not reach everything",
         ),
     };
-    let turned = cx.placements().iter();
-    let turned = turned.filter(|p| ["E", "W", "FE", "FW"].contains(&p.orientation.as_str()));
+    // Others have their supply pins in any direction.
+    let memories = cx.placements().iter();
+    let memories = memories.filter(|p| p.macro_name.starts_with("sky130_sram_"));
+    let turned = memories.filter(|p| ["E", "W", "FE", "FW"].contains(&p.orientation.as_str()));
     let turned: Vec<String> = turned
         .map(|p| format!("'{}' ({})", p.instance_name, p.orientation))
         .collect();
@@ -109,6 +111,9 @@ pub(crate) fn power_grid(cx: &Context) -> Vec<FlowDiagnostic> {
             );
         } else if !cx.project().macros.is_empty() {
             summary += " Turn the macro by 90 degrees, move it below a strap, or make its supply pins wider (2 um or more in sky130).";
+            if cx.is_librelane() {
+                summary += " The straps of LibreLane are far apart, with 153 um in sky130, so that a small macro may be between them. 'PDN_HPITCH' and 'PDN_VPITCH' in 'extra_json' bring them closer together.";
+            }
         }
         summary += " This has nothing to do with the space for wires.";
         summary

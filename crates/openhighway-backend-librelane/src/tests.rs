@@ -180,6 +180,9 @@ fn a_floorplan_places_macros_and_pins() {
     assert_eq!(config["PL_MACRO_HALO"], "10 6");
     assert_eq!(config["FP_MACRO_HORIZONTAL_HALO"], 10.0);
     assert_eq!(config["FP_MACRO_VERTICAL_HALO"], 6.0);
+    // Not over the rows of cells that begin there.
+    assert_eq!(config["PDN_VERTICAL_HALO"], 6.0);
+    assert_eq!(config.get("PDN_HORIZONTAL_HALO"), None);
     assert_eq!(config["FP_PIN_ORDER_CFG"], "dir::pin_order.cfg");
     let order = &files["pin_order.cfg"];
     let sections: Vec<&str> = order.split("\n\n").collect();
@@ -952,9 +955,11 @@ mod flow {
             RECT 3 3 6 3.5 ;\n RECT 0 4 9 5 ;\n END\n END VDD\n OBS\n LAYER met3 ;\n\
             RECT 1 1 8 8 ;\n END\nEND ram\n";
         std::fs::write(ws.0.join("ip/ram.lef"), lef).unwrap();
-        for file in ["ip/ram.gds", "ip/ram.lib"] {
-            std::fs::write(ws.0.join(file), "").unwrap();
-        }
+        std::fs::write(ws.0.join("ip/ram.gds"), "").unwrap();
+        let library = |limit: &str| {
+            format!("time_unit : \"1ns\";\npin (A) {{\n  max_transition : {limit};\n}}\n")
+        };
+        std::fs::write(ws.0.join("ip/ram.lib"), library("0.04")).unwrap();
         let mut project = project();
         project.macros = floorplanned().macros;
         let work = ws.0.join(".openhighway-work/proj-1");
@@ -983,6 +988,19 @@ mod flow {
             "-c MAGIC_DRC_MAGLEFS=.openhighway-work/proj-1/runs/openhighway/outlines/ram.mag"
         ));
         assert!(done.has_log("checks the macros from outside only: ram"));
+        // No cell could drive the pin fast enough.
+        let copy = json!({ "*": ["dir::ram.relaxed.lib"] });
+        assert_eq!(config()["MACROS"]["ram"]["lib"], copy);
+        let copy = std::fs::read_to_string(work.join("ram.relaxed.lib")).unwrap();
+        assert_eq!(copy, "time_unit : \"1ns\";\npin (A) {\n}\n");
+        assert!(done.has_log("RSZ-0090"));
+
+        // The timing depends on the file itself, too.
+        std::fs::write(ws.0.join("ip/ram.lib"), library("1.5")).unwrap();
+        let done = run(&ws, project.clone()).await;
+        assert_eq!(done.executed(), ALL);
+        let own = json!({ "*": ["ip/ram.lib"] });
+        assert_eq!(config()["MACROS"]["ram"]["lib"], own);
 
         // The user decides, and the sources have the module.
         let own = json!({ "MAGIC_DRC_USE_GDS": false });

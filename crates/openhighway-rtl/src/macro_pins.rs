@@ -230,24 +230,30 @@ pub fn macro_stub(info: &MacroLefInfo, name: &str, sources: &[(String, String)])
         return None;
     }
     let (pins, _) = classify(info, &[]);
-    let texts = sources.iter().filter(|(_, text)| text.contains(name));
-    let texts: Vec<String> = texts.map(|(_, text)| without_comments(text)).collect();
-    let mut parameters: Vec<&str> = Vec::new();
-    for text in &texts {
-        let tokens = tokens(text);
-        let used = (0..tokens.len()).filter(|i| tokens[*i] == name);
+    let parameters = given_parameters(name, sources);
+    let parameters: Vec<&str> = parameters.iter().map(String::as_str).collect();
+    Some(verilog(name, &pins, &parameters))
+}
+
+/// Names of the parameters that instances of a module set: `#(.VERBOSE(0))`
+pub fn given_parameters(module: &str, sources: &[(String, String)]) -> Vec<String> {
+    let mut parameters: Vec<String> = Vec::new();
+    for (_, text) in sources.iter().filter(|(_, text)| text.contains(module)) {
+        let text = without_comments(text);
+        let tokens = tokens(&text);
+        let used = (0..tokens.len()).filter(|i| tokens[*i] == module);
         for list in used.filter(|i| tokens[i + 1..].starts_with(&["#", "("])) {
             let list = &tokens[list + 2..after_group(&tokens, list + 2)];
             for parameter in split(inside(list), ",") {
                 if let [".", parameter, ..] = parameter
-                    && !parameters.contains(parameter)
+                    && !parameters.iter().any(|known| known == parameter)
                 {
-                    parameters.push(parameter);
+                    parameters.push(parameter.to_string());
                 }
             }
         }
     }
-    Some(verilog(name, &pins, &parameters))
+    parameters
 }
 
 #[cfg(test)]

@@ -3,7 +3,7 @@
 # LEC_TOP      Name of the design in both.
 # LEC_NETLIST  The netlist.
 # LEC_READ     Commands of Yosys that read the RTL.
-# LEC_LIBS     Liberty files of the macros, which are black boxes.
+# LEC_LIBS     Liberty files or empty modules of the macros, which are black boxes.
 # LEC_PDKS     Names that the PDK may have.
 # LEC_KINDS    Kinds of arithmetic that the synthesis may use, the most likely one first. The words in a
 #              name, with _ between them, are: booth, tree, prefix. None of them is `plain`.
@@ -123,8 +123,14 @@ $again
 $registers"
 
 macros=
-for lib in $LEC_LIBS; do macros="$macros
-read_liberty -lib -ignore_miss_dir -ignore_miss_func -overwrite $lib"; done
+for lib in $LEC_LIBS; do
+  case $lib in
+    *.v) read='read_verilog -lib -overwrite' ;;
+    *) read='read_liberty -lib -ignore_miss_dir -ignore_miss_func -overwrite' ;;
+  esac
+  macros="$macros
+$read $lib"
+done
 
 # Functions of the cells, from the Liberty files of the PDK. Each corner has the same.
 liberty_files() {

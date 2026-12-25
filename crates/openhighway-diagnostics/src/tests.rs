@@ -392,14 +392,22 @@ fn macros_without_power_are_not_congestion() {
             "power.grid_failed",
         ),
     ] {
+        let summary = only(&with_macro("librelane", &[congested, text])).summary;
+        assert!(summary.contains("PDN_HPITCH"));
         let mut request = with_macro("orfs", &[congested, text]);
         let found = only(&request);
+        assert!(!found.summary.contains("PDN_HPITCH"));
         assert_eq!(
             (found.rule_id.as_str(), found.evidence.as_deref()),
             (rule_id, Some(text))
         );
-        assert!(found.summary.contains("'u_ram' (E)") && found.summary.contains("N, S, FN or FS"));
+        assert!(found.summary.contains("Turn the macro by 90 degrees"));
         assert!(found.quick_fixes.is_empty());
+        // Only of these it is known that they have to stay upright.
+        let placement = &mut request.project.floorplan.as_mut().unwrap().macro_placements[0];
+        placement.macro_name = "sky130_sram_1kbyte_1rw1r_32x256_8".into();
+        let summary = only(&request).summary;
+        assert!(summary.contains("'u_ram' (E)") && summary.contains("N, S, FN or FS"));
         request.project.floorplan = None;
         assert!(only(&request).summary.contains("2 um"));
         request.project.macros.clear();
