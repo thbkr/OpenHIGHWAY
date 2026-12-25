@@ -60,6 +60,18 @@ pub fn find_macro(text: &str, path: &str, name: &str) -> Result<MacroLefInfo> {
     Ok(found)
 }
 
+/// The hard macros in the text of a LEF file, as opposed to the cells of a library. Ends at the first
+/// mistake.
+pub(crate) fn block_macros(text: &str) -> Vec<MacroLefInfo> {
+    let mut reader = Reader::new(text);
+    let macros = std::iter::from_fn(|| reader.next_macro().ok().flatten());
+    let is_block = |info: &MacroLefInfo| {
+        let class = info.class_name.as_deref().unwrap_or("BLOCK");
+        class.to_ascii_uppercase().starts_with("BLOCK")
+    };
+    macros.filter(is_block).collect()
+}
+
 /// Name, width and height of the macro in a file that has a name, or else of the first one. Reads
 /// only the start of the file if that is enough.
 pub fn macro_size(workspace: &Workspace, path: &str, name: &str) -> Result<(String, [f64; 2])> {
@@ -85,26 +97,38 @@ pub fn pin_extents<const N: usize>(
     pins: [&[&str]; N],
 ) -> Result<[BTreeMap<String, [f64; 2]>; N]> {
     let mut extents = [(); N].map(|()| BTreeMap::new());
+    for (pin, layer, [x0, y0, x1, y1]) in pin_shapes(workspace, path, name)? {
+        let mut groups = pins.iter();
+        let Some(group) = groups.position(|pins| pins.contains(&pin.as_str())) else {
+            continue;
+        };
+        let along: &mut [f64; 2] = extents[group].entry(layer).or_default();
+        let excess = (x1 - x0) - (y1 - y0);
+        along[0] += excess.max(0.0);
+        along[1] += (-excess).max(0.0);
+    }
+    Ok(extents)
+}
+
+/// Pin, layer and area of the shapes of the pins of a macro, relative to its origin. Empty if the file has
+/// no such macro.
+pub fn pin_shapes(
+    workspace: &Workspace,
+    path: &str,
+    name: &str,
+) -> Result<Vec<(String, String, Area)>> {
     let text = read(workspace, &workspace.relative_path(path)?)?;
     let mut reader = Reader::new(&text);
     reader.is_collecting = true;
     while let Ok(Some(found)) = reader.next_macro() {
         let shapes = std::mem::take(&mut reader.collected);
-        if found.macro_name != name {
-            continue;
+        if found.macro_name == name {
+            let shapes = shapes.into_iter();
+            let shapes = shapes.map(|(pin, layer, area)| (pin.into(), layer.into(), area));
+            return Ok(shapes.collect());
         }
-        for (pin, layer, [x0, y0, x1, y1]) in shapes {
-            let Some(group) = pins.iter().position(|pins| pins.contains(&pin)) else {
-                continue;
-            };
-            let along: &mut [f64; 2] = extents[group].entry(layer.to_string()).or_default();
-            let excess = (x1 - x0) - (y1 - y0);
-            along[0] += excess.max(0.0);
-            along[1] += (-excess).max(0.0);
-        }
-        break;
     }
-    Ok(extents)
+    Ok(vec![])
 }
 
 type Parsed<T> = std::result::Result<T, String>;

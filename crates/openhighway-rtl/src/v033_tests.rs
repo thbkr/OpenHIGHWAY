@@ -2,7 +2,8 @@
 
 use openhighway_core::{
     CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig,
-    InspectTestbenchesRequest, OpenedProject, ProjectManifest, Result, TestbenchInfo,
+    InspectTestbenchesRequest, OpenedProject, PreflightRequest, ProjectManifest, Result,
+    TestbenchInfo,
 };
 use openhighway_workspace::{ProjectScope, ProjectStore, Workspace};
 use serde_json::json;
@@ -246,6 +247,131 @@ fn sources_can_stay_where_they_are() {
     );
     assert_eq!(project.sim_files, ["tb/tb_soc_top.sv"]);
     assert!(!fixture.root().join("p/sources/core_fifo.sv").exists());
+}
+
+const RAM: &str = "sky130_sram_1kbyte_1rw1r_32x256_8";
+
+fn lef(name: &str) -> String {
+    format!(
+        "MACRO {name}\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n PIN vccd1\n USE POWER ;\n END vccd1\n \
+         PIN vssd1\n USE GROUND ;\n END vssd1\nEND {name}\n"
+    )
+}
+
+#[test]
+fn memories_come_with_all_their_files() {
+    let top = format!("module top (input clk); {RAM} #(.VERBOSE(0)) u_ram (.clk0(clk)); endmodule");
+    let model =
+        format!("module {RAM} (input clk0); always @(posedge clk0) #1 $display(1); endmodule");
+    let lefs = [lef(RAM), lef("unused")];
+    let [gds, lib] = ["gds", "TT_1p8V_25C.lib"].map(|end| match end {
+        "gds" => format!("ip/ram/{RAM}.gds"),
+        end => format!("ip/ram/{RAM}_{end}"),
+    });
+    let (model_file, lef_file) = (format!("ip/{RAM}.v"), format!("ip/ram/{RAM}.lef"));
+    let files = [
+        ("rtl/top.v", top.as_str()),
+        (&model_file, &model),
+        (&lef_file, &lefs[0]),
+        (&gds, "gds"),
+        (&lib, "library (ram) {}"),
+        ("ip/ram/unused.lef", &lefs[1]),
+        ("ip/ram/unused.gds", "gds"),
+        ("ip/cells.lib", "library (cells) {}"),
+        ("ip/ram/ram.spice", "* ram"),
+    ];
+    let fixture = Fixture::new(&files);
+    let project = fixture
+        .create(&request("p", &["rtl", "ip"]))
+        .unwrap()
+        .project;
+    assert_eq!(project.top_module, "top");
+    assert_eq!(project.source_files, ["p/sources/top.v"]);
+    assert_eq!(project.sim_files, [format!("p/sim/{RAM}.v")]);
+    let [ram] = &project.macros[..] else {
+        panic!("{:?}", project.macros);
+    };
+    assert_eq!(ram.name, RAM);
+    assert_eq!(ram.lef_path, format!("p/macros/{RAM}.lef"));
+    assert_eq!(ram.gds_path, format!("p/macros/{RAM}.gds"));
+    let library = format!("p/macros/{RAM}_TT_1p8V_25C.lib");
+    assert_eq!(ram.lib_path.as_deref(), Some(library.as_str()));
+    let power = ram.power.as_ref().unwrap();
+    assert_eq!((&*power.vdd_pin, &*power.gnd_pin), ("vccd1", "vssd1"));
+    let mut copied: Vec<_> = std::fs::read_dir(fixture.root().join("p/macros"))
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect();
+    copied.sort();
+    assert_eq!(copied.len(), 3, "{copied:?}");
+    let workspace = Workspace::open(&fixture.root()).unwrap();
+    let found = preflight(&workspace, &PreflightRequest { project }).unwrap();
+    assert!(found.ready, "{found:?}");
+
+    // Without a layout, and where it is. Whoever chooses a file by itself needs it.
+    let mut request = request("q", &["rtl", &lef_file, "ip/ram/unused.lef"]);
+    request.copy_sources = false;
+    let project = fixture.create(&request).unwrap().project;
+    let names: Vec<_> = project
+        .macros
+        .iter()
+        .map(|m| (&*m.name, &*m.gds_path))
+        .collect();
+    assert_eq!(names, [(RAM, ""), ("unused", "")]);
+    assert_eq!(project.macros[0].lef_path, lef_file);
+    let found = preflight(&workspace, &PreflightRequest { project }).unwrap();
+    let missing = found
+        .issues
+        .iter()
+        .filter(|i| i.code == "missing_macro_file");
+    assert_eq!(missing.count(), 2);
+    assert!(!found.ready);
+}
+
+#[test]
+fn mixed_signal_projects_have_rtl_and_circuits() {
+    let files = [
+        (
+            "a/top.v",
+            "module top (input clk); amp u_amp (); endmodule\n",
+        ),
+        (
+            "a/tb_top.v",
+            "module tb_top; top dut (); initial $finish; endmodule\n",
+        ),
+        ("a/amp.spice", ".subckt amp in out\n.ends\n"),
+        ("a/bias.cir", ".subckt bias in out\n.ends\n"),
+        ("a/amp.sch", "v {xschem version=3.4.4}\n"),
+        ("a/amp.lef", &lef("amp")),
+        ("a/top.sdc", "create_clock [get_ports clk]\n"),
+    ];
+    let fixture = Fixture::new(&files);
+    let mut request = request("p", &["a"]);
+    request.domain = DesignDomain::MixedSignal;
+    let project = fixture.create(&request).unwrap().project;
+    let mut sources = project.source_files.clone();
+    assert_eq!(sources.remove(0), "p/sources/top.v");
+    sources.sort();
+    assert_eq!(
+        sources,
+        ["amp.sch", "amp.spice", "bias.cir"].map(|name| format!("p/sources/{name}"))
+    );
+    assert_eq!(project.sim_files, ["p/sim/tb_top.v"]);
+    assert_eq!(project.top_module, "top");
+    assert_eq!(project.config["clock_port"], "clk");
+    assert_eq!(project.macros[0].lef_path, "p/macros/amp.lef");
+
+    // Digital projects have no use for circuits, and circuits alone need no scan.
+    request.domain = DesignDomain::Digital;
+    request.destination_dir = "q".into();
+    let project = fixture.create(&request).unwrap().project;
+    assert_eq!(project.source_files, ["q/sources/top.v"]);
+    request.domain = DesignDomain::MixedSignal;
+    request.destination_dir = "r".into();
+    request.import_paths = vec!["a/amp.spice".into()];
+    let project = fixture.create(&request).unwrap().project;
+    assert_eq!(project.source_files, ["r/sources/amp.spice"]);
+    assert_eq!(project.top_module, "amp");
 }
 
 #[test]

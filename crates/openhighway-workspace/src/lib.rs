@@ -28,6 +28,7 @@ mod history;
 mod import;
 mod lef;
 mod logs;
+mod macros;
 mod maps;
 mod monte_carlo;
 mod outputs;
@@ -47,13 +48,13 @@ pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
 pub use history::{append_run, load_runs, set_lvs_errors};
-pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents};
+pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents, pin_shapes};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
 pub use maps::{map_setting, parse_map};
 pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
-    is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
+    is_circuit, is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
     portable as portable_path, project_slug, work_dir,
 };
 pub use project_dirs::ProjectDirs;
