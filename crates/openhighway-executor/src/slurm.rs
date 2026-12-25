@@ -333,7 +333,7 @@ mod tests {
                 .unwrap()
                 .is_openhighway
         );
-        assert!(!job("1|회로|a|p|RUNNING|1|1|1|1|n").unwrap().is_openhighway);
+        assert!(!job("1|größe|a|p|RUNNING|1|1|1|1|n").unwrap().is_openhighway);
         assert!(job("").is_none());
         assert!(job("1|name|user").is_none());
     }
