@@ -25,7 +25,7 @@ use crate::netlist::{
 };
 use crate::post_layout::{self, Source};
 use crate::results::{
-    self, NON_SATURATED, Outputs, corner_metrics, field_of, parse_log, quantities,
+    self, NON_SATURATED, Outputs, corner_metrics, field_of, missing_output, parse_log, quantities,
 };
 use crate::{
     NETLIST_NODE, SIM_VIEW_KEY, SUMMARIZE_NODE, SUMMARY_KEY, SUPPLY_WARNING_KEY, SpiceBackend,
@@ -39,9 +39,12 @@ const SUMMARY_JSON: &str = "summary.json";
 const SUPPLY_COMMENT: &str = "* supply: ";
 
 /// Links the PDK into the run directory. Arguments: link, PDK, configured PDK root (may be
-/// empty), and whether the PDK is required.
+/// empty), whether the PDK is required, and whether the process is going to vary.
+///
+/// sky130 has its models twice. All in one library, they take a third of the time, but the process hardly
+/// varies there, so that a Monte Carlo analysis needs the others.
 const LINK_PDK: &str = r#"
-link=$1; pdk=$2; configured=$3; required=$4
+link=$1; pdk=$2; configured=$3; required=$4; process_varies=$5
 mkdir -p "$(dirname "$link")" || exit 1
 rm -f -- "${link:?}" "${link:?}-models"
 if [ -n "$configured" ]; then
@@ -52,15 +55,17 @@ fi
 for root in "$@"; do
   if [ -n "$root" ] && [ -d "$root/$pdk/libs.tech" ]; then
     installed=$(cd "$root/$pdk" && pwd) && ln -s "$installed" "$link" || exit 1
-    # sky130 has the same models once more in one library, which takes a third of the time.
-    models=$installed/libs.tech/combined
-    if [ -f "$models/sky130.lib.spice" ]; then
-      note=" with the models of libs.tech/combined"
-    else
-      models=$installed/libs.tech/ngspice
+    models=libs.tech/ngspice; code=0
+    if [ -f "$installed/libs.tech/combined/sky130.lib.spice" ]; then
+      if [ "$process_varies" != true ]; then models=libs.tech/combined
+      elif [ ! -f "$installed/$models/sky130.lib.spice" ]; then models=libs.tech/combined; code=4; fi
     fi
-    ln -s "$models" "$link-models" && echo "Using PDK $root/$pdk$note"
-    exit
+    if [ -f "$installed/$models/sky130.lib.spice" ]; then
+      note=" with the models of $models"
+      if [ "$process_varies" = true ] && [ "$code" = 0 ]; then note="$note, which have the full variation of the process"; fi
+    fi
+    ln -s "$installed/$models" "$link-models" && echo "Using PDK $root/$pdk$note" || exit 1
+    exit $code
   fi
 done
 if [ "$required" = true ]; then
@@ -68,6 +73,9 @@ if [ "$required" = true ]; then
   exit 3
 fi
 "#;
+
+/// [`LINK_PDK`] did not find the models with the full variation of the process.
+const REDUCED_VARIATION: i32 = 4;
 
 /// Exports a schematic. Arguments: run directory, PDK, name of the netlist, schematic.
 const RUN_XSCHEM: &str = r#"
@@ -244,8 +252,10 @@ impl ExecutableBackend for SpiceBackend {
         match node.id.as_str() {
             NETLIST_NODE => {
                 let warning =
-                    write_testbench(ctx, &sweep, &sweep.corners, &work_dir(&ctx.project)).await?;
+                    write_testbench(ctx, &sweep, &sweep.corners, &work_dir(&ctx.project), false)
+                        .await?;
                 Ok(NodeOutcome {
+                    failed: false,
                     warnings: warning.is_some(),
                     metrics: None,
                 })
@@ -320,7 +330,8 @@ impl ExecutableBackend for SpiceBackend {
         ctx.runtime.sync_inputs(&inputs).await?;
         // All trials have the same supply, which should be that of the corner.
         let corners = [sweep.nominal()?, sweep.corner(&request.corner)?];
-        write_testbench(ctx, &sweep, &corners, dir).await
+        let process_varies = request.mode != MonteCarloMode::Mismatch;
+        write_testbench(ctx, &sweep, &corners, dir, process_varies).await
     }
 
     async fn run_trial(
@@ -338,7 +349,11 @@ impl ExecutableBackend for SpiceBackend {
         let deck = deck(&ctx.project, &sweep, &corner, Some(variation));
         let path = format!("{}/{DECK}", trial.dir);
         ctx.runtime.write_text_file(&path, &deck).await?;
-        let metrics = run_deck(ctx, &sweep, &corner, &trial.dir).await?;
+        let simulated = run_deck(ctx, &sweep, &corner, &trial.dir).await?;
+        if let Some(problem) = simulated.problem {
+            return Err(failed(problem));
+        }
+        let metrics = simulated.metrics;
         if has_no_results(&metrics) && sweep.setup.is_empty() {
             return Err(failed(
                 "the simulation measured nothing, so that there is nothing to compare between trials; add `.meas` cards to the testbench",
@@ -373,21 +388,26 @@ fn sim_view(sweep: &Sweep) -> (String, serde_json::Value) {
 }
 
 /// What the `netlist` node does: exports the schematic if there is one, and adds what is missing to
-/// run it. The testbench goes to `dir`, for all simulations in directories below it. Returns a
-/// warning that was also logged.
+/// run it. The testbench goes to `dir`, for all simulations in directories below it, in which the process
+/// may vary. Returns a warning that was also logged.
 async fn write_testbench(
     ctx: &ExecContext,
     sweep: &Sweep,
     corners: &[Corner],
     dir: &str,
+    process_varies: bool,
 ) -> Result<Option<String>> {
     let project = &ctx.project;
     let link = format!("{dir}/{PDK_LINK}");
     let root = sweep.pdk_root.as_deref().unwrap_or_default();
     let required = sweep.load_models.to_string();
-    if run_script(ctx, LINK_PDK, &[&link, &project.pdk, root, &required]).await? != 0 {
-        return Err(failed(format!("PDK '{}' is not available", project.pdk)));
-    }
+    let process_varies = (process_varies && sweep.load_models).to_string();
+    let args = [&link, &project.pdk, root, &required, &process_varies];
+    let has_reduced_variation = match run_script(ctx, LINK_PDK, &args).await? {
+        0 => false,
+        REDUCED_VARIATION => true,
+        _ => return Err(failed(format!("PDK '{}' is not available", project.pdk))),
+    };
     let is_replaced = |file: &str| sweep.load_models && is_model_file(&project.pdk, file);
 
     let mut contents = Contents::default();
@@ -443,6 +463,9 @@ async fn write_testbench(
     };
     let (mut text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
     let mut warnings: Vec<String> = warning.into_iter().collect();
+    if has_reduced_variation {
+        warnings.push("The PDK has no models in libs.tech/ngspice, so that those of libs.tech/combined are used. The process varies much less there than in reality.".into());
+    }
     if has_fixed_supply
         && !uses_supply(&text)
         && let Some(warning) = Sweep::fixed_supply(corners)
@@ -485,13 +508,25 @@ fn top_schematic(project: &ProjectManifest) -> Result<Option<&String>> {
     }
 }
 
+/// What a simulation has come to.
+struct Simulated {
+    metrics: AnalogCornerMetrics,
+    /// Names of measurements that failed.
+    failed: Vec<String>,
+    /// One of the configured analyses has failed, for instance because it does not converge. The metrics are
+    /// those of the analyses before it.
+    problem: Option<String>,
+    /// Why some of the metrics are not known.
+    warning: Option<String>,
+}
+
 /// Runs the deck in a directory next to the testbench, and evaluates the results.
 async fn run_deck(
     ctx: &ExecContext,
     sweep: &Sweep,
     corner: &Corner,
     dir: &str,
-) -> Result<AnalogCornerMetrics> {
+) -> Result<Simulated> {
     let project = &ctx.project;
     let home = sweep.ngspice_home.as_deref().or(match &project.target {
         ExecutionTargetConfig::Local { tool_root } => tool_root.as_deref(),
@@ -510,18 +545,18 @@ async fn run_deck(
     let home = home.unwrap_or_default().trim();
     let args = [home, dir, pdk, settings, &parameters];
     let exit_code = run_script(ctx, RUN_NGSPICE, &args).await?;
-    if exit_code != 0 {
-        return Err(failed(format!("ngspice failed with exit code {exit_code}")));
+    let simulated = evaluate(ctx, sweep, corner, dir, exit_code).await?;
+    if simulated.problem.is_some() {
+        return Ok(simulated);
     }
-    let (metrics, failed) = evaluate(ctx, sweep, corner, dir).await?;
-    if !failed.is_empty() {
-        let text = format!("Failed measurements: {}", failed.join(", "));
+    if !simulated.failed.is_empty() {
+        let text = format!("Failed measurements: {}", simulated.failed.join(", "));
         ctx.log(LogSeverity::Warning, text).await;
-    } else if has_no_results(&metrics) {
+    } else if has_no_results(&simulated.metrics) {
         let text = "The testbench has no measurements, so that the waveforms are the only result. Add `.meas` cards to compare numbers with specifications.";
         ctx.log(LogSeverity::Info, text).await;
     }
-    Ok(metrics)
+    Ok(simulated)
 }
 
 /// Whether a simulation left waveforms at most.
@@ -533,10 +568,21 @@ fn has_no_results(metrics: &AnalogCornerMetrics) -> bool {
 /// A `sim_<corner>` node.
 async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<NodeOutcome> {
     let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
-    let metrics = run_deck(ctx, sweep, corner, &dir).await?;
-    if !metrics.passed {
+    let Simulated {
+        metrics,
+        problem,
+        warning,
+        ..
+    } = run_deck(ctx, sweep, corner, &dir).await?;
+    if let Some(problem) = &problem {
+        let text = format!("{problem}. The results of the analyses before that are kept.");
+        ctx.log(LogSeverity::Error, text).await;
+    } else if !metrics.passed {
         let text = format!("Corner {} misses its specifications", corner.name);
         ctx.log(LogSeverity::Warning, text).await;
+    }
+    if let Some(warning) = &warning {
+        ctx.log(LogSeverity::Warning, warning).await;
     }
     show_results(ctx, &dir).await?;
     let mut extra = BTreeMap::from([sim_view(sweep)]);
@@ -549,7 +595,8 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
         extra.insert(SUPPLY_WARNING_KEY.into(), json!(warning));
     }
     Ok(NodeOutcome {
-        warnings: !metrics.passed || supply_warning.is_some(),
+        failed: problem.is_some(),
+        warnings: !metrics.passed || supply_warning.is_some() || warning.is_some(),
         metrics: Some(RunMetrics {
             digital: None,
             analog_corners: vec![metrics],
@@ -598,31 +645,46 @@ async fn show_results(ctx: &ExecContext, dir: &str) -> Result<()> {
     }
 }
 
-/// Reads the results that a simulation left behind. The second value are the names of measurements
-/// that failed.
+/// Reads the results that a simulation left behind.
 async fn evaluate(
     ctx: &ExecContext,
     sweep: &Sweep,
     corner: &Corner,
     dir: &str,
-) -> Result<(AnalogCornerMetrics, Vec<String>)> {
-    let log = ctx.runtime.read_text_file(&format!("{dir}/{LOG}")).await?;
+    exit_code: i32,
+) -> Result<Simulated> {
+    let aborted = || format!("ngspice failed with exit code {exit_code}");
+    let log = read_if_exists(ctx, &format!("{dir}/{LOG}")).await?;
+    let log = log.ok_or_else(|| failed(aborted()))?;
     let mut measurements = parse_log(&log);
-    if let Some(message) = &measurements.fatal {
-        return Err(failed(format!("the simulation failed: {message}")));
+    let problem = match &measurements.fatal {
+        Some(message) => Some(format!("the simulation failed: {message}")),
+        None => (exit_code != 0).then(aborted),
+    };
+    let ac_raw = read_if_exists(ctx, &format!("{dir}/{AC_RAW}")).await?;
+    let devices = read_if_exists(ctx, &format!("{dir}/{DEVICE_TABLE}")).await?;
+    let devices = devices.as_deref().map(parse_device_table);
+    if let Some(problem) = &problem {
+        // The configured ones stop at the first that fails, and what the others have written is complete.
+        let has_results = ac_raw.is_some() || devices.is_some() || !measurements.values.is_empty();
+        if !measurements.is_configured || !has_results {
+            return Err(failed(problem));
+        }
     }
     if measurements.is_configured {
         measurements.require(sweep.setup.names());
     }
-    let ac_raw = read_if_exists(ctx, &format!("{dir}/{AC_RAW}")).await?;
-    let devices = read_if_exists(ctx, &format!("{dir}/{DEVICE_TABLE}")).await?;
-    let devices = devices.as_deref().map(parse_device_table);
     let outputs = Outputs {
         ac_raw: ac_raw.as_deref(),
         devices: devices.as_ref(),
     };
     let node = &sweep.output_node;
-    let metrics = corner_metrics(corner, &measurements, &outputs, node, &sweep.limits);
+    let mut metrics = corner_metrics(corner, &measurements, &outputs, node, &sweep.limits);
+    metrics.passed &= problem.is_none();
+    // Testbenches that measure the gain on their own do not need the output, unless someone has chosen it.
+    let needs_output = sweep.setup.output_node().is_some() || metrics.dc_gain_db.is_none();
+    let warning = ac_raw.filter(|_| needs_output);
+    let warning = warning.and_then(|raw| missing_output(&raw, node));
     // Without measurements, the waveforms are the result. Without any of both, an empty row that counts
     // as passed would be misleading.
     let is_empty = has_no_results(&metrics) && measurements.failed.is_empty();
@@ -634,14 +696,19 @@ async fn evaluate(
             "the simulation measured nothing, and wrote no waveforms; add an analysis such as `.tran` or `.meas` cards to the testbench",
         ));
     }
-    Ok((metrics, measurements.failed))
+    Ok(Simulated {
+        metrics,
+        failed: measurements.failed,
+        problem,
+        warning,
+    })
 }
 
 async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
     let mut corners = Vec::new();
     for corner in &sweep.corners {
         let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
-        corners.push(evaluate(ctx, sweep, corner, &dir).await?.0);
+        corners.push(evaluate(ctx, sweep, corner, &dir, 0).await?.metrics);
     }
     let summary = results::summary(&corners);
     let path = format!("{}/{SUMMARY_JSON}", work_dir(&ctx.project));
@@ -658,6 +725,7 @@ async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
     let text = format!("{passed} of {} corners passed, see {path}", corners.len());
     ctx.log(severity, text).await;
     Ok(NodeOutcome {
+        failed: false,
         warnings,
         metrics: Some(RunMetrics {
             digital: None,

@@ -763,6 +763,18 @@ mod devices {
         assert_eq!(region([9e-13, 0.8, 0.0, 0.6, 0.2]), Region::Cutoff);
         // Reverse operation, as in a transmission gate: what is called the drain is the source.
         assert_eq!(region([2e-4, 0.5, -0.2, 0.6, 0.1]), Region::Saturation);
+        // Extracted netlists do so with a diode, whose gate seems to be at the source then.
+        let table = parse_device_table(&mosfet("m1", "nch.3", [-1e-5, 0.0, -0.8, 0.6, 0.2]));
+        let diode = &table.devices[0];
+        assert_eq!(diode.region, Region::Saturation);
+        near(diode.id_ua, 10.0);
+        near(diode.vgs_v, 0.8);
+        near(diode.vds_v, 0.8);
+        near(diode.vov_v, 0.2);
+        near(diode.headroom_v, 0.6);
+        // This one is really off, and that one on, whatever the names of the terminals are.
+        assert_eq!(region([-1e-13, -0.8, -0.8, 0.6, 0.2]), Region::Cutoff);
+        assert_eq!(region([-1e-5, 0.9, -0.05, 0.6, 0.2]), Region::Linear);
         let incomplete = parse_device_table("m1:\n    id = 1e-6\n    vds = 1\n");
         assert_eq!(incomplete.devices[0].region, Region::Unknown);
 
@@ -846,6 +858,12 @@ mod devices {
         for i in 5..15 {
             weak += &mosfet(&format!("m.xm{i}.m0"), "nfet", [1e-8, 0.5, 0.3, 0.6, 0.1]);
         }
+        let dummy = mosfet("m.xm15.m0", "pfet", [-1e-24, 0.0, 0.0, 0.6, 0.1]);
+        // What the table of the corners shows is what the warnings say: one, one and ten.
+        for text in [weak.clone(), weak.clone() + &dummy] {
+            assert_eq!(parse_device_table(&text).non_saturated(), 12);
+        }
+        weak += &dummy;
         ws.file("sim_ss_125c/devices_op.txt", &weak, 0);
         ws.file("sim_ff_m40c/ngspice.log", "", 0);
         // Without the typical corner, the first one is shown.
@@ -867,7 +885,13 @@ mod devices {
         assert!(weak.warnings[2].starts_with("10 MOSFETs below the threshold"));
         assert!(weak.warnings[2].ends_with("m.xm12.m0 (200 mV), and 2 more."));
         assert!(weak.warnings[3].ends_with(": m.xm2.m0 (20 mV)."));
-        assert_eq!(weak.warnings.len(), 4);
+        assert_eq!(
+            weak.warnings[4],
+            "1 MOSFET with all terminals connected to each other, as dummies have, not counted: m.xm15.m0."
+        );
+        assert_eq!(weak.warnings.len(), 5);
+        let dummy = weak.devices.last().unwrap();
+        assert_eq!((dummy.region, dummy.headroom_v), (Region::Unknown, None));
         for corner in ["ff_m40c", "../sim_tt_25c", ""] {
             assert!(matches!(report(Some(corner)), Err(CoreError::NotFound(_))));
         }

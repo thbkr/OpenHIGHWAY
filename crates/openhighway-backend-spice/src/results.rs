@@ -19,7 +19,7 @@ pub(crate) struct Measurements {
     /// By lower-case name.
     pub(crate) values: BTreeMap<String, f64>,
     pub(crate) failed: Vec<String>,
-    /// The line saying that the simulation itself failed.
+    /// The line saying that the simulation itself failed, with the reason if ngspice tells one.
     pub(crate) fatal: Option<String>,
     /// Whether the analyses that are configured in the project have run.
     pub(crate) is_configured: bool,
@@ -38,9 +38,15 @@ impl Measurements {
 
 pub(crate) fn parse_log(log: &str) -> Measurements {
     let mut found = Measurements::default();
+    let mut reason = None;
     for line in log.lines().map(str::trim) {
+        // `doAnalyses: TRAN:  Timestep too small; time = ...`
+        reason = line.strip_prefix("doAnalyses:").map(str::trim).or(reason);
         if found.fatal.is_none() && is_fatal(line) {
-            found.fatal = Some(line.into());
+            found.fatal = Some(match reason {
+                Some(reason) => format!("{line} ({reason})"),
+                None => line.into(),
+            });
         }
         if let Some(name) = failed_measurement(line) {
             if !name.starts_with(INTERNAL_PREFIX) && !found.failed.contains(&name) {
@@ -195,9 +201,9 @@ fn value_of(metrics: &AnalogCornerMetrics, name: &str) -> Option<f64> {
     metrics.custom_specs.get(name).copied()
 }
 
-/// Stability of the output in the AC analysis of an ngspice raw file in ASCII format. Its voltage
-/// equals the gain, because AC testbenches use a source of 1 V.
-fn frequency_response(raw: &str, output_node: &str) -> Option<BodeStabilityMarkers> {
+/// The lower-case names of the variables in the AC analysis of an ngspice raw file in ASCII format, and the text
+/// with their values.
+fn ac_analysis(raw: &str) -> Option<(Vec<String>, &str)> {
     let plot = raw
         .split("Plotname:")
         .skip(1)
@@ -205,11 +211,37 @@ fn frequency_response(raw: &str, output_node: &str) -> Option<BodeStabilityMarke
     let (header, values) = plot.split_once("Values:")?;
     let (_, variables) = header.split_once("Variables:\n")?;
     // `6	v(out)	voltage`
-    let names: Vec<String> = variables
+    let names = variables
         .lines()
         .filter_map(|line| line.split_whitespace().nth(1))
         .map(str::to_ascii_lowercase)
         .collect();
+    Some((names, values))
+}
+
+/// Tells that an AC analysis has no output with this name, and which nodes it has. None if it has it, or if there
+/// is no such analysis.
+pub(crate) fn missing_output(raw: &str, output_node: &str) -> Option<String> {
+    let (names, _) = ac_analysis(raw)?;
+    let nodes = names.iter();
+    let nodes = nodes.filter_map(|name| name.strip_prefix("v(")?.strip_suffix(')'));
+    let mut nodes: Vec<&str> = nodes.filter(|node| !node.contains('#')).collect();
+    if nodes.contains(&output_node) {
+        return None;
+    }
+    // Those of the testbench first.
+    nodes.sort_by_key(|node| (node.matches('.').count(), *node));
+    let some = nodes.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+    let more = if nodes.len() > 8 { ", ..." } else { "" };
+    Some(format!(
+        "The AC analysis has no node '{output_node}', so that the gain, the bandwidth and the margins of the output are not known. Choose one of its nodes as the output: {some}{more}"
+    ))
+}
+
+/// Stability of the output in the AC analysis of an ngspice raw file in ASCII format. Its voltage
+/// equals the gain, because AC testbenches use a source of 1 V.
+fn frequency_response(raw: &str, output_node: &str) -> Option<BodeStabilityMarkers> {
+    let (names, values) = ac_analysis(raw)?;
     let voltage = format!("v({output_node})");
     let output = names.iter().position(|name| *name == voltage)?;
 

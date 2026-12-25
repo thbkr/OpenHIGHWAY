@@ -1,7 +1,7 @@
 use super::*;
 use crate::config::Limit;
 use crate::netlist::{Contents, adapt_export, has_supply, testbench, uses_supply};
-use crate::results::{Outputs, corner_metrics, parse_log};
+use crate::results::{Outputs, corner_metrics, missing_output, parse_log};
 use crate::setup::Setup;
 use chrono::Utc;
 use openhighway_core::{CoreError, ExecutionTargetConfig};
@@ -512,6 +512,16 @@ fn missing_ac_metrics_are_taken_from_the_waveform() {
 }
 
 #[test]
+fn missing_outputs_are_noticed() {
+    let raw = single_pole(1.0, 1e3);
+    assert_eq!(missing_output(&raw, "out"), None);
+    let text = missing_output(&raw, "vout").unwrap();
+    assert!(text.contains("no node 'vout'") && text.ends_with(": in, out"));
+    let raw = raw.replace("AC Analysis", "Transient Analysis");
+    assert_eq!(missing_output(&raw, "vout"), None);
+}
+
+#[test]
 fn noise_and_bias_become_metrics() {
     // The noise at the output counts, in µV.
     let m = evaluate("inoise_total = 3e-6\nonoise_total = 1.5e-4\n", None, &[]);
@@ -546,7 +556,9 @@ fn noise_and_bias_become_metrics() {
 #[cfg(unix)]
 mod flow {
     use super::*;
-    use openhighway_core::{AppEvent, LogLine, RunRecord};
+    use openhighway_core::{
+        AcSweepType, AnalogAnalysisSpec, AnalogSetupConfig, AppEvent, LogLine, RunRecord,
+    };
     use openhighway_executor::{EventStream, RunManager};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -771,6 +783,61 @@ mod flow {
         let done = run(&ws, ws.project(&[])).await;
         assert!(models().ends_with("sky130A/libs.tech/combined"));
         assert!(done.has_log("with the models of libs.tech/combined"));
+    }
+
+    #[tokio::test]
+    async fn results_before_a_failure_are_kept() {
+        let ws = Workspace::new(
+            "partial",
+            &format!("{AMPLIFIER}* devices\n* diverge ss_125c\n"),
+        );
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(!done.record.succeeded);
+        assert_eq!(done.statuses["sim_ss_125c"], NodeStatus::Failed);
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        assert_eq!(done.statuses["summarize"], NodeStatus::Skipped);
+        assert!(done.has_log(
+            "the simulation failed: run simulation(s) aborted (TRAN:  Timestep too small;"
+        ));
+        assert!(done.has_log("The results of the analyses before that are kept."));
+        let corners = &done.record.metrics.analog_corners;
+        assert_eq!(corners.len(), 3);
+        let failed = corners.iter().find(|c| c.corner_name == "ss_125c").unwrap();
+        assert_eq!(
+            (failed.dc_gain_db, failed.non_sat_mosfets, failed.passed),
+            (Some(52.5), Some(1), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn an_output_that_does_not_exist_is_a_warning() {
+        let ws = Workspace::new("output", &format!("{AMPLIFIER}* ac analysis\n"));
+        // The testbench measures the gain, so nobody needs the usual output.
+        let done = run(&ws, ws.project(&[])).await;
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        for (node, status) in [
+            ("OUT", NodeStatus::SucceededWithWarnings),
+            ("vout", NodeStatus::Succeeded),
+        ] {
+            let mut project = ws.project(&[]);
+            project.analog_setup = Some(AnalogSetupConfig {
+                analyses: vec![AnalogAnalysisSpec::Ac {
+                    sweep_type: AcSweepType::Dec,
+                    points: 10,
+                    start_hz: 1.0,
+                    stop_hz: 1e9,
+                    output_node: Some(node.into()),
+                }],
+                ..AnalogSetupConfig::default()
+            });
+            let done = run(&ws, project).await;
+            assert!(done.record.succeeded, "{:#?}", done.logs);
+            assert_eq!(done.statuses["sim_tt_25c"], status, "{node}");
+            assert_eq!(
+                done.has_log("The AC analysis has no node 'out'"),
+                node == "OUT"
+            );
+        }
     }
 
     #[tokio::test]

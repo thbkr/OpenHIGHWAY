@@ -425,6 +425,54 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn a_varying_process_needs_the_statistical_models() {
+        let ws = Workspace::new("statistical", &format!("{AMPLIFIER}* vary\n"));
+        let pdk = ws.root().join("pdks/sky130A/libs.tech");
+        for dir in ["ngspice", "combined"] {
+            std::fs::create_dir_all(pdk.join(dir)).unwrap();
+            std::fs::write(pdk.join(dir).join("sky130.lib.spice"), "").unwrap();
+        }
+        let manager = ws.manager();
+        // Which models were used, whether that was logged, and the warning of the result.
+        let models = async |mode| {
+            let mut events = manager.subscribe();
+            let mut request = request(ws.project(&[]), 2, 1);
+            request.mode = mode;
+            let started = manager.start_monte_carlo(request).unwrap();
+            let mut logs = String::new();
+            let run = loop {
+                match next(&mut events).await {
+                    AppEvent::LogBatch { lines, .. } => {
+                        lines.iter().for_each(|line| logs += &line.text);
+                    }
+                    AppEvent::MonteCarloUpdated { run } if run.completed => break run,
+                    _ => {}
+                }
+            };
+            let link = ws.path().join(format!("mc_{}/pdk-models", started.mc_id));
+            let link = std::fs::read_link(link).unwrap();
+            let used = link.file_name().unwrap().to_str().unwrap().to_string();
+            assert!(
+                logs.contains(&format!("with the models of libs.tech/{used}")),
+                "{logs}"
+            );
+            (used, run.warning.unwrap_or_default())
+        };
+        assert_eq!(models(MonteCarloMode::Mismatch).await.0, "combined");
+        for mode in [MonteCarloMode::Process, MonteCarloMode::Both] {
+            let (used, warning) = models(mode).await;
+            assert!(
+                used == "ngspice" && !warning.contains("combined"),
+                "{warning}"
+            );
+        }
+        std::fs::remove_file(pdk.join("ngspice/sky130.lib.spice")).unwrap();
+        let (used, warning) = models(MonteCarloMode::Both).await;
+        assert_eq!(used, "combined");
+        assert!(warning.contains("varies much less there"), "{warning}");
+    }
+
+    #[tokio::test]
     async fn trials_are_repeatable_and_have_statistics() {
         let ws = Workspace::new("monte", &format!("{AMPLIFIER}* vary\n"));
         let project = ws.project(&[("specs", json!("gain_db >= 55\npower_mw <= 1"))]);

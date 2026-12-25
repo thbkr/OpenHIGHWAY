@@ -57,5 +57,15 @@ gain=60
 if has vary; then gain=5$((seed % 10)); fi
 if [ "$corner" = ss_125c ]; then gain=52.5; fi
 echo "dc_gain_db          =  $gain"
+if has "ac analysis"; then
+  printf 'Title: t\nPlotname: AC Analysis\nFlags: complex\nVariables:\n\t0\tfrequency\tfrequency\n\t1\tv(vout)\tvoltage\nValues:\n 0\t1,0\n\t1000,0\n' > ac.raw
+fi
+if has "diverge $corner"; then
+  # The first of the configured analyses are done.
+  echo "tb_setup            =  1"
+  echo "doAnalyses: TRAN:  Timestep too small; time = 1e-12, timestep = 1e-24"
+  echo "run simulation(s) aborted"
+  exit 1
+fi
 echo "supply              =  $vdd from=  0.0e+00 to=  1.0e-07"
 echo "tb_internal         =  1"

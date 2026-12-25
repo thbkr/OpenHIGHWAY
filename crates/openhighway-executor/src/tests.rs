@@ -24,6 +24,8 @@ const GRAPH: &[(&str, &[&str])] = &[
 /// Scripted backend; what a node does is chosen through the project config (`node id -> action`).
 #[derive(Default)]
 pub(crate) struct FakeBackend {
+    /// Instead of `fake`.
+    id: Option<&'static str>,
     executed: Mutex<Vec<String>>,
     corners: Option<Barrier>,
     blocked: Notify,
@@ -36,7 +38,7 @@ pub(crate) struct FakeBackend {
 impl FlowBackend for FakeBackend {
     fn info(&self) -> BackendInfo {
         BackendInfo {
-            id: "fake".into(),
+            id: self.id.unwrap_or("fake").into(),
             display_name: String::new(),
             description: String::new(),
             supported_domains: vec![],
@@ -137,6 +139,11 @@ impl ExecutableBackend for FakeBackend {
         self.executed.lock().unwrap().push(node.id.clone());
         ctx.log(LogSeverity::Info, format!("hello from {}", node.id))
             .await;
+        let plan = ctx.project.floorplan.iter();
+        for place in plan.flat_map(|plan| &plan.macro_placements) {
+            let text = format!("{} at {}, {}", place.instance_name, place.x_um, place.y_um);
+            ctx.log(LogSeverity::Info, text).await;
+        }
         let is_corner = ["tt", "ss", "ff"].contains(&node.id.as_str());
         if let (true, Some(barrier)) = (is_corner, &self.corners) {
             barrier.wait().await;
@@ -174,6 +181,7 @@ impl ExecutableBackend for FakeBackend {
             ..Default::default()
         };
         Ok(NodeOutcome {
+            failed: false,
             warnings: action == Some("warn"),
             metrics: is_corner.then(|| RunMetrics {
                 analog_corners: vec![corner],
@@ -344,6 +352,44 @@ async fn logs_are_numbered_and_precede_the_final_status() {
     }
     assert!(error_seen);
     assert_eq!(seqs, (1..=seqs.len() as u64).collect::<Vec<_>>());
+}
+
+#[tokio::test]
+async fn runs_place_macros_at_their_origins() {
+    let m = manager(&Arc::new(FakeBackend {
+        id: Some("orfs"),
+        ..Default::default()
+    }));
+    let rtl = "module top(input a);\n  bias u_bias(.a(a));\nendmodule\n";
+    std::fs::write(m.workspace.join("top.v"), rtl).unwrap();
+    let mut project = project(&[]);
+    project.domain = DesignDomain::Digital;
+    project.backend_id = "orfs".into();
+    project.source_files = vec!["top.v".into()];
+    let reference = |name: &str| MacroReference {
+        name: name.into(),
+        lef_path: format!("{name}.lef"),
+        gds_path: format!("{name}.gds"),
+        lib_path: None,
+        origin_um: Some((20.0, 30.5)),
+        orientation: None,
+        power: None,
+    };
+    project.macros = vec![reference("bias"), reference("other")];
+    let mut stream = m.subscribe();
+    m.start_run(project, Some("lint".into())).unwrap();
+    let (events, record) = collect(&mut stream).await;
+    let batches = events.iter().filter_map(|event| match event {
+        AppEvent::LogBatch { lines, .. } => Some(lines),
+        _ => None,
+    });
+    let lines: Vec<&LogLine> = batches.flatten().collect();
+    assert!(lines.iter().any(|line| line.text == "u_bias at 20, 30.5"));
+    let is_warning = |line: &&&LogLine| line.severity == LogSeverity::Warning;
+    let warnings: Vec<_> = lines.iter().filter(is_warning).collect();
+    assert_eq!(warnings.len(), 1);
+    assert!(warnings[0].text.contains("'other' has the origin"));
+    assert!(record.succeeded);
 }
 
 #[tokio::test]
