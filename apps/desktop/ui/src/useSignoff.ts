@@ -1,15 +1,17 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { isCancelled } from "./JobNotice";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 export type PhysicalCommand =
-  | { kind: "verify"; run_drc: boolean; run_lvs: boolean }
-  | { kind: "pex"; mode: PexMode; cthresh_ff: number; rthresh_ohm: number | null }
+  | { kind: "verify"; cell_name?: string; run_drc: boolean; run_lvs: boolean }
+  | { kind: "pex"; cell_name?: string; mode: PexMode; cthresh_ff: number; rthresh_ohm: number | null }
   | { kind: "cancel" };
 
 export type PhysicalState = {
   active?: "verify" | "pex";
   cancelling?: boolean;
+  cancelled?: "verify" | "pex";
   log?: string;
   error?: string;
   verify?: AnalogVerifyResult;
@@ -46,24 +48,25 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
     }
     if (job.current || !layout_path) return;
     job.current = command;
-    set(prev => ({ ...prev, [command.kind]: undefined, active: command.kind, error: "", log: "" }));
+    set(prev => ({ ...prev, [command.kind]: undefined, active: command.kind, cancelled: undefined, error: "", log: "" }));
     try {
-      const request = { project, layout_path };
+      const request = { project, layout_path, cell_name: command.cell_name };
       if (command.kind === "verify") {
         const { run_drc, run_lvs } = command;
         const verify = await client.runAnalogVerify({ ...request, run_drc, run_lvs });
-        if (job.current === command) set(prev => ({ ...prev, verify }));
+        if (job.current === command) set(prev => isCancelled(verify) ? { ...prev, cancelled: "verify" } : { ...prev, verify });
       } else {
         const { mode, cthresh_ff, rthresh_ohm } = command;
         const pex = await client.extractAnalogPex({ ...request, mode, cthresh_ff, rthresh_ohm });
         if (job.current !== command) return;
+        if (isCancelled(pex)) return set(prev => ({ ...prev, cancelled: "pex" }));
         set(prev => ({ ...prev, pex }));
         if (pex.supported && pex.pex_netlist_path) change({ ...project, analog_setup: {
           ...setup, pex_netlist_path: pex.pex_netlist_path, pex_mode: pex.mode,
         } });
       }
     } catch (e) {
-      if (job.current === command) set(prev => ({ ...prev, error: String(e) }));
+      if (job.current === command) set(prev => isCancelled(e) ? { ...prev, cancelled: command.kind } : { ...prev, error: String(e) });
     } finally {
       if (job.current === command) {
         job.current = undefined;

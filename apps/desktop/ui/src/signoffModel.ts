@@ -1,5 +1,10 @@
 import type { AnalogCornerMetrics, AnalogPexResult, PackageAnalogMacroResponse, ProjectManifest, RunRecord } from "./contracts/protocol";
 
+export function layoutCellName(top: string, path: string) {
+  const stem = path.split(/[\\/]/).at(-1)?.replace(/\.(gds|mag)$/i, "");
+  return /_tb$/i.test(top) && stem ? stem : top;
+}
+
 export function extraSettings(value: unknown): Record<string, unknown> {
   const settings = typeof value === "string" ? JSON.parse(value) : value ?? {};
   if (!settings || typeof settings !== "object" || Array.isArray(settings)) throw new Error("Extra JSON must be an object.");

@@ -30,6 +30,7 @@
 .ade-op th:nth-child(-n+2) button { margin-left: 0 }
 .ade-op .ade-row input { flex: 1 1 145px }
 .ade-mc, .ade-overlay, .ade-mc > *, .sweep > .ade-row { flex: none }
+.ade-mc .ade-badge { text-transform: none }
 .ade-mc .primary { border: 0 }
 .ade-stats { padding-block: 5px; grid-template-columns: repeat(auto-fit, minmax(min(94px,100%),1fr)) }
 .ade-stats code { color: var(--text) }

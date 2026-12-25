@@ -230,7 +230,7 @@ def http(page, url):
     page.route_web_socket("**/api/events", lambda ws: sockets.append(ws))
     page.goto(url + "?mode=http")
     page.locator(".recents button").click()
-    expect(page.locator(".ade-op")).to_contain_text("No OP artifacts")
+    expect(page.locator(".ade-op")).to_contain_text("Run Operating Point / PVT to inspect device bias")
     expect(page.locator(".comparison")).to_contain_text("No corner data.")
     click(page, "Waveforms")
     expect(page.locator(".waveforms")).to_contain_text("Select a waveform")

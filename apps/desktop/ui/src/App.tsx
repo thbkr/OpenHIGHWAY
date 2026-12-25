@@ -1,3 +1,4 @@
+import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
@@ -314,14 +315,16 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const context = useMemo<Context>(() => ({
     project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
-    lec: lec.state, physical: physical.state, lvs: verification.lvs?.result, lvsError: verification.lvs?.error,
+    lec: lec.state, physical: physical.state, lvs: verification.lvs?.result,
+    lvsNotice: verification.lvs?.notice, lvsCancelling: verification.lvs?.cancelling,
   }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
-    nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.error]);
+    nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.notice, verification.lvs?.cancelling]);
   const link = usePanelLink(!!detached, context, dockLogs, verificationMode, receive, dispatch);
   const displayLogs = link.remote?.lines ?? dockLogs;
   const liveVerification = link.remote?.verification ?? verificationMode;
   const lvs = remote && verification.lvs ? {
-    ...verification.lvs, busy: remote.lvsBusy, result: remote.lvs, error: remote.lvsError ?? "",
+    ...verification.lvs, busy: remote.lvsBusy, result: remote.lvs, notice: remote.lvsNotice ?? {},
+    cancelling: !!remote.lvsCancelling,
     run: async () => link.send({ type: "runLvs" }), cancel: async () => link.send({ type: "cancelLvs" }),
   } : verification.lvs;
   useEffect(() => {
@@ -588,6 +591,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     }
   }
 
+  const [switchSettings] = useState(createBackendSwitcher);
   function switchBackend(id: string) {
     const next = backends.find((b) => b.id === id)!;
     const sameDomain = (id === "spice") === (project.backend_id === "spice");
@@ -596,13 +600,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       void selectProject({ project: { ...example, target: project.target }, path: "" });
       return;
     }
+    const switched = switchSettings(project, next, message => window.confirm(message));
+    if (!switched) return;
     setLayoutTarget({});
-    change({
-      ...project,
-      backend_id: id,
-      config: {},
-      pdk: next.supported_pdks[0],
-    });
+    change(switched);
   }
 
   async function selectProject({ project: next, path }: (typeof catalog)[number]) {

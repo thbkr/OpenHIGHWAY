@@ -172,7 +172,7 @@ export function Dock({ pop, maximize, maximized, archivedId, loading, diagnostic
       errors: LogLine[] = [];
     for (const line of lines) {
       if (line.severity === "warning") warnings.push(line);
-      if (line.severity === "error" || line.severity === "stderr") errors.push(line);
+      if (line.severity === "error") errors.push(line);
     }
     return [lines, warnings, errors];
   }, [logs, query, selected]);

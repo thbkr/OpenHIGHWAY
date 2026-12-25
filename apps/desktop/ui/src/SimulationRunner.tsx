@@ -1,4 +1,5 @@
 import { Regression, type RegressionProps } from "./Regression";
+import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { useEffect, useRef, useState, type RefObject } from "react";
 import { Play, RotateCw, Settings, Square } from "lucide-react";
 import type { LogLine, ProjectManifest, RtlSimResult, SimProfile, TestbenchInfo } from "./contracts/protocol";
@@ -50,6 +51,7 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
   const [result, setResult] = useState<RtlSimResult>();
   const [running, setRunning] = useState(false);
   const [stopping, setStopping] = useState(false);
+  const [notice, setNotice] = useState<JobNotice>({});
   const [error, fail] = useState("");
   const [logs, setLogs] = useState("");
   const { path, simulator, mode, build, args, top, design, extras } = settings;
@@ -117,11 +119,12 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
   };
   const { topError, argsError } = simulationErrors(request);
   const invalid = topError || argsError;
-  const disabled = locked || running || loading;
+  const disabled = locked || running || loading || stopping;
 
   useEffect(() => () => { stream.current = null; }, [stream]);
   async function run() {
     if (invalid || disabled || !request.testbench_file) return;
+    setNotice({});
     setRunning(true);
     busyChanged(true);
     setLogs("");
@@ -132,6 +135,12 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
     const saving = save(profiles).catch(e => fail("Profile not saved to disk. " + String(e)));
     try {
       const response = await client.runRtlSim({ ...request, project: { ...project, sim_profiles: profiles } });
+      if (isCancelled(response)) {
+        setNotice({ status: "cancelled" });
+        setLogs(prev => prev + "\nCancelled");
+        configure(true);
+        return;
+      }
       setResult(response);
       const reason = response.error || (!response.succeeded ? "Simulation failed." :
         !response.waveform_path ? "No waveform generated. Check $dumpfile and $dumpvars." : "");
@@ -142,8 +151,9 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
         open(response.waveform_path, request.testbench_file);
       } else configure(true);
     } catch (e) {
-      setLogs(prev => prev + "\n" + String(e));
-      fail(String(e));
+      const outcome = jobFailure(e);
+      setNotice(outcome);
+      if (outcome.error) setLogs(prev => prev + "\n" + outcome.error);
       configure(true);
     } finally {
       stream.current = null;
@@ -155,11 +165,17 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
   }
   async function cancel() {
     setStopping(true);
+    if (notice.status === "conflict") {
+      setNotice(await recoverJob(() => client.cancelRtlSim(project.id)));
+      setStopping(false);
+      return;
+    }
     try {
       const { cancelled } = await client.cancelRtlSim(project.id);
       if (!cancelled) setStopping(false);
     } catch (e) { fail(String(e)); setStopping(false); }
   }
+  const feedback = <JobNotice {...notice} job="RTL simulation" stopping={stopping} cancel={cancel} />;
   const action = (inline: boolean) => running
     ? <button type="button" className="cancel" disabled={stopping} onClick={cancel}><Square />{stopping ? "Cancelling…" : "Cancel"}</button>
     : <button type="button" className="primary" disabled={disabled || !!invalid || !path.trim()} onClick={run}>
@@ -196,6 +212,7 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
       <button aria-pressed={suite} className="purple" onClick={toggle}>Regression &amp; Coverage</button>
       {status}
       {running && <small className="sim-progress" role="status">{logs.trim().split("\n").at(-1) || "Running simulation…"}</small>}
+      {!config && feedback}
       {!config && (error || invalid) && <small className="red" role="alert">{error || invalid}</small>}
     </div>
     <Regression {...{ suite, client, project, locked, jump, benches, loading, open, regressions, merge, connected }} />
@@ -248,6 +265,7 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
           {(error || invalid) && <div className="error" role="alert">{error || invalid}</div>}
         </section>
       </div>
+      {feedback}
       <div className="actions">{status}{action(false)}</div>
     </Modal>}
   </>;

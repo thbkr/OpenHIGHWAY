@@ -2,6 +2,7 @@ import { useState } from "react";
 import { FileArchive, FolderOpen, Play, ShieldCheck, Square } from "lucide-react";
 import type { DesignReport, LecTargetStage, ProjectManifest, TapeoutExportResponse } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
+import { JobNotice } from "./JobNotice";
 import type { LecState } from "./useLec";
 import { Badge, DigitalTable } from "./DigitalTable";
 import { Modal } from "./Modal";
@@ -31,10 +32,10 @@ export function FormalLec({ lec, progress, locked, command, openReport }: Omit<D
       </select>
       {active ? <button className="cancel" disabled={cancelling} onClick={() => command("cancel")}>
         <Square />{cancelling ? "Cancelling…" : "Cancel"}
-      </button> : <button className="report-link" disabled={locked} onClick={() => command(stage)}><Play />Run LEC</button>}
+      </button> : <button className="report-link" disabled={locked || cancelling} onClick={() => command(stage)}><Play />Run LEC</button>}
     </div>
     {active && <div className="digital-row" role="status"><progress aria-label="LEC in progress" />{progress || "Starting LEC…"}</div>}
-    {error && <div role="alert" className="error">{error}</div>}
+    <JobNotice job="Formal LEC" status={lec.status} error={error} stopping={cancelling} cancel={() => command("cancel")} />
     {result && <>
       <div className="digital-row">
         <Badge status={result.passed ? "Pass" : "Fail"} />

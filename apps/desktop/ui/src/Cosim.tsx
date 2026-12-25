@@ -1,3 +1,4 @@
+import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { useEffect, useRef, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult } from "./contracts/protocol";
@@ -13,6 +14,7 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
   const [busy, running] = useState(false);
   const [stopping, stop] = useState(false);
   const [result, finish] = useState<MixedSignalCosimResult>();
+  const [notice, setNotice] = useState<JobNotice>({});
   const [error, fail] = useState("");
   const log = useRef<HTMLPreElement>(null);
   useEffect(() => {
@@ -30,29 +32,37 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
     if (!(tran_stop_ns >= tran_step_ns && tran_step_ns > 0)) return fail("Use a positive step no larger than the stop time.");
     fail("");
     finish(undefined);
+    setNotice({});
     clearCosim();
     busyChanged(true);
     running(true);
     try {
-      finish(await client.runMixedSignalCosim({
+      const response = await client.runMixedSignalCosim({
         project, digital_top: value("digital_top"), analog_netlist: value("analog_netlist"),
         digital_sources: value("digital_sources").split(/\r?\n/).map(s => s.trim()).filter(Boolean),
         bridges: pins.map(p => ({ ...p, name: p.name.trim(), analog_node: p.analog_node.trim() })),
         vdd_v, v_il_v, v_ih_v, t_rise_ns: optional("t_rise_ns"), t_fall_ns: optional("t_fall_ns"),
         tran_step_ns, tran_stop_ns, corner: value("corner") || null,
-      }));
-    } catch (e) { fail(String(e)); }
+      });
+      if (isCancelled(response)) setNotice({ status: "cancelled" });
+      else finish(response);
+    } catch (e) { setNotice(jobFailure(e)); }
     finally { busyChanged(false); running(false); stop(false); }
   }
   async function cancel() {
     stop(true);
+    if (notice.status === "conflict") {
+      setNotice(await recoverJob(() => client.cancelMixedSignalCosim(project.id)));
+      stop(false);
+      return;
+    }
     try {
       if (!(await client.cancelMixedSignalCosim(project.id)).cancelled) stop(false);
     } catch (e) { fail(String(e)); stop(false); }
   }
 
   return <div className="ade lab-panel cosim">
-    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy) void start(new FormData(e.currentTarget)); }}>
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) void start(new FormData(e.currentTarget)); }}>
       <h3>Mixed-Signal Co-Simulation <small>Verilator + ngspice</small></h3>
       <fieldset className="ade-fields" disabled={busy}>
         <label>Digital Top<input name="digital_top" required pattern=".*\S.*" defaultValue={project.domain === "mixed_signal" ? project.top_module : ""} /></label>
@@ -94,11 +104,12 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
         </table></div>
       </fieldset>
       <div className="ade-row actions">
-        <button className="primary" disabled={locked || busy || !pins.length}><Play />Run Co-Sim</button>
+        <button className="primary" disabled={locked || busy || stopping || !pins.length}><Play />Run Co-Sim</button>
         <button type="button" className="cancel" disabled={!busy || stopping} onClick={() => void cancel()}>Cancel</button>
         {busy && <span role="status">{stopping ? "Cancelling…" : "Running…"}</span>}
       </div>
     </form>
+    <JobNotice {...notice} job="Co-simulation" stopping={stopping} cancel={cancel} />
     {error && <div className="red" role="alert">{error}</div>}
     {!!cosimLogs.length && <pre ref={log} role="log">{cosimLogs.map(l => l.text).join("\n")}</pre>}
     {result && <section className="ade-card">

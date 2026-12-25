@@ -550,7 +550,8 @@ export function Dashboard({
         </div>
       </div>
       {physical}
-      {analog && <DeviceInspector {...{ client, projectId, live }} revision={reportRevision} />}
+      {analog && <DeviceInspector {...{ client, projectId, live }} revision={reportRevision}
+        hasResults={corners.length > 0 || runs.some(r => r.backend_id === "spice" && (r.succeeded || r.metrics.analog_corners?.length > 0))} />}
     </div>
   );
 }

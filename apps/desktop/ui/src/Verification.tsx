@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { ChevronDown } from "lucide-react";
 import type { LvsResult, ProjectManifest, RtlLintResponse, StageCheckpoint } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -15,14 +16,14 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
   const [lint, setLint] = useState<RtlLintResponse>();
   const [lvs, setLvs] = useState<LvsResult>();
   const [lintError, lintFailed] = useState("");
-  const [lvsError, lvsFailed] = useState("");
+  const [notice, setNotice] = useState<JobNotice>({});
   useEffect(() => {
     setLint(undefined);
     lintFailed("");
   }, [revision, project.source_files, project.top_module]);
   useEffect(() => {
     setLvs(undefined);
-    lvsFailed("");
+    setNotice({});
   }, [revision, latest, project.backend_id, project.pdk, project.top_module]);
 
   async function lintRtl() {
@@ -36,32 +37,40 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
   }
   const [cancelling, setCancelling] = useState(false);
   async function cancel() {
+    if (cancelling) return;
     setCancelling(true);
+    if (notice.status === "conflict") {
+      const outcome = await recoverJob(() => client.cancelPostLvs(project.id));
+      setNotice(outcome);
+      setCancelling(false);
+      return;
+    }
     try {
       const response = await client.cancelPostLvs(project.id);
       if (!response.cancelled) setCancelling(false);
-    } catch (e) { lvsFailed(String(e)); setCancelling(false); }
+    } catch (e) { setNotice({ error: String(e) }); setCancelling(false); }
   }
 
   async function runLvs() {
     startLvs();
     setBusy("lvs");
     setLvs(undefined);
-    lvsFailed("");
+    setNotice({});
     try {
       const result = await client.runPostLvs({ project });
+      if (isCancelled(result)) return setNotice({ status: "cancelled" });
       setLvs(result);
       if (result.supported) record(result.error_count);
-    } catch (e) { lvsFailed(String(e)); }
+    } catch (e) { setNotice(jobFailure(e)); }
     finally { setBusy(undefined); setCancelling(false); }
   }
   return {
-    busy: !!busy,
+    busy: !!busy || cancelling,
     lint: project.domain === "analog" ? undefined : {
       result: lint, error: lintError, busy: busy === "lint", run: lintRtl, jump,
     },
     lvs: project.backend_id !== "orfs" ? undefined : {
-      result: lvs, error: lvsError, busy: busy === "lvs", run: runLvs, jump, cancel, cancelling,
+      result: lvs, notice, busy: busy === "lvs", run: runLvs, jump, cancel, cancelling,
     },
   };
 }
@@ -95,8 +104,8 @@ export function LintPanel({ lint }: Pick<Verification, "lint">) {
 
 export function LvsPanel({ lvs }: Pick<Verification, "lvs">) {
   if (!lvs) return null;
-  const { result, error, jump } = lvs;
-  if (error) return <div className="error" role="alert">{error}</div>;
+  const { result, notice, jump } = lvs;
+  if (notice.status || notice.error) return <JobNotice {...notice} job="LVS" stopping={lvs.cancelling} cancel={lvs.cancel} />;
   if (!result?.supported) return null;
   const report = result.report_path;
   return <details className="lvs-results" open={!result.passed}>

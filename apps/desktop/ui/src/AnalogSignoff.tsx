@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, RunRecord } from "./contracts/protocol";
 import { PackageMacro, type PackageProps } from "./PackageMacro";
 import { LayoutPath, layoutFile, SimulationView } from "./PhysicalFields";
-import { compareCorners, metrics, pinDifferences } from "./signoffModel";
+import { compareCorners, layoutCellName, metrics, pinDifferences } from "./signoffModel";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 
 type Props = PackageProps & {
@@ -101,6 +101,9 @@ export default function AnalogSignoff(props: Props) {
   const { project, client, locked, update, runs, state, run, open } = props;
   const setup = project.analog_setup ?? {};
   const path = setup.layout_path ?? "";
+  const [cell, setCell] = useState("");
+  const defaultCell = layoutCellName(project.top_module, path);
+  const cell_name = cell.trim() || defaultCell;
   const [drc, setDrc] = useState(true);
   const [lvs, setLvs] = useState(true);
   const [mode, setMode] = useState<PexMode>(setup.pex_mode ?? "c_only");
@@ -118,9 +121,14 @@ export default function AnalogSignoff(props: Props) {
       <PackageMacro {...{ client, project, update, locked }} />
     </div>
     <LayoutPath client={client} value={path} disabled={locked} update={layout_path => {
+      if (layoutFile.test(path) && path !== layout_path) setCell("");
       const reset = path && path !== layout_path && setup.pex_netlist_path ? { pex_netlist_path: null, sim_view: "schematic" as const } : {};
       update({ ...project, analog_setup: { ...setup, ...reset, layout_path: layout_path || null } });
     }} />
+    <label>Layout Cell Name
+      <input disabled={locked} spellCheck={false} value={cell} placeholder={defaultCell}
+        onChange={e => setCell(e.target.value)} />
+    </label>
     {path && setup.pex_netlist_path && <small>Changing the layout clears the PEX selection and restores schematic simulation.</small>}
     {state.error && <div role="alert" className="ade-warning">{state.error}</div>}
     <div className="signoff-grid">
@@ -130,9 +138,10 @@ export default function AnalogSignoff(props: Props) {
           <label><input type="checkbox" disabled={locked} checked={drc} onChange={e => setDrc(e.target.checked)} />DRC</label>
           <label><input type="checkbox" disabled={locked} checked={lvs} onChange={e => setLvs(e.target.checked)} />LVS</label>
           {state.active !== "verify" && <button className="primary" disabled={disabled || !(drc || lvs)}
-            onClick={() => run({ kind: "verify", run_drc: drc, run_lvs: lvs })}>Run Verify</button>}
+            onClick={() => run({ kind: "verify", cell_name, run_drc: drc, run_lvs: lvs })}>Run Verify</button>}
         </div>
         {state.active === "verify" && progress("verify")}
+        {state.cancelled === "verify" && <span className="muted" role="status">Cancelled</span>}
         {state.verify && <Checks result={state.verify} open={open} />}
       </div>
       <div className="ade-card">
@@ -146,7 +155,8 @@ export default function AnalogSignoff(props: Props) {
         </div>
         {state.active === "pex" ? progress("pex") :
           <button className="primary" disabled={disabled || !cap || +cap < 0 || (mode === "rc" && (!res || +res < 0))}
-            onClick={() => run({ kind: "pex", mode, cthresh_ff: +cap, rthresh_ohm: mode === "rc" ? +res : null })}>Extract PEX</button>}
+            onClick={() => run({ kind: "pex", cell_name, mode, cthresh_ff: +cap, rthresh_ohm: mode === "rc" ? +res : null })}>Extract PEX</button>}
+        {state.cancelled === "pex" && <span className="muted" role="status">Cancelled</span>}
         {state.pex && <Extraction result={state.pex} open={open} />}
       </div>
     </div>
