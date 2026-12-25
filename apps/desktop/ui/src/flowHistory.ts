@@ -1,5 +1,60 @@
 import type { FlowNode, LogLine, RunRecord, StageCheckpoint } from "./contracts/protocol";
 
+type Scope = Pick<RunRecord, "backend_id" | "pdk">;
+
+export function sameTarget(a: Scope, b: Scope) {
+  return a.backend_id === b.backend_id && a.pdk === b.pdk;
+}
+
+// History is oldest first. Reviewing another PDK must not change the active flow.
+export function runSelection(runs: RunRecord[], target: Scope, review?: string, live = false) {
+  const latest = runs.filter(run => sameTarget(run, target)).at(-1);
+  const current = live ? undefined : latest;
+  const selected = runs.find(run => run.run_id === review && run.backend_id === target.backend_id) ?? current;
+  const navigatorRun = selected && sameTarget(selected, target) ? selected : current;
+  return { latest, selected, navigatorRun };
+}
+
+export function pathPdk(path?: string | null) {
+  return path?.match(/(?:^|[\\/])(?:results|reports|logs|objects)[\\/]([^\\/]+)[\\/]/i)?.[1];
+}
+
+export function checkpointPaths(cp: StageCheckpoint) {
+  return [cp.gds_path, cp.def_path, cp.odb_path].filter((p): p is string => !!p);
+}
+
+// StageCheckpoint has no run ID or PDK. Prefer evidence in the files themselves
+// over the latest project layout, which can be from a different backend.
+export function artifactTarget(paths: string[], runs: RunRecord[]): Scope | undefined {
+  const files = paths.map(path => path.replaceAll("\\", "/"));
+  const pdk = files.map(pathPdk).find(Boolean);
+  if (pdk) return { backend_id: "orfs", pdk };
+
+  const libreLane = files.some(path => /(^|\/)runs\/openhighway\//i.test(path));
+  const parts = new Set(files.flatMap(path => path.split("/")));
+  let latest: RunRecord | undefined;
+  for (let i = runs.length - 1; i >= 0; i--) {
+    const run = runs[i];
+    if (libreLane && run.backend_id !== "librelane") continue;
+    const doc = run.metrics.extra.layout_document;
+    if (typeof doc === "string" && files.includes(doc.replaceAll("\\", "/"))) return run;
+    if (parts.has(run.run_id)) return run;
+    if (!latest || (!latest.metrics.extra.layout_document && doc)) latest = run;
+  }
+  return latest;
+}
+
+export function checkpointsFor(checkpoints: StageCheckpoint[], runs: RunRecord[], target: Scope, opened: Scope) {
+  return checkpoints.filter(cp => {
+    const paths = checkpointPaths(cp);
+    const owner = artifactTarget(paths, runs);
+    if (owner) return sameTarget(owner, target);
+    if (paths.some(path => /(?:^|[\\/])runs[\\/]openhighway[\\/]/i.test(path)) && target.backend_id !== "librelane")
+      return false;
+    return sameTarget(opened, target);
+  });
+}
+
 export function runDuration(run?: RunRecord & { duration_ms?: number }) {
   if (!run) return;
   const ms = run.duration_ms ?? (run.duration_secs == null

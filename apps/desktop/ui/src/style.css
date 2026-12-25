@@ -145,6 +145,12 @@ nav button[aria-pressed=true] { color: #c2b3ff; background: #242235; box-shadow:
 .range strong { font-weight: 550; overflow-wrap: anywhere }
 .range code { font-size: 11px; text-align: right; color: #adb6c9; overflow-wrap: anywhere }
 .dash-head { gap: 14px; flex-wrap: wrap }
+.run-hint { margin: 0 0 8px; line-height: 1.45; overflow-wrap: anywhere }
+.pdk-pill { background: #30294a; color: #d2c5ff; padding: 2px 7px; border-radius: 10px; font: 11px var(--mono); overflow-wrap: anywhere }
+.pdk-notice { min-width: 0; padding: 8px 12px; border-left: 3px solid currentColor; background: #382d1d; font-size: 12px; line-height: 1.5; overflow-wrap: anywhere }
+.dash-head .pdk-notice { flex-basis: 100% }
+.pdk-notice button { padding: 3px 8px; margin-left: 4px; border-radius: 4px; background: var(--panel) }
+.overlay-pdk { display: block; overflow-wrap: anywhere }
 .empty { text-align: center; margin: auto; padding: 18px }
 .selector { position: relative; background: #20232e; border: 1px solid #343947; border-radius: 5px; font-size: 12px }
 .selector svg { position: absolute; left: 9px; color: var(--accent); pointer-events: none; width: 14px }

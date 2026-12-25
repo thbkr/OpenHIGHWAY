@@ -1,4 +1,4 @@
-import { runOutcome } from "./flowHistory";
+import { runOutcome, runSelection } from "./flowHistory";
 import { mergeTunes } from "./autoTuneModel";
 import { mergeRegressions } from "./regressionModel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -98,7 +98,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   }
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
   const [sweepError, setSweepError] = useState("");
-  const [review, setReview] = useState<string>();
+  const [reviewId, setReview] = useState<string>();
   const [logRevision, reload] = useState(0);
   const [archive, setArchive] = useState<{ key: string; lines: LogLine[]; error?: string }>();
   function selectRun(runId?: string) {
@@ -282,9 +282,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
   }
 
-  const runs = useMemo(() => history.filter(r => r.project_id === project.id && r.backend_id === project.backend_id),
-    [history, project.id, project.backend_id]);
-  const selected = runs.find((r) => r.run_id === review) ?? (session.active ? undefined : runs.at(-1));
+  const projectRuns = useMemo(() => history.filter(r => r.project_id === project.id), [history, project.id]);
+  const runs = useMemo(() => projectRuns.filter(r => r.backend_id === project.backend_id),
+    [projectRuns, project.backend_id]);
+  const switching = previousScope.current !== scope;
+  const review = switching ? undefined : reviewId;
+  const { latest, selected, navigatorRun } = runSelection(runs, project, review, session.active);
   // Keep archived logs separate so a late response cannot replace the live stream.
   const showSession = !review && (sampleSession || session.runId === selected?.run_id);
   const archivedId = showSession ? undefined : selected?.run_id;
@@ -341,7 +344,6 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     verificationLogs,
     setVerificationLogs,
     recordLvs(count: number) {
-      const latest = runs.at(-1);
       setHistory(prev => prev.map(run => run !== latest ? run : {
         ...run, metrics: { ...run.metrics, digital: { ...run.metrics.digital, lvs_errors: count } },
       }));
@@ -356,11 +358,11 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     mcError,
     mcRuns: monteCarlo.filter(r => r.project_id === project.id),
     mergeRuns,
-    runs,
+    runs, projectRuns, latest, navigatorRun,
     restoreRuns,
     selected,
     selectRun,
-    metrics: selected?.metrics ?? session.metrics,
+    metrics: selected?.metrics ?? (switching ? undefined : session.metrics),
     connected,
     error: error || loaded?.error,
     dismiss: () => {

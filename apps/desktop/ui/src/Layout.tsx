@@ -1,6 +1,7 @@
 import { drawSignoff, type SignoffScene } from "./signoffCanvas";
 import { useCamera, useInspection, useSignoff, type Camera, type ViewOptions } from "./LayoutSignoff";
 import type { LayoutInspectRequest, SignoffOverlayMarker } from "./contracts/protocol";
+import { artifactTarget, checkpointPaths } from "./flowHistory";
 import { FloorplanEditor } from "./FloorplanEditor";
 import { Splitter } from "./Splitter";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
@@ -526,7 +527,7 @@ export function viewerProps(status?: ExternalViewerStatus, failed = false) {
 }
 
 export function Layout({
-  view, runs, client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument, update, locked,
+  view: options, runs, client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument, update, locked,
 }: DocumentProps & {
   view: ViewOptions;
   runs: RunRecord[];
@@ -565,7 +566,7 @@ export function Layout({
 
   const runLayouts = runs.flatMap((run, i) => {
     const file = layoutDocument(run.metrics);
-    return file ? [{ file, label: "Run #" + (i + 1) + " · " + run.label }] : [];
+    return file ? [{ file, label: "Run #" + (i + 1) + " · " + run.pdk + " · " + run.label }] : [];
   });
   const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
   const synth = /(^|[\\/])1_synth(?:[._-]|$)/i.test(documentId) || stage?.node_id === "synth" || stage?.label === "1_synth";
@@ -573,6 +574,10 @@ export function Layout({
   const editor = digital && mode === "floorplan";
   const inspect = digital && !editor && (mode === "netlist" || synth);
   const physical = /\.odb$/i.test(documentId) && stage?.def_path ? stage.def_path : documentId;
+
+  const artifactPdk = artifactTarget(stage ? checkpointPaths(stage) : [documentId], runs)?.pdk;
+  const view = { ...options, artifactPdk, activePdk: project.pdk };
+  const stale = physical && artifactPdk && artifactPdk !== project.pdk;
 
   function open(id: string) {
     setMode("viewer");
@@ -654,6 +659,9 @@ export function Layout({
           })}
           {checkpointError && <small className="amber" title={checkpointError}>Checkpoints unavailable</small>}
         </div>
+        {!editor && !inspect && stale && <div className="pdk-notice amber" role="status">
+          Viewing {artifactPdk} artifact (active PDK: {project.pdk}) — click Run to GDSII to build for {project.pdk}
+        </div>}
         {error && <div className="error" role="alert">{error}</div>}
         {message && <div className="strip green" role="status">{message}</div>}
       </div>
