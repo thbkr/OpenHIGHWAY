@@ -31,6 +31,7 @@ mod v034;
 mod v040;
 mod v050;
 mod v051;
+mod v060;
 mod windows;
 mod workspace;
 
@@ -344,6 +345,12 @@ fn main() {
             v051::extract_analog_pex,
             v051::cancel_analog_pex,
             v051::package_analog_macro,
+            v060::run_formal_lec,
+            v060::cancel_formal_lec,
+            v060::start_rtl_regression,
+            v060::cancel_rtl_regression,
+            v060::list_rtl_regressions,
+            v060::export_tapeout_package,
             windows::open_detached_window,
             windows::list_detached_windows,
             windows::close_detached_window,
