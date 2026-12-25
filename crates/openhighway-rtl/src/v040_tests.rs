@@ -142,10 +142,10 @@ fn starter_constraints_have_every_clock() {
     for clock in CLOCKS {
         let line = format!("\ncreate_clock -name {clock} -period 4 [get_ports {{{clock}}}]\n");
         assert!(written.contains(&line), "{written}");
-        assert!(written.contains(&format!("#   -group [get_clocks {{{clock}}}]")));
+        assert!(written.contains(&format!("\n  -group [get_clocks {{{clock}}}]")));
     }
     assert!(written.contains("\nset_input_delay 0.8 -clock clk_i $data_inputs\n"));
-    assert!(written.contains("\n# set_clock_groups -asynchronous \\\n"));
+    assert!(written.contains("\nset_clock_groups -asynchronous \\\n"));
     // ORFS takes the period for synthesis from the first line with this option.
     let first = written.find("-period").unwrap();
     assert!(written[..first].ends_with("create_clock -name clk_i "));
