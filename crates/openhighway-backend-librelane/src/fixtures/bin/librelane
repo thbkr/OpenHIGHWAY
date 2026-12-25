@@ -7,7 +7,7 @@ echo
 pdk_dir= from= to=
 while [ $# -gt 0 ]; do
   case $1 in
-    --flow | --pdk | --scl) shift 2 ;;
+    --flow | --pdk | --scl | -c) shift 2 ;;
     --from) from=$2; shift 2 ;;
     --to) to=$2; shift 2 ;;
     --pdk-root) pdk_dir=$2; shift 2 ;;
@@ -18,7 +18,7 @@ while [ $# -gt 0 ]; do
 done
 echo "columns=$COLUMNS scl=$STD_CELL_LIBRARY pdk_root=$pdk_dir"
 run=$(dirname "$config")/runs/$tag
-source=$(sed -n 's/^ *"\(.*\.v\)",*$/\1/p' "$config")
+source=$(sed -n '/dir::/!s/^ *"\(.*\.v\)",*$/\1/p' "$config")
 has() { grep -q "$1" "$source"; }
 
 # Steps of each part, and the last step of the part before it.

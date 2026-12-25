@@ -1,7 +1,11 @@
-use openhighway_core::RtlScanReport;
+use openhighway_core::{
+    DiagnosticSeverity, PreflightIssue, PreflightRequest, ProjectManifest, RtlScanReport,
+};
+use openhighway_workspace::Workspace;
+use serde_json::json;
 
 use crate::lexer::without_comments;
-use crate::{DesignInstances, outline, scan_files};
+use crate::{DesignInstances, outline, preflight, scan_files};
 
 fn scan(code: &str) -> RtlScanReport {
     scan_files(&[("top.sv".into(), code.into())], Some("top"))
@@ -190,4 +194,241 @@ fn names_of_macros_are_no_ports() {
     let ports = report.top_ports.iter().map(|port| port.name.as_str());
     assert_eq!(ports.collect::<Vec<_>>(), ["clk", "en"]);
     assert_eq!(report.estimated_io_pins, Some(3));
+}
+
+const SRAM_LEF: &str = "MACRO sky130_sram_tiny\n  CLASS BLOCK ;\n  SIZE 100 BY 50 ;\n\
+    PIN clk0\n DIRECTION INPUT ;\n PORT\n LAYER met4 ;\n RECT 0 0 1 90 ;\n END\n END clk0\n\
+    PIN vccd1\n DIRECTION INOUT ;\n USE POWER ;\n PORT\n LAYER met4 ;\n RECT 2 2 4 48 ;\n\
+    LAYER met3 ;\n RECT 2 2 98 4 ;\n END\n END vccd1\n\
+    PIN vssd1\n DIRECTION INOUT ;\n USE GROUND ;\n PORT\n LAYER met4 ;\n RECT 6 2 8 48 ;\n\
+    LAYER met3 ;\n RECT 2 6 98 8 ;\n END\n END vssd1\nEND sky130_sram_tiny\nEND LIBRARY\n";
+const SRAM_TOP: &str = "module top (input clk, output q);\n\
+    generate for (genvar i = 0; i < 2; i = i + 1) begin : g_bank\n\
+    sky130_sram_tiny u_ram (.clk0(clk));\n end endgenerate\n\
+    sky130_fd_sc_hd__buf_1 u_buf (.A(clk), .X(q));\nendmodule\n";
+
+/// A directory with a design that has two memories.
+fn sram_workspace(name: &str) -> (std::path::PathBuf, Workspace) {
+    let dir = std::env::temp_dir().join(format!("openhighway-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("ip")).unwrap();
+    for (path, text) in [
+        ("top.v", SRAM_TOP),
+        ("ip/m.lef", SRAM_LEF),
+        ("ip/m.gds", ""),
+        ("ip/m.lib", ""),
+    ] {
+        std::fs::write(dir.join(path), text).unwrap();
+    }
+    let workspace = Workspace::open(&dir).unwrap();
+    (dir, workspace)
+}
+
+fn sram_project(backend: &str, places: &[(&str, &str)]) -> ProjectManifest {
+    let places = places.iter().enumerate().map(|(i, (instance, orientation))| {
+        json!({
+            "instance_name": instance, "macro_name": "sky130_sram_tiny", "x_um": 200 * i, "y_um": 0,
+            "orientation": orientation, "halo_um": null, "locked": true,
+        })
+    });
+    serde_json::from_value(json!({
+        "id": "p", "name": "p", "domain": "digital", "top_module": "top", "source_files": ["top.v"],
+        "pdk": if backend == "orfs" { "sky130hd" } else { "sky130A" }, "backend_id": backend,
+        "target": {"kind": "docker", "image": "x", "mounts": []},
+        "config": {"extra_json": {"PRIMARY_GDSII_STREAMOUT_TOOL": "klayout"}},
+        "macros": [{
+            "name": "sky130_sram_tiny", "lef_path": "ip/m.lef", "gds_path": "ip/m.gds",
+            "lib_path": "ip/m.lib", "origin_um": null, "orientation": null,
+        }],
+        "floorplan": {"macro_placements": places.collect::<Vec<_>>()},
+        "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+    }))
+    .unwrap()
+}
+
+fn issues(workspace: &Workspace, project: &ProjectManifest) -> Vec<PreflightIssue> {
+    let project = project.clone();
+    preflight(workspace, &PreflightRequest { project })
+        .unwrap()
+        .issues
+}
+
+fn codes(issues: &[PreflightIssue]) -> Vec<(&str, bool)> {
+    let is_error = |issue: &PreflightIssue| issue.severity == DiagnosticSeverity::Error;
+    issues
+        .iter()
+        .map(|issue| (issue.code.as_str(), is_error(issue)))
+        .collect()
+}
+
+const BOTH: [(&str, &str); 2] = [("g_bank[0].u_ram", "N"), ("g_bank[1]/u_ram", "FS")];
+
+#[test]
+fn preflight_checks_placed_macros() {
+    let (dir, workspace) = sram_workspace("placed");
+    for backend in ["orfs", "librelane"] {
+        assert_eq!(
+            codes(&issues(&workspace, &sram_project(backend, &BOTH))),
+            []
+        );
+
+        // A name that is not in the RTL, and one that only looks like another.
+        let wrong = issues(
+            &workspace,
+            &sram_project(backend, &[("u_ram0", "N"), BOTH[0], BOTH[1]]),
+        );
+        assert_eq!(codes(&wrong), [("unknown_macro_instance", true)]);
+        assert!(
+            wrong[0]
+                .detail
+                .contains("'g_bank[0].u_ram', 'g_bank[1].u_ram'"),
+            "{wrong:?}"
+        );
+
+        let turned = [BOTH[0], ("g_bank[1].u_ram", "E")];
+        let turned = issues(&workspace, &sram_project(backend, &turned));
+        assert_eq!(codes(&turned), [("macro_pins_along_straps", true)]);
+        assert!(turned[0].detail.contains("met5") && turned[0].detail.contains("PSM-0069"));
+    }
+    // ORFS finds a place for them.
+    assert_eq!(codes(&issues(&workspace, &sram_project("orfs", &[]))), []);
+    let open = issues(&workspace, &sram_project("librelane", &BOTH[..1]));
+    assert_eq!(codes(&open), [("unplaced_macro", true)]);
+    assert!(open[0].detail.contains("'g_bank[1].u_ram'") && open[0].detail.contains("PDN-0235"));
+
+    // The user takes care of the power grid.
+    let mut own = sram_project("orfs", &[BOTH[0], ("g_bank[1].u_ram", "W")]);
+    own.config
+        .insert("extra_mk_vars".into(), json!({"PDN_TCL": "my_pdn.tcl"}));
+    assert_eq!(codes(&issues(&workspace, &own)), []);
+    // The sources may be read in another way.
+    let mut defined = sram_project("orfs", &[("g_bank[2].u_ram", "N")]);
+    defined
+        .config
+        .insert("verilog_defines".into(), json!("BANKS=3"));
+    assert_eq!(
+        codes(&issues(&workspace, &defined)),
+        [("unknown_macro_instance", false)]
+    );
+    let mut without_file = sram_project("orfs", &[("g_bank[0].u_ram", "W")]);
+    without_file.macros[0].lef_path = "/foss/pdks/m.lef".into();
+    assert_eq!(
+        codes(&issues(&workspace, &without_file)),
+        [("macro_pins_along_straps", true)]
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn pins_that_only_fit_when_turned_are_told() {
+    let (dir, workspace) = sram_workspace("lying");
+    // Like an amplifier whose supply pins are along its upper and lower edge.
+    let lying = SRAM_LEF
+        .replace("sky130_sram_tiny", "my_ota")
+        .replace("RECT 2 2 4 48", "RECT 2 46 98 48")
+        .replace("RECT 6 2 8 48", "RECT 2 2 98 4");
+    std::fs::write(dir.join("ip/m.lef"), lying).unwrap();
+    std::fs::write(
+        dir.join("top.v"),
+        SRAM_TOP.replace("sky130_sram_tiny", "my_ota"),
+    )
+    .unwrap();
+    let project = |orientation| {
+        let mut project = sram_project("orfs", &[("g_bank[0].u_ram", orientation)]);
+        project.macros[0].name = "my_ota".into();
+        project.floorplan.as_mut().unwrap().macro_placements[0].macro_name = "my_ota".into();
+        project
+    };
+    let upright = issues(&workspace, &project("N"));
+    assert_eq!(codes(&upright), [("macro_pins_along_straps", false)]);
+    assert_eq!(codes(&issues(&workspace, &project("E"))), []);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preflight_finds_missing_modules() {
+    let (dir, workspace) = sram_workspace("modules");
+    let put = |text: &str| std::fs::write(dir.join("top.v"), text).unwrap();
+    let project = sram_project("orfs", &[]);
+    put(
+        "module top (input clk, output q);\n core u_core (.clk(clk), .q(q));\n\
+         sky130_fd_io__top_gpio u_pad ();\n `ifdef SIM\n monitor u_monitor ();\n `endif\nendmodule\n\
+         primitive p_and (y, a, b);\n output y; input a, b;\n table 1 1 : 1; endtable\nendprimitive\n\
+         module core (input clk, output q);\n dmem #(4) u_dmem (.clk(clk));\n dmem u_other ();\n\
+         p_and u_and (q, clk, clk);\n sky130_sram_2kbyte u_big ();\nendmodule\n",
+    );
+    let missing = issues(&workspace, &project);
+    assert_eq!(codes(&missing), [("missing_module", true); 2]);
+    let details: Vec<&str> = missing.iter().map(|issue| issue.detail.as_str()).collect();
+    assert!(
+        details[0].contains("'dmem' of 'u_core.u_dmem', 'u_core.u_other'"),
+        "{details:?}"
+    );
+    assert!(details[1].contains("'sky130_sram_2kbyte'") && details[1].contains("Liberty"));
+
+    // It may be in the file that is included.
+    put("`include \"more.v\"\nmodule top (input clk);\n core u_core (.clk(clk));\nendmodule\n");
+    assert_eq!(
+        codes(&issues(&workspace, &project)),
+        [("missing_module", false)]
+    );
+    let mut extra = project.clone();
+    extra
+        .config
+        .insert("extra_mk_vars".into(), json!({"ADDITIONAL_LIBS": "x.lib"}));
+    assert_eq!(codes(&issues(&workspace, &extra)), []);
+
+    put("module top (input clk);\n INVx1_ASAP7_75t_R u_a ();\n INV_X4 u_b ();\nendmodule\n");
+    let on = |pdk: &str| {
+        let mut project = project.clone();
+        project.pdk = pdk.into();
+        let found = issues(&workspace, &project)
+            .into_iter()
+            .map(|issue| issue.detail);
+        found.collect::<String>()
+    };
+    let (nangate45, asap7) = (on("nangate45"), on("asap7"));
+    assert!(nangate45.contains("INVx1_ASAP7_75t_R") && !nangate45.contains("INV_X4"));
+    assert!(!asap7.contains("INVx1_ASAP7_75t_R") && asap7.contains("INV_X4"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preflight_checks_the_views_of_macros() {
+    let (dir, workspace) = sram_workspace("views");
+    let mut project = sram_project("orfs", &BOTH);
+    project.macros[0].lib_path = None;
+    assert_eq!(
+        codes(&issues(&workspace, &project)),
+        [("missing_macro_stub", true)]
+    );
+    project.backend_id = "librelane".into();
+    project.pdk = "sky130A".into();
+    // Made from the LEF.
+    assert_eq!(codes(&issues(&workspace, &project)), []);
+    project.macros[0].lef_path = "ip/none.lef".into();
+    let missing = issues(&workspace, &project);
+    assert_eq!(
+        codes(&missing),
+        [("missing_macro_file", true), ("missing_macro_stub", true)]
+    );
+    assert!(missing[0].detail.contains("'ip/none.lef'"));
+
+    project.macros[0].lef_path = "ip/m.lef".into();
+    project.source_files.push("sram.v".into());
+    let stub =
+        "(* blackbox *) module sky130_sram_tiny (input clk0);\n parameter VERBOSE = 1;\nendmodule";
+    std::fs::write(dir.join("sram.v"), stub).unwrap();
+    assert_eq!(codes(&issues(&workspace, &project)), []);
+    let model = "module sky130_sram_tiny (input clk0);\n reg [7:0] mem [0:255];\n\
+        always @(posedge clk0) $display(\"Reading at %0t\", $time);\nendmodule";
+    std::fs::write(dir.join("sram.v"), model).unwrap();
+    let found = issues(&workspace, &project);
+    assert_eq!(codes(&found), [("behavioral_macro_model", false)]);
+    assert!(found[0].detail.contains("'sram.v'") && found[0].quick_fix.is_some());
+    project.macros.clear();
+    project.floorplan = None;
+    let found = issues(&workspace, &project);
+    assert_eq!(codes(&found), [("behavioral_macro_model", false)]);
+    assert!(found[0].detail.contains("Register the memory"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

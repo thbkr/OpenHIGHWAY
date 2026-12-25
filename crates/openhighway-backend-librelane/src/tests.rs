@@ -167,6 +167,7 @@ fn a_floorplan_places_macros_and_pins() {
         json!({ "ram": {
             "gds": ["ip/ram.gds"],
             "lef": ["ip/ram.lef"],
+            "vh": ["dir::ram.bb.v"],
             "lib": { "*": ["ip/ram.lib"] },
             "instances": {
                 "g_bank[1].u_ram": { "location": [20.0, 30.5], "orientation": "FS" },
@@ -939,6 +940,56 @@ mod flow {
                  LAYER met1 WIDTH 0.14 ; END met1"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn macros_get_empty_modules_and_outlines() {
+        let ws = Workspace::new("macros", "module counter; ram u_ram (.A(1'b0)); endmodule");
+        std::fs::create_dir_all(ws.0.join("ip")).unwrap();
+        let lef = "MACRO ram\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n PIN A\n DIRECTION INPUT ;\n PORT\n\
+            LAYER met1 ;\n RECT 0 0 1 1 ;\n LAYER via ;\n RECT 0 0 1 1 ;\n LAYER met2 ;\n\
+            RECT 0 0 1 1 ;\n END\n END A\nEND ram\n";
+        std::fs::write(ws.0.join("ip/ram.lef"), lef).unwrap();
+        for file in ["ip/ram.gds", "ip/ram.lib"] {
+            std::fs::write(ws.0.join(file), "").unwrap();
+        }
+        let mut project = project();
+        project.macros = floorplanned().macros;
+        let work = ws.0.join(".openhighway-work/proj-1");
+        let config = || -> Value {
+            let text = std::fs::read_to_string(work.join("config.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let done = run(&ws, project.clone()).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(config()["MACROS"]["ram"]["vh"], json!(["dir::ram.bb.v"]));
+        let stub = std::fs::read_to_string(work.join("ram.bb.v")).unwrap();
+        assert!(
+            stub.contains("module ram") && stub.contains("input"),
+            "{stub}"
+        );
+        let outline = work.join("runs/openhighway/outlines/ram.mag");
+        let outline = std::fs::read_to_string(outline);
+        let outline = outline.unwrap_or_else(|e| panic!("{e}: {:#?}", done.logs));
+        // The squares of vias are left out.
+        assert_eq!(outline, "string LEFview TRUE\nmet1\nmet2\n");
+        assert!(done.has_log(
+            "-c MAGIC_DRC_MAGLEFS=.openhighway-work/proj-1/runs/openhighway/outlines/ram.mag"
+        ));
+        assert!(done.has_log("checks the macros from outside only: ram"));
+
+        // The user decides, and the sources have the module.
+        let own = json!({ "MAGIC_DRC_USE_GDS": false });
+        project.config.insert("extra_json".into(), own);
+        let module = "module counter; ram u_ram (.A(1'b0)); endmodule\n\
+            (* blackbox *) module ram (input A); endmodule";
+        std::fs::write(ws.0.join("src/counter.v"), module).unwrap();
+        let done = run(&ws, project).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(done.executed(), ALL);
+        assert_eq!(config()["MACROS"]["ram"].get("vh"), None);
+        assert!(!done.has_log("MAGIC_DRC_MAGLEFS"));
     }
 
     #[tokio::test]

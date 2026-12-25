@@ -148,12 +148,16 @@ pub(crate) fn generate(
 
     config.extend(extra);
 
-    let mut text = serde_json::to_string_pretty(&Value::Object(config))?;
-    text.push('\n');
+    let text = to_text(&Value::Object(config))?;
     let mut files = BTreeMap::from([(CONFIG_JSON.into(), text)]);
     files.extend(pin_order.map(|text| (PIN_ORDER_CFG.into(), text)));
     files.extend(power_grid.map(|text| (PDN_MACROS_TCL.into(), text)));
     Ok(GeneratedConfigBundle { files })
+}
+
+/// Content of [`CONFIG_JSON`].
+pub(crate) fn to_text(config: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(config)? + "\n")
 }
 
 /// `flatten`, `deferred_flatten` or `keep`.

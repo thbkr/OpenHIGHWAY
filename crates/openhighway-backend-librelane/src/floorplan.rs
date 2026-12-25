@@ -8,6 +8,11 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const PIN_ORDER_CFG: &str = "pin_order.cfg";
 
+/// Name of the file with the empty module for a macro.
+pub(crate) fn stub_file(name: &str) -> String {
+    format!("{name}.bb.v")
+}
+
 /// Adds the settings for macros and pins. Returns the content of [`PIN_ORDER_CFG`] if there are any pins.
 pub(crate) fn add(
     project: &ProjectManifest,
@@ -37,6 +42,8 @@ pub(crate) fn add(
         let mut files = json!({
             "gds": [reference.gds_path],
             "lef": [reference.lef_path],
+            // Written before the flow starts, unless the sources have a module for it.
+            "vh": [format!("dir::{}", stub_file(name))],
             "instances": instances,
         });
         if let Some(library) = reference.lib_path.as_ref().filter(|path| !path.is_empty()) {
@@ -117,6 +124,20 @@ fn pin_order(edges: &[EdgePins], [vertical, horizontal]: [f64; 2]) -> String {
         section
     });
     sections.collect::<Vec<_>>().join("\n")
+}
+
+/// Name and LEF files of the macros in a configuration, separated by `|`. For scripts.
+pub(crate) fn macro_lefs(config: &Value) -> Vec<String> {
+    let macros = config["MACROS"].as_object().into_iter().flatten();
+    let lefs = macros.map(|(name, files)| {
+        let lefs = match &files["lef"] {
+            Value::Array(lefs) => lefs.iter().filter_map(Value::as_str).collect(),
+            lef => Vec::from_iter(lef.as_str()),
+        };
+        std::iter::once(name.as_str()).chain(lefs)
+    });
+    lefs.map(|words| words.collect::<Vec<_>>().join("|"))
+        .collect()
 }
 
 /// Files of the macros in a configuration, which may also come from the additional settings.

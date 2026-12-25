@@ -12,6 +12,10 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::macro_stubs::{MacroModule, macro_modules};
+use crate::run::blocking;
+use crate::script::tool_root;
+
 /// Result of a node that ran to completion. Failures are reported as `Err` instead.
 #[derive(Debug, Default)]
 pub struct NodeOutcome {
@@ -234,6 +238,30 @@ impl ExecContext {
             text: text.into(),
         };
         let _ = self.log_tx.send(line).await;
+    }
+
+    /// What the hard macros of the project are to its sources, by name.
+    pub async fn macro_modules(&self) -> Result<Vec<(String, MacroModule)>> {
+        let (root, files) = (
+            self.workspace_root.clone(),
+            self.project.source_files.clone(),
+        );
+        // Others are on the execution target only.
+        let read = move || {
+            let texts = files.into_iter().filter_map(|file| {
+                let bytes = std::fs::read(root.join(&file)).ok()?;
+                Some((file, String::from_utf8_lossy(&bytes).into_owned()))
+            });
+            Ok(texts.collect::<Vec<_>>())
+        };
+        let sources = match self.project.macros.is_empty() {
+            true => return Ok(vec![]),
+            false => blocking(read).await?,
+        };
+        let (project, root) = (&self.project, &self.workspace_root);
+        let tool_root = tool_root(&project.target);
+        let runtime = &*self.runtime;
+        macro_modules(project, &sources, root, runtime, tool_root, &self.cancel).await
     }
 
     /// Runs a command in the workspace root, streaming its output to the live log.

@@ -16,7 +16,6 @@ use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
 mod jobs;
 mod package;
 mod pex;
-mod pins;
 mod reference;
 mod saved;
 mod verify;

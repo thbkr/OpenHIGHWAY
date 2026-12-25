@@ -1,22 +1,24 @@
 //! Checks RTL with the linter of Verilator, or with Icarus Verilog if there is none.
 
 use openhighway_core::{
-    CoreError, DiagnosticSeverity, ExecutionTargetConfig, Result, RtlLintIssue, RtlLintRequest,
-    RtlLintResponse,
+    CoreError, DiagnosticSeverity, ExecutionTargetConfig, ProjectManifest, Result, RtlLintIssue,
+    RtlLintRequest, RtlLintResponse,
 };
 use openhighway_rtl::{defines_module, packages_first};
-use openhighway_runtime::{CONTAINER_WORKSPACE, build_runtime};
-use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header};
+use openhighway_runtime::{CONTAINER_WORKSPACE, ExecutionRuntime, build_runtime};
+use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header, work_dir};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
+use crate::macro_stubs::{MacroModule, macro_modules};
 use crate::script::{self, IMAGES, Script, TOOL_MISSING};
 
 const TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
-/// Arguments: the files. `LINT_TOP` is empty if it is unknown, and `LINT_INCLUDES` has options without spaces.
+/// Arguments: the files. `LINT_TOP` is empty if it is unknown, `LINT_INCLUDES` has options without spaces,
+/// and `LINT_RULES` is a file with rules for Verilator, if there are any.
 /// Warnings must not end the check, since those that are found last matter most.
 const LINT: &str = r#"
 for file in "$@"; do
@@ -29,7 +31,7 @@ if has verilator; then
     "Verilator "[1-4].*) timing= ;;
     *) timing=--timing ;;
   esac
-  verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-fatal $timing $LINT_INCLUDES ${LINT_TOP:+--top-module "$LINT_TOP"} "$@"
+  verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-fatal $timing $LINT_INCLUDES ${LINT_TOP:+--top-module "$LINT_TOP"} $LINT_RULES "$@"
 elif has iverilog; then
   say tool:iverilog
   iverilog -g2012 -tnull -Wall $LINT_INCLUDES ${LINT_TOP:+-s "$LINT_TOP"} "$@"
@@ -41,7 +43,7 @@ const FILE_MISSING: i32 = 92;
 
 /// A checked request.
 pub(crate) struct Lint {
-    target: ExecutionTargetConfig,
+    project: ProjectManifest,
     workspace_root: PathBuf,
     /// Everything that is needed, including headers.
     files: Vec<String>,
@@ -118,7 +120,7 @@ impl Lint {
             top: top.map(String::from),
             files: chosen,
             contents,
-            target: project.target,
+            project,
             workspace_root,
         })
     }
@@ -135,23 +137,29 @@ impl Lint {
             }
         }
         let mut problem = None;
-        for target in script::targets(&self.target) {
+        for target in script::targets(&self.project.target) {
             let runtime = build_runtime(&target, self.workspace_root.clone(), IMAGES);
+            let tool_root = script::tool_root(&target);
+            let macros = self.macros(&*runtime, tool_root, cancel).await?;
             let script = Script {
                 code: LINT,
-                args: self.sources.clone(),
+                args: self.sources.iter().chain(&macros.stubs).cloned().collect(),
                 env: [
                     ("LINT_TOP".into(), self.top.clone().unwrap_or_default()),
                     ("LINT_INCLUDES".into(), includes.join(" ")),
+                    (
+                        "LINT_RULES".into(),
+                        macros.rules.clone().unwrap_or_default(),
+                    ),
                 ]
                 .into(),
                 timeout: TIMEOUT,
             };
             let finished = async {
-                runtime.sync_inputs(&self.files).await?;
-                script
-                    .run(&*runtime, script::tool_root(&target), cancel)
-                    .await
+                let own = macros.stubs.iter().chain(&macros.rules);
+                let files: Vec<String> = self.files.iter().chain(own).cloned().collect();
+                runtime.sync_inputs(&files).await?;
+                script.run(&*runtime, tool_root, cancel).await
             };
             let finished = match finished.await {
                 Ok(finished) if finished.exit_code == TOOL_MISSING => {
@@ -177,8 +185,14 @@ impl Lint {
             } else {
                 parse_iverilog(&finished.output)
             };
+            // The stubs are not code of the user, and a missing macro is no mistake.
+            let found = issues.len();
+            issues.retain(|issue| !macros.is_about(issue));
             let is_error = |issue: &&RtlLintIssue| issue.severity == DiagnosticSeverity::Error;
-            if finished.exit_code != 0 && !issues.iter().any(|i| is_error(&i)) {
+            if finished.exit_code != 0
+                && issues.len() == found
+                && !issues.iter().any(|i| is_error(&i))
+            {
                 issues.push(RtlLintIssue {
                     severity: DiagnosticSeverity::Error,
                     code: "TOOL".into(),
@@ -194,19 +208,70 @@ impl Lint {
                 });
             }
             self.add_snippets(&mut issues);
+            issues.extend(macros.unknown.iter().map(|(name, problem)| {
+                let message = format!(
+                    "The connections of the macro '{name}' were not checked, because its LEF could not be read: {problem}"
+                );
+                issue(DiagnosticSeverity::Info, "MACRO", None, &message)
+            }));
             issues.sort_by_key(rank);
-            let error_count = issues.iter().filter(is_error).count() as u32;
+            let count = |severity| {
+                let same = issues.iter().filter(|issue| issue.severity == severity);
+                same.count() as u32
+            };
+            let error_count = count(DiagnosticSeverity::Error);
+            let warning_count = count(DiagnosticSeverity::Warning);
             return Ok(RtlLintResponse {
                 tool_used: tool,
                 duration_ms: start.elapsed().as_millis() as u64,
                 passed: error_count == 0,
                 error_count,
-                warning_count: issues.len() as u32 - error_count,
+                warning_count,
                 issues,
                 raw_output: finished.output,
             });
         }
         Err(problem.unwrap_or(CoreError::Cancelled))
+    }
+
+    /// Writes what the linter needs to know of the hard macros that the sources do not define.
+    async fn macros(
+        &self,
+        runtime: &dyn ExecutionRuntime,
+        tool_root: &str,
+        cancel: &CancellationToken,
+    ) -> Result<Macros> {
+        let mut macros = Macros::default();
+        if self.project.macros.is_empty() {
+            return Ok(macros);
+        }
+        let texts = self.contents.iter();
+        let texts: Vec<(String, String)> = texts.map(|(f, t)| (f.clone(), t.clone())).collect();
+        let root = &self.workspace_root;
+        let modules = macro_modules(&self.project, &texts, root, runtime, tool_root, cancel);
+        let dir = format!("{}/lint", work_dir(&self.project.id));
+        std::fs::create_dir_all(root.join(&dir))?;
+        for (name, module) in modules.await? {
+            match module {
+                MacroModule::Defined => {}
+                MacroModule::Stub(text) => {
+                    let path = format!("{dir}/{name}.bb.v");
+                    std::fs::write(root.join(&path), text)?;
+                    macros.stubs.push(path);
+                }
+                MacroModule::Unknown(problem) => macros.unknown.push((name, problem)),
+            }
+        }
+        if !macros.unknown.is_empty() {
+            let mut text = String::from("`verilator_config\n");
+            for (name, _) in &macros.unknown {
+                text += &format!("lint_off -rule MODMISSING -file \"*\" -match \"*'{name}'*\"\n");
+            }
+            let path = format!("{dir}/macros.vlt");
+            std::fs::write(root.join(&path), text)?;
+            macros.rules = Some(path);
+        }
+        Ok(macros)
     }
 
     /// Icarus Verilog and old versions of Verilator do not show the code.
@@ -219,6 +284,31 @@ impl Lint {
                 issue.snippet = code.filter(|code| !code.is_empty()).map(String::from);
             }
         }
+    }
+}
+
+/// Files for the hard macros of a project, relative to the workspace.
+#[derive(Default)]
+struct Macros {
+    stubs: Vec<String>,
+    /// Makes Verilator accept that the others are missing.
+    rules: Option<String>,
+    /// Names of the others, and why there is no stub.
+    unknown: Vec<(String, String)>,
+}
+
+impl Macros {
+    fn is_about(&self, issue: &RtlLintIssue) -> bool {
+        let is_stub = |path: &String| self.stubs.contains(path);
+        let is_missing = issue.code == "MODMISSING" || issue.message.contains("Unknown module");
+        let named = |(name, _): &(String, String)| {
+            let mut words = issue
+                .message
+                .split(|c: char| c.is_whitespace() || c == '\'');
+            words.any(|word| word == name)
+        };
+        issue.file_path.as_ref().is_some_and(is_stub)
+            || (is_missing && self.unknown.iter().any(named))
     }
 }
 

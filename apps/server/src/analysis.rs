@@ -11,11 +11,13 @@ use axum::{
 use openhighway_core::{
     AnalyzeDiagnosticsRequest, Result, RtlSimRequest, SweepRequest, WaveformQueryRequest,
 };
+use openhighway_diagnostics::analyze_in;
 use openhighway_waveform::WaveformStore;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::Arc;
 
+use crate::workspace::with_projects;
 use crate::{AppState, blocking, core_error_response, json_response};
 
 /// Logs of a whole run have to fit.
@@ -94,6 +96,12 @@ async fn list_sweeps(State(state): Shared, Path(project_id): Path<String>) -> Re
     json_response(state.runs.list_sweeps(project_id).await)
 }
 
-async fn analyze_diagnostics(Json(req): Json<AnalyzeDiagnosticsRequest>) -> Response {
-    Json(openhighway_diagnostics::analyze(&req)).into_response()
+async fn analyze_diagnostics(
+    State(state): Shared,
+    Json(req): Json<AnalyzeDiagnosticsRequest>,
+) -> Response {
+    with_projects(state, move |p| {
+        Ok(analyze_in(p.workspace().ok().as_ref(), &req))
+    })
+    .await
 }

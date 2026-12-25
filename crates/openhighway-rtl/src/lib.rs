@@ -11,6 +11,7 @@
 //! - [`audit_constraints`]: finds what the timing constraints of a project miss.
 //! - [`module_ports`]: the ports of a module with their widths.
 //! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
+//! - [`macro_pins::macro_stub`]: the empty module that stands for a hard macro.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
 
@@ -24,6 +25,8 @@ mod expr;
 mod filelist;
 mod inspect;
 pub mod lexer;
+mod macro_checks;
+pub mod macro_pins;
 mod preflight;
 mod preprocess;
 mod scan;
@@ -39,6 +42,7 @@ pub use constraints::{SetupChecks, audit_constraints};
 pub use create::create_project;
 pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
+pub use macro_checks::{MacroProblem, has_own_connections, placement_problems};
 pub use preflight::preflight;
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};

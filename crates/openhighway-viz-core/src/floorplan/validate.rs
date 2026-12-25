@@ -4,15 +4,15 @@ use openhighway_core::{
     CoreError, DiagnosticSeverity, FloorplanIssue, FloorplanValidationResponse, MacroReference,
     PinEdge, ProjectManifest,
 };
-use openhighway_workspace::Workspace;
+use openhighway_rtl::{has_own_connections, placement_problems};
+use openhighway_workspace::{Workspace, macro_size};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use super::area::{Area, contains, die_size};
-use super::lef::macro_size;
 use super::pins::{Pattern, groups, spacing_problem};
 use super::placement::{Orientation, instance_problem, is_macro_name, is_safe_path};
-use super::power::{has_own_connections, pin_problem, supply_pins};
+use super::power::{pin_problem, supply_pins};
 
 /// Coordinates that differ by less are the same. Databases have a resolution of 1 nm or more.
 const TOLERANCE_UM: f64 = 1e-4;
@@ -192,6 +192,10 @@ pub fn validate_floorplan(
              hardly any space for cells and wires"
         );
         issues.warning("high_macro_coverage", None, message);
+    }
+    for problem in placement_problems(workspace, project) {
+        let instance = problem.instance.as_deref();
+        issues.add(problem.severity, problem.code, instance, problem.message);
     }
     check_power(project, &mut issues);
     check_pins(project, &mut issues);

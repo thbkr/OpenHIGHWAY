@@ -179,6 +179,11 @@ pub(crate) fn inputs(
         "pdk": project.pdk,
         "target": project.target,
     });
+    let stubs = files.iter().filter(|(name, _)| name.ends_with(".bb.v"));
+    let stubs: BTreeMap<&String, &String> = stubs.collect();
+    if !stubs.is_empty() {
+        inputs["stubs"] = json!(stubs);
+    }
     let stages = STAGES.iter().map(|stage| {
         for key in stage.settings {
             inputs["config"][key] = config[key].clone();

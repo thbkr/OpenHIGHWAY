@@ -1,7 +1,7 @@
 //! Which supply pins of the macros are connected to the power grid.
 
 use openhighway_core::{CoreError, MacroReference, ProjectManifest, Result};
-use openhighway_workspace::map_setting;
+use openhighway_rtl::has_own_connections;
 
 use super::placement::placed_macros;
 
@@ -47,21 +47,6 @@ pub fn powered_macros(project: &ProjectManifest) -> Result<Vec<MacroPower<'_>>> 
         });
     }
     Ok(powered)
-}
-
-/// Whether the additional settings of the backend already say how macros are connected. Those of
-/// another backend may be left from before it was changed.
-pub(super) fn has_own_connections(project: &ProjectManifest) -> bool {
-    let (key, names) = match project.backend_id.as_str() {
-        // The second one is the name in OpenLane.
-        "librelane" => (
-            "extra_json",
-            &["PDN_MACRO_CONNECTIONS", "FP_PDN_MACRO_HOOKS"][..],
-        ),
-        _ => ("extra_mk_vars", &["PDN_TCL"][..]),
-    };
-    map_setting(project, key)
-        .is_some_and(|settings| names.iter().any(|name| settings.contains_key(*name)))
 }
 
 /// Power and ground pin of a macro that is to be connected, unless one of them is missing.

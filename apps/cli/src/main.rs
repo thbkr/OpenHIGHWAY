@@ -472,8 +472,9 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             json,
         } => {
             let project = read_project(&project)?;
-            let runs = run_manager(workspace.root()?);
-            return run::run(&runs, project, to, json).await;
+            let root = workspace.root()?;
+            let runs = run_manager(root.clone());
+            return run::run(&runs, project, to, &root, json).await;
         }
         Commands::Sweep {
             project,

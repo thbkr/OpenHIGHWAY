@@ -1,6 +1,10 @@
-//! What the pins of a macro are for.
+//! What the pins of a hard macro are for, and the empty Verilog module that stands for it.
 
 use openhighway_core::{MacroLefInfo, MacroPinRole, MacroPinSpec};
+
+use crate::lexer::{after_group, is_identifier, split, tokens, without_comments};
+use crate::selection::defines_module;
+use crate::source::inside;
 
 /// Of an input that nobody has measured, in pF.
 const DEFAULT_CAPACITANCE: f64 = 0.02;
@@ -8,19 +12,19 @@ const MAX_NAMED: usize = 10;
 
 /// A pin, or a bus of several pins such as `data[0]`.
 #[derive(Debug, Clone, PartialEq)]
-pub(super) struct Pin {
-    pub(super) spec: MacroPinSpec,
+pub struct Pin {
+    pub spec: MacroPinSpec,
     /// Lowest and highest index of a bus.
-    pub(super) range: Option<(u32, u32)>,
+    pub range: Option<(u32, u32)>,
 }
 
 impl Pin {
-    pub(super) fn is_supply(&self) -> bool {
+    pub fn is_supply(&self) -> bool {
         is_supply(self.spec.role)
     }
 
     /// The names of the pins in the LEF.
-    pub(super) fn bits(&self) -> Vec<String> {
+    pub fn bits(&self) -> Vec<String> {
         let name = &self.spec.name;
         match self.range {
             None => vec![name.clone()],
@@ -29,7 +33,7 @@ impl Pin {
     }
 }
 
-pub(super) fn is_supply(role: MacroPinRole) -> bool {
+pub fn is_supply(role: MacroPinRole) -> bool {
     matches!(role, MacroPinRole::Power | MacroPinRole::Ground)
 }
 
@@ -63,7 +67,7 @@ fn role_of_name(name: &str) -> Option<MacroPinRole> {
 }
 
 /// Lists names in a message.
-pub(super) fn listed<S: AsRef<str>>(names: &[S]) -> String {
+pub fn listed<S: AsRef<str>>(names: &[S]) -> String {
     let shown: Vec<&str> = names.iter().take(MAX_NAMED).map(S::as_ref).collect();
     let mut text = shown.join(", ");
     if names.len() > MAX_NAMED {
@@ -74,7 +78,7 @@ pub(super) fn listed<S: AsRef<str>>(names: &[S]) -> String {
 
 /// The pins of a macro in the order of its LEF. The roles are the given ones, or else what the LEF
 /// and the names tell. Also returns warnings.
-pub(super) fn classify(info: &MacroLefInfo, given: &[MacroPinSpec]) -> (Vec<Pin>, Vec<String>) {
+pub fn classify(info: &MacroLefInfo, given: &[MacroPinSpec]) -> (Vec<Pin>, Vec<String>) {
     let mut pins: Vec<Pin> = Vec::new();
     let mut warnings = Vec::new();
     let mut ambiguous = Vec::new();
@@ -168,6 +172,82 @@ pub(super) fn classify(info: &MacroLefInfo, given: &[MacroPinSpec]) -> (Vec<Pin>
         ));
     }
     (pins, warnings)
+}
+
+fn verilog_name(name: &str) -> String {
+    match is_identifier(name) {
+        true => name.into(),
+        // The space ends it.
+        false => format!("\\{name} "),
+    }
+}
+
+/// An empty module with the pins of the macro. `parameters` are those that instances set.
+pub fn verilog(name: &str, pins: &[Pin], parameters: &[&str]) -> String {
+    let declare = |pin: &Pin| {
+        let direction = match pin.spec.role {
+            MacroPinRole::DigitalIn => "input",
+            MacroPinRole::DigitalOut => "output",
+            _ => "inout",
+        };
+        let range = match pin.range {
+            Some((low, high)) => format!("[{high}:{low}] "),
+            None => String::new(),
+        };
+        format!("    {direction} {range}{}", verilog_name(&pin.spec.name))
+    };
+    let (supplies, signals): (Vec<&Pin>, Vec<&Pin>) = pins.iter().partition(|pin| pin.is_supply());
+    let signals: Vec<String> = signals.into_iter().map(declare).collect();
+    let parameters: Vec<String> = parameters
+        .iter()
+        .map(|name| format!("    parameter {name} = 0"))
+        .collect();
+    let parameters = match parameters.is_empty() {
+        true => String::new(),
+        false => format!("#(\n{}\n) ", parameters.join(",\n")),
+    };
+    let mut text = format!(
+        "// The interface of the macro, without its contents.\n(* blackbox *)\nmodule {name} {parameters}(\n"
+    );
+    if !supplies.is_empty() {
+        let supplies: Vec<String> = supplies.into_iter().map(declare).collect();
+        let end = if signals.is_empty() { "" } else { "," };
+        text += &format!(
+            "`ifdef USE_POWER_PINS\n{}{end}\n`endif\n",
+            supplies.join(",\n")
+        );
+    }
+    if !signals.is_empty() {
+        text += &format!("{}\n", signals.join(",\n"));
+    }
+    text + ");\nendmodule\n"
+}
+
+/// The empty module for a macro that the sources use without having one. None if they have it.
+/// Sources are given by path and text.
+pub fn macro_stub(info: &MacroLefInfo, name: &str, sources: &[(String, String)]) -> Option<String> {
+    if sources.iter().any(|(_, text)| defines_module(text, name)) {
+        return None;
+    }
+    let (pins, _) = classify(info, &[]);
+    let texts = sources.iter().filter(|(_, text)| text.contains(name));
+    let texts: Vec<String> = texts.map(|(_, text)| without_comments(text)).collect();
+    let mut parameters: Vec<&str> = Vec::new();
+    for text in &texts {
+        let tokens = tokens(text);
+        let used = (0..tokens.len()).filter(|i| tokens[*i] == name);
+        for list in used.filter(|i| tokens[i + 1..].starts_with(&["#", "("])) {
+            let list = &tokens[list + 2..after_group(&tokens, list + 2)];
+            for parameter in split(inside(list), ",") {
+                if let [".", parameter, ..] = parameter
+                    && !parameters.contains(parameter)
+                {
+                    parameters.push(parameter);
+                }
+            }
+        }
+    }
+    Some(verilog(name, &pins, &parameters))
 }
 
 #[cfg(test)]
@@ -268,5 +348,77 @@ mod tests {
         assert!(warnings[0].contains("2 bits in the layout, not 4"));
         assert!(warnings[1].contains("q[7:5] has 2 pins in the layout instead of 3"));
         assert_eq!(warnings.len(), 2);
+    }
+
+    fn pin(name: &str, role: MacroPinRole, range: Option<(u32, u32)>) -> Pin {
+        Pin {
+            spec: spec(name, role),
+            range,
+        }
+    }
+
+    fn pins() -> Vec<Pin> {
+        vec![
+            pin("en", MacroPinRole::DigitalIn, None),
+            pin("q", MacroPinRole::DigitalOut, Some((0, 1))),
+            pin("vin", MacroPinRole::AnalogIo, None),
+            pin("VDD!", MacroPinRole::Power, None),
+            pin("vss", MacroPinRole::Ground, None),
+        ]
+    }
+
+    #[test]
+    fn stubs_have_all_pins() {
+        let expected = "\
+(* blackbox *)
+module stage (
+`ifdef USE_POWER_PINS
+    inout \\VDD! ,
+    inout vss,
+`endif
+    input en,
+    output [1:0] q,
+    inout vin
+);
+endmodule
+";
+        let text = verilog("stage", &pins(), &[]);
+        assert_eq!(text.split_once('\n').unwrap().1, expected);
+        // No comma is left if there are only some of them.
+        let text = verilog("stage", &pins()[3..], &[]);
+        assert!(text.contains("    inout vss\n`endif\n);"), "{text}");
+        let text = verilog("stage", &pins()[..1], &[]);
+        assert!(text.contains("module stage (\n    input en\n);"), "{text}");
+    }
+
+    #[test]
+    fn sources_get_stubs_for_macros_that_they_only_use() {
+        let info = info(&[
+            ("clk", Some("INPUT")),
+            ("q[0]", Some("OUTPUT")),
+            ("q[1]", None),
+        ]);
+        let top = "module top; // ram #(.NO(1)) u_no ();
+            ram #(.VERBOSE(0), .DELAY((1 + 2))) u_a (); ram #(.DELAY(3)) u_b (); ram u_c ();
+        endmodule";
+        let stub = |text: &str| macro_stub(&info, "ram", &[("top.v".into(), text.into())]);
+        let text = stub(top).unwrap();
+        let expected = "(* blackbox *)
+module ram #(
+    parameter VERBOSE = 0,
+    parameter DELAY = 0
+) (
+    input clk,
+    output [1:0] q
+);
+endmodule
+";
+        assert!(text.ends_with(expected), "{text}");
+        assert!(
+            stub("module top; ram u_c (); endmodule")
+                .unwrap()
+                .contains("module ram (\n")
+        );
+        assert_eq!(stub(&format!("{top} module ram; endmodule")), None);
     }
 }

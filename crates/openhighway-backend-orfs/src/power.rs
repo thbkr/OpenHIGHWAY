@@ -33,18 +33,46 @@ proc openhighway_platform_grid {} {
 }
 "#;
 
-/// Otherwise, a macro without power would only be noticed at the end of the flow, or not at all.
+/// Otherwise, a macro without power would only be noticed at the end of the flow (`PSM-0069`), or not
+/// at all. The stage fails then, but not if cells have no power yet.
 const CHECK: &str = r#"
-# Runs after the grid was made
-proc openhighway_check {power_net ground_net command code args} {
-  if {$code} { return }
-  foreach net [list $power_net $ground_net] {
-    if {[catch {check_power_grid -net $net -floorplanning} message] && [string match *PSM-* $message]} {
-      puts "\[WARNING\] The power grid does not reach everything on $net. The messages above tell which macros have no power."
+# The macros among the instances that a report says have no power
+proc openhighway_without_power {report macros} {
+  if {![file exists $report]} { return }
+  set file [open $report]
+  set text [read $file]
+  close $file
+  set found {}
+  foreach {line name} [regexp -all -inline -line {srcs:.*\minst:(\S+)} $text] {
+    set instance [[ord::get_db_block] findInst $name]
+    if {$instance ne "NULL" && [[$instance getMaster] getName] in $macros && $name ni $found} {
+      lappend found $name
     }
   }
+  return $found
 }
-trace add execution pdngen leave [list openhighway_check $power_net $ground_net]
+
+# Runs after the grid was made
+proc openhighway_check {power_net ground_net macros command code args} {
+  if {$code} { return }
+  set report $::env(RESULTS_DIR)/openhighway_power.rpt
+  set missing {}
+  foreach net [list $power_net $ground_net] {
+    file delete $report
+    # Older versions cannot write a report.
+    if {[catch {check_power_grid -net $net -floorplanning -error_file $report} message] && [string match *PSM-* $message]} {
+      puts "\[WARNING\] The power grid does not reach everything on $net. The messages above tell what has no power."
+      foreach name [openhighway_without_power $report $macros] {
+        if {$name ni $missing} { lappend missing $name }
+      }
+    }
+  }
+  file delete $report
+  if {$missing ne ""} {
+    error "\[ERROR\] The power grid does not reach the macros [join $missing {, }]. Turn them by 90 degrees if their supply pins run along the straps above, or move them, so that the straps cross the pins."
+  }
+}
+trace add execution pdngen leave [list openhighway_check $power_net $ground_net $powered_macros]
 "#;
 
 /// None for platforms that are not known. Their own grids for macros are used then.
@@ -113,5 +141,6 @@ pub(crate) fn power_grid(platform: &str, macros: &[MacroPower]) -> String {
     if let Some(style) = style(platform) {
         script += &format!("{MACRO_GRID}\n{}", macro_grids(macros, &style));
     }
-    script + CHECK
+    let names: Vec<&str> = macros.iter().map(|m| m.reference.name.as_str()).collect();
+    script + &format!("\nset powered_macros {{{}}}\n", names.join(" ")) + CHECK
 }

@@ -600,6 +600,7 @@ fn preflight_finds_problems_of_sources() {
         "rtl/defs.svh",
         "rtl/a_top.sv",
         "rtl/fifo.sv",
+        "rtl/cell_ff.v",
         "rtl/z_pkg.sv",
     ]);
     assert_eq!(codes(&order), ["package_order"]);

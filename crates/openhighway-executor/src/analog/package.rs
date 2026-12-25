@@ -5,6 +5,7 @@ use openhighway_core::{
     PackageAnalogMacroRequest, PackageAnalogMacroResponse, ProjectManifest, Result,
 };
 use openhighway_rtl::lexer::is_identifier;
+use openhighway_rtl::macro_pins::{Pin, classify, listed, verilog};
 use openhighway_viz_core::{MacroGdsEdit, edit_macro_gds, inspect_macro_lef, is_pin_name};
 use openhighway_workspace::{Workspace, is_plain_path};
 use sha2::{Digest, Sha256};
@@ -12,9 +13,8 @@ use std::path::PathBuf;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::pins::{Pin, classify, listed};
 use super::reference::Reference;
-use super::views::{Cell, annotate_lef, liberty, verilog};
+use super::views::{Cell, annotate_lef, liberty};
 use super::{Layout, UNSUPPORTED, cell_name, fetch, is_supported};
 use crate::live_log::LiveLog;
 use crate::pdk::foundry_name;
@@ -212,7 +212,7 @@ impl Package {
         let (lib_path, verilog_path) = (path("lib"), path("bb.v"));
         let layout = &self.layout.path;
         for (path, comment, text) in [
-            (&verilog_path, ["//", ""], verilog(name, &pins)),
+            (&verilog_path, ["//", ""], verilog(name, &pins, &[])),
             (&lib_path, ["/*", " */"], liberty(&cell, &pins)),
         ] {
             let text = signed(comment, layout, &text);

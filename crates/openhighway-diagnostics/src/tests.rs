@@ -287,10 +287,185 @@ fn missing_modules_and_ports_are_explained() {
     ] {
         let found = only(&request("orfs", &[text]));
         assert_eq!(found.title, title);
-        assert!(found.summary.contains("'top'"));
-        assert_eq!(found.file_path.as_deref(), Some("rtl/top.v"));
+        assert!(found.summary.contains("'top'"), "{}", found.summary);
+        // The missing module has no file, but the one that uses it does.
+        let file = (!text.contains("`top' not")).then_some("rtl/top.v");
+        assert_eq!(found.file_path.as_deref(), file);
+        assert_eq!(found.quick_fixes.len(), usize::from(file.is_some()));
         assert_eq!(found.line_number, None);
     }
+}
+
+#[test]
+fn a_missing_module_opens_the_file_that_uses_it() {
+    let text = "ERROR: Module `\\fakeram7_256x32' referenced in module `\\dmem' in cell `\\dmem0' is not part of the design.";
+    let mut request = request("orfs", &[text]);
+    request.project.source_files = ["rtl/adder.v", "rtl/memories.v", "rtl/top.v"]
+        .map(String::from)
+        .to_vec();
+    // Without the files, only their names can tell, and no other file is opened.
+    let found = only(&request);
+    assert!(found.summary.contains("'fakeram7_256x32'") && found.summary.contains("macro library"));
+    assert!(found.file_path.is_none() && found.quick_fixes.is_empty());
+
+    let dir = std::env::temp_dir().join(format!("openhighway-diagnostics-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("rtl")).unwrap();
+    for (file, text) in [
+        (
+            "adder",
+            "// dmem is somewhere else\nmodule adder; endmodule",
+        ),
+        (
+            "memories",
+            "module imem; endmodule\nmodule dmem; fakeram7_256x32 dmem0 (); endmodule",
+        ),
+        ("top", "module top; dmem u_dmem (); endmodule"),
+    ] {
+        std::fs::write(dir.join(format!("rtl/{file}.v")), text).unwrap();
+    }
+    let workspace = Workspace::open(&dir).unwrap();
+    let mut found = analyze_in(Some(&workspace), &request).diagnostics;
+    let found = found.remove(0);
+    assert_eq!(found.file_path.as_deref(), Some("rtl/memories.v"));
+    let fix = json!(found.quick_fixes[0].action);
+    assert_eq!(fix["path"], "rtl/memories.v");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    request.project.source_files[1] = "rtl/dmem.v".into();
+    assert_eq!(only(&request).file_path.as_deref(), Some("rtl/dmem.v"));
+
+    // Verilator tells the position, and has its own way to write some names.
+    let text =
+        "%Error-MODMISSING: rtl/top.v:3:3: Cannot find file containing module: 'my_ip___05Fota'";
+    request.logs = vec![line(text)];
+    let found = only(&request);
+    assert_eq!(found.title, "Module is missing");
+    assert_eq!(
+        (found.file_path.as_deref(), found.line_number),
+        (Some("rtl/top.v"), Some(3))
+    );
+    assert!(
+        found
+            .summary
+            .contains("No source file has the module 'my_ip__ota'")
+    );
+    request.project.macros = vec![memory("my_ip__ota")];
+    assert!(
+        only(&request)
+            .summary
+            .contains("do not know the macro 'my_ip__ota'")
+    );
+}
+
+fn memory(name: &str) -> MacroReference {
+    serde_json::from_value(json!({
+        "name": name, "lef_path": "ip/m.lef", "gds_path": "ip/m.gds", "lib_path": "ip/m.lib",
+    }))
+    .unwrap()
+}
+
+/// With a turned memory in the floorplan.
+fn with_macro(backend: &str, logs: &[&str]) -> AnalyzeDiagnosticsRequest {
+    let mut request = request(backend, logs);
+    request.project.macros = vec![memory("ram")];
+    let plan = json!({ "macro_placements": [{
+        "instance_name": "u_ram", "macro_name": "ram", "x_um": 0, "y_um": 0, "orientation": "E",
+    }]});
+    request.project.floorplan = Some(serde_json::from_value(plan).unwrap());
+    request
+}
+
+#[test]
+fn macros_without_power_are_not_congestion() {
+    let congested = "[WARNING GRT-0119] Global routing finished with overflow.";
+    for (text, rule_id) in [
+        (
+            "[ERROR PSM-0069] Check connectivity failed on VDD.",
+            "power.not_connected",
+        ),
+        (
+            "[ERROR] The power grid does not reach the macros u_ram. Turn them",
+            "power.not_connected",
+        ),
+        (
+            "[ERROR PDN-0233] Failed to generate full power grid.",
+            "power.grid_failed",
+        ),
+    ] {
+        let mut request = with_macro("orfs", &[congested, text]);
+        let found = only(&request);
+        assert_eq!(
+            (found.rule_id.as_str(), found.evidence.as_deref()),
+            (rule_id, Some(text))
+        );
+        assert!(found.summary.contains("'u_ram' (E)") && found.summary.contains("N, S, FN or FS"));
+        assert!(found.quick_fixes.is_empty());
+        request.project.floorplan = None;
+        assert!(only(&request).summary.contains("2 um"));
+        request.project.macros.clear();
+        assert!(only(&request).summary.contains("core may be too small"));
+    }
+}
+
+#[test]
+fn problems_of_macros_are_explained() {
+    for (backend, text, rule_id) in [
+        (
+            "orfs",
+            "[ERROR MPL-0020] Couldn't find a macro named u_ram0.",
+            "macro.unknown_instance",
+        ),
+        (
+            "librelane",
+            "No macro instance u_ram0 found.",
+            "macro.unknown_instance",
+        ),
+        (
+            "librelane",
+            "[ERROR PDN-0235] Design has unplaced macros.",
+            "macro.unplaced",
+        ),
+        (
+            "orfs",
+            "[ERROR MPL-0048] Macro placement failed: infeasible.",
+            "macro.no_space",
+        ),
+    ] {
+        let found = only(&with_macro(backend, &[text]));
+        assert_eq!(found.rule_id, rule_id);
+        assert_eq!(found.severity, DiagnosticSeverity::Error);
+    }
+    let text = "[ERROR RSZ-0090] Max transition time from SDC is 0.040ns. Best achievable transition time is 0.043ns";
+    let found = only(&with_macro("librelane", &[text]));
+    assert_eq!(found.rule_id, "timing.unreachable_transition");
+    assert!(commands(&found)[0].ends_with("'ip/m.lib' > 'ip/m_relaxed.lib'"));
+
+    let text =
+        "[ERROR RSZ-0074] Failed to build tree from global routes for pin 'vout' and net 'vout'.";
+    let mut request = with_macro("orfs", &[text]);
+    let own = json!("{\"SKIP_GATE_CLONING\": 1}");
+    request.project.config.insert("extra_mk_vars".into(), own);
+    let found = only(&request);
+    assert_eq!(found.rule_id, "macro.analog_net_repair");
+    let [(key, value, node)] = settings(&found)[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!((key, node), ("extra_mk_vars", "route"));
+    // Still text, with what was there.
+    let value: Value = serde_json::from_str(value.as_str().unwrap()).unwrap();
+    assert_eq!(
+        value,
+        json!({ "SKIP_GATE_CLONING": 1, "SKIP_INCREMENTAL_REPAIR": "1" })
+    );
+
+    let text = "RuntimeError: The layout has multiple top cells in Layout.top_cell";
+    let mut request = with_macro("librelane", &[text]);
+    let found = only(&request);
+    assert_eq!(found.rule_id, "librelane.multiple_top_cells");
+    let klayout = json!({ "PRIMARY_GDSII_STREAMOUT_TOOL": "klayout" });
+    assert_eq!(settings(&found), [("extra_json", &klayout, "signoff")]);
+    request.project.config.insert("extra_json".into(), klayout);
+    assert!(only(&request).quick_fixes.is_empty());
 }
 
 #[test]

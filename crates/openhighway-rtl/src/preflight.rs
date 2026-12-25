@@ -10,6 +10,11 @@ use std::collections::HashMap;
 
 use crate::classify::{File, Kind, classify, dependencies};
 use crate::lexer::{tokens, without_comments};
+use crate::macro_checks::{
+    MacroProblem, behavioral_models, design as design_of, instance_problems, missing_modules,
+    missing_stubs, power_problems, unplaced_problems,
+};
+use crate::macro_pins::listed;
 use crate::top::{self, Top};
 
 /// With this many pins, an area that is calculated from the cells is often too small for them.
@@ -70,6 +75,21 @@ impl Checks {
             quick_fix: None,
         });
         self.issues.last_mut().expect("was just added")
+    }
+
+    fn add_macro_problems(&mut self, problems: Vec<MacroProblem>) {
+        for problem in problems {
+            let title = match problem.code {
+                "missing_module" => "Module is not among the sources",
+                "missing_macro_stub" => "Macro is unknown to synthesis",
+                "unknown_macro_instance" => "Placed macro is not in the RTL",
+                "unplaced_macro" => "Macro has no place in the floorplan",
+                "macro_pins_along_straps" => "Macro may get no power",
+                _ => "Problem with a macro",
+            };
+            let detail = format!("{}.", problem.message);
+            self.add(problem.severity, problem.code, title, detail);
+        }
     }
 }
 
@@ -156,6 +176,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     if project.backend_id == "librelane" {
         check_macro_streamout(project, &mut checks);
     }
+    check_macro_files(workspace, project, &mut checks)?;
     if !is_digital {
         return Ok(finish(checks));
     }
@@ -223,6 +244,17 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     let Some(keys) = keys(&project.backend_id) else {
         return Ok(finish(checks));
     };
+    check_models(project, &files, &mut checks);
+    checks.add_macro_problems(power_problems(workspace, project));
+    if is_complete {
+        let sources = paths.iter().map(|path| path.to_string()).zip(texts.clone());
+        if let Some(design) = design_of(project, &sources.collect::<Vec<_>>()) {
+            checks.add_macro_problems(missing_modules(project, &files, &design));
+            checks.add_macro_problems(missing_stubs(workspace, project, &design));
+            checks.add_macro_problems(instance_problems(project, &design.instances));
+            checks.add_macro_problems(unplaced_problems(project, &design.instances));
+        }
+    }
     let mut has_constraints = false;
     for key in keys.constraints {
         let path = text(project, key);
@@ -357,6 +389,80 @@ fn check_clock(
             rerun_from_node: None,
         },
     });
+}
+
+/// The views of the macros have to be where the flow reads them.
+fn check_macro_files(
+    workspace: &Workspace,
+    project: &ProjectManifest,
+    checks: &mut Checks,
+) -> Result<()> {
+    for reference in &project.macros {
+        let library = reference.lib_path.as_deref().unwrap_or_default();
+        let mut missing = Vec::new();
+        for path in [reference.lef_path.as_str(), &reference.gds_path, library] {
+            if !path.trim().is_empty() && !exists(workspace, project, path) {
+                missing.push(format!("'{path}'"));
+            }
+        }
+        if !missing.is_empty() {
+            let detail = format!(
+                "The macro '{}' needs {}, which the workspace does not have.",
+                reference.name,
+                listed(&missing)
+            );
+            let title = "File of a macro is missing";
+            checks.add(
+                DiagnosticSeverity::Error,
+                "missing_macro_file",
+                title,
+                detail,
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Like [`locate`], for files that may be too large to be read. True for those that cannot be checked.
+fn exists(workspace: &Workspace, project: &ProjectManifest, path: &str) -> bool {
+    let is_local = matches!(project.target, ExecutionTargetConfig::Local { .. });
+    let is_ssh = matches!(project.target, ExecutionTargetConfig::SshRemote { .. });
+    match workspace.relative_path(path) {
+        Ok(_) => is_ssh || workspace.locate(path).is_ok_and(|path| path.is_file()),
+        // Such as a file of a PDK inside of a container.
+        Err(_) => !is_local || std::path::Path::new(path).is_file(),
+    }
+}
+
+/// Models of memories are for simulation. Hard macros come as layouts instead.
+fn check_models(project: &ProjectManifest, files: &[File], checks: &mut Checks) {
+    for model in behavioral_models(&project.macros, files) {
+        let (path, module) = (model.path, model.module);
+        let advice = match model.is_registered {
+            true => {
+                "Remove the file from the sources: the flow takes the macro from its LEF, GDS and Liberty files, and makes an empty module for it where one is needed."
+            }
+            false => "Register the memory as a macro with its LEF, GDS and Liberty files instead.",
+        };
+        let detail = format!(
+            "'{path}' describes how the memory '{module}' behaves, which is for simulation. Synthesis stops at such code, or builds the memory of flip-flops. {advice}"
+        );
+        let issue = checks.add(
+            DiagnosticSeverity::Warning,
+            "behavioral_macro_model",
+            "Simulation model of a macro among the sources",
+            detail,
+        );
+        issue.quick_fix = Some(QuickFix {
+            id: "open-macro-model".into(),
+            label: "Open the model".into(),
+            description: format!("Opens '{path}'."),
+            action: QuickFixAction::OpenFile {
+                path: path.into(),
+                line: None,
+            },
+        });
+    }
 }
 
 /// With macros of these PDKs, Magic writes a GDSII file with several top cells, which the next step of

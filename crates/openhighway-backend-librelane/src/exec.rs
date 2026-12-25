@@ -6,13 +6,16 @@ use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
     RunMetrics, StageCheckpoint,
 };
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, RtlOptions, ToolCheck};
+use openhighway_executor::{
+    ExecContext, ExecutableBackend, MacroModule, NodeOutcome, RtlOptions, ToolCheck,
+};
 use openhighway_runtime::DockerImageFamily;
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 use crate::LibreLaneBackend;
 use crate::config::{self, CONFIG_JSON, input_files, tool_settings};
+use crate::floorplan::{macro_lefs, stub_file};
 use crate::reports::{self, METRICS};
 use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
@@ -26,9 +29,10 @@ const PROGRESS_JSON: &str = "stages.json";
 const FLOW_ERROR: i32 = 2;
 
 /// Arguments of the flow: configured LibreLane location, configured PDK root (both may be empty),
-/// PDK, run directory, last step to keep in it (empty for none); the rest goes to LibreLane.
+/// PDK, run directory, last step to keep in it (empty for none), macros for [`MAKE_OUTLINES`] (empty for
+/// none); the rest goes to LibreLane.
 const READ_ARGUMENTS: &str = r#"
-configured=$1; pdk_root=${2:-$PDK_ROOT}; pdk=$3; run_dir=$4; keep=$5; shift 5
+configured=$1; pdk_root=${2:-$PDK_ROOT}; pdk=$3; run_dir=$4; keep=$5; macros=$6; shift 6
 "#;
 
 /// Locates LibreLane wherever the runtime executes, in `$configured` if that is set. Puts the
@@ -46,6 +50,48 @@ fi
 if [ -z "$found" ]; then
   echo "[ERROR] LibreLane not found${configured:+ in '$configured'}. Install it, or set 'LibreLane Location' in the project settings (inside a container: its mounted path). Docker images with it: hpretl/iic-osic-tools, ghcr.io/librelane/librelane." >&2
   exit 3
+fi
+"#;
+
+/// Memories are drawn by rules of their own, so that Magic finds millions of violations inside of them.
+/// LibreLane lets it take outlines instead, which are made of the LEF files here: `name|file.lef …`.
+/// Everything else is still checked as it is in the GDSII. The files may have the squares of vias, which
+/// Magic does not draw as they are, so they are left out.
+const MAKE_OUTLINES: &str = r#"
+if [ -n "$macros" ]; then
+  magicrc=$(sed -n 's/^ *"MAGICRC": "\(.*\)",\{0,1\}$/\1/p' "$run_dir/resolved.json" 2>/dev/null | head -n 1)
+  pdk_path=${magicrc%/libs.tech/*}
+  outlines=$run_dir/outlines
+  mkdir -p "$outlines"
+  # Beside LibreLane if it is not in the PATH
+  magic=$(command -v magic || echo "$configured/bin/magic")
+  made=
+  for macro in $macros; do
+    name=${macro%%|*}
+    rm -f "$outlines/$name.mag"
+    {
+      echo "$macro" | tr '|' '\n' | sed 1d | while read -r lef; do
+        plain=$outlines/$name-${lef##*/}
+        awk '$1 == "LAYER" { cut = tolower($2) ~ /^(top)?via|^mcon|^licon|^con/ }
+          cut && ($1 == "RECT" || $1 == "POLYGON" || $1 == "PATH") { skip = 1 }
+          !skip { print }
+          /;/ { skip = 0 }' "$lef" >"$plain" && echo "lef read $plain"
+      done
+      printf 'load %s\nsave %s\nquit -noprompt\n' "$name" "$outlines/$name.mag"
+    } | PDK_ROOT=${pdk_path%/*} PDKPATH=$pdk_path PDK=$pdk "$magic" -dnull -noconsole -rcfile "$magicrc" >"$outlines/$name.log" 2>&1
+    if grep -q LEFview "$outlines/$name.mag" 2>/dev/null; then
+      made="$made $outlines/$name.mag"
+    else
+      echo "[WARNING] Magic made no outline of the macro $name, so its DRC takes the LEF of all cells. See $outlines/$name.log" >&2
+      made=; break
+    fi
+  done
+  if [ -n "$made" ]; then
+    echo "[INFO] The DRC of Magic checks the macros from outside only:$(for macro in $macros; do printf ' %s' "${macro%%|*}"; done)"
+    set -- "$@" -c "MAGIC_DRC_MAGLEFS=${made# }"
+  else
+    set -- "$@" -c MAGIC_DRC_USE_GDS=false
+  fi
 fi
 "#;
 
@@ -205,8 +251,29 @@ impl ExecutableBackend for LibreLaneBackend {
     /// an earlier run are still valid.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
         let project = &ctx.project;
-        let files = self.generate_config(project)?.files;
-        let config = serde_json::from_str(&files[CONFIG_JSON])?;
+        let mut files = self.generate_config(project)?.files;
+        let mut config: Value = serde_json::from_str(&files[CONFIG_JSON])?;
+        for (name, module) in ctx.macro_modules().await? {
+            if let MacroModule::Stub(text) = module {
+                files.insert(stub_file(&name), text);
+                continue;
+            }
+            if let MacroModule::Unknown(problem) = module {
+                let text = format!(
+                    "The sources have no module for the macro '{name}', and its LEF could not be read to make one: {problem}"
+                );
+                ctx.log(LogSeverity::Warning, text).await;
+            }
+            // It may also come from the additional settings.
+            let own = json!([format!("dir::{}", stub_file(&name))]);
+            let views = config["MACROS"].get_mut(&name);
+            if let Some(views) = views.and_then(Value::as_object_mut)
+                && views.get("vh") == Some(&own)
+            {
+                views.remove("vh");
+            }
+        }
+        files.insert(CONFIG_JSON.into(), config::to_text(&config)?);
         let sources = input_files(&config);
         let uploaded = ctx.runtime.sync_inputs(&sources).await?;
         if uploaded > 0 {
@@ -374,6 +441,18 @@ impl LibreLaneBackend {
         })
     }
 
+    /// For [`MAKE_OUTLINES`]. None if the user has decided how Magic treats macros.
+    fn macros_to_outline(&self, project: &ProjectManifest) -> Result<Vec<String>> {
+        const OWN: [&str; 2] = ["MAGIC_DRC_MAGLEFS", "MAGIC_DRC_USE_GDS"];
+        let files = self.generate_config(project)?.files;
+        let config: Value = serde_json::from_str(&files[CONFIG_JSON])?;
+        let is_off = config["RUN_MAGIC_DRC"] == json!(false);
+        if is_off || OWN.iter().any(|name| config.get(name).is_some()) {
+            return Ok(vec![]);
+        }
+        Ok(macro_lefs(&config))
+    }
+
     async fn run_librelane(
         &self,
         ctx: &ExecContext,
@@ -383,6 +462,10 @@ impl LibreLaneBackend {
     ) -> Result<i32> {
         let project = &ctx.project;
         let tools = tool_settings(project, &self.config_schema())?;
+        let macros = match stage.to {
+            Some(_) => String::new(),
+            None => self.macros_to_outline(project)?.join(" "),
+        };
         let home = tools.librelane_home.or_else(|| match &project.target {
             ExecutionTargetConfig::Local { tool_root } => tool_root.clone(),
             _ => None,
@@ -407,13 +490,14 @@ impl LibreLaneBackend {
 
         let mut args = vec![
             "-c".to_string(),
-            format!("{READ_ARGUMENTS}{FIND_LIBRELANE}{RUN_LIBRELANE}"),
+            format!("{READ_ARGUMENTS}{FIND_LIBRELANE}{MAKE_OUTLINES}{RUN_LIBRELANE}"),
             "librelane".to_string(),
             home.unwrap_or_default().trim().to_string(),
             tools.pdk_root.unwrap_or_default(),
             project.pdk.clone(),
             run_dir.to_string(),
             keep.map(|step| step.to_string()).unwrap_or_default(),
+            macros,
         ];
         args.extend(options);
         // Without a terminal, messages would be wrapped at 80 columns.

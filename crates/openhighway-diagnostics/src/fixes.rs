@@ -1,6 +1,7 @@
 //! Changes that the UI can apply with one click.
 
 use openhighway_core::{ExecutionTargetConfig, ProjectManifest, QuickFix, QuickFixAction};
+use openhighway_workspace::map_setting;
 use serde_json::{Value, json};
 
 /// Names, units and limits of the settings that a backend has for the same thing.
@@ -90,6 +91,32 @@ fn set(
             rerun_from_node: Some(from.into()),
         },
     }
+}
+
+/// Adds a setting to the further ones in `key`, and keeps the rest of them. `label` has the id and the
+/// text of the fix. None if they cannot be read, or have the value already.
+pub(crate) fn add_setting(
+    project: &ProjectManifest,
+    key: &str,
+    (name, value): (&str, Value),
+    (id, label): (&str, &str),
+    from: &str,
+) -> Option<QuickFix> {
+    let mut settings = map_setting(project, key)?;
+    if settings.get(name) == Some(&value) {
+        return None;
+    }
+    settings.insert(name.into(), value.clone());
+    // As text if they were text.
+    let all = match project.config.get(key) {
+        Some(Value::String(text)) if !text.trim().is_empty() => {
+            json!(Value::Object(settings).to_string())
+        }
+        _ => Value::Object(settings),
+    };
+    let value = value.as_str().map_or(value.to_string(), String::from);
+    let description = format!("Adds {name} = {value} to '{key}', and keeps the rest of it.");
+    Some(set(id, label.into(), &description, key, all, from))
 }
 
 /// More space for wires: a larger core area, and cells further apart.

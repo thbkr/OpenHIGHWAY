@@ -2,7 +2,7 @@ use openhighway_core::{
     CoreError, DiagnosticSeverity, FloorplanPlan, FloorplanValidationResponse, IoPinGroup,
     MacroInstancePlacement, MacroPowerConfig, MacroReference, PinEdge, ProjectManifest,
 };
-use openhighway_workspace::Workspace;
+use openhighway_workspace::{Workspace, inspect_macro_lef};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -200,7 +200,7 @@ fn finds_supply_pins() {
         let pins = pins.map(|(name, text)| format!("  PIN {name}\n    {text}\n  END {name}\n"));
         let pins: String = pins.collect();
         let text = format!("MACRO a\n  SIZE 1 BY 2 ;\n{pins}END a\n");
-        let info = lef::find_macro(&text, "a.lef", "a").unwrap();
+        let info = openhighway_workspace::find_macro(&text, "a.lef", "a").unwrap();
         (info.power_pins, info.ground_pins)
     };
     let check = |pins: &[(&str, &str)], power: &[&str], ground: &[&str]| {
