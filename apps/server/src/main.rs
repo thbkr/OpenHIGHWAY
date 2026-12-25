@@ -154,6 +154,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(v060::routes())
         .merge(v070::routes())
         .merge(v080::routes())
+        .layer(middleware::map_response(rejections_as_json))
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))
         .with_state(state)
@@ -179,6 +180,29 @@ async fn reject_foreign_origins(request: Request, next: Next) -> Response {
         }
         _ => next.run(request).await,
     }
+}
+
+/// Requests that do not fit a route, for example because a field of the body is missing, are answered by axum
+/// itself, with plain text. Clients get the same JSON as for all other errors.
+async fn rejections_as_json(response: Response) -> Response {
+    /// A rejection is a sentence.
+    const MAX_BYTES: usize = 64 * 1024;
+    let content_type = response.headers().get(header::CONTENT_TYPE);
+    let is_text = content_type.is_some_and(|t| t.as_bytes().starts_with(b"text/plain"));
+    if !response.status().is_client_error() || !is_text {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    let text = axum::body::to_bytes(body, MAX_BYTES).await;
+    let text = text.unwrap_or_default();
+    let mut explained = error_response(parts.status, String::from_utf8_lossy(&text));
+    // Such as `Allow`. The type and the length are those of the new body.
+    for (name, value) in &parts.headers {
+        if ![header::CONTENT_TYPE, header::CONTENT_LENGTH].contains(name) {
+            explained.headers_mut().insert(name, value.clone());
+        }
+    }
+    explained
 }
 
 fn error_response(status: StatusCode, message: impl std::fmt::Display) -> Response {

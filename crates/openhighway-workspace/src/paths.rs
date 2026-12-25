@@ -2,9 +2,12 @@
 
 use std::path::Path;
 
+/// Where all run directories are, relative to the workspace root.
+pub(crate) const WORK_ROOT: &str = ".openhighway-work";
+
 /// Run directory of a project, relative to the workspace root.
 pub fn work_dir(project_id: &str) -> String {
-    format!(".openhighway-work/{}", project_slug(project_id))
+    format!("{WORK_ROOT}/{}", project_slug(project_id))
 }
 
 /// The id of a project as a part of file names. Different for every project.

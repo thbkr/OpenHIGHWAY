@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use crate::files::{Workspace, failed};
-use crate::paths::work_dir;
+use crate::paths::{WORK_ROOT, project_slug, work_dir};
 
 /// The run history, the sweeps, the Monte Carlo analyses, the regressions and the runs of the
 /// auto-tuner, including damaged versions that were set aside.
@@ -39,46 +39,86 @@ fn size(dir: &Dir, path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
+/// Whether the auto-tuner made a directory for a trial of a project. A trial is a project of its own with
+/// the id `<project>-tune-<date>T<time>-<number>-<trial>`.
+fn is_trial(name: &str, project_id: &str) -> bool {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    // The project may be called like that, too, and there may be a hash at the end.
+    name.match_indices("-tune-").any(|(at, prefix)| {
+        let mut parts = name[at + prefix.len()..].split('-');
+        let (time, number, trial) = (parts.next(), parts.next(), parts.next());
+        let (Some(time), Some(number), Some(trial)) = (time, number, trial) else {
+            return false;
+        };
+        let is_time = time
+            .split_once('T')
+            .is_some_and(|(d, t)| digits(d) && digits(t));
+        let id = format!("{project_id}{prefix}{time}-{number}-{trial}");
+        is_time && digits(number) && digits(trial) && name == project_slug(&id)
+    })
+}
+
 /// Deletes the run directory of a project, by default except for its history and its generated sources.
-/// There must be no
-/// active run, which `RunManager::clean_project` of the executor makes sure of.
+/// Without the history, nothing refers to the trials of the auto-tuner, so they are deleted as well.
+/// There must be no active run, which `RunManager::clean_project` of the executor makes sure of.
 pub fn clean_work_dir(
     root: &Path,
     project_id: &str,
     keep_history: bool,
 ) -> Result<CleanWorkResponse> {
     let workspace = Workspace::open(root)?;
-    let path = work_dir(project_id);
-    let mut response = CleanWorkResponse {
-        cleaned: true,
+    let mut cleaning = Cleaning {
+        workspace: &workspace,
         removed_bytes: 0,
+        problem: None,
     };
-    let listing = match workspace.dir.read_dir(&path).map_err(failed(&path)) {
-        Ok(listing) => listing,
-        // Nothing has run yet.
-        Err(CoreError::NotFound(_)) => return Ok(response),
-        Err(e) => return Err(e),
-    };
-    let mut problem = None;
-    for entry in listing {
-        let name = entry.map_err(failed(&path))?.file_name();
-        let mut kept = HISTORY_FILES.iter().chain(&SOURCE_DIRS);
-        if keep_history && kept.any(|file| name == *file) {
-            continue;
-        }
-        let entry = Path::new(&path).join(name);
-        let bytes = size(&workspace.dir, &entry).unwrap_or(0);
-        // Containers may have left files that cannot be deleted. Get rid of the others anyway.
-        match workspace.delete(&entry.to_string_lossy(), true) {
-            Ok(()) => response.removed_bytes += bytes,
-            Err(e) => problem = Some(e),
-        }
+    let path = work_dir(project_id);
+    let kept = HISTORY_FILES.iter().chain(&SOURCE_DIRS);
+    let kept: Vec<&str> = kept.filter(|_| keep_history).copied().collect();
+    let exists = cleaning.delete(&path, |name| !kept.contains(&name))?;
+    if !keep_history {
+        cleaning.delete(WORK_ROOT, |name| is_trial(name, project_id))?;
     }
-    if let Some(problem) = problem {
+    if let Some(problem) = cleaning.problem {
         return Err(problem);
     }
-    if !keep_history {
+    if exists && !keep_history {
         workspace.delete(&path, false)?;
     }
-    Ok(response)
+    Ok(CleanWorkResponse {
+        cleaned: true,
+        removed_bytes: cleaning.removed_bytes,
+    })
+}
+
+struct Cleaning<'a> {
+    workspace: &'a Workspace,
+    removed_bytes: u64,
+    /// The last one. Containers may have left files that cannot be deleted. The others go anyway.
+    problem: Option<CoreError>,
+}
+
+impl Cleaning<'_> {
+    /// Deletes some of the entries of a directory. Returns whether there is such a directory.
+    fn delete(&mut self, path: &str, is_unwanted: impl Fn(&str) -> bool) -> Result<bool> {
+        let listing = match self.workspace.dir.read_dir(path).map_err(failed(path)) {
+            Ok(listing) => listing,
+            // Nothing has run yet.
+            Err(CoreError::NotFound(_)) => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        for entry in listing {
+            let name = entry.map_err(failed(path))?.file_name();
+            if !is_unwanted(&name.to_string_lossy()) {
+                continue;
+            }
+            let entry = Path::new(path).join(name);
+            let bytes = size(&self.workspace.dir, &entry).unwrap_or(0);
+            match self.workspace.delete(&entry.to_string_lossy(), true) {
+                Ok(()) => self.removed_bytes += bytes,
+                Err(e) => self.problem = Some(e),
+            }
+        }
+        Ok(true)
+    }
 }
