@@ -152,7 +152,8 @@ fn fmax_hz(metadata: &Value, stages: &[(&str, &str)]) -> Option<f64> {
     let is_valid = |hz: &f64| hz.is_finite() && *hz > 0.0;
     stages.iter().rev().find_map(|(_, stage)| {
         let all = format!("{stage}__timing__fmax");
-        let of_clock = format!("{all}__clock:");
+        // The name of the clock follows after `__`, or `:` in some versions.
+        let of_clock = format!("{all}__clock");
         let metrics = metadata.as_object()?.iter();
         let clocks = metrics.filter(|(name, _)| name.starts_with(&of_clock));
         let slowest = clocks
