@@ -27,6 +27,9 @@ pub(crate) use saved::{SavedLec, saved_lec};
 
 /// Proofs of large designs take long.
 const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+/// For the comparison with one kind of arithmetic. It takes seconds if the netlist has that kind, and may
+/// never end otherwise, since multipliers are hard to prove.
+const ARITHMETIC_TIMEOUT: Duration = Duration::from_secs(3 * 60);
 
 const FIND_TOOLS: &str = include_str!("tools.sh");
 const COMPARE: &str = include_str!("lec.sh");
@@ -64,6 +67,16 @@ fn no_netlist(stage: LecTargetStage, top: &str) -> CoreError {
             "there is no netlist of '{top}' after place and route yet. Run the flow to its last step (Finish or Signoff) first"
         ),
     })
+}
+
+/// Kinds of arithmetic that the synthesis may use, the most likely one first. The script tells what the
+/// words mean. ORFS has other adders than Yosys, and LibreLane also other multipliers.
+fn kinds_of_arithmetic(backend_id: &str) -> &'static str {
+    match backend_id {
+        "orfs" => "prefix booth_prefix plain booth",
+        "librelane" => "booth_tree plain tree booth",
+        _ => "plain tree booth booth_tree prefix",
+    }
 }
 
 /// Commands that read the RTL as the synthesis does.
@@ -148,7 +161,7 @@ impl Lec {
         if !is_identifier(top) {
             return Err(CoreError::Config(format!("invalid top module '{top}'")));
         }
-        let read = read_commands(&rtl, top)?;
+        let read = read_commands(&rtl, rtl.top_module.as_deref().unwrap_or(top))?;
         let workspace = Workspace::open(&workspace_root)?;
         let is_remote = is_remote(&request.project.target);
         let given = request.netlist_path.as_deref().map(str::trim);
@@ -185,8 +198,13 @@ impl Lec {
         })
     }
 
-    fn top(&self) -> &str {
+    /// The design, whose name the directories of the flow have.
+    fn design(&self) -> &str {
         self.request.project.top_module.trim()
+    }
+
+    fn top(&self) -> &str {
+        self.rtl.top_module.as_deref().unwrap_or(self.design())
     }
 
     /// Path of the report, relative to the workspace.
@@ -245,9 +263,9 @@ impl Lec {
         let netlist = match &self.netlist {
             Some(netlist) => netlist.clone(),
             None => {
-                let patterns = netlists(stage, &work_dir(&project.id), self.top());
+                let patterns = netlists(stage, &work_dir(&project.id), self.design());
                 let found = newest_on_target(&*runtime, &patterns, cancel).await?;
-                found.ok_or_else(|| no_netlist(stage, self.top()))?
+                found.ok_or_else(|| no_netlist(stage, self.design()))?
             }
         };
 
@@ -311,6 +329,8 @@ impl Lec {
                     ("LEC_READ", &self.read),
                     ("LEC_LIBS", &macros.join(" ")),
                     ("LEC_PDKS", &pdk::pdk_names(&project.pdk).join(" ")),
+                    ("LEC_KINDS", kinds_of_arithmetic(&project.backend_id)),
+                    ("LEC_SECONDS", &ARITHMETIC_TIMEOUT.as_secs().to_string()),
                     ("LEC_REPORT", &self.report()),
                     ("LEC_FLOW_HOME", &odb::tool_root(project)),
                     ("LEC_PDK_ROOT", self.setting("pdk_root")),
