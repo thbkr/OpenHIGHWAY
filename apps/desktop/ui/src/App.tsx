@@ -259,11 +259,11 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [collapsed, collapse] = useState(false);
   const [error, fail] = useState("");
   const [retry, refresh] = useState(0);
-  // Profile changes must not invalidate a flow plan or reconnect its event stream.
-  const [profileUpdate, setProfileUpdate] = useState<Pick<ProjectManifest, "sim_profiles" | "updated_at">>();
+  // Simulation edits must not invalidate a flow plan or reconnect its event stream.
+  const [simEdits, setSimEdits] = useState<Pick<ProjectManifest, "sim_profiles" | "cosim_setup" | "updated_at">>();
   const [simBusy, setSimBusy] = useState(false);
   const [showWaves, setShowWaves] = useState(false);
-  const manifest = useMemo(() => profileUpdate ? { ...project, ...profileUpdate } : project, [project, profileUpdate]);
+  const manifest = useMemo(() => simEdits ? { ...project, ...simEdits } : project, [project, simEdits]);
   const dirty = JSON.stringify(snapshot) !== JSON.stringify(manifest);
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
@@ -339,7 +339,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       if (value.path !== projectPath) bind(value.path);
       if (JSON.stringify(value.project) !== JSON.stringify(manifest)) {
         setProject(value.project);
-        setProfileUpdate(undefined);
+        setSimEdits(undefined);
       }
       if (JSON.stringify(value.runs) !== JSON.stringify(flow.runs)) flow.setHistory(value.runs);
     }
@@ -370,7 +370,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       case "waveforms": setWaveform(action.doc); break;
       case "edit":
         if (!locked) {
-          setProfileUpdate(undefined);
+          setSimEdits(undefined);
           change(action.project);
           if (action.saved) setSnapshot(action.saved);
         }
@@ -473,13 +473,13 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
 
   async function saveProfiles(sim_profiles: SimProfile[]) {
-    setProfileUpdate({ sim_profiles, updated_at: manifest.updated_at });
+    setSimEdits(prev => ({ ...prev, sim_profiles, updated_at: manifest.updated_at }));
     if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles } });
     if (!/\.ohw$/i.test(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
     // Autosave just this profile change, leaving unsaved project edits in memory.
     const saved = { ...snapshot, sim_profiles };
     const { updated_at } = await client.saveProject(projectPath, saved);
-    setProfileUpdate({ sim_profiles, updated_at });
+    setSimEdits(prev => ({ ...prev, sim_profiles, updated_at }));
     setSnapshot({ ...saved, updated_at });
     if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles, updated_at }, saved: { ...saved, updated_at } });
     remember({ ...saved, updated_at }, projectPath);
@@ -496,7 +496,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setSourceDoc(undefined);
     setShowSources(false);
     setShowWaves(false);
-    setProfileUpdate(undefined);
+    setSimEdits(undefined);
     if (!detached) setTab("PPA & Timing");
     setWaveform(undefined);
     flow.setVerificationLogs(undefined);
@@ -556,7 +556,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     check(undefined);
     if (project.source_files !== next.source_files) setScan(undefined);
     setProject(next);
-    if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...profileUpdate } });
+    if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
   }
 
   async function generate() {
@@ -695,7 +695,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
           saved={({ path, updated_at }) => {
             const next = { ...manifest, updated_at };
-            setProfileUpdate(undefined);
+            setSimEdits(undefined);
             remember(next, path);
             setSnapshot(next);
             setProject(next);
@@ -883,6 +883,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
                     if (detached) link.send({ type: "waveforms", doc });
                   }}
                   project={manifest} client={client} locked={locked} stream={flow.simStream}
+                  updateCosim={cosim_setup => {
+                    setSimEdits(prev => ({ ...prev, cosim_setup, updated_at: manifest.updated_at }));
+                    if (detached && remote) link.send({ type: "edit", project: { ...manifest, cosim_setup } });
+                  }}
                   jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
               </Suspense>
             </div>

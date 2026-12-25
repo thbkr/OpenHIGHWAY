@@ -1,10 +1,15 @@
 import type {
-  FloorplanIssue, FloorplanPlan, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, MacroReference, ProjectManifest,
+  FloorplanIssue, FloorplanPlan, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, MacroReference, ProjectManifest, RtlMacroInstance,
 } from "./contracts/protocol";
 
 export type Rect = [number, number, number, number];
 export const edges = ["north", "south", "east", "west"] as const;
 export const orientations = ["N", "E", "S", "W", "FN", "FE", "FS", "FW"];
+
+export function availableInstances(name: string, detected: RtlMacroInstance[], placed: MacroInstancePlacement[], selected?: number) {
+  const used = new Set(placed.filter((_, i) => i !== selected).map(p => p.instance_name));
+  return detected.filter(m => m.module_name === name && !used.has(m.instance_name)).map(m => m.instance_name);
+}
 
 // DEF transforms in a Y-up coordinate system, translated back to the lower-left anchor.
 export function transform({ width_um: w, height_um: h }: MacroLefInfo, orientation: string) {

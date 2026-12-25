@@ -52,6 +52,11 @@ export abstract class MockWorkspace implements WorkspaceClient {
 
   constructor() {
     for (const [path, content] of Object.entries(examples)) this.put(path, content);
+    // Let the offline floorplan exercise two placements with the mock SRAM LEF.
+    const rtl = "apps/desktop/ui/examples/rtl/picorv32.v";
+    this.put(rtl, examples[rtl].replace("endmodule", `    sram u_ram (.clk(clk), .data());
+    sram u_cache (.clk(clk), .data());
+endmodule`));
     for (const project of projects) {
       this.put(project.top_module + ".ohw", envelope(project));
       this.seedCheckpoints(project.id, project.backend_id);

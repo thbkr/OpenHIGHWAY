@@ -1,9 +1,10 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, Plus, X } from "lucide-react";
 import type { PadPlacement, PadRole, PadringPlan, PadringGenerateResponse, PinEdge, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { edges } from "./floorplan";
-import { addPad, initialRing, movePad, onEdge } from "./padringModel";
+import { scanProjectTop } from "./rtlTools";
+import { addPad, importRtlPorts, initialRing, movePad, onEdge } from "./padringModel";
 
 const roles: Record<PadRole, string> = {
   digital_in: "Digital In", digital_out: "Digital Out", digital_inout: "Digital Inout", analog_io: "Analog IO",
@@ -67,7 +68,11 @@ export function Padring({ project, client, save, close, locked }: {
   project: ProjectManifest; client: OpenHighwayClient; save: (ring: PadringPlan) => void; close: () => void; locked: boolean;
 }) {
   const [edge, choose] = useState<PinEdge>("north");
-  const [busy, pending] = useState(false);
+  const [generating, pending] = useState(false);
+  const [scanRequest, setScanRequest] = useState<ProjectManifest>();
+  const scanning = !!scanRequest;
+  const [summary, report] = useState("");
+  const busy = generating || scanning;
   const [error, fail] = useState("");
   const [preview, show] = useState<{ project: ProjectManifest; data: PadringGenerateResponse; write: boolean }>();
   const plan = initialRing(project);
@@ -76,8 +81,30 @@ export function Padring({ project, client, save, close, locked }: {
   const result = preview?.project === project ? preview.data : undefined;
   function patch(fields: Partial<PadringPlan>) {
     fail("");
+    report("");
     save({ ...plan, ...fields });
   }
+  // Discard a pending result if another pane edits or locks the project.
+  useEffect(() => {
+    if (!scanRequest) return;
+    if (locked || scanRequest !== project) { setScanRequest(undefined); return; }
+    let active = true;
+    async function importPorts() {
+      try {
+        const result = await scanProjectTop(client, project);
+        if (!active) return;
+        const next = importRtlPorts(pads, result.top_ports ?? []);
+        const count = next.length - pads.length;
+        if (count > 256 && !window.confirm("Add " + count + " pads from RTL? Existing pads will be kept.")) return;
+        if (count) patch({ pads: next });
+        report(count ? "Added " + count + " pads. Existing pads kept." : "All RTL signals are already mapped.");
+      } catch (e) { if (active) fail(String(e)); }
+      finally { if (active) setScanRequest(undefined); }
+    }
+    void importPorts();
+    return () => { active = false; };
+  }, [scanRequest, client, project, locked]);
+
   async function generate(write_files: boolean) {
     pending(true);
     fail("");
@@ -92,9 +119,15 @@ export function Padring({ project, client, save, close, locked }: {
     <div className="ade-row">
       <button onClick={close}><ArrowLeft />Macro Placement</button>
       <h3>Full-Chip I/O Padring</h3>
+      <button className="purple" disabled={locked || busy || !plan.enabled}
+        title="Append unmapped top-level signals and preserve existing pads"
+        onClick={() => { fail(""); report(""); setScanRequest(project); }}>Import RTL Ports</button>
       <label className="push"><input type="checkbox" checked={!!plan.enabled} disabled={locked || busy}
         onChange={e => patch({ enabled: e.target.checked })} />Enable Full-Chip Padring</label>
     </div>
+    {scanning && <small role="status">Scanning RTL ports…</small>}
+    {summary && <small role="status">{summary}</small>}
+    {error && <div role="alert" className="red">{error}</div>}
     <div className="ring-grid">
       <div className="ade-card">
         <div className="ade-row"><b>Die &amp; core</b><small className="push">{pads.length} pads · µm</small></div>
@@ -143,9 +176,8 @@ export function Padring({ project, client, save, close, locked }: {
       <button disabled={!plan.enabled || busy} onClick={() => void generate(false)}>Validate &amp; Preview</button>
       <button className="primary" disabled={!plan.enabled || locked || busy || result?.valid === false}
         onClick={() => void generate(true)}>Generate Padring Files</button>
-      {busy && "Checking padring…"}
+      {generating && "Checking padring…"}
     </div>
-    {error && <div role="alert" className="red">{error}</div>}
     {result && <div className="ade-card">
       <b role="status" className={result.valid ? "green" : "red"}>
         {result.valid ? preview?.write ? "Generated" : "Valid preview" : "Invalid padring"} · {result.pad_count} pads

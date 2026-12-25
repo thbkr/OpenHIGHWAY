@@ -94,6 +94,10 @@ def http(page, url):
     responses["/api/project/mychip/checkpoints"].append(dict(node_id="finish", label="Final", gds_path="6_final.gds"))
     responses["/api/floorplan/inspect-lef"] = dict(choices=[], lef_path="mem.lef", macro_name="mem",
         width_um=20, height_um=30, pins=[], power_pins=["VDD", "VDD2"], ground_pins=["GND"])
+    responses["/api/rtl/deep-scan"] = dict(engine="rust_fallback", cache_hit=False, duration_ms=1, warnings=[],
+        report=dict(suggested_top_module=project["top_module"], rtl_files=project["source_files"],
+                    package_files=[], testbench_files=[], sim_helper_files=[], top_parameters=[],
+                    detected_modules=[project["top_module"]], macro_instances=[dict(module_name="mem", instance_name="u_ram")]))
     responses["/api/floorplan/validate"] = dict(valid=True, issues=[], macro_area_um2=0)
     requests = []
 
@@ -132,6 +136,9 @@ def http(page, url):
     assert requests == ["6_final.gds", "invalid.def"]
     for width in (900, 1280, 1600):
         check_editor(page, width)
+    click(page, "Library")
+    click(page, "+ Place Instance")
+    expect(page.get_by_label("RTL instance name")).to_have_value("u_ram")
     print("HTTP config seeding, existing macro power, GDS import, invalid bounds recovery and 0px overflow passed")
 
 
