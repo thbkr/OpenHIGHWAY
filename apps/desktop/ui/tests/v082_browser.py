@@ -140,7 +140,7 @@ def create_mixed(page, rtl="counter.v"):
     form.get_by_label("Domain").select_option("mixed_signal")
     form.get_by_label("Backend").select_option("orfs")
     form.get_by_label("Project name").fill("Mixed")
-    form.get_by_label("Destination directory").fill("designs/mixed")
+    form.get_by_label("Project location").fill("designs/mixed")
     form.get_by_label("Initial files").fill("apps/desktop/ui/examples/rtl/" + rtl)
     click(form, "Create & Open")
     expect(form).to_have_count(0)

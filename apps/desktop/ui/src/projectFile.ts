@@ -1,4 +1,4 @@
-import type { BackendInfo, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile } from "./contracts/protocol";
+import type { BackendInfo, DesignDomain, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile } from "./contracts/protocol";
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
@@ -94,4 +94,41 @@ export const projectFolders = ["sources", "sim", "constraints", "logs", "outputs
 export function projectSlug(name: string) {
   return name.split(/[^a-z0-9-]+/i).map(word => word.replace(/^-+|-+$/g, "").toLowerCase())
     .filter(Boolean).join("_").slice(0, 64) || "project";
+}
+
+function joinProjectPath(directory: string, child: string) {
+  const separator = directory.includes("\\") && !directory.startsWith("/") ? "\\" : "/";
+  return directory.replace(/[\\/]+$/, "") + separator + child;
+}
+
+export function effectiveDestination(directory: string, name: string, subdirectory = true) {
+  const path = directory.trim();
+  if (!subdirectory || !name.trim() || !path) return path;
+  const slug = projectSlug(name);
+  const base = path.replace(/[\\/]+$/, "");
+  return base.split(/[\\/]/).at(-1)?.toLowerCase() === slug ? base : joinProjectPath(path, slug);
+}
+
+export function projectFilePath(destination: string, name: string) {
+  return joinProjectPath(destination, projectSlug(name) + ".ohw");
+}
+
+export function projectDirectory(projectPath: string) {
+  const end = Math.max(projectPath.lastIndexOf("/"), projectPath.lastIndexOf("\\"));
+  if (end < 0) return projectPath ? "." : "";
+  // Include the separator for filesystem roots such as / and C:\.
+  if (end === 0 || (end === 2 && projectPath[1] === ":")) return projectPath.slice(0, end + 1);
+  return projectPath.slice(0, end);
+}
+
+export function projectFolderPreview(domain: DesignDomain) {
+  const digital = domain !== "analog";
+  return [
+    ...(digital ? ["sources/rtl/", "sources/include/"] : []),
+    ...(domain !== "digital" ? ["sources/analog/"] : []),
+    ...(digital ? ["sim/"] : []),
+    "constraints/",
+    ...(digital ? ["macros/"] : []),
+    "logs/", "outputs/",
+  ];
 }

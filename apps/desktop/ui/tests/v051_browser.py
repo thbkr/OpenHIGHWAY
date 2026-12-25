@@ -116,7 +116,7 @@ def mixed(page, url):
     assert set(backend.locator("option").all_text_contents()) == {"ORFS", "LibreLane", "SPICE"}
     backend.select_option("librelane")
     form.get_by_label("Project name").fill("Bridge")
-    form.get_by_label("Destination directory").fill("designs/bridge")
+    form.get_by_label("Project location").fill("designs/bridge")
     form.get_by_label("Initial files").fill("apps/desktop/ui/examples/rtl/counter.v")
     click(form, "Create & Open")
     expect(form).to_have_count(0)
