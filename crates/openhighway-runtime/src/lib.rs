@@ -16,6 +16,7 @@ pub mod agent_protocol;
 mod console;
 mod docker;
 mod locate;
+mod orphans;
 mod process;
 #[cfg(windows)]
 mod registry;
@@ -24,6 +25,7 @@ mod ssh;
 pub use console::hide_console_window;
 pub use docker::{CONTAINER_WORKSPACE, DockerImageFamily, DockerRuntime};
 pub use locate::find_program;
+pub use orphans::remove_orphaned_containers;
 use process::StreamedProcess;
 pub use ssh::{SshRemoteRuntime, SshTarget};
 

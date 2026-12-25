@@ -84,6 +84,8 @@ async fn main() {
     let addr = SocketAddr::from(([127, 0, 0, 1], 7420));
     let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
     tracing::info!("OpenHIGHWAY server listening on http://{}", addr);
+    // Not before, because another server may still be using the port.
+    tokio::spawn(remove_orphaned_containers());
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result.unwrap(),
         _ = shutdown_signal() => {
@@ -92,6 +94,16 @@ async fn main() {
             tracing::info!("shutting down, stopping active runs");
             state.runs.shutdown().await;
         }
+    }
+}
+
+/// Stops what a server or application that was killed has left running.
+async fn remove_orphaned_containers() {
+    match openhighway_executor::remove_orphaned_containers().await {
+        Ok(0) => {}
+        Ok(count) => tracing::info!("removed {count} containers of applications that crashed"),
+        // Docker is optional.
+        Err(e) => tracing::debug!("no search for containers of earlier applications: {e}"),
     }
 }
 
