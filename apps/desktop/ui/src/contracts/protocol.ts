@@ -1480,3 +1480,150 @@ export interface TapeoutExportResponse {
   files: TapeoutArtifactEntry[];
   warnings?: string[];
 }
+
+// --- v0.7.0 Contracts (crates/openhighway-core/src/v070.rs) ---
+
+export interface SignoffOverlayMarker {
+  id: string;
+  kind: OverlayKind;
+  severity: DiagnosticSeverity;
+  label: string;
+  rule?: string | null;
+  bounds_um: [number, number, number, number];
+  details?: string | null;
+  waypoints_um?: [number, number][];
+  source_file?: string | null;
+  source_line?: number | null;
+}
+
+export type HeatmapKind = "ir_drop" | "congestion" | "density";
+
+export interface LayoutHeatmap {
+  kind: HeatmapKind;
+  label: string;
+  unit: string;
+  bounds_um: [number, number, number, number];
+  cols: number;
+  rows: number;
+  min_value: number;
+  max_value: number;
+  values: number[];
+}
+
+export interface LayoutSignoffOverlays {
+  project_id: string;
+  markers: SignoffOverlayMarker[];
+  heatmaps?: LayoutHeatmap[];
+  warnings?: string[];
+}
+
+export interface LayoutInspectRequest {
+  document_id: string;
+  project_id?: string | null;
+  x_um: number;
+  y_um: number;
+  radius_um?: number | null;
+  visible_layers?: [number, number][];
+}
+
+export interface LayoutInspectHit {
+  kind: string;
+  name: string;
+  cell_type?: string | null;
+  layer?: string | null;
+  bounds_um: [number, number, number, number];
+  orientation?: string | null;
+  nets?: string[];
+  worst_slack_ns?: number | null;
+}
+
+export interface LayoutInspectResponse {
+  document_id: string;
+  x_um: number;
+  y_um: number;
+  hits: LayoutInspectHit[];
+}
+
+export interface CdcAuditRequest {
+  project: ProjectManifest;
+}
+
+export interface CdcMatrixCell {
+  src_clock: string;
+  dst_clock: string;
+  crossing_count: number;
+  synced_count: number;
+  violation_count: number;
+}
+
+export interface CdcViolation {
+  id: string;
+  severity: DiagnosticSeverity;
+  rule_id: string;
+  src_clock: string;
+  dst_clock: string;
+  signal: string;
+  bit_width: number;
+  file_path?: string | null;
+  line?: number | null;
+  message: string;
+  recommendation: string;
+}
+
+export interface CdcAuditResponse {
+  engine: string;
+  duration_ms: number;
+  clocks: string[];
+  resets: string[];
+  matrix: CdcMatrixCell[];
+  violations: CdcViolation[];
+  passed: boolean;
+  warnings?: string[];
+}
+
+export interface SdcAuditRequest {
+  project: ProjectManifest;
+}
+
+export interface SdcClockSummary {
+  name: string;
+  period_ns?: number | null;
+  ports?: string[];
+}
+
+export interface SdcAuditIssue {
+  severity: DiagnosticSeverity;
+  code: string;
+  title: string;
+  detail: string;
+  port_or_pin?: string | null;
+}
+
+export interface SdcAuditResponse {
+  sdc_path?: string | null;
+  defined_clocks: SdcClockSummary[];
+  unconstrained_inputs?: string[];
+  unconstrained_outputs?: string[];
+  unconstrained_endpoints: number;
+  missing_clock_groups: boolean;
+  issues: SdcAuditIssue[];
+  passed: boolean;
+  summary: string;
+}
+
+export interface TrrReportRequest {
+  project: ProjectManifest;
+  output_path?: string | null;
+  include_layout_snapshot?: boolean;
+  include_cdc_audit?: boolean;
+  include_sdc_audit?: boolean;
+}
+
+export interface TrrReportResponse {
+  html_path: string;
+  size_bytes: number;
+  ready_for_tapeout: boolean;
+  checklist: TapeoutChecklistItem[];
+  sections_included: string[];
+  warnings?: string[];
+}
