@@ -25,13 +25,14 @@ pub use color::{RgbaColor, default_layer_color};
 pub use def::{NetTerminal, PlacedDesign, PlacedInstance, PlacedNet, PlacedPin, Wire};
 pub use document::{LayerInfo, LayoutDocument, LayoutInfo};
 pub use floorplan::{
-    Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, check_area, die_size, edge_pins,
-    generate_padring, is_pin_name, macro_references, other_pins, placed_macros, powered_macros,
-    validate_floorplan,
+    Area, Chip, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, check_area, die_size,
+    edge_pins, generate_padring, is_pin_name, macro_references, other_pins, placed_macros,
+    powered_macros, validate_floorplan,
 };
-pub use gds_edit::{MacroGdsEdit, edit_macro_gds};
+pub use gds_edit::{MacroGdsEdit, WithoutEmptyCells, edit_macro_gds, remove_empty_cells};
 pub use heatmap::{heatmap, heatmap_bins};
 pub use inspect::{InspectQuery, inspect};
+pub use openhighway_rtl::padring_problem;
 pub use openhighway_workspace::inspect_macro_lef;
 pub use overlay::{ProjectedOverlay, markers_path};
 pub use scene::{SceneGeometry, SceneRect, ScreenTransform, ViewportScene, validate_viewport};

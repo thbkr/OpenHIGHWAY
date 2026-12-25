@@ -5,7 +5,7 @@ use openhighway_core::{
     Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
-use openhighway_workspace::{Workspace, is_verilog_header, portable_path};
+use openhighway_workspace::{Workspace, is_verilog, is_verilog_header, portable_path};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -54,6 +54,8 @@ pub struct RtlOptions {
     pub slang: Option<Vec<String>>,
     /// Whether registers lose the values that they have at the start.
     pub drops_initial_values: bool,
+    /// The top module of the result if it is not that of the project, such as a chip with a padring.
+    pub top_module: Option<String>,
 }
 
 impl RtlOptions {
@@ -240,13 +242,14 @@ impl ExecContext {
         let _ = self.log_tx.send(line).await;
     }
 
-    /// What the hard macros of the project are to its sources, by name.
-    pub async fn macro_modules(&self) -> Result<Vec<(String, MacroModule)>> {
-        let (root, files) = (
+    /// Path and text of the Verilog sources, as far as they are in the workspace. Others are on the
+    /// execution target only.
+    pub async fn sources(&self) -> Result<Vec<(String, String)>> {
+        let (root, mut files) = (
             self.workspace_root.clone(),
             self.project.source_files.clone(),
         );
-        // Others are on the execution target only.
+        files.retain(|file| is_verilog(file) || is_verilog_header(file));
         let read = move || {
             let texts = files.into_iter().filter_map(|file| {
                 let bytes = std::fs::read(root.join(&file)).ok()?;
@@ -254,9 +257,14 @@ impl ExecContext {
             });
             Ok(texts.collect::<Vec<_>>())
         };
+        blocking(read).await
+    }
+
+    /// What the hard macros of the project are to its sources, by name.
+    pub async fn macro_modules(&self) -> Result<Vec<(String, MacroModule)>> {
         let sources = match self.project.macros.is_empty() {
             true => return Ok(vec![]),
-            false => blocking(read).await?,
+            false => self.sources().await?,
         };
         let (project, root) = (&self.project, &self.workspace_root);
         let tool_root = tool_root(&project.target);

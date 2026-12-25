@@ -128,6 +128,8 @@ pub(crate) struct Lvs {
     pdk: &'static str,
     /// Relative to the workspace, for all files that are made.
     dir: String,
+    /// The design in both files. The directories of the flow have the name of the top module.
+    top_cell: String,
     gds: Option<String>,
     netlist: Option<String>,
 }
@@ -150,7 +152,12 @@ pub(crate) fn unsupported() -> LvsResult {
 
 impl Lvs {
     /// None if the PDK is not supported.
-    pub(crate) fn new(request: RunLvsRequest, workspace_root: PathBuf) -> Result<Option<Self>> {
+    /// `top_cell` is that of the layout if it is not the top module of the project.
+    pub(crate) fn new(
+        request: RunLvsRequest,
+        top_cell: Option<String>,
+        workspace_root: PathBuf,
+    ) -> Result<Option<Self>> {
         let Some(pdk) = pdk::foundry_name(&request.project.pdk) else {
             return Ok(None);
         };
@@ -177,6 +184,7 @@ impl Lvs {
             gds: given(&request.gds_path, &[".gds", ".gds.gz"])?,
             netlist: given(&request.netlist_path, &[".v"])?,
             dir: format!("{}/lvs", work_dir(&request.project.id)),
+            top_cell: top_cell.unwrap_or_else(|| top.to_string()),
             pdk,
             request,
             workspace_root,
@@ -356,7 +364,7 @@ impl Lvs {
                 code: &format!("{WRITABLE_DIR}{MAGIC}{COMPARE}"),
                 args: vec![],
                 env: [
-                    ("LVS_TOP", self.request.project.top_module.trim()),
+                    ("LVS_TOP", self.top_cell.as_str()),
                     ("LVS_GDS", gds),
                     ("LVS_NETLIST", netlist),
                     ("LVS_PDK", self.pdk),
@@ -399,7 +407,7 @@ impl Lvs {
                     NOTHING_EXTRACTED => {
                         return Err(CoreError::Runtime(format!(
                             "Magic found no cells and transistors in '{gds}'. Is '{}' its top cell? {}",
-                            self.request.project.top_module.trim(),
+                            self.top_cell,
                             finished.last_line()
                         )));
                     }

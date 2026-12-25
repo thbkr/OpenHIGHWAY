@@ -947,8 +947,10 @@ mod flow {
         let ws = Workspace::new("macros", "module counter; ram u_ram (.A(1'b0)); endmodule");
         std::fs::create_dir_all(ws.0.join("ip")).unwrap();
         let lef = "MACRO ram\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n PIN A\n DIRECTION INPUT ;\n PORT\n\
-            LAYER met1 ;\n RECT 0 0 1 1 ;\n LAYER via ;\n RECT 0 0 1 1 ;\n LAYER met2 ;\n\
-            RECT 0 0 1 1 ;\n END\n END A\nEND ram\n";
+            LAYER met1 ;\n RECT 4 0 4.4 0.4 ;\n LAYER via ;\n RECT 0 0 1 1 ;\n LAYER met2 ;\n\
+            RECT 0 0 1 1 ;\n END\n END A\n PIN VDD\n USE POWER ;\n PORT\n LAYER met4 ;\n\
+            RECT 3 3 6 3.5 ;\n RECT 0 4 9 5 ;\n END\n END VDD\n OBS\n LAYER met3 ;\n\
+            RECT 1 1 8 8 ;\n END\nEND ram\n";
         std::fs::write(ws.0.join("ip/ram.lef"), lef).unwrap();
         for file in ["ip/ram.gds", "ip/ram.lib"] {
             std::fs::write(ws.0.join(file), "").unwrap();
@@ -972,8 +974,11 @@ mod flow {
         let outline = work.join("runs/openhighway/outlines/ram.mag");
         let outline = std::fs::read_to_string(outline);
         let outline = outline.unwrap_or_else(|e| panic!("{e}: {:#?}", done.logs));
-        // The squares of vias are left out.
-        assert_eq!(outline, "string LEFview TRUE\nmet1\nmet2\n");
+        // Without vias, blockages, and supplies inside. The metal of the small pin goes on in the macro.
+        assert_eq!(
+            outline,
+            "string LEFview TRUE\nmet1 4 0 4.4 2\nmet2 0 0 1 1\nmet4 0 4 9 5\n"
+        );
         assert!(done.has_log(
             "-c MAGIC_DRC_MAGLEFS=.openhighway-work/proj-1/runs/openhighway/outlines/ram.mag"
         ));

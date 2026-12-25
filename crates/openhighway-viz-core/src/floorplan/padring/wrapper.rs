@@ -9,7 +9,7 @@ use super::cells::{Cell, Kind, Library, Pin};
 use super::ring::{Pad, Ring, is_supply, signal, split};
 
 pub(super) const CORNERS: [&str; 4] = ["NORTH_WEST", "NORTH_EAST", "SOUTH_WEST", "SOUTH_EAST"];
-const CORE: &str = "u_core";
+pub(super) const CORE: &str = "u_core";
 
 /// Ports of the core that belong to a bidirectional pad, by the end of their names.
 const INPUTS: [&str; 4] = ["_in", "_i", "_di", "_din"];
@@ -139,6 +139,8 @@ pub(super) struct Core<'a> {
     pub(super) top: &'a str,
     /// Empty if they are not known.
     pub(super) ports: Vec<NetlistPortInfo>,
+    /// Names and values of those that differ from the defaults.
+    pub(super) parameters: &'a [(String, String)],
 }
 
 fn default_signal(role: PadRole) -> &'static str {
@@ -626,7 +628,15 @@ pub(super) fn wrapper(
     }
     verilog += "\n";
     // The core may be a macro, whose name has nothing to do with this file.
-    let core_instance = instance(core.top, CORE, &core_pins, &core_rails);
+    let parameters = core.parameters.iter();
+    let parameters: Vec<String> = parameters
+        .map(|(name, value)| format!(".{name}({value})"))
+        .collect();
+    let module_name = match parameters.is_empty() {
+        true => core.top.to_string(),
+        false => format!("{} #({})", core.top, parameters.join(", ")),
+    };
+    let core_instance = instance(&module_name, CORE, &core_pins, &core_rails);
     verilog += &core_instance.replacen("(* keep *) ", "", 1);
     verilog += "\n";
     verilog += &cells;

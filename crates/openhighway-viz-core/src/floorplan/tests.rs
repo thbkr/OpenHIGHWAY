@@ -353,6 +353,33 @@ fn finds_macros_in_wrong_places() {
 }
 
 #[test]
+fn placements_have_to_be_instances_of_the_rtl() {
+    let dir = Dir::new("instances");
+    let rtl = "module chip (input clk);\n sram_1k u_a (.clk(clk));\n bank u_bank (.clk(clk));\nendmodule\n\
+        module bank (input clk); sram_1k u_ram (.clk(clk)); endmodule\n";
+    std::fs::write(dir.0.join("chip.v"), rtl).unwrap();
+    let mut project = project(vec![
+        placement("u_a", 10.0, 10.0, "N"),
+        placement("u_bank/u_sram", 10.0, 80.0, "N"),
+    ]);
+    project.top_module = "chip".into();
+    project.source_files = vec!["chip.v".into()];
+    let response = validate_floorplan(&dir.workspace(), &project);
+    assert!(!response.valid);
+    let expected = ("unknown_macro_instance", Some("u_bank/u_sram"));
+    assert!(codes(&response).contains(&expected), "{response:?}");
+    assert!(!codes(&response).contains(&("unknown_macro_instance", Some("u_a"))));
+    // It tells how the instance is really called.
+    let mut messages = response.issues.iter().map(|issue| &issue.message);
+    assert!(messages.any(|m| m.contains("u_bank/u_ram") || m.contains("u_bank.u_ram")));
+
+    let plan = project.floorplan.as_mut().unwrap();
+    plan.macro_placements[1].instance_name = "u_bank/u_ram".into();
+    let response = validate_floorplan(&dir.workspace(), &project);
+    assert!(response.valid && response.issues.is_empty(), "{response:?}");
+}
+
+#[test]
 fn finds_missing_macros_and_files() {
     let dir = Dir::new("missing");
     let mut project = project(vec![

@@ -4,8 +4,8 @@
 //! therefore checked here before it is written.
 
 use openhighway_backend_common::{
-    Area, SLANG_SINGLE_UNIT, Settings, check, include_dirs, is_identifier, is_name_char,
-    is_plain_path, is_systemverilog, macro_files,
+    Area, Chip, SLANG_SINGLE_UNIT, Settings, check, include_dirs, is_identifier, is_name_char,
+    is_plain_path, is_systemverilog, macro_files, without_circuits, work_dir,
 };
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
 use openhighway_executor::RtlOptions;
@@ -45,11 +45,43 @@ const RESERVED_VARIABLES: [&str; 23] = [
 
 pub(crate) const CONFIG_MK: &str = "config.mk";
 pub(crate) const CONSTRAINT_SDC: &str = "constraint.sdc";
+const PADRING_TCL: &str = "padring.tcl";
 
+/// `CORE_MARGIN` of the platform `ihp-sg13g2`, which has a ring of 16.5 um.
+const IHP_CORE_MARGIN: f64 = 17.5;
+
+/// Name of the file with the top module of a chip with a padring, in the run directory.
+fn wrapper_file(project: &ProjectManifest) -> String {
+    format!("{}_chip.v", project.top_module)
+}
+
+fn has_padring(project: &ProjectManifest) -> bool {
+    let plan = project.floorplan.as_ref().and_then(|f| f.padring.as_ref());
+    plan.is_some_and(|plan| plan.enabled)
+}
+
+/// The project as the flow builds it: inside of a chip, the instances of the design have longer names, and
+/// its ports are not at the edge.
+fn inside_of_chip(project: &ProjectManifest) -> ProjectManifest {
+    let mut project = project.clone();
+    if let Some(plan) = &mut project.floorplan {
+        plan.io_pin_groups.clear();
+        for placement in &mut plan.macro_placements {
+            let name = &mut placement.instance_name;
+            *name = format!("{}/{}", Chip::CORE, name.trim());
+        }
+    }
+    project
+}
+
+/// `sources` have the path and the text of the Verilog files, which tell the ports of a design that gets a
+/// padring around it. Without them, the wrapper of such a chip is left out.
 pub(crate) fn generate(
     project: &ProjectManifest,
     schema: &ConfigSchema,
+    sources: Option<&[(String, String)]>,
 ) -> Result<GeneratedConfigBundle> {
+    let project = &without_circuits(project);
     let settings = Settings::new(project, schema);
 
     let design = &project.top_module;
@@ -89,7 +121,9 @@ pub(crate) fn generate(
         let defines = defines.iter().map(|define| format!("-D{define}"));
         frontend += &format!("export VERILOG_DEFINES = {}\n", join(defines));
     }
-    if !rtl.parameters.is_empty() {
+    let chip = Chip::of(project, sources.unwrap_or_default(), &rtl.parameters)?;
+    // The wrapper has them inside.
+    if !rtl.parameters.is_empty() && chip.is_none() {
         // ORFS reads names and values in turn.
         let parameters = rtl.parameters.iter();
         let parameters = parameters.map(|(name, value)| format!("{name} {value}"));
@@ -114,7 +148,28 @@ pub(crate) fn generate(
     let aspect_ratio = settings.optional_number("core_aspect_ratio")?;
     let margin = settings.optional_number("core_margin")?;
     // ORFS accepts only one way to give the size.
+    if let Some(chip) = &chip {
+        // The rings of the power grid are between the I/O cells and the core.
+        let needed = chip.ring_um
+            + if pdk == "ihp-sg13g2" {
+                IHP_CORE_MARGIN
+            } else {
+                0.0
+            };
+        if chip.core_um[0] < needed {
+            return Err(CoreError::Config(format!(
+                "the padring needs a margin of at least {needed} um between the die and the core, for its cells and the power grid, but has {} um",
+                chip.core_um[0]
+            )));
+        }
+    }
     let size = match settings.die_size("die_area", "core_area")? {
+        // The padring only fits to its own.
+        _ if let Some(chip) = &chip => format!(
+            "export DIE_AREA         = {}\nexport CORE_AREA        = {}",
+            corners(chip.die_um),
+            corners(chip.core_um)
+        ),
         Some(size) => {
             let core = match size.core {
                 Some(core) => core,
@@ -137,7 +192,33 @@ pub(crate) fn generate(
             size
         }
     };
-    let floorplan = floorplan::generate(project)?;
+    let floorplan = match &chip {
+        Some(_) => floorplan::generate(&inside_of_chip(project))?,
+        None => floorplan::generate(project)?,
+    };
+    // Results stay in the directories of the design.
+    let mut verilog = project.source_files.clone();
+    let mut padring = String::new();
+    if chip.is_some() {
+        verilog.push(format!("{}/{}", work_dir(project), wrapper_file(project)));
+        padring = format!(
+            "# The chip around '{design}', with its padring\n\
+             export DESIGN_NICKNAME = {design}\n\
+             export FOOTPRINT_TCL := $(dir $(lastword $(MAKEFILE_LIST))){PADRING_TCL}\n\n"
+        );
+    }
+    let (design, clock_port) = match &chip {
+        Some(chip) => {
+            let port = chip.port_of(&clock_port);
+            if port.is_none() && custom_sdc.is_none() {
+                return Err(CoreError::Config(format!(
+                    "no pad of the padring has the clock port '{clock_port}' as its signal"
+                )));
+            }
+            (&chip.top_module, port.unwrap_or_default().to_string())
+        }
+        None => (design, clock_port),
+    };
     let tuning = tuning(&settings, pdk)?;
     let extra = extra_variables(&settings)?;
 
@@ -146,6 +227,7 @@ pub(crate) fn generate(
          # Source paths are relative to the project root, where `make` is started.\n\
          export DESIGN_NAME = {design}\n\
          export PLATFORM    = {pdk}\n\n\
+         {padring}\
          export VERILOG_FILES = \\\n    {verilog}\n\
          {frontend}\
          {sdc_file}\n\n\
@@ -154,13 +236,18 @@ pub(crate) fn generate(
          export PLACE_DENSITY    = {density:.2}\n\
          export ABC_AREA         = {abc_area}\n\
          {tuning}{extra}",
-        verilog = project.source_files.join(" \\\n    "),
+        verilog = verilog.join(" \\\n    "),
         macros = floorplan.variables,
     );
 
     let mut files = BTreeMap::from([(CONFIG_MK.into(), config_mk)]);
     let scripts = floorplan.scripts.into_iter();
     files.extend(scripts.map(|(name, script)| (name.into(), script)));
+    if let Some(chip) = &chip {
+        files.insert(PADRING_TCL.into(), chip.script.clone());
+        let wrapper = sources.map(|_| (wrapper_file(project), chip.wrapper.clone()));
+        files.extend(wrapper);
+    }
     if custom_sdc.is_some() {
         return Ok(GeneratedConfigBundle { files });
     }
@@ -179,6 +266,15 @@ pub(crate) fn generate(
 
     files.insert(CONSTRAINT_SDC.into(), constraint_sdc);
     Ok(GeneratedConfigBundle { files })
+}
+
+/// What is not right with the padring of the chip, but does not stop the flow.
+pub(crate) fn padring_warnings(
+    project: &ProjectManifest,
+    sources: &[(String, String)],
+) -> Result<Vec<String>> {
+    let chip = Chip::of(project, sources, &[])?;
+    Ok(chip.map(|chip| chip.warnings).unwrap_or_default())
 }
 
 /// How the synthesis reads the sources according to the settings, except for additional variables.
@@ -200,6 +296,7 @@ fn rtl_options(project: &ProjectManifest, schema: &ConfigSchema) -> Result<RtlOp
         parameters: settings.parameters("verilog_top_params")?,
         slang: use_slang.then_some(slang),
         drops_initial_values: use_slang,
+        top_module: None,
     })
 }
 
@@ -208,7 +305,14 @@ pub(crate) fn synthesis_options(
     project: &ProjectManifest,
     schema: &ConfigSchema,
 ) -> Result<RtlOptions> {
+    let project = &without_circuits(project);
     let mut rtl = rtl_options(project, schema)?;
+    if has_padring(project) {
+        let wrapper = wrapper_file(project);
+        rtl.top_module = wrapper.strip_suffix(".v").map(String::from);
+        rtl.files.push(format!("{}/{wrapper}", work_dir(project)));
+        rtl.parameters.clear();
+    }
     let extra = Settings::new(project, schema).key_values("extra_mk_vars")?;
     let words = |name: &str| -> Option<Vec<String>> {
         let words = extra.get(name)?.as_str()?.split_whitespace();
@@ -331,7 +435,7 @@ fn is_plain_value_char(c: char) -> bool {
 
 /// Files the flow reads: the sources, macros, and constraints written by the user.
 pub(crate) fn input_files(project: &ProjectManifest, schema: &ConfigSchema) -> Result<Vec<String>> {
-    let mut files = project.source_files.clone();
+    let mut files = without_circuits(project).source_files;
     files.extend(macro_files(project));
     files.extend(Settings::new(project, schema).optional_sdc_file("custom_sdc_file")?);
     Ok(files)
@@ -345,8 +449,7 @@ fn corners(area: Area) -> String {
 fn default_core(pdk: &str, die: Area) -> Result<Area> {
     let [x0, y0, x1, y1] = die;
     let margin = match pdk {
-        // `CORE_MARGIN` of the platform, which has a ring of 16.5 um.
-        "ihp-sg13g2" => 17.5,
+        "ihp-sg13g2" => IHP_CORE_MARGIN,
         _ => ((x1 - x0).min(y1 - y0) * 0.05).min(10.0),
     };
     // Without the noise of floating point numbers.

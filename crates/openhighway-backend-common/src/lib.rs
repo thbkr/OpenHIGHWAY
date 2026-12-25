@@ -8,10 +8,10 @@ mod power;
 mod settings;
 
 pub use openhighway_viz_core::{
-    Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins, macro_references,
-    other_pins, placed_macros, powered_macros,
+    Area, Chip, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins,
+    macro_references, other_pins, padring_problem, placed_macros, powered_macros,
 };
-pub use openhighway_workspace::{is_plain_path, is_systemverilog, is_verilog_header};
+pub use openhighway_workspace::{is_circuit, is_plain_path, is_systemverilog, is_verilog_header};
 pub use power::{FIND_INSTANCES, GridStyle, MACRO_GRID, macro_grids};
 pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
 
@@ -33,6 +33,14 @@ pub async fn read_if_exists(ctx: &ExecContext, path: &str) -> Result<Option<Stri
         Err(CoreError::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
+}
+
+/// The project as flows for digital designs see it: without the netlists and schematics that a mixed-signal
+/// project has among its sources.
+pub fn without_circuits(project: &ProjectManifest) -> ProjectManifest {
+    let mut project = project.clone();
+    project.source_files.retain(|file| !is_circuit(file));
+    project
 }
 
 /// Directories of the headers among the source files.

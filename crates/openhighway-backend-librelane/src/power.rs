@@ -42,8 +42,8 @@ pub(crate) fn add(
     {
         let mut patterns: Vec<String> = instances.iter().map(|name| pattern(name)).collect();
         if patterns.is_empty() {
-            // LibreLane places them. No other cells have pins with these names, or they are supply pins
-            // as well.
+            // LibreLane does not place them, and stops with an error unless a script of the user does. No
+            // other cells have pins with these names, or they are supply pins as well.
             patterns.push(".*".into());
         }
         for pattern in patterns {

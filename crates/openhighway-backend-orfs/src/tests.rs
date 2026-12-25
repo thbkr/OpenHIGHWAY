@@ -211,6 +211,10 @@ fn a_floorplan_places_macros_and_pins() {
         assert!(mk.lines().any(|l| words(l) == words(line)), "{line}: {mk}");
     }
     assert!(!mk.contains("CORE_UTILIZATION"), "{mk}");
+    // Buffers would cut the analog signals of macros.
+    let line = "export POST_PDN_TCL := $(dir $(lastword $(MAKEFILE_LIST)))macro_nets.tcl";
+    assert!(mk.lines().any(|l| l == line), "{mk}");
+    assert!(files["macro_nets.tcl"].contains("$net setDoNotTouch 1"));
     let macros = &files["macro_placement.tcl"];
     // Brackets would run a command if they were not in braces.
     for line in [
@@ -230,6 +234,103 @@ fn a_floorplan_places_macros_and_pins() {
         pins.contains("openhighway_pins left {\n  {data_.*}\n}\n"),
         "{pins}"
     );
+}
+
+/// A chip with two pads for signals.
+fn with_padring(edit: impl FnOnce(&mut ProjectManifest)) -> Result<BTreeMap<String, String>> {
+    let mut project = sample_project();
+    project.pdk = "ihp-sg13g2".into();
+    project
+        .config
+        .insert("verilog_top_params".into(), json!("W=6"));
+    let pad = |name: &str, edge: &str, role: &str, signal: Option<&str>| json!({ "instance_name": name, "edge": edge, "order": 0, "role": role, "signal_name": signal });
+    let plan = json!({
+        "macro_placements": [{ "instance_name": "g_bank[0].u_ram", "macro_name": "ram",
+            "x_um": 500, "y_um": 500, "orientation": "N" }],
+        "io_pin_groups": [{ "edge": "north", "patterns": ["clk"] }],
+        "padring": {
+            "enabled": true, "die_width_um": 1500, "die_height_um": 1400, "pad_ring_margin_um": 350,
+            "pads": [
+                pad("p_vdd", "west", "vdd_core", None), pad("p_vss", "west", "vss_core", None),
+                pad("p_vddio", "west", "vdd_io", None), pad("p_vssio", "west", "vss_io", None),
+                pad("p_clk", "north", "digital_in", Some("clk")),
+                pad("p_q", "east", "digital_out", Some("q")),
+            ],
+        },
+    });
+    project.floorplan = Some(serde_json::from_value(plan).unwrap());
+    let ram = json!({ "name": "ram", "lef_path": "ip/ram.lef", "gds_path": "ip/ram.gds" });
+    project.macros = vec![serde_json::from_value(ram).unwrap()];
+    edit(&mut project);
+    let rtl = "module counter #(parameter W = 2) (input clk, output q); endmodule\n";
+    let sources = [("src/counter.v".to_string(), rtl.to_string())];
+    let schema = OrfsBackend::new().config_schema();
+    crate::config::generate(&project, &schema, Some(&sources)).map(|bundle| bundle.files)
+}
+
+#[test]
+fn a_padring_makes_the_design_a_chip() {
+    let files = with_padring(|_| {}).unwrap();
+    let mk = &files["config.mk"];
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    for line in [
+        "export DESIGN_NAME = counter_chip",
+        "export DESIGN_NICKNAME = counter",
+        "export FOOTPRINT_TCL := $(dir $(lastword $(MAKEFILE_LIST)))padring.tcl",
+        "export DIE_AREA = 0 0 1500 1400",
+        "export CORE_AREA = 350 350 1150 1050",
+    ] {
+        assert!(mk.lines().any(|l| words(l) == line), "{line}: {mk}");
+    }
+    assert!(mk.contains("/counter_chip.v"), "{mk}");
+    // The wrapper sets the parameters, and the ring has the pins.
+    assert!(!mk.contains("VERILOG_TOP_PARAMS") && !files.contains_key("io_constraints.tcl"));
+    let wrapper = words(&files["counter_chip.v"]);
+    assert!(wrapper.contains("counter #(.W(6)) u_core ("), "{wrapper}");
+    assert!(files["padring.tcl"].contains("p_clk"));
+    assert!(files["constraint.sdc"].contains("clk_PAD"));
+    let macros = &files["macro_placement.tcl"];
+    assert!(macros.contains("{u_core/g_bank[0].u_ram}"), "{macros}");
+
+    // Later steps read the same top module.
+    let mut project = sample_project();
+    let disabled = with_padring(|p| {
+        project = p.clone();
+        let plan = p.floorplan.as_mut().unwrap().padring.as_mut().unwrap();
+        plan.enabled = false;
+    });
+    let options = OrfsBackend::new().rtl_options(&project).unwrap();
+    assert_eq!(options.top_module.as_deref(), Some("counter_chip"));
+    assert!(options.files.last().unwrap().ends_with("/counter_chip.v"));
+    assert!(options.parameters.is_empty());
+    let disabled = disabled.unwrap();
+    assert!(!disabled.contains_key("padring.tcl"));
+    assert!(!disabled["config.mk"].contains("counter_chip"));
+}
+
+#[test]
+fn padrings_that_cannot_work_are_explained() {
+    let error = |edit: fn(&mut ProjectManifest)| {
+        let error = with_padring(edit).unwrap_err();
+        assert!(matches!(error, CoreError::Config(_)), "{error}");
+        error.to_string()
+    };
+    let narrow = error(|p| {
+        let plan = p.floorplan.as_mut().unwrap().padring.as_mut().unwrap();
+        plan.pad_ring_margin_um = 260.0;
+    });
+    assert!(narrow.contains("needs a margin of at least"), "{narrow}");
+    let clock = error(|p| {
+        p.config.insert("clock_port".into(), json!("clk_i"));
+    });
+    assert!(clock.contains("no pad of the padring has the clock port 'clk_i'"));
+}
+
+#[test]
+fn circuits_of_mixed_signal_projects_are_no_rtl() {
+    let circuits = ["ana/amp.spice", "ana/amp.sch", "ana/amp.sym"].map(String::from);
+    let files = generate(|p| p.source_files.extend(circuits)).unwrap();
+    assert_eq!(files, generate(|_| {}).unwrap());
 }
 
 #[test]

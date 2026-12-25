@@ -5,7 +5,7 @@
 
 use openhighway_backend_common::{
     SLANG_SINGLE_UNIT, Settings, check, include_dirs, is_identifier, is_name_char, is_plain_path,
-    is_systemverilog,
+    is_systemverilog, without_circuits,
 };
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
 use openhighway_executor::RtlOptions;
@@ -34,6 +34,7 @@ pub(crate) fn generate(
     // Not part of the file, but mistakes should surface here instead of in the middle of a run.
     let tools = tool_settings(project, schema)?;
 
+    let project = &without_circuits(project);
     let design = &project.top_module;
     check(design, "top module", is_identifier)?;
     let clock_port = settings.text("CLOCK_PORT")?;
@@ -262,6 +263,7 @@ pub(crate) fn rtl_options(config: &Value, pdk: &str, library: Option<&str>) -> R
             .collect(),
         slang: use_slang.then(|| list("SLANG_ARGUMENTS")),
         drops_initial_values: false,
+        top_module: None,
     }
 }
 

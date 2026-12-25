@@ -326,7 +326,14 @@ impl Tapeout {
                 };
                 self.choose(&mut files, Category::Source, path, file, warnings);
             }
-            for name in self.subject.config.keys() {
+            // Such as the top module of a chip around the design.
+            let generated = self.subject.rtl.iter().flat_map(|rtl| &rtl.files);
+            let generated = generated.filter(|file| !project.source_files.contains(file));
+            let generated = generated.filter_map(|file| {
+                let name = file.strip_prefix(layout.flow.work())?;
+                name.strip_prefix('/').map(String::from)
+            });
+            for name in self.subject.config.keys().cloned().chain(generated) {
                 let file = format!("{}/{name}", layout.flow.work());
                 if root.join(&file).is_file() {
                     let path = format!("sources/config/{name}");

@@ -5,6 +5,9 @@ source layout.tcl
 drc euclidean on
 drc style drc(full)
 select top cell
+# Magic marks what is too narrow at the top or the right edge outside of the cell, and only lists the rules
+# of what is in the box.
+box grow center 10um
 drc check
 drc catchup
 set scale [cif scale out]

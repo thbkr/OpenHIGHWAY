@@ -4,7 +4,7 @@ use openhighway_core::{
     CoreError, DesignDomain, DiagnosticSeverity, ExecutionTargetConfig, PreflightIssue,
     PreflightRequest, PreflightResponse, ProjectManifest, QuickFix, QuickFixAction, Result,
 };
-use openhighway_workspace::{Workspace, map_setting};
+use openhighway_workspace::{Workspace, is_circuit, map_setting};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 
@@ -140,7 +140,12 @@ fn locate(workspace: &Workspace, project: &ProjectManifest, path: &str) -> Resul
 pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<PreflightResponse> {
     use DiagnosticSeverity::{Error, Info, Warning};
     let project = &request.project;
-    let is_digital = matches!(project.domain, DesignDomain::Digital);
+    // Digital blocks of mixed-signal projects go through the same flows.
+    let is_digital = match project.domain {
+        DesignDomain::Digital => true,
+        DesignDomain::MixedSignal => keys(&project.backend_id).is_some(),
+        DesignDomain::Analog => false,
+    };
     let mut checks = Checks { issues: vec![] };
 
     let mut paths: Vec<&str> = Vec::new();
@@ -149,6 +154,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     let mut is_complete = true;
     for path in &project.source_files {
         match locate(workspace, project, path)? {
+            Located::Here(_) if is_circuit(path) => {}
             Located::Here(text) => {
                 is_complete &= text.is_some();
                 paths.push(path);
@@ -180,7 +186,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     if !is_digital {
         return Ok(finish(checks));
     }
-    if project.source_files.is_empty() {
+    if project.source_files.iter().all(|path| is_circuit(path)) {
         let detail = "Add the RTL files of the design to the project.".to_string();
         checks.add(Error, "no_sources", "No source files", detail);
         return Ok(finish(checks));
@@ -244,6 +250,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     let Some(keys) = keys(&project.backend_id) else {
         return Ok(finish(checks));
     };
+    check_padring(workspace, project, &mut checks)?;
     check_models(project, &files, &mut checks);
     checks.add_macro_problems(power_problems(workspace, project));
     if is_complete {
@@ -399,6 +406,19 @@ fn check_macro_files(
 ) -> Result<()> {
     for reference in &project.macros {
         let library = reference.lib_path.as_deref().unwrap_or_default();
+        if reference.gds_path.trim().is_empty() {
+            let detail = format!(
+                "The macro '{}' has no GDSII file, so the chip would have a hole there. Set its layout in the settings of the macro.",
+                reference.name
+            );
+            let title = "Macro without a layout";
+            checks.add(
+                DiagnosticSeverity::Error,
+                "missing_macro_file",
+                title,
+                detail,
+            );
+        }
         let mut missing = Vec::new();
         for path in [reference.lef_path.as_str(), &reference.gds_path, library] {
             if !path.trim().is_empty() && !exists(workspace, project, path) {
@@ -432,6 +452,75 @@ fn exists(workspace: &Workspace, project: &ProjectManifest, path: &str) -> bool 
         // Such as a file of a PDK inside of a container.
         Err(_) => !is_local || std::path::Path::new(path).is_file(),
     }
+}
+
+/// What a flow makes of an enabled padring, if that is nothing.
+pub fn padring_problem(project: &ProjectManifest) -> Option<String> {
+    let plan = project.floorplan.as_ref()?.padring.as_ref()?;
+    (plan.enabled && project.backend_id == "librelane").then(|| {
+        format!(
+            "The Classic flow of LibreLane has no step for I/O cells, so it builds '{}' without its padring. Use the ORFS backend for the whole chip, or place the generated padring.tcl in a flow of your own.",
+            project.top_module.trim()
+        )
+    })
+}
+
+fn check_padring(
+    workspace: &Workspace,
+    project: &ProjectManifest,
+    checks: &mut Checks,
+) -> Result<()> {
+    if let Some(problem) = padring_problem(project) {
+        let title = "The padring is not a part of the flow";
+        checks.add(
+            DiagnosticSeverity::Warning,
+            "padring_not_in_flow",
+            title,
+            problem,
+        );
+    }
+    let plan = project.floorplan.as_ref().and_then(|f| f.padring.as_ref());
+    if project.backend_id != "orfs" || plan.is_none_or(|plan| !plan.enabled) {
+        return Ok(());
+    }
+    let settings = map_setting(project, "extra_mk_vars").unwrap_or_default();
+    // The only platform that comes with I/O cells
+    let has_cells = project.pdk == "ihp-sg13g2"
+        || ["ADDITIONAL_LEFS", "ADDITIONAL_GDS"]
+            .iter()
+            .all(|name| settings.contains_key(*name));
+    if !has_cells {
+        let detail = format!(
+            "The platform '{}' of ORFS has no I/O cells. Set ADDITIONAL_LEFS, ADDITIONAL_GDS and ADDITIONAL_LIBS in 'extra_mk_vars' to those of the PDK, together with the files of macros.",
+            project.pdk
+        );
+        let title = "I/O cells of the padring are missing";
+        checks.add(
+            DiagnosticSeverity::Warning,
+            "padring_without_io_cells",
+            title,
+            detail,
+        );
+    }
+    let path = text(project, "custom_sdc_file");
+    if !path.is_empty()
+        && let Located::Here(Some(constraints)) = locate(workspace, project, &path)?
+        && !constraints.contains("_PAD")
+    {
+        let clock = text(project, "clock_port");
+        let detail = format!(
+            "'{path}' is for the ports of '{}', but the flow builds the chip around it, whose ports have the names of the signals of the pads with '_PAD', such as '{clock}_PAD'.",
+            project.top_module.trim()
+        );
+        let title = "Constraints do not fit to the chip";
+        checks.add(
+            DiagnosticSeverity::Warning,
+            "padring_constraints",
+            title,
+            detail,
+        );
+    }
+    Ok(())
 }
 
 /// Models of memories are for simulation. Hard macros come as layouts instead.

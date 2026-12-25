@@ -1,7 +1,7 @@
 //! Runs LibreLane through the `ExecutionRuntime` and collects its results.
 
 use async_trait::async_trait;
-use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
+use openhighway_backend_common::{padring_problem, publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
     RunMetrics, StageCheckpoint,
@@ -55,9 +55,45 @@ fi
 
 /// Memories are drawn by rules of their own, so that Magic finds millions of violations inside of them.
 /// LibreLane lets it take outlines instead, which are made of the LEF files here: `name|file.lef …`.
-/// Everything else is still checked as it is in the GDSII. The files may have the squares of vias, which
-/// Magic does not draw as they are, so they are left out.
+/// Everything else is still checked as it is in the GDSII.
+///
+/// The files are not drawn by the rules either, so the outlines only have what wires of the chip can meet:
+/// no blockages, no squares of vias, and only those shapes of supply pins that reach the edge. The metal of
+/// a small pin goes on inside of the macro, so it is extended there instead of being called too small.
 const MAKE_OUTLINES: &str = r#"
+plain_lef() {
+  awk '
+    function end_pin(  i) {
+      for (i = 1; i <= count; i++) if (!(is_supply && is_inside[i])) print lines[i]
+      count = 0; is_supply = 0; pin = ""
+    }
+    $1 == "SIZE" { width = $2; height = $4 }
+    $1 == "ORIGIN" { x = $2; y = $3 }
+    $1 == "OBS" { is_blockage = 1 }
+    is_blockage { if ($1 == "END") is_blockage = 0; next }
+    $1 == "PIN" { pin = $2 }
+    $1 == "USE" && ($2 == "POWER" || $2 == "GROUND") { is_supply = 1 }
+    $1 == "LAYER" { is_via = tolower($2) ~ /^(top)?via|^mcon|^licon|^con/ }
+    is_via && ($1 == "RECT" || $1 == "POLYGON" || $1 == "PATH") { is_skipped = 1 }
+    is_skipped { if (/;/) is_skipped = 0; next }
+    pin == "" { print; next }
+    { is_inside[++count] = 0 }
+    $1 == "RECT" && $6 == ";" {
+      x0 = $2; y0 = $3; x1 = $4; y1 = $5
+      left = x0 + x < 0.5; right = x1 + x > width - 0.5
+      bottom = y0 + y < 0.5; top = y1 + y > height - 0.5
+      if ((x1 - x0) * (y1 - y0) < 1) {
+        if (bottom && y1 - y0 < 2) y1 = y0 + 2
+        else if (top && y1 - y0 < 2) y0 = y1 - 2
+        else if (left && x1 - x0 < 2) x1 = x0 + 2
+        else if (right && x1 - x0 < 2) x0 = x1 - 2
+      }
+      is_inside[count] = !(left || right || bottom || top)
+      $0 = "RECT " x0 " " y0 " " x1 " " y1 " ;"
+    }
+    { lines[count] = $0 }
+    $1 == "END" && $2 == pin { end_pin() }' "$1"
+}
 if [ -n "$macros" ]; then
   magicrc=$(sed -n 's/^ *"MAGICRC": "\(.*\)",\{0,1\}$/\1/p' "$run_dir/resolved.json" 2>/dev/null | head -n 1)
   pdk_path=${magicrc%/libs.tech/*}
@@ -72,10 +108,7 @@ if [ -n "$macros" ]; then
     {
       echo "$macro" | tr '|' '\n' | sed 1d | while read -r lef; do
         plain=$outlines/$name-${lef##*/}
-        awk '$1 == "LAYER" { cut = tolower($2) ~ /^(top)?via|^mcon|^licon|^con/ }
-          cut && ($1 == "RECT" || $1 == "POLYGON" || $1 == "PATH") { skip = 1 }
-          !skip { print }
-          /;/ { skip = 0 }' "$lef" >"$plain" && echo "lef read $plain"
+        plain_lef "$lef" >"$plain" && echo "lef read $plain"
       done
       printf 'load %s\nsave %s\nquit -noprompt\n' "$name" "$outlines/$name.mag"
     } | PDK_ROOT=${pdk_path%/*} PDKPATH=$pdk_path PDK=$pdk "$magic" -dnull -noconsole -rcfile "$magicrc" >"$outlines/$name.log" 2>&1
@@ -251,6 +284,9 @@ impl ExecutableBackend for LibreLaneBackend {
     /// an earlier run are still valid.
     async fn prepare(&self, ctx: &ExecContext) -> Result<()> {
         let project = &ctx.project;
+        if let Some(problem) = padring_problem(project) {
+            ctx.log(LogSeverity::Warning, problem).await;
+        }
         let mut files = self.generate_config(project)?.files;
         let mut config: Value = serde_json::from_str(&files[CONFIG_JSON])?;
         for (name, module) in ctx.macro_modules().await? {

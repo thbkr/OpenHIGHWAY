@@ -67,6 +67,8 @@ pub(super) struct Ring<'a> {
     pub(super) corner: &'a str,
     /// Width and height.
     pub(super) die: [f64; 2],
+    /// Space from the edge of the die to the inner end of the cells, in µm.
+    pub(super) depth: f64,
     /// Those of the same edge follow each other from left to right, or from bottom to top.
     pub(super) pads: Vec<Pad<'a>>,
     pub(super) bridges: Vec<PlacedBridge>,
@@ -600,6 +602,7 @@ pub(super) fn arrange<'a>(
         library,
         corner: corner.unwrap_or(library.corner),
         die,
+        depth: ring,
         pads,
         bridges,
         nets,

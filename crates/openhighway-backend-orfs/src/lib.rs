@@ -359,7 +359,7 @@ impl FlowBackend for OrfsBackend {
     }
 
     fn generate_config(&self, project: &ProjectManifest) -> Result<GeneratedConfigBundle> {
-        config::generate(project, &self.config_schema())
+        config::generate(project, &self.config_schema(), None)
     }
 
     fn build_flow_graph(&self, project: &ProjectManifest) -> Result<FlowGraph> {

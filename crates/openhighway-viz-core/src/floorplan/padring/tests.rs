@@ -6,7 +6,7 @@ use openhighway_workspace::Workspace;
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
-use super::generate_padring;
+use super::{Chip, generate_padring};
 
 const CORE: &str = "module core #(parameter N = 4) (
   input wire clk, input wire [N-1:0] sel, output wire [1:0] count,
@@ -688,4 +688,55 @@ fn files_are_written_into_the_workspace() {
     assert_eq!(dir.generate(&request).padring_tcl_path, "padring.tcl");
     request.project.top_module = "core; rm".into();
     assert!(matches!(dir.fails(&request), CoreError::Config(_)));
+}
+
+#[test]
+fn a_flow_gets_the_chip_around_the_design() {
+    use PadRole::{DigitalIn, DigitalOut};
+    let mut pads = supplies();
+    pads.push(pad("p_clk", PinEdge::North, DigitalIn, Some("clk")));
+    pads.push(pad("p_count", PinEdge::East, DigitalOut, Some("count[0]")));
+    let made = request("ihp-sg13g2", pads);
+    let mut project = made.project.clone();
+    let sources = [("rtl/core.v".to_string(), CORE.to_string())];
+    let parameters = [("N".to_string(), "6".to_string())];
+    let chip = |project: &_| Chip::of(project, &sources, &parameters);
+    assert_eq!(chip(&project).unwrap(), None);
+    project.floorplan = Some(Default::default());
+    project.floorplan.as_mut().unwrap().padring = made.padring.clone();
+    let found = chip(&project).unwrap().unwrap();
+    assert_eq!(found.top_module, "core_chip");
+    assert_eq!(found.die_um, [0.0, 0.0, 2000.0, 2000.0]);
+    assert_eq!(found.core_um, [400.0, 400.0, 1600.0, 1600.0]);
+    assert!(found.ring_um > 100.0 && found.ring_um < 400.0, "{found:?}");
+    assert_eq!(found.port_of("clk"), Some("clk_PAD"));
+    assert_eq!(found.port_of("sel"), None);
+    // The design is an instance of the chip with its parameters.
+    let core = format!("core #(.N(6)) {} (", Chip::CORE);
+    let wrapper: Vec<&str> = found.wrapper.split_whitespace().collect();
+    assert!(wrapper.join(" ").contains(&core), "{}", found.wrapper);
+    assert!(found.script.contains("p_clk"));
+
+    let plan = |project: &mut openhighway_core::ProjectManifest, edit: fn(&mut PadringPlan)| {
+        edit(
+            project
+                .floorplan
+                .as_mut()
+                .unwrap()
+                .padring
+                .as_mut()
+                .unwrap(),
+        );
+    };
+    // Nothing can be built with an error in the plan.
+    let mut wrong = project.clone();
+    plan(&mut wrong, |plan| plan.die_width_um = 500.0);
+    let error = chip(&wrong).unwrap_err();
+    assert!(matches!(error, CoreError::Config(_)), "{error}");
+    assert!(
+        error.to_string().contains("the padring cannot be built"),
+        "{error}"
+    );
+    plan(&mut wrong, |plan| plan.enabled = false);
+    assert_eq!(chip(&wrong).unwrap(), None);
 }

@@ -5,7 +5,7 @@ use openhighway_workspace::Workspace;
 use serde_json::json;
 
 use crate::lexer::without_comments;
-use crate::{DesignInstances, outline, preflight, scan_files};
+use crate::{DesignInstances, outline, padring_problem, preflight, scan_files};
 
 fn scan(code: &str) -> RtlScanReport {
     scan_files(&[("top.sv".into(), code.into())], Some("top"))
@@ -430,5 +430,79 @@ fn preflight_checks_the_views_of_macros() {
     let found = issues(&workspace, &project);
     assert_eq!(codes(&found), [("behavioral_macro_model", false)]);
     assert!(found[0].detail.contains("Register the memory"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preflight_tells_what_flows_make_of_a_padring() {
+    let (dir, workspace) = sram_workspace("preflight-padring");
+    let with_ring = |backend: &str, pdk: &str, config: serde_json::Value| {
+        let mut project = sram_project(backend, &[]);
+        project.macros.clear();
+        project.source_files = vec!["plain.v".into()];
+        project.pdk = pdk.into();
+        project.config = serde_json::from_value(config).unwrap();
+        let plan = json!({
+            "enabled": true, "die_width_um": 1500, "die_height_um": 1500, "pad_ring_margin_um": 400,
+        });
+        let floorplan = project.floorplan.as_mut().unwrap();
+        floorplan.padring = serde_json::from_value(plan).unwrap();
+        project
+    };
+    let plain = "module top (input clk, output reg q); always @(posedge clk) q <= !q; endmodule\n";
+    std::fs::write(dir.join("plain.v"), plain).unwrap();
+    let ports = "create_clock -name clk -period 10 [get_ports clk]\n";
+    std::fs::write(dir.join("core.sdc"), ports).unwrap();
+    std::fs::write(
+        dir.join("chip.sdc"),
+        ports.replace("ports clk", "ports clk_PAD"),
+    )
+    .unwrap();
+    let codes = |project: &ProjectManifest| -> Vec<String> {
+        let issues = issues(&workspace, project).into_iter();
+        let codes = issues.map(|issue| {
+            assert_eq!(issue.severity, DiagnosticSeverity::Warning, "{issue:?}");
+            issue.code
+        });
+        codes.filter(|code| code.starts_with("padring")).collect()
+    };
+
+    let librelane = with_ring("librelane", "ihp-sg13g2", json!({}));
+    assert_eq!(codes(&librelane), ["padring_not_in_flow"]);
+    let problem = padring_problem(&librelane).unwrap();
+    assert!(
+        problem.contains("builds 'top' without its padring"),
+        "{problem}"
+    );
+
+    let ihp = with_ring("orfs", "ihp-sg13g2", json!({"clock_port": "clk"}));
+    assert_eq!((codes(&ihp), padring_problem(&ihp)), (vec![], None));
+    let sky130 = with_ring("orfs", "sky130hd", json!({}));
+    assert_eq!(codes(&sky130), ["padring_without_io_cells"]);
+    let cells = json!({"extra_mk_vars": {"ADDITIONAL_LEFS": "io.lef", "ADDITIONAL_GDS": "io.gds"}});
+    let sky130 = with_ring("orfs", "sky130hd", cells);
+    assert!(codes(&sky130).is_empty());
+
+    // The ports of the chip have other names than those of the design.
+    for (sdc, expected) in [
+        ("core.sdc", vec!["padring_constraints"]),
+        ("chip.sdc", vec![]),
+    ] {
+        let config = json!({"clock_port": "clk", "custom_sdc_file": sdc});
+        let project = with_ring("orfs", "ihp-sg13g2", config);
+        assert_eq!(codes(&project), expected, "{sdc}");
+    }
+
+    // One that is switched off does not matter.
+    let mut project = with_ring("librelane", "ihp-sg13g2", json!({}));
+    let plan = project
+        .floorplan
+        .as_mut()
+        .unwrap()
+        .padring
+        .as_mut()
+        .unwrap();
+    plan.enabled = false;
+    assert!(codes(&project).is_empty());
     std::fs::remove_dir_all(dir).unwrap();
 }
