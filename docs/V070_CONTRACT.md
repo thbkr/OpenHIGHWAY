@@ -118,3 +118,80 @@ Shared Rust types live in `crates/openhighway-core/src/v070.rs`, mirrored 1-to-1
    - **Claude (`feat/v070-visual-signoff-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/cli`, `apps/desktop/src-tauri`) and `docs/V070_CONTRACT.md` §6 Backend Implementation Notes if needed. Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v070.rs`.
    - **GPT (`feat/v070-visual-signoff-ui`):** `apps/desktop/ui/**` only. Never touches Rust files or `apps/desktop/ui/src/contracts/protocol.ts`. When extending `Layout.tsx` for overlays/inspect/camera-sync, **MUST preserve 0ms offscreen canvas reprojection pan/zoom, interactive LOD, and 0 extra backend render requests for Ruler, heatmap toggles, and click inspection** (verified by Chromium regression tests!).
    - **Language Policy:** Write ALL commits, PR text, docs, and code comments strictly in **English**.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above. Checked with ORFS in `openroad/orfs` and LibreLane 3 in `hpretl/iic-osic-tools` (both `sky130`), and with the UI of this version against a real server.
+
+### 6.1 Overlays
+- **Markers of the latest run only.** A report that is older than the input of its stage is left from an earlier run and is not shown. The layout is the DEF of the last stage that was reached.
+- **Critical paths** have `rule` `setup` or `hold`. They are errors if their slack is negative, and otherwise `info`. Waypoints are the centers of the cells along the path, with those of its ports at the ends. Cells that are not in the DEF are left out.
+- **Antennas:** the reports of both flows have no positions, so a marker has the box of the cell whose gate is at risk. ORFS only lists the violations that the router could not repair (`drt_antennas.log`).
+- **LibreLane** lists the violations that Magic and KLayout found, and those of the router. The same place may therefore have several markers, whose `source_file` differs.
+- At most 2,000 violations of each tool are listed. `warnings` tells how many there are.
+- `source_file` and `source_line` point to the report.
+
+### 6.2 Heatmaps
+- **Order:** `density`, `congestion`, then one `ir_drop` map for each supply net, the net with the worst drop first. A client that shows one map for each kind should take the first.
+- **Resolution:** a bin is about two rows of cells high, within the limits of 16 to 64 bins on each side.
+- **Density** does not count the cells that the tools add to fill gaps, such as fill and tap cells (`SOURCE DIST`). With them, the whole core would always be full.
+- **Congestion** is the RUDY estimate in percent of the routing tracks of all layers. It is not what the router measured. Without tracks in the DEF, its unit is `µm/µm²`.
+- **Cell sizes are not in a DEF.** Both backends write them next to it (`*.def.cells`). A DEF from elsewhere has no density map if there is no LEF for it.
+- **IR drop** needs the voltage maps of OpenROAD. LibreLane writes them. ORFS does not, so our backend asks OpenROAD for them after the last stage (`6_openhighway_voltage_<net>.csv`). Runs of earlier versions have no such map until they run again. The map of a ground net shows how much it is lifted above 0 V. Bins without a cell have the value of the closest bin with one.
+
+### 6.3 Inspector
+- `400` for a radius that is negative or above 1,000 µm, and for positions that are not finite. `404` for an unknown document.
+- **A GDS has the names of the DEF next to it** if both have the same design name. Without `project_id`, the project is taken from the path of the document.
+- `visible_layers` only filters shapes and pins. Instances and cells have no layer.
+- Nets of a shape are those of the DEF wires that it touches on its layer. Shapes inside of cells have none.
+- `worst_slack_ns` is only known for cells and ports on one of the reported critical paths. All others are `null`, which does not mean that they have no timing problem.
+
+### 6.4 CDC and RDC audit
+- **Netlist:** ORFS does not write one before the mapping to cells, so our backend does (`1_openhighway_rtl.json`). LibreLane has one of its own (`yosys-jsonheader`). `<name>.yosys.json` in the directory of the project is used as well. A netlist that is older than a source of the project, or than a header next to one, does not count. The sources are read then, and `warnings` says so.
+- **Both engines apply the same rules** and agree on the designs that were tried, except for registers that the synthesis removes since nothing reads them.
+- **Speed:** 11,000 lines take about 20 ms. A processor with 165,000 lines in one file takes about 6 s.
+- **Clocks** behind buffers, gates and dividers count as the clock that they are made from, since they have a fixed relationship. Two ports are always two clocks.
+- **`crossing_count`** counts signals of the sending clock, a bus as one. A signal that is synchronized in one place and read directly in another is a violation.
+- **Accepted buses:** Gray counters behind synchronizers, memories whose pointers are synchronized, and registers with an enable or selection that was synchronized (handshake). An enable does not make a single bit safe, since it is the usual way to forget a synchronizer.
+- **Modules without code** (such as memories and IP) are named in `warnings`. Crossings in them are not found.
+- **RDC** compares sets of asynchronous resets. A flip-flop pair that releases a reset synchronously belongs to the reset that it gets. Crossings between clocks are only checked by the CDC rules.
+- **Clocks that the constraints call synchronous** are still reported. This audit does not read the `.sdc`.
+- `400` if the project has no Verilog sources, or if its top module does not exist.
+
+### 6.5 SDC audit
+- **The `.sdc` is run,** not only searched: variables, conditions, loops, procedures, `expr`, `source` and lists work as in Tcl. Values that only the flow knows are kept as unknown. What was not understood is listed as `not_understood` (`info`), and issues that depend on it are warnings instead of errors.
+- **Without an own file,** the constraints that the flow would generate are checked. `sdc_path` is then `null`, or the generated file if there is one, and `default_constraints` (`info`) says so. A file that is set but does not exist is `404`.
+- **Codes:**
+
+| Code | Severity | Meaning |
+| :--- | :--- | :--- |
+| `no_clocks_defined` | error | There is no `create_clock` at all. |
+| `undefined_clock` | error | Registers use a port as their clock that has no `create_clock`. |
+| `unclocked_registers` | error | OpenSTA found registers without a clock. |
+| `missing_input_delay`, `missing_output_delay` | error | Ports without a delay. `set_false_path` and `set_max_delay` count, too. |
+| `missing_clock_groups` | warning | The relationship of clocks is not given. |
+| `undefined_generated_clock` | warning | Registers divide a clock, but there is no `create_generated_clock`. |
+| `unknown_object` | warning | A port in the file does not exist. |
+| `unconstrained_endpoints`, `combinational_loops` | warning | Found by OpenSTA. |
+| `default_constraints`, `unknown_ports`, `not_understood`, `outdated_report` | info | What the audit is based on. |
+
+- **`passed`** is `true` without errors.
+- **`missing_clock_groups`** only counts clocks at ports. A generated clock is related to its source, and a virtual one has no registers.
+- **Bidirectional ports** are not flagged, since they often are pads.
+- **OpenSTA:** LibreLane writes `checks.rpt`. For ORFS, our backend writes `6_openhighway_check_setup.rpt` after the last stage. If the RTL or the constraints are newer than the report, it is ignored, and `outdated_report` says so. `unconstrained_endpoints` is 0 without a report.
+- `400` for backends other than ORFS and LibreLane.
+
+### 6.6 TRR report
+- **`409`** as for the tapeout package: while a run of the project is active, or while another export or report is written. `400` if `output_path` is outside of the workspace or does not end with `.html`.
+- **A report can be written at any time.** Without a final layout, `Final GDSII` is `missing`, and `ready_for_tapeout` is `false`. Otherwise, the first seven checks are the same as those of the tapeout package.
+- **`CDC/RDC Audit` and `SDC Audit`** are `fail` with an error, `warn` with warnings only, and `missing` with the reason if the audit is not possible. Projects with `domain: "analog"` do not have them.
+- **`ready_for_tapeout` of the package** does not depend on the two audits, so the two answers can differ. The report is the stricter one.
+- **Picture:** the final GDS, or else the layout of the last stage that can be drawn.
+- **Sections without any results are left out.** `sections_included` has the titles of all others, in their order. Tables end after 200 rows.
+- **Nothing in the file can run or load anything.** On top of the escaping, a content security policy in the file forbids it. It has no user names, host names or absolute paths of its own.
+- **Tapeout ZIP:** the newest report for the top module in `outputs/` is packed if `include_reports` is set. That is a file with the default name, or any `.html` that says in its `openhighway-trr` tag which top module it is about, so reports with a name of their own are found as well. `warnings` tells if it is older than the layout.
+
+### 6.7 Command line
+`openhighway overlays`, `inspect`, `cdc`, `sdc` and `trr` do the same without a server, each with `--json`. `cdc`, `sdc` and `trr` end with exit code 1 if the check has failed.
