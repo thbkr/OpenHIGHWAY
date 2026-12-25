@@ -160,7 +160,7 @@ What section 1 does not tell, and where the tools needed something else than pla
 - A program that writes into the file in `outputs/<run_id>/` changes the snapshot as well.
 - `.gds.markers.json` and `.def.cells` are next to the layout, so the viewer shows the violations and cells of that run.
 - `layout_snapshot_path` is empty if no stage with a layout has succeeded, for circuits, and for the points of sweeps and of the auto-tuner. A run to `synth` has none.
-- **`sources_fingerprint`** covers more than the sources, top module, PDK, backend and config: also macros, floorplan and analyses, and the content of all files that these name, such as an own SDC. The name of the project, its target and its testbenches make no difference. The order of keys does not either. There is no route for the fingerprint of the current state, so for now the UI can only compare runs with each other.
+- **`sources_fingerprint`** covers more than the sources, top module, PDK, backend and config: also macros, floorplan and analyses, and the content of all files that these name, such as an own SDC, or that the sources include, even if the project does not list them. The name of the project, its target and its testbenches make no difference, and neither do the order of keys, or `10` instead of `10.0`. See 5.5 for the fingerprint of the current state.
 - `config_snapshot` is `project.config` as it was sent, without defaults.
 - **Cleaning:** LibreLane has its results in `runs/openhighway`, next to the snapshots. With `keep_history=true`, these are deleted and the snapshots stay. When a run leaves the history (200 runs), its snapshot is deleted.
 
@@ -171,3 +171,21 @@ What section 1 does not tell, and where the tools needed something else than pla
 - **Measurements (`#65`, `UX-45`):** nothing is enabled automatically. A measurement without a name, an expression or a matching analysis is a `400` that names it, and an error in Preflight. **Projects that have run with such measurements before now have to be corrected**, since these were ignored.
 - **SSH (`UX-38`):** the rule is `env.ssh_connection`. It tells apart: unknown host, no route, refused, timeout, login not accepted, unknown host key, changed host key, and a missing `ssh`. Doctor and Preflight give the same hints.
 - **Moving files (`UX-46`):** missing directories are created. If the move fails, they are removed again.
+
+### 5.5 Fingerprint of the current state (`Outdated` badge)
+Added after the contract. It is the same calculation as for `RunRecord.sources_fingerprint`, so the results of a run are outdated if the two differ.
+
+| | Call | Answer |
+| --- | --- | --- |
+| HTTP | `POST /api/project/fingerprint` with `{ "project": ProjectManifest }` | `{ "sources_fingerprint": string }` |
+| Tauri | `invoke("fingerprint_project", { req: { project } })` | the same |
+
+```ts
+const { sources_fingerprint } = await client.fingerprintProject({ project });
+const outdated = run.sources_fingerprint != null && run.sources_fingerprint !== sources_fingerprint;
+```
+
+- Send the same manifest as for a run, with settings that are not saved yet. Files count as they are on the disk, so edits in an open editor only count once they are saved.
+- Runs from before v0.8.4 have no fingerprint. There is nothing to compare then, so show no badge.
+- The files are read every time. Ask when a project is opened, when a file or a setting was saved, when a run has finished, and when the window gets the focus, but not in a short interval.
+- Missing files are no error. The fingerprint is another one than with them.

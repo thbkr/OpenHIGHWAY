@@ -16,4 +16,5 @@ serde_json.workspace = true
 
 [dev-dependencies]
 chrono.workspace = true
+openhighway-workspace.workspace = true
 tokio.workspace = true

@@ -8,7 +8,7 @@ use openhighway_core::{
 };
 use openhighway_reports::design_report;
 use openhighway_rtl::scan;
-use openhighway_workspace::reveal;
+use openhighway_workspace::{FingerprintRequest, FingerprintResponse, fingerprint_now, reveal};
 
 use crate::workspace::{Answer, Desktop, answer};
 
@@ -53,6 +53,12 @@ pub async fn preflight_project(
     })
 }
 
+/// Tells whether the results of a run are outdated. Contract: `docs/V084_UX_HARDENING_CONTRACT.md`.
+#[tauri::command(async)]
+pub fn fingerprint_project(state: Desktop, req: FingerprintRequest) -> Answer<FingerprintResponse> {
+    answer(fingerprint_now(&state.projects.workspace_root(), &req))
+}
+
 #[tauri::command]
 pub async fn clean_project_work(
     state: Desktop<'_>,
@@ -91,6 +97,7 @@ mod tests {
                 import_filelist,
                 import_files_to_workspace,
                 preflight_project,
+                fingerprint_project,
                 clean_project_work,
                 reveal_in_file_manager,
             ],
@@ -119,6 +126,15 @@ mod tests {
         );
         assert_eq!(checked["ready"], false);
         assert_eq!(checked["issues"][0]["code"], "missing_tool");
+        let fingerprint = || {
+            let args = json!({ "req": { "project": project } });
+            ok("fingerprint_project", args)["sources_fingerprint"].clone()
+        };
+        let before = fingerprint();
+        assert_eq!(before.as_str().unwrap().len(), 64);
+        assert_eq!(fingerprint(), before);
+        std::fs::write(root.join("rtl/counter.v"), "module counter; endmodule").unwrap();
+        assert_ne!(fingerprint(), before);
         let report = ok("get_design_report", json!({ "projectId": "p1" }));
         assert_eq!(report["critical_paths"], json!([]));
 
