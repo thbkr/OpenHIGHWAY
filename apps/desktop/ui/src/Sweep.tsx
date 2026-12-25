@@ -10,6 +10,21 @@ const samples: Record<string, string> = {
   clock_period_ns: "8, 10, 12", CLOCK_PERIOD: "8, 10, 12",
   core_utilization: "35, 45, 55", FP_CORE_UTIL: "35, 45, 55", vdd_v: "1.6, 1.7, 1.8, 1.9, 2",
 };
+export function initialAxis(field: ConfigField, config: ProjectManifest["config"], mock: boolean) {
+  const type = field.field_type;
+  const value = config[field.key] ?? field.default_value;
+  if (type.type !== "float" && type.type !== "integer") return String(value ?? "");
+  const min = type.min ?? -Infinity, max = type.max ?? Infinity;
+  const step = type.type === "integer" ? 1 : type.step || 0.1;
+  const clamp = (n: number) => Math.max(min, Math.min(max, n));
+  if (mock && samples[field.key])
+    return [...new Set(samples[field.key].split(",").map(n => clamp(Number(n))))].join(", ");
+  if (value != null && value !== "" && Number.isFinite(Number(value))) return String(clamp(Number(value)));
+  if (type.min == null || type.max == null) return String(clamp(0));
+  const middle = min + Math.round((max - min) / (2 * step)) * step;
+  return [...new Set([middle - step, middle, middle + step].map(n => clamp(+n.toPrecision(12))))].join(", ");
+}
+
 function parse({ field, text }: Draft): SweepAxis {
   const type = field.field_type;
   const values = text.split(",").map(s => {
@@ -124,8 +139,7 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
 }) {
   const fields = schema.sections.flatMap(s => s.fields).filter(f => !["file_list", "key_value_map"].includes(f.field_type.type));
   function draft(field: ConfigField): Draft {
-    const sample = client.mode === "mock" ? samples[field.key] : undefined;
-    return { field, text: sample ?? String(project.config[field.key] ?? field.default_value ?? "") };
+    return { field, text: initialAxis(field, project.config, client.mode === "mock") };
   }
   const [drafts, edit] = useState(() => {
     const preferred = fields.filter(f => Object.hasOwn(samples, f.key));

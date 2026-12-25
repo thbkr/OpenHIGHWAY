@@ -3,8 +3,10 @@ import { TrrReport } from "./TrrReport";
 import { useOverlays } from "./LayoutSignoff";
 import { timingMarker } from "./signoffCanvas";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
-import { DigitalTable } from "./DigitalTable";
-import { FormalLec, SignoffTables, Tapeout, type DigitalProps } from "./DigitalSignoff";
+import { engineering as measurement, measurementUnits } from "./engineering";
+import { runOutcome } from "./flowHistory";
+import { Badge, DigitalTable } from "./DigitalTable";
+import { FormalLec, SignoffTables, StaCorners, Tapeout, type DigitalProps } from "./DigitalSignoff";
 import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
@@ -245,24 +247,17 @@ function SignoffChecks({ data }: { data: Signoff }) {
 
 const measurements = [
   ["dc_gain_db", "DC gain", "dB"],
-  ["ugbw_hz", "UGBW", "MHz"],
+  ["ugbw_hz", "UGBW", "Hz"],
   ["phase_margin_deg", "Phase margin", "°"],
   ["power_mw", "Power", "mW"],
 ] as const;
 
-function measurement(value: number | null | undefined, unit = "") {
-  if (value == null) return "—";
-  const scaled = unit === "MHz" ? value / 1e6 : value;
-  const text = scaled.toLocaleString("en-US", { maximumSignificantDigits: 6 });
-  return unit ? text + (unit === "°" ? "" : " ") + unit : text;
-}
-
-function CornerOverview({ summary }: { summary: CornerSummary }) {
+function CornerOverview({ summary, unitFor }: { summary: CornerSummary; unitFor: ReturnType<typeof measurementUnits> }) {
   const { corners, passed, failed_corners, ranges } = summary;
   const custom = Object.keys(ranges).filter((key) => !measurements.some(([name]) => name === key));
   const fields = [
     ...measurements.filter(([key]) => ranges[key]),
-    ...custom.map((key) => [key, key, ""] as const),
+    ...custom.map((key) => [key, key, unitFor(key)] as const),
   ];
   return (
     <section className="corner-summary">
@@ -293,9 +288,9 @@ function CornerOverview({ summary }: { summary: CornerSummary }) {
   );
 }
 
-function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
+function CornerMatrix({ corners, unitFor }: { corners: AnalogCornerMetrics[]; unitFor: ReturnType<typeof measurementUnits> }) {
   const optional = [
-    ["gain_margin_db", "Gain Margin (dB)", ""], ["integrated_noise_uvrms", "Noise (µVrms)", ""],
+    ["gain_margin_db", "Gain Margin (dB)", ""], ["integrated_noise_uvrms", "Noise (µVrms)", "µVrms"],
     ["non_sat_mosfets", "Non-Sat", ""],
   ] as const;
   const visible = [...measurements, ...optional.filter(([key]) => corners.some(c => c[key] != null))];
@@ -322,7 +317,7 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
             <td data-label="Voltage">{measurement(c.voltage_v, "V")}</td>
             <td data-label="Temp.">{measurement(c.temperature_c, "°C")}</td>
             {visible.map(([key, label, unit]) => <td key={key} data-label={label}>{measurement(c[key], unit)}</td>)}
-            {custom.map((key) => <td key={key} data-label={key}>{measurement(c.custom_specs[key])}</td>)}
+            {custom.map((key) => <td key={key} data-label={key}>{measurement(c.custom_specs[key], unitFor(key))}</td>)}
           </tr>
         ))}
       </tbody>
@@ -339,7 +334,7 @@ export function Dashboard({
   documentId,
   project, locked, lec, progress, command, openReport,
   reportRevision,
-  runs,
+  runs, outcomes,
   metrics,
   selected,
   selectRun,
@@ -354,6 +349,7 @@ export function Dashboard({
   open: (path?: string) => void;
   analog: boolean;
   reportRevision: number;
+  outcomes: Map<string, ReturnType<typeof runOutcome>>;
   runs: RunRecord[];
   metrics?: RunMetrics;
   selected?: RunRecord;
@@ -364,6 +360,20 @@ export function Dashboard({
   const digital = project.domain !== "analog";
   const [pvt, setPvt] = useState(analog);
   const [details, showReport] = useState(false);
+  const unitFor = measurementUnits(project.analog_setup);
+  const [sta, setSta] = useState<DesignReport["sta_corners"]>();
+  const [reportError, failReport] = useState("");
+  useEffect(() => {
+    if (!pvt || analog) return;
+    let active = true;
+    setSta(undefined);
+    failReport("");
+    client.getDesignReport(projectId).then(
+      report => { if (active) setSta(report.sta_corners ?? []); },
+      e => { if (active) failReport(String(e)); },
+    );
+    return () => { active = false; };
+  }, [client, projectId, pvt, analog, live, reportRevision]);
   if (details && digital) return <ReportPanel client={client} projectId={projectId}
     probe={probe} revision={reportRevision} live={live} back={() => showReport(false)} />;
   const audits = digital && <Audits key={reportRevision} {...{ project, client, locked, jump, generate }} />;
@@ -377,7 +387,7 @@ export function Dashboard({
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
-  const count = pvt ? corners.length : runs.length;
+  const count = !pvt ? runs.length : analog ? corners.length : sta?.length ?? 0;
   return (
     <div className={analog ? "dashboard analog" : compact ? "dashboard compact" : "dashboard"}>
       <div className="dash-head">
@@ -433,7 +443,7 @@ export function Dashboard({
         <>
           {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
           {audits}
-          {summary && <CornerOverview summary={summary} />}
+          {summary && <CornerOverview summary={summary} unitFor={unitFor} />}
         </>
       ) : (
         <>
@@ -479,9 +489,13 @@ export function Dashboard({
             {count !== 1 && "s"}
           </small>
         </div>
-        <div className="table-wrap">
+        {pvt && !analog ? <>
+          <h3>Multi-Corner STA · Latest project artifacts</h3>
+          {reportError ? <p className="amber">STA corners unavailable · {reportError}</p>
+            : sta ? <StaCorners corners={sta} /> : <p role="status">Reading STA corners…</p>}
+        </> : <div className="table-wrap">
           {pvt ? (
-            <CornerMatrix corners={corners} />
+            <CornerMatrix corners={corners} unitFor={unitFor} />
           ) : (
             <table>
               <thead>
@@ -506,7 +520,9 @@ export function Dashboard({
               </thead>
               <tbody>
                 {runs
-                  .map(({ run_id, label, metrics, succeeded }, i) => {
+                  .map((run, i) => {
+                    const { run_id, label, metrics, succeeded } = run;
+                    const cancelled = (outcomes.get(run_id) ?? runOutcome(run)).stopped;
                     const d = metrics.digital ?? {};
                     const violations = checks.some(([, key]) => (d[key] ?? 0) > 0) ||
                       (d.wns_ns ?? 0) < 0 || (d.hold_wns_ns ?? 0) < 0;
@@ -533,7 +549,7 @@ export function Dashboard({
                         <td>{fmt(d.fmax_mhz, 1)}</td>
                         <td>{fmt(d.total_power_mw, 1)}</td>
                         <td>
-                          {succeeded && violations ? (
+                          {cancelled ? <Badge status="Cancelled" /> : succeeded && violations ? (
                             <span className="amber"><TriangleAlert /> Warning</span>
                           ) : (
                             <Status pass={succeeded} />
@@ -547,7 +563,7 @@ export function Dashboard({
             </table>
           )}
           {!count && <p className="empty">{pvt ? "No corner data." : "Completed runs will appear here."}</p>}
-        </div>
+        </div>}
       </div>
       {physical}
       {analog && <DeviceInspector {...{ client, projectId, live }} revision={reportRevision}

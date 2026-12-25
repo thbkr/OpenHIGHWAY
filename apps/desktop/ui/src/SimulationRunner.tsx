@@ -130,15 +130,16 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
     setLogs("");
     fail("");
     setResult(undefined);
-    stream.current = lines => setLogs(prev => (prev + lines.map(l => l.text + "\n").join("")).slice(-100000));
+    // The executor streams the same cancellation that the response reports.
+    stream.current = lines => setLogs(prev => (prev + lines
+      .filter(l => l.severity !== "error" || !isCancelled(l.text))
+      .map(l => l.text + "\n").join("")).slice(-100000));
     const profiles = withProfile(project, request);
     const saving = save(profiles).catch(e => fail("Profile not saved to disk. " + String(e)));
     try {
       const response = await client.runRtlSim({ ...request, project: { ...project, sim_profiles: profiles } });
       if (isCancelled(response)) {
         setNotice({ status: "cancelled" });
-        setLogs(prev => prev + "\nCancelled");
-        configure(true);
         return;
       }
       setResult(response);
@@ -154,7 +155,7 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
       const outcome = jobFailure(e);
       setNotice(outcome);
       if (outcome.error) setLogs(prev => prev + "\n" + outcome.error);
-      configure(true);
+      if (outcome.status !== "cancelled") configure(true);
     } finally {
       stream.current = null;
       await saving;

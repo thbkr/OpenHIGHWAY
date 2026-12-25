@@ -1,3 +1,4 @@
+import { runOutcome } from "./flowHistory";
 import { mergeTunes } from "./autoTuneModel";
 import { mergeRegressions } from "./regressionModel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -87,6 +88,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   }, [project.id]);
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
   const [verificationLogs, setVerificationLogs] = useState<LogLine[]>();
+  const [outcomes, setOutcomes] = useState(new Map<string, ReturnType<typeof runOutcome>>());
   const [session, setSession] = useState<Session>({ nodes: [], logs: [] });
   const [history, setHistory] = useState(initialRuns);
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloRecord[]>([]);
@@ -104,12 +106,20 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     setReview(runId);
     reload(n => n + 1);
   }
+  const scope = JSON.stringify([project.id, project.backend_id, project.pdk]);
+  const previousScope = useRef(scope);
   const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
   const connected = !!graph && graph === subscribedGraph;
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
 
   useEffect(() => {
+    const switched = previousScope.current !== scope;
+    previousScope.current = scope;
+    if (switched) {
+      setVerificationLogs(undefined);
+      setReview(undefined);
+    }
     setError("");
     function handleAuxiliaryEvent(event: AppEvent) {
       if (event.event === "auto_tune_updated") {
@@ -144,14 +154,22 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       return true;
     }
     if (!graph) {
-      setSession({ nodes: [], logs: [] });
+      if (switched) setSession({ nodes: [], logs: [] });
       return client.subscribeEvents(handleAuxiliaryEvent);
     }
-    setSession(
-      sampleSession
-        ? sampleSession(graph)
-        : { nodes: graph.nodes, logs: [] },
-    );
+    setSession(prev => {
+      if (switched || !prev.nodes.length)
+        return sampleSession ? sampleSession(graph) : { nodes: graph.nodes, logs: [] };
+      // Replanning can change the DAG. Keep outcomes for stages that still exist.
+      const prior = new Map(prev.nodes.map(n => [n.id, n]));
+      const nodes = graph.nodes.map(n => {
+        const old = prior.get(n.id);
+        if (!old || old.status === "pending") return n;
+        const { status, started_at, finished_at, produced_artifacts } = old;
+        return { ...n, status, started_at, finished_at, produced_artifacts };
+      });
+      return { ...prev, nodes };
+    });
 
     // The stream covers every project. Match the planned graph before adopting a run ID.
     // A replay or point update may arrive before the persistence snapshot resolves.
@@ -217,10 +235,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, project, sampleSession, onPhysicalLog, mergeRegressionRuns, mergeAutoTunes]);
+  }, [client, graph, scope, sampleSession, onPhysicalLog, mergeRegressionRuns, mergeAutoTunes]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
+    setSession({ nodes: [], logs: [] });
+    setOutcomes(new Map());
     setHistory((prev) => [
       ...prev.filter((r) => r.project_id !== projectId),
       ...records.filter((r) => r.project_id === projectId),
@@ -264,12 +284,38 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     if (!archivedId) return;
     let active = true;
     client.getRunLogs(project.id, archivedId).then(
-      lines => { if (active) setArchive({ key, lines }); },
+      lines => {
+        if (!active) return;
+        setArchive({ key, lines });
+        if (selected && !selected.succeeded)
+          setOutcomes(prev => new Map(prev).set(archivedId, runOutcome(selected, lines)));
+      },
       e => { if (active) setArchive({ key, lines: [], error: String(e) }); },
     );
     return () => { active = false; };
   }, [client, project.id, archivedId, key]);
+  // RunRecord has no cancellation field. Read ambiguous comparison rows one
+  // at a time and retain only their outcomes, independently of the dock.
+  const unresolved = runs.find(r => !r.succeeded && r.run_id !== archivedId && r.run_id !== session.runId &&
+    !outcomes.has(r.run_id) && !runOutcome(r).stopped);
+  useEffect(() => {
+    if (!unresolved) return;
+    let active = true;
+    client.getRunLogs(project.id, unresolved.run_id).catch(() => []).then(lines => {
+      if (active) setOutcomes(prev => new Map(prev).set(unresolved.run_id, runOutcome(unresolved, lines)));
+    });
+    return () => { active = false; };
+  }, [client, project.id, unresolved]);
   const loaded = archive?.key === key ? archive : undefined;
+  const logs = archivedId ? loaded?.lines ?? emptyLogs : session.logs;
+  const dockLogs = useMemo(() => verificationLogs?.length ? logs.concat(verificationLogs) : logs, [logs, verificationLogs]);
+  useEffect(() => {
+    if (session.active || !session.runId || !session.nodes.some(n => n.status === "cancelled")) return;
+    const record = runs.find(r => r.run_id === session.runId);
+    if (!record || record.succeeded) return;
+    const outcome = runOutcome({ ...record, cancelled: true }, session.logs);
+    setOutcomes(prev => new Map(prev).set(record.run_id, outcome));
+  }, [session, runs]);
   return {
     ...session,
     tunes: tunes.filter(r => r.project_id === project.id),
@@ -294,7 +340,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     logRevision,
     archivedId,
     loadingLogs: !!archivedId && !loaded,
-    logs: archivedId ? loaded?.lines ?? emptyLogs : session.logs,
+    logs, dockLogs, outcomes,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
     sweepError,
     mcError,

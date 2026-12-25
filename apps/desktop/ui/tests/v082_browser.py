@@ -33,6 +33,7 @@ def floorplan(page):
         return response;
       };
     }""", mock_asset)
+    create_mixed(page, "picorv32.v")
     click(page, "Layout")
     click(page, "Floorplan Editor")
     page.get_by_label("LEF abstract").fill("macros/sram.lef")
@@ -132,7 +133,7 @@ def padring(page):
     print("Append-only RTL import, bus expansion, supply pads and four balanced edges passed with 0px overflow")
 
 
-def cosim(page):
+def create_mixed(page, rtl="counter.v"):
     page.locator(".file-button").click()
     click(page, "Create New Project")
     form = page.locator(".create-project")
@@ -140,9 +141,13 @@ def cosim(page):
     form.get_by_label("Backend").select_option("orfs")
     form.get_by_label("Project name").fill("Mixed")
     form.get_by_label("Destination directory").fill("designs/mixed")
-    form.get_by_label("Initial files").fill("apps/desktop/ui/examples/rtl/counter.v")
+    form.get_by_label("Initial files").fill("apps/desktop/ui/examples/rtl/" + rtl)
     click(form, "Create & Open")
     expect(form).to_have_count(0)
+
+
+def cosim(page):
+    create_mixed(page)
     project = page.get_by_label("Project", exact=True)
     mixed_id = project.input_value()
     click(page, "Waveforms")

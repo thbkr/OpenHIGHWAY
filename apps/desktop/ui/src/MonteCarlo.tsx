@@ -1,9 +1,9 @@
+import { engineering, measurementUnits } from "./engineering";
 import { useState } from "react";
 import { cornerOptions, mcDefaults, MonteCarloFields } from "./AnalogSetup";
 import type { ConfigSchema, MonteCarloConfig, MonteCarloRecord, MonteCarloSpecStats, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
-const fmt = (n: number) => String(+n.toPrecision(5));
 const percent = (n: number) => n.toFixed(1) + "%";
 
 const hasLimits = (s: MonteCarloSpecStats) => s.limit_min != null || s.limit_max != null;
@@ -15,7 +15,8 @@ export function overallYield(run: MonteCarloRecord) {
   return { partial, value };
 }
 
-function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
+function Histogram({ stat, unit }: { stat: MonteCarloSpecStats; unit: string }) {
+  const fmt = (n: number) => engineering(n, unit);
   const [index, select] = useState<number>();
   const { bins, mean, sigma3_low, sigma3_high, limit_min, limit_max } = stat;
   const limited = hasLimits(stat);
@@ -37,7 +38,8 @@ function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
       {bins.map((b, i) => {
         const width = Math.max(1, x(b.high) - x(b.low) - 2);
         return <g key={i} transform={`translate(${x(b.low) + 1},166)`} tabIndex={0} role="button"
-          aria-label={`${fmt(b.low)} to ${fmt(b.high)}, ${counts(b)}`}
+          aria-label={`${engineering(b.low)} to ${engineering(b.high)}, ${counts(b)}`}
+          aria-description={unit || undefined}
           onPointerEnter={() => select(i)} onClick={() => select(i)} onFocus={() => select(i)}
           onKeyDown={e => { if (e.key === "Enter") select(i); }}>
           <rect width={width} height={132} y={-132} fill={i === index ? "#ffffff18" : "transparent"} />
@@ -68,11 +70,14 @@ export function varianceWarning(run: MonteCarloRecord) {
     ? "Zero variance across all specs. Enable Load PDK Models or add gauss() or agauss() parameters." : "");
 }
 
-function Distribution({ run }: { run: MonteCarloRecord }) {
+function Distribution({ run, project }: { run: MonteCarloRecord; project: ProjectManifest }) {
   const [name, select] = useState("");
   const [trial, inspect] = useState<number>();
   const selected = run.trials.find(t => t.index === trial);
   const s = run.stats.find(s => s.name === name) ?? run.stats[0];
+  const unitFor = measurementUnits(project.analog_setup);
+  const unit = s ? unitFor(s.name, s.unit) : "";
+  const fmt = (n: number) => engineering(n, unit);
   const warning = varianceWarning(run);
   const evaluated = run.stats.some(hasLimits);
   return <>
@@ -81,7 +86,7 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
       <div className="ade-row">
         <h3>Distribution</h3>
         <select aria-label="Measured spec" value={s.name} onChange={e => select(e.target.value)}>
-          {run.stats.map(stat => <option key={stat.name} value={stat.name}>{stat.name} {stat.unit}</option>)}
+          {run.stats.map(stat => <option key={stat.name} value={stat.name}>{stat.name} {unitFor(stat.name, stat.unit)}</option>)}
         </select>
         {hasLimits(s) && <small>{s.passed_count} / {s.sample_count} passed</small>}
       </div>
@@ -91,7 +96,7 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
           ["p95", fmt(s.p95)], ["Yield", hasLimits(s) ? percent(s.yield_pct) : "N/A"]].map(([label, value]) =>
             <div key={label}><small>{label}</small><code>{value}</code></div>)}
       </div>
-      <Histogram key={s.name} stat={s} />
+      <Histogram key={s.name} stat={s} unit={unit} />
     </section>}
     {run.trials.length > 0 && <section className="ade-card">
       <h3>Worst-case trials</h3>
@@ -103,7 +108,7 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
           return <tr key={stat.name} className={s === stat ? "current" : ""}
             onClick={() => { select(stat.name); inspect(t.index); }}>
             <td data-label="Spec"><button>{stat.name}</button></td><td data-label="Trial">#{t.index}</td><td data-label="Seed">{t.seed}</td>
-            <td data-label="Value">{t.measurements[stat.name] == null ? "—" : fmt(t.measurements[stat.name])} {stat.unit}</td>
+            <td data-label="Value">{t.measurements[stat.name] == null ? "—" : engineering(t.measurements[stat.name], unitFor(stat.name, stat.unit))}</td>
             <td data-label="Overall" className={!evaluated ? "muted" : t.passed ? "green" : "red"}>{!evaluated ? "N/A" : t.passed ? "Pass" : "Fail"}</td>
           </tr>;
         })}</tbody>
@@ -114,7 +119,7 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
       </select>
       {selected && <div className="ade-row">
         {selected.error && <span className="red">{selected.error}</span>}
-        {Object.entries(selected.measurements).map(([key, value]) => <code key={key}>{key} = {fmt(value)}</code>)}
+        {Object.entries(selected.measurements).map(([key, value]) => <code key={key}>{key} = {engineering(value, unitFor(key, run.stats.find(stat => stat.name === key)?.unit))}</code>)}
         {selected.raw_paths?.map(path => <code key={path}>{path}</code>)}
       </div>}
     </section>}
@@ -169,7 +174,7 @@ export function MonteCarlo({ client, project, schema, locked, records, listError
           {yieldInfo.partial && ` · Partial (${run.completed_trials} / ${run.total_trials} trials)`}
         </b>
       </div>
-      <Distribution key={run.mc_id} run={run} />
+      <Distribution key={run.mc_id} run={run} project={project} />
     </> : <small>Run Monte Carlo to measure variation and yield.</small>}
   </div>;
 }

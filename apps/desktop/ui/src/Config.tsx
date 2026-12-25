@@ -1,3 +1,4 @@
+import { sdcKey } from "./rtlTools";
 import { AnalogSetup } from "./AnalogSetup";
 import { Splitter } from "./Splitter";
 import { useState } from "react";
@@ -170,6 +171,7 @@ export function Config({
   disabled: boolean;
   pending: boolean;
 }) {
+  const sdc = project.config[sdcKey(project)];
   const [advanced, setAdvanced] = useState(false);
   const [revision, reset] = useState(0);
   return (
@@ -232,6 +234,8 @@ export function Config({
                         update(next);
                       }}
                     />
+                    {["CLOCK_PERIOD", "clock_period_ns"].includes(f.key) && typeof sdc === "string" && sdc.trim() &&
+                      <small className="amber sdc-note">Clock Period is overridden by the custom SDC file · {sdc}</small>}
                   </div>
                 ))}
             </section>

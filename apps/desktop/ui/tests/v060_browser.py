@@ -105,6 +105,7 @@ def digital(page, url):
     assert "1 / 2 completed" in page.evaluate("progressUpdates")
     expect(panel.get_by_role("progressbar")).to_have_count(2)
     history = panel.get_by_label("Regression history")
+    assert history.locator("option").evaluate_all("options => options.length === 2 && options.every(o => o.text.includes(o.value))")
     history.select_option(index=1)
     expect(panel).to_contain_text("Cancelled")
     history.select_option(index=0)

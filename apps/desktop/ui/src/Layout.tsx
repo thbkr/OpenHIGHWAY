@@ -569,8 +569,9 @@ export function Layout({
   });
   const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
   const synth = /(^|[\\/])1_synth(?:[._-]|$)/i.test(documentId) || stage?.node_id === "synth" || stage?.label === "1_synth";
-  const editor = mode === "floorplan";
-  const inspect = !editor && (mode === "netlist" || synth);
+  const digital = project.domain !== "analog";
+  const editor = digital && mode === "floorplan";
+  const inspect = digital && !editor && (mode === "netlist" || synth);
   const physical = /\.odb$/i.test(documentId) && stage?.def_path ? stage.def_path : documentId;
 
   function open(id: string) {
@@ -639,12 +640,13 @@ export function Layout({
             if (synth) open(result === documentId ? "" : result);
             else { setMode("viewer"); onDocument(documentId); }
           }}>GDS/DEF Viewer</button>
-          <button aria-pressed={editor} onClick={() => setMode("floorplan")}>Floorplan Editor</button>
-          <button aria-pressed={inspect} onClick={() => {
+          {digital && <button aria-pressed={editor} onClick={() => setMode("floorplan")}>Floorplan Editor</button>}
+          {digital && <button aria-pressed={inspect} onClick={() => {
             setMode("netlist");
             onDocument(synth ? documentId : "1_synth");
-          }}>Netlist Inspector</button>
+          }}>Netlist Inspector</button>}
           {!editor && viewers.map(([viewer, name]) => {
+            if ((viewer === "open_road_gui" && !digital) || (viewer === "xschem" && project.domain === "digital")) return null;
             const props = viewerProps(statuses?.find(s => s.viewer === viewer), !!statuses);
             return <button disabled={launching || props.disabled} title={props.title} key={viewer} onClick={() => launch(viewer)}>
               <SquareArrowOutUpRight />{name}
@@ -688,7 +690,7 @@ function Viewer({
   const [left, bottom, right, top] = bounds;
   const fallback = useMemo(() => diagnostics(metrics).map<SignoffOverlayMarker>(marker =>
     ({ ...marker, severity: marker.kind === "drc_violation" ? "error" : "info" })), [metrics]);
-  const { camera, move, remoteCamera } = useCamera(fit(bounds), view);
+  const { camera, move, linked, remoteCamera } = useCamera(fit(bounds), view);
   const [animate, setAnimate] = useState<Camera>();
   function focus(marker: SignoffOverlayMarker) {
     const target = focusMarker(marker, bounds);
@@ -722,7 +724,7 @@ function Viewer({
   useEffect(() => {
     if (inspection.enabled && sidebar.current) sidebar.current.scrollTop = 0;
   }, [inspection.enabled, inspection.hit]);
-  const { controls, scene } = useSignoff(client, view, fallback, inspection.hit, focus);
+  const { controls, scene } = useSignoff(client, view, fallback, inspection.hit, focus, linked);
   function toggleRuler() {
     inspection.enable(false);
     setRuler(n => n ? 0 : 1);

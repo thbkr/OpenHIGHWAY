@@ -13,11 +13,16 @@ export function initialSignals(signals: Signal[], top: string) {
   const primary = dut ?? scopes.find(s => /(^|\.)tb[_\w]*$/i.test(s)) ?? scopes[0] ?? "";
   const rank = (signal: Signal) => {
     const preferred = signal.scope === primary ? 0 : primary.startsWith(signal.scope + ".") ? 1 : 2;
-    const clock = /^(?:i_)?(?:clk|clock)(?:_i)?$/i.test(signal.name);
-    const reset = /^(?:i_)?(?:rst|reset)(?:_?n)?(?:_i)?$/i.test(signal.name);
+    const clock = /(?:^|_)(?:[phs]?clk|clock)(?:_|$)/i.test(signal.name);
+    const reset = /(?:^|_)(?:rst|reset)n?(?:_|$)/i.test(signal.name);
     return (clock ? 0 : reset ? 3 : 6) + preferred;
   };
-  return { primary, ids: eligible.sort((a, b) => rank(a) - rank(b)).slice(0, 6).map(s => s.id) };
+  const ranked = eligible.sort((a, b) => rank(a) - rank(b));
+  // Reserve room for data when reset trees expose many copies of the same control.
+  const resets = ranked.filter(s => rank(s) >= 3 && rank(s) < 6);
+  const deferred = new Set(resets.slice(2));
+  const ordered = [...ranked.filter(s => !deferred.has(s)), ...deferred];
+  return { primary, ids: ordered.slice(0, 6).map(s => s.id) };
 }
 
 export type Scope = { path: string; children: Map<string, Scope>; signals: Signal[] };
