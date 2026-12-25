@@ -7,7 +7,7 @@ from shutil import which
 from threading import Thread
 
 from playwright.sync_api import sync_playwright, expect
-from v035_browser import click, popup
+from v035_browser import click, popup, run_unsaved
 from v050_browser import widths
 
 
@@ -54,20 +54,20 @@ def analog(page, url):
     form.fill("layouts/opamp_missing_pin.mag")
     expect(page.get_by_label("Unsaved project")).to_be_visible()
     for action in ["Run Verify", "Extract PEX"]:
-        click(panel, action)
+        run_unsaved(panel, action)
         expect(panel.get_by_role("status")).to_contain_text("Magic")
         expect(panel.locator("progress")).to_be_visible()
         click(panel, "Cancel")
         expect(panel.get_by_role("status")).to_have_text("Cancelled")
         expect(panel.get_by_role("alert")).to_have_count(0)
-    click(panel, "Run Verify")
+    run_unsaved(panel, "Run Verify")
     expect(panel).to_contain_text("Metal1 spacing")
     expect(panel).to_contain_text("INN is missing")
     for check, text in [("DRC", "Contact enclosure"), ("LVS", "Port mismatch")]:
         click(panel, "Open " + check + " Report")
         expect(page.locator(".cm-content")).to_contain_text(text)
         click(page, "PVT Corners")
-    click(panel, "Extract PEX")
+    run_unsaved(panel, "Extract PEX")
     expect(panel).to_contain_text("Missing pins · INN")
     expect(panel).to_contain_text("Extra pins · SUB")
     expect(panel).to_contain_text("0 resistors")
@@ -75,7 +75,7 @@ def analog(page, url):
     form.fill("layouts/opamp_top.gds")
     expect(panel.get_by_label("PEX netlist")).to_have_value("")
     child = popup(page, "PPA & Timing")
-    click(child, "Run Verify")
+    run_unsaved(child, "Run Verify")
     expect(panel).to_contain_text("Requested checks passed")
     expect(child.locator(".signoff")).to_contain_text("LVS · Matched")
     widths(child, (560, 1280))
@@ -83,7 +83,7 @@ def analog(page, url):
     panel.get_by_label("PEX mode").select_option("rc")
     panel.get_by_label("cthresh").fill("0.2")
     panel.get_by_label("rthresh").fill("20")
-    click(panel, "Extract PEX")
+    run_unsaved(panel, "Extract PEX")
     expect(panel).to_contain_text("100 resistors")
     expect(panel.locator(".matched")).to_have_text("Matched")
     click(panel, "Post-Layout (PEX)")

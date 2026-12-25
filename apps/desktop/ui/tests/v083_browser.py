@@ -101,7 +101,7 @@ def overlays(page):
     page.wait_for_function("draws > 0 && texts.includes('5')")
     page.wait_for_timeout(240)
     baseline = page.evaluate("framesSent.length")
-    canvas = page.get_by_label("Binary RGBA8 layout")
+    canvas = page.get_by_label("Binary RGBA8 layout").locator("visible=true")
     click(page, "Ruler")
     canvas.click(position=dict(x=70, y=80))
     canvas.click(position=dict(x=160, y=140))

@@ -7,7 +7,7 @@ from threading import Thread
 
 from playwright.sync_api import sync_playwright, expect
 from v033_browser import bodies, project, responses, serve, stamp
-from v035_browser import click, fit, popup
+from v035_browser import click, fit, popup, run_unsaved
 from v070_browser import dist
 
 
@@ -37,11 +37,11 @@ def cosim(page):
     panel.get_by_label("Analog Node", exact=True).last.fill("dac")
     panel.get_by_label("Direction").last.select_option("digital_to_analog")
     panel.get_by_label("Width").last.fill("2")
-    click(panel, "Run Co-Sim")
+    run_unsaved(panel, "Run Co-Sim")
     expect(panel.get_by_role("log")).to_contain_text("Verilator")
     click(panel, "Cancel")
     expect(panel).to_contain_text("Cancelled")
-    click(panel, "Run Co-Sim")
+    run_unsaved(panel, "Run Co-Sim")
     expect(panel).to_contain_text("v(dac_1)")
     expect(panel).to_contain_text("peak_v")
     expect(panel).to_contain_text("Digital · clk, count")
@@ -197,7 +197,7 @@ def mixed_http(page, url):
     for key, n in dict(tran_step_ns=.2, tran_stop_ns=120, vdd_v=1.2, v_il_v=.4, v_ih_v=.8,
                        t_rise_ns=.05, t_fall_ns=.1).items():
         panel.locator(f'[name="{key}"]').fill(str(n))
-    click(panel, "Run Co-Sim")
+    run_unsaved(panel, "Run Co-Sim")
     expect(panel).to_contain_text("Missing bridge")
     assert bodies("ams/cosim")[-1] == dict(project=chip, digital_sources=[], analog_netlist="designs/input.sch",
         digital_top=chip["top_module"], corner=None, tran_step_ns=.2, tran_stop_ns=120, vdd_v=1.2, v_il_v=.4,
