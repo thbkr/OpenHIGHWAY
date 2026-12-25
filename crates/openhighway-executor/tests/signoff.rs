@@ -573,6 +573,30 @@ async fn real_yosys_tells_right_from_wrong() {
     let files = workspace.unpack(&package);
     assert!(files.contains_key("reports/lec/lec_post_synth.rpt"));
 
+    // Someone changes the RTL while it is compared. The new one was not.
+    let yosys = Command::new("sh").args(["-c", "command -v yosys"]).output();
+    let yosys = String::from_utf8(yosys.unwrap().stdout).unwrap();
+    workspace.write_tool(
+        "yosys",
+        &format!(
+            "{} \"$@\"; code=$?; echo '// new' >> '{}/rtl/dut.v'; exit $code\n",
+            yosys.trim(),
+            workspace.0.display()
+        ),
+    );
+    let result = manager.run_formal_lec(request.clone()).await.unwrap();
+    assert!(result.passed, "{result:?}");
+    let package = manager.export_tapeout_package(export.clone()).await;
+    assert_eq!(status(&package.unwrap(), "Formal LEC"), "warn");
+    std::fs::remove_file(workspace.0.join("tools/bin/yosys")).unwrap();
+    assert!(
+        manager
+            .run_formal_lec(request.clone())
+            .await
+            .unwrap()
+            .passed
+    );
+
     // It is not known whether the new netlist is right.
     let netlist = format!("{RESULTS}/1_2_yosys.v");
     let wrong = NETLIST.replace("inv u4 (.A(q)", "inv u4 (.A(d)");

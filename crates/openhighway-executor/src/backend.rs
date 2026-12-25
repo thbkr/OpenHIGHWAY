@@ -5,9 +5,9 @@ use openhighway_core::{
     Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
-use openhighway_workspace::Workspace;
+use openhighway_workspace::{Workspace, is_verilog_header, portable_path};
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -50,6 +50,27 @@ pub struct RtlOptions {
     pub slang: Option<Vec<String>>,
     /// Whether registers lose the values that they have at the start.
     pub drops_initial_values: bool,
+}
+
+impl RtlOptions {
+    /// Files that the sources can include, relative to the workspace. Not all of them must be among
+    /// the sources of the project.
+    pub(crate) fn headers(&self, workspace_root: &Path) -> Vec<String> {
+        let mut headers = Vec::new();
+        for dir in &self.include_dirs {
+            let entries = workspace_root.join(dir).read_dir();
+            let paths = entries.into_iter().flatten().flatten();
+            let paths = paths.filter_map(|entry| {
+                let path = entry.path();
+                let relative = path.strip_prefix(workspace_root).ok()?;
+                Some(portable_path(relative)).filter(|_| path.is_file())
+            });
+            headers.extend(paths.filter(|path| is_verilog_header(path)));
+        }
+        headers.sort();
+        headers.dedup();
+        headers
+    }
 }
 
 /// A `FlowBackend` whose flow graph can be executed.
