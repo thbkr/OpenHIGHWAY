@@ -1,14 +1,15 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
-    DeepScanResponse, DesignDomain, DiagnosticSeverity, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, LecRequest, LecResult, LogSeverity, LvsResult,
-    MixedSignalCosimRequest, MixedSignalCosimResult, MonteCarloRecord, MonteCarloRequest,
-    PreflightIssue, PreflightRequest, PreflightResponse, ProjectManifest, RegressionRecord,
-    RegressionRequest, Result, RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult,
-    RunLvsRequest, RunRecord, SchematicPreviewRequest, SchematicPreviewResponse,
-    SlurmCancelRequest, SlurmCancelResponse, SlurmClusterStatus, SlurmStatusRequest, SweepRecord,
-    SweepRequest, TapeoutExportRequest, TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
+    AppEvent, AutoTuneRecord, AutoTuneRequest, CancelLvsResponse, CancelSimResponse,
+    CleanWorkResponse, CoreError, DeepScanRequest, DeepScanResponse, DesignDomain,
+    DiagnosticSeverity, DoctorReport, ExecutionTargetConfig, ExtractOdbDefRequest,
+    ExtractOdbDefResponse, LecRequest, LecResult, LogSeverity, LvsResult, MixedSignalCosimRequest,
+    MixedSignalCosimResult, MonteCarloRecord, MonteCarloRequest, PreflightIssue, PreflightRequest,
+    PreflightResponse, ProjectManifest, RegressionRecord, RegressionRequest, Result,
+    RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
+    SchematicPreviewRequest, SchematicPreviewResponse, SlurmCancelRequest, SlurmCancelResponse,
+    SlurmClusterStatus, SlurmStatusRequest, SweepRecord, SweepRequest, TapeoutExportRequest,
+    TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_viz_core::LayoutStore;
@@ -23,6 +24,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
 use crate::analog::AnalogJobs;
+use crate::auto_tune::{ActiveAutoTunes, AutoTune, saved_auto_tunes};
 use crate::cosim::{self, Cosim};
 use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
@@ -79,6 +81,7 @@ pub struct RunManager {
     sweeps: ActiveSweeps,
     monte_carlo: ActiveMonteCarlo,
     regressions: ActiveRegressions,
+    auto_tunes: ActiveAutoTunes,
     simulating: ActiveJobs,
     /// Projects with a database that is being read.
     extracting: Projects,
@@ -175,6 +178,7 @@ impl RunManager {
             sweeps: ActiveSweeps::default(),
             monte_carlo: ActiveMonteCarlo::default(),
             regressions: ActiveRegressions::default(),
+            auto_tunes: ActiveAutoTunes::default(),
             simulating: ActiveJobs::default(),
             extracting: Projects::default(),
             comparing: ActiveJobs::default(),
@@ -553,6 +557,78 @@ impl RunManager {
         blocking(move || saved_regressions(&root, &project_id, active)).await
     }
 
+    /// Validates the request, then runs the flow in the background with settings that depend on the
+    /// results so far. `AutoTuneUpdated` events tell about its progress. Returns the record as it is at
+    /// the start.
+    pub async fn start_auto_tune(&self, request: AutoTuneRequest) -> Result<AutoTuneRecord> {
+        let project_id = request.project.id.clone();
+        let backend = Arc::clone(self.backend(&request.project.backend_id)?);
+        // Before the project is examined, and again in the end.
+        self.require_no_auto_tune(&lock(&self.auto_tunes), &project_id)?;
+        let (root, hub) = (self.workspace_root(), Arc::clone(&self.hub));
+        let tune = blocking(move || {
+            let images = backend.docker_images();
+            let runtime = build_runtime(&request.project.target, root.clone(), images);
+            backend.check_files(&request.project, &Workspace::open(&root)?)?;
+            AutoTune::new(request, backend, Arc::from(runtime), root, hub)
+        })
+        .await?;
+        let record = tune.record().clone();
+        {
+            let mut active = lock(&self.auto_tunes);
+            self.require_no_auto_tune(&active, &project_id)?;
+            self.require_not_cleaning(&project_id)?;
+            if self.tasks.is_closed() {
+                return Err(CoreError::Runtime("shutting down".into()));
+            }
+            active.insert(record.tune_id.clone(), tune.handle());
+        }
+        self.tasks.spawn(tune.execute(Arc::clone(&self.auto_tunes)));
+        Ok(record)
+    }
+
+    fn require_no_auto_tune(
+        &self,
+        active: &BTreeMap<String, crate::auto_tune::Handle>,
+        project_id: &str,
+    ) -> Result<()> {
+        let mut active = active.iter();
+        match active.find(|(_, tune)| tune.project_id == project_id) {
+            Some((id, _)) => Err(CoreError::Conflict(format!(
+                "project '{project_id}' already has an active auto-tuner ('{id}')"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops an auto-tuner, and waits until its trial is stopped and the next one can be started. Returns
+    /// the final record, also if it has just ended by itself.
+    pub async fn cancel_auto_tune(&self, tune_id: &str) -> Result<AutoTuneRecord> {
+        let tune = lock(&self.auto_tunes).get(tune_id).cloned();
+        let Some(tune) = tune else {
+            let finished = self.hub.finished_auto_tune(tune_id);
+            return finished
+                .ok_or_else(|| CoreError::NotFound(format!("active auto-tuner '{tune_id}'")));
+        };
+        tune.cancel.cancel();
+        // Processes that do not react are stopped in the end, too.
+        let _ = tokio::time::timeout(CANCEL_WAIT, tune.ended.cancelled()).await;
+        let record = lock(&tune.record).clone();
+        Ok(record)
+    }
+
+    /// Runs of the auto-tuner of a project including an active one, the latest one last.
+    pub async fn list_auto_tunes(&self, project_id: String) -> Result<Vec<AutoTuneRecord>> {
+        let root = self.workspace_root();
+        // Before reading the file: one is saved before it is removed here.
+        let active: Vec<AutoTuneRecord> = {
+            let active = lock(&self.auto_tunes);
+            let own = active.values().filter(|tune| tune.project_id == project_id);
+            own.map(|tune| lock(&tune.record).clone()).collect()
+        };
+        blocking(move || saved_auto_tunes(&root, &project_id, active)).await
+    }
+
     /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
     /// the tools are part of it, and so is a cancellation. Its output is published while it runs,
     /// as the log of a run with the id `sim-<project id>`. Dropping the future stops the simulation.
@@ -927,7 +1003,7 @@ impl RunManager {
     }
 
     /// Deletes the results of a project, by default except for its history of runs, sweeps, Monte Carlo
-    /// analyses and regressions. Fails with `Conflict` while something runs, and nothing can start before it
+    /// analyses, regressions and auto-tuners. Fails with `Conflict` while something runs, and nothing can start before it
     /// is done.
     pub async fn clean_project(
         &self,
@@ -939,6 +1015,7 @@ impl RunManager {
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
             let regressions = lock(&self.regressions);
+            let auto_tunes = lock(&self.auto_tunes);
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
             let comparing = lock(&self.comparing);
@@ -955,6 +1032,8 @@ impl RunManager {
                 Some("Monte Carlo analysis")
             } else if regressions.values().any(|r| r.project_id == project_id) {
                 Some("regression")
+            } else if auto_tunes.values().any(|t| t.project_id == project_id) {
+                Some("auto-tuner")
             } else if simulating.contains_key(&project_id) {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
@@ -999,12 +1078,14 @@ impl RunManager {
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
             let regressions = lock(&self.regressions);
+            let auto_tunes = lock(&self.auto_tunes);
             self.tasks.close();
             self.stopping.cancel();
             active.values().for_each(|run| run.cancel.cancel());
             sweeps.values().for_each(|sweep| sweep.cancel.cancel());
             monte_carlo.values().for_each(|run| run.cancel.cancel());
             regressions.values().for_each(|run| run.cancel.cancel());
+            auto_tunes.values().for_each(|tune| tune.cancel.cancel());
         }
         self.tasks.wait().await;
         // They belong to whoever asked for them, but their containers would outlive the application.

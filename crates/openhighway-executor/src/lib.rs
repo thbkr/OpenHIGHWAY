@@ -6,6 +6,7 @@
 
 mod analog;
 mod ast;
+mod auto_tune;
 mod backend;
 mod cosim;
 mod deep_scan;

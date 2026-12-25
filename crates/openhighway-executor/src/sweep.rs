@@ -101,7 +101,7 @@ pub(crate) struct Sweep {
 }
 
 /// Sent by the points to the task that owns the record.
-enum Update {
+pub(crate) enum Update {
     Started {
         index: usize,
         run_id: String,
@@ -117,10 +117,12 @@ enum Update {
     },
 }
 
-struct Outcome {
-    status: SweepPointStatus,
-    metrics: RunMetrics,
-    error: Option<String>,
+pub(crate) struct Outcome {
+    pub(crate) status: SweepPointStatus,
+    pub(crate) metrics: RunMetrics,
+    pub(crate) error: Option<String>,
+    /// The first node that failed. None if it was the preparation of the run.
+    pub(crate) failed_node: Option<String>,
 }
 
 impl Sweep {
@@ -331,7 +333,7 @@ fn close(record: &mut SweepRecord) {
 }
 
 /// Markers of violations can be megabytes, and nobody looks at the layout of a point.
-fn slim(mut metrics: RunMetrics) -> Option<RunMetrics> {
+pub(crate) fn slim(mut metrics: RunMetrics) -> Option<RunMetrics> {
     metrics.extra.remove("overlay_markers");
     let is_empty =
         metrics.digital.is_none() && metrics.analog_corners.is_empty() && metrics.extra.is_empty();
@@ -361,19 +363,19 @@ pub(crate) fn saved_sweeps(
     Ok(sweeps)
 }
 
-/// One run of a sweep.
-struct Point {
-    index: usize,
-    project: ProjectManifest,
-    target_node_id: Option<String>,
-    backend: Arc<dyn ExecutableBackend>,
-    runtime: Arc<dyn ExecutionRuntime>,
-    workspace_root: PathBuf,
-    cancel: CancellationToken,
+/// One run of a sweep, or of another search.
+pub(crate) struct Point {
+    pub(crate) index: usize,
+    pub(crate) project: ProjectManifest,
+    pub(crate) target_node_id: Option<String>,
+    pub(crate) backend: Arc<dyn ExecutableBackend>,
+    pub(crate) runtime: Arc<dyn ExecutionRuntime>,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) cancel: CancellationToken,
 }
 
 impl Point {
-    async fn execute(self, updates: mpsc::Sender<Update>) {
+    pub(crate) async fn execute(self, updates: mpsc::Sender<Update>) {
         let (index, start) = (self.index, Instant::now());
         // A panic must not keep the sweep from ending.
         let mut task = JoinSet::new();
@@ -382,6 +384,7 @@ impl Point {
             status: SweepPointStatus::Failed,
             metrics: RunMetrics::default(),
             error: Some(error),
+            failed_node: None,
         };
         let outcome = match task.join_next().await {
             Some(Ok(Ok(outcome))) => outcome,
@@ -425,7 +428,7 @@ impl Point {
             let record = run.execute().await;
             hub.publish(AppEvent::RunFinished { record });
         };
-        let ((), (record, error)) = tokio::join!(run, follow(events, index, &log, &updates));
+        let ((), (record, failure)) = tokio::join!(run, follow(events, index, &log, &updates));
         let status = if record.succeeded {
             SweepPointStatus::Succeeded
         } else if self.cancel.is_cancelled() {
@@ -433,23 +436,28 @@ impl Point {
         } else {
             SweepPointStatus::Failed
         };
-        let error = error.unwrap_or_else(|| "the run failed".into());
+        let (failed_node, error) = match failure {
+            Some((node, error)) => (node, error),
+            None => (None, "the run failed".into()),
+        };
+        let has_failed = status == SweepPointStatus::Failed;
         Ok(Outcome {
-            error: (status == SweepPointStatus::Failed).then_some(error),
+            error: has_failed.then_some(error),
+            failed_node: failed_node.filter(|_| has_failed),
             status,
             metrics: record.metrics,
         })
     }
 }
 
-/// Follows a run to its end and writes its log to `run.log` in `dir`. Returns the record and the
-/// reason of a failure.
+/// Follows a run to its end and writes its log to `run.log` in `dir`. Returns the record, and the
+/// node that has failed with the reason.
 async fn follow(
     mut events: EventStream,
     index: usize,
     dir: &Path,
     updates: &mpsc::Sender<Update>,
-) -> (RunRecord, Option<String>) {
+) -> (RunRecord, Option<(Option<String>, String)>) {
     // Nice to have, so failures do not matter.
     let log = std::fs::create_dir_all(dir).and_then(|()| File::create(dir.join("run.log")));
     let mut log = log.ok().map(BufWriter::new);
@@ -483,17 +491,19 @@ async fn follow(
                 let details = [errors.get(&node), tool_errors.get(&node)];
                 let details = details.into_iter().flatten().map(|text| text.trim());
                 let parts: Vec<&str> = std::iter::once(&*node_id).chain(details).collect();
-                reason = Some(match parts.len() {
+                let text = match parts.len() {
                     1 => format!("{node_id} failed"),
                     _ => parts.join(": "),
-                });
+                };
+                reason = Some((node, text));
             }
             Some(AppEvent::RunMetricsUpdated { metrics, .. }) => {
                 let _ = updates.send(Update::Measured { index, metrics }).await;
             }
             Some(AppEvent::RunFinished { record }) => {
                 // Without a failed node, the preparation has failed.
-                return (record, reason.or_else(|| errors.remove(&None)));
+                let other = || Some((None, errors.remove(&None)?));
+                return (record, reason.or_else(other));
             }
             Some(_) => {}
             // The hub is kept by the stream itself, so this cannot happen.

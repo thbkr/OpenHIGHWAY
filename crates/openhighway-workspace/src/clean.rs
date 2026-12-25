@@ -8,9 +8,9 @@ use std::path::Path;
 use crate::files::{Workspace, failed};
 use crate::paths::work_dir;
 
-/// The run history, the sweeps, the Monte Carlo analyses and the regressions, including damaged
-/// versions that were set aside.
-const HISTORY_FILES: [&str; 8] = [
+/// The run history, the sweeps, the Monte Carlo analyses, the regressions and the runs of the
+/// auto-tuner, including damaged versions that were set aside.
+const HISTORY_FILES: [&str; 10] = [
     "runs.json",
     "runs.damaged.json",
     "sweeps.json",
@@ -19,6 +19,8 @@ const HISTORY_FILES: [&str; 8] = [
     "monte_carlo.damaged.json",
     "regressions.json",
     "regressions.damaged.json",
+    "autotune.json",
+    "autotune.damaged.json",
 ];
 
 /// Size of everything at a path, without following links.
