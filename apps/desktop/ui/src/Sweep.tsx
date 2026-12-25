@@ -1,3 +1,4 @@
+import { AutoTune, type TuneProps } from "./AutoTune";
 import { useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { ConfigField, ConfigSchema, FlowNode, ProjectManifest, SweepAxis, SweepPoint, SweepRecord } from "./contracts/protocol";
@@ -115,7 +116,8 @@ function Results({ sweep, apply, locked }: {
   </div>;
 }
 
-export function Sweep({ monteCarlo, project, client, schema, nodes, records, listError, apply, locked }: {
+export function Sweep({ tune, monteCarlo, project, client, schema, nodes, records, listError, apply, locked }: {
+  tune: TuneProps;
   monteCarlo?: React.ReactNode;
   project: ProjectManifest; client: OpenHighwayClient; schema: ConfigSchema; nodes: FlowNode[];
   records: SweepRecord[]; listError: string; apply: (overrides: ProjectManifest["config"]) => void; locked: boolean;
@@ -158,12 +160,16 @@ export function Sweep({ monteCarlo, project, client, schema, nodes, records, lis
     }
   }
 
-  const [mc, showMC] = useState(false);
-  const modes = monteCarlo && <div className="ade ade-row">
-    <button aria-pressed={!mc} onClick={() => showMC(false)}>Parameter Sweep</button>
-    <button aria-pressed={mc} onClick={() => showMC(true)}>Monte Carlo</button>
+  const [mode, show] = useState<"grid" | "mc" | "tune">("grid");
+  const modes = <div className="ade ade-row">
+    <button aria-pressed={mode === "grid"} onClick={() => show("grid")}>Parameter Sweep</button>
+    {monteCarlo && <button aria-pressed={mode === "mc"} onClick={() => show("mc")}>Monte Carlo</button>}
+    <button aria-pressed={mode === "tune"} onClick={() => show("tune")}>Auto-Tune</button>
   </div>;
-  if (mc && monteCarlo) return <div className="sweep">{modes}{monteCarlo}</div>;
+  if (mode === "tune") return <div className="sweep">{modes}
+    <AutoTune {...tune} {...{ client, project, fields, locked, apply }} />
+  </div>;
+  if (mode === "mc" && monteCarlo) return <div className="sweep">{modes}{monteCarlo}</div>;
   return <div className="sweep">
     {modes}
     <form onSubmit={e => { e.preventDefault(); void submit(false); }}>

@@ -66,9 +66,9 @@
   .dashboard.analog .comparison td span { justify-content: start }
 }
 @container (width < 640px) {
-  :is(.ade-overlay,.ade-mc) :is(table,tbody) { display: block }
-  :is(.ade-overlay,.ade-mc) thead { display: none }
-  :is(.ade-overlay,.ade-mc) tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100px,100%),1fr)); border-bottom: 1px solid var(--line) }
-  :is(.ade-overlay,.ade-mc) td { text-align: left; height: auto; border: 0 }
-  :is(.ade-overlay,.ade-mc) td::before { display: block; content: attr(data-label); font-size: 11px; color: var(--muted); margin-bottom: 4px }
+  :is(.ade-overlay,.ade-mc,.lab-panel) :is(table,tbody) { display: block }
+  :is(.ade-overlay,.ade-mc,.lab-panel) thead { display: none }
+  :is(.ade-overlay,.ade-mc,.lab-panel) tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100px,100%),1fr)); border-bottom: 1px solid var(--line) }
+  :is(.ade-overlay,.ade-mc,.lab-panel) td { text-align: left; height: auto; border: 0 }
+  :is(.ade-overlay,.ade-mc,.lab-panel) td::before { display: block; content: attr(data-label); font-size: 11px; color: var(--muted); margin-bottom: 4px }
 }

@@ -8,7 +8,7 @@ import { isPackageOrHeader, simulationErrors } from "../hdl";
 import { runs } from "../demo";
 import { analogAxes, digitalAxes, frontier } from "../pareto";
 import { MockWorkspace } from "./mockWorkspace";
-import { describe, findEdge, query, waveformFormat } from "./mockWaveforms";
+import { describe, findEdge, query, waveformFormat, type CosimTrace } from "./mockWaveforms";
 
 function measurements(record: SweepRecord, point: SweepPoint, project: SweepRequest["project"]): RunMetrics {
   const config = { ...project.config, ...point.overrides };
@@ -47,17 +47,25 @@ export abstract class MockAnalysis extends MockWorkspace {
       return !is_dir && format ? [{ path, label: name, format, size_bytes: size_bytes ?? 0, modified_at }] : [];
     });
   }
+  private async cosimTrace(id: string) {
+    if (id.endsWith("/cosim/cosim.raw")) {
+      const file = await this.readWorkspaceFile(id);
+      return JSON.parse(file.content) as CosimTrace;
+    }
+  }
   async describeWaveform(documentId: string) {
+    const trace = await this.cosimTrace(documentId);
+    if (trace) return trace.info;
     // Detached mock windows can reconstruct a generated regression trace from its ID alone.
     const regression = /^\.openhighway-work\/[^/]+\/regressions\/[a-f0-9-]{36}\/tb_\d+\.vcd$/.test(documentId);
     if (!regression && documentId !== "demo_waveform") await this.readWorkspaceFile(documentId);
     return describe(documentId);
   }
   async queryWaveform(req: WaveformQueryRequest) {
-    return query(req);
+    return query(req, await this.cosimTrace(req.document_id));
   }
   async findWaveformEdge(req: WaveformEdgeRequest) {
-    return findEdge(req);
+    return findEdge(req, await this.cosimTrace(req.document_id));
   }
 
   async lintRtlProject({ project, files }: RtlLintRequest) {

@@ -43,6 +43,9 @@ export abstract class MockWorkspace implements WorkspaceClient {
   private logs = new Map<string, LogLine[]>();
   private tops = new Map<string, string>();
   private entries = new Map<string, Entry>();
+  protected shareFiles(other: MockWorkspace) {
+    this.entries = other.entries;
+  }
   private recent: RecentProjectEntry[] = [];
   private history = [...runs];
   private checkpoints = new Map<string, StageCheckpoint[]>();

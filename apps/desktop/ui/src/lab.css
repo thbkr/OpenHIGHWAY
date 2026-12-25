@@ -1,0 +1,49 @@
+.lab-panel { display: flex; flex-direction: column; gap: 10px; min-width: 0; flex: none }
+.lab-panel > * { flex: none }
+.lab-panel .actions, .padring .actions { margin: 0 }
+.lab-panel .actions button, .padring .actions button { height: auto; min-height: 32px }
+.lab-panel tr { cursor: default }
+.lab-panel pre, .padring pre {
+  background: #0c101a; padding: 10px; line-height: 1.55; color: #bfd1ed;
+  white-space: pre-wrap; overflow-wrap: anywhere; max-height: 200px; overflow: auto;
+}
+.wave-modes { flex: none; padding: 7px 12px; border-bottom: 1px solid var(--line) }
+.waveforms[data-cosim=false] > .cosim,
+.waveforms[data-cosim=true] > :not(.wave-modes,.cosim) { display: none }
+.cosim { padding: 12px }
+@container (width >= 550px) {
+  .cosim .ade-fields:first-of-type { grid-template-columns: minmax(0, 1fr) minmax(0, 2.5fr) minmax(0, 1fr) }
+}
+.cosim textarea { resize: vertical; font: 12px var(--mono) }
+.cosim table :is(input,select) { width: 100% }
+.cosim th { text-align: left }
+.cosim th:last-child { width: 54px }
+.cosim th:nth-child(4) { width: 90px }
+@container (width >= 680px) {
+  .tuner .knob { grid-template-columns: minmax(0,2fr) repeat(3,minmax(0,1fr)) auto }
+}
+.tuner .knob { align-items: end }
+.tuner .knob button { justify-self: end }
+.tuner th:nth-child(2), .tuner th:nth-child(3) { width: 17% }
+.tuner :is(td,th):nth-child(-n+3) { text-align: left }
+.tuner progress { flex: 1 1 100px }
+.modal:has(.cluster) { width: min(1140px,94vw) }
+.cluster h3 { flex-wrap: wrap }
+.cluster label { display: flex; align-items: center }
+.cluster .table-wrap { max-height: 36vh }
+@media (max-width: 1120px) { .slurm-button span { display: none } }
+
+.floorplan.padring {
+  display: flex; flex-direction: column; gap: 12px; padding: 12px; overflow: auto; min-width: 0;
+}
+.padring > * { flex: none }
+.padring summary { color: var(--accent); white-space: normal; padding-block: 6px }
+.ring-grid { display: grid; gap: 12px; grid-template-columns: minmax(0, 2fr) minmax(0, 3fr); align-items: start }
+.ring-diagram svg { display: block; width: 100%; max-height: 39vh; font-family: var(--mono) }
+.ring-diagram .ade-row { justify-content: center; font-size: 11px }
+.ring-list { display: grid; gap: 8px; grid-template-columns: minmax(0, 1fr); max-height: 38vh; overflow: auto }
+.ring-list .ade-card { background: #10141d; border-left-width: 3px }
+@container (width < 680px) {
+  .ring-grid { grid-template-columns: minmax(0, 1fr) }
+  .ring-diagram svg { max-height: 260px }
+}

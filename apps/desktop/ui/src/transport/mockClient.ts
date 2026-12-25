@@ -5,7 +5,8 @@ import { overlay } from "./mockWaveforms";
 import { topModuleError } from "../hdl";
 import { proControls } from "./mockProConfig";
 import { mockDigitalConfig } from "./mockDigitalConfig";
-import { MockSignoff, inspectPoint } from "./mockSignoff";
+import { MockLab } from "./mockLab";
+import { inspectPoint } from "./mockSignoff";
 import { simulate } from "./simulate";
 import type { OpenHighwayClient } from "./client";
 import type {
@@ -22,7 +23,7 @@ export { sampleSession } from "./simulate";
  * Standalone MockTransport so GPT can develop & iterate on the entire UI
  * without needing Docker, ORFS, or a running Rust backend.
  */
-export class MockTransport extends MockSignoff implements OpenHighwayClient {
+export class MockTransport extends MockLab implements OpenHighwayClient {
   mode = "mock" as const;
 
   private physical = new MockPhysical(this, event => this.listeners.forEach(f => f(event)));
@@ -273,10 +274,13 @@ export class MockTransport extends MockSignoff implements OpenHighwayClient {
 
   subscribeEvents: OpenHighwayClient["subscribeEvents"] = (onEvent, onConnection) => {
     this.listeners.add(onEvent);
+    const detach = () => { this.listeners.delete(onEvent); };
+    if (typeof window !== "undefined") window.addEventListener?.("pagehide", detach);
     this.replaySweeps(onEvent);
     onConnection?.(true);
     return () => {
-      this.listeners.delete(onEvent);
+      detach();
+      if (typeof window !== "undefined") window.removeEventListener?.("pagehide", detach);
     };
   };
   async runFlow(project: ProjectManifest, targetNodeId?: string) {
@@ -298,7 +302,7 @@ export class MockTransport extends MockSignoff implements OpenHighwayClient {
 
   async cleanProjectWork(projectId: string, keepHistory = true) {
     if (this.simulation?.projectId === projectId) throw new Error("Wait for the active flow to finish before cleaning.");
-    return this.cleanDigitalWork(projectId, keepHistory);
+    return this.cleanLabWork(projectId, keepHistory);
   }
 
   async inspectLayoutPoint(req: LayoutInspectRequest) {
