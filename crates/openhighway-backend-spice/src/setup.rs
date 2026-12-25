@@ -229,7 +229,13 @@ fn is_number(text: &str) -> bool {
 
 impl Measurement {
     fn new(spec: &AnalogMeasurementSpec) -> Result<Self> {
-        let name = spec.name.to_ascii_lowercase();
+        let name = spec.name.trim().to_ascii_lowercase();
+        if name.is_empty() {
+            return Err(CoreError::Config(format!(
+                "the measurement '{}' has no name; give it one, or remove it",
+                spec.expression.trim()
+            )));
+        }
         check(&name, "name of a measurement", is_identifier)?;
         let invalid = |problem: &str| {
             Err(CoreError::Config(format!(
@@ -244,7 +250,10 @@ impl Measurement {
         let expression = spec.expression.trim();
         // The others would end the command, or are replaced before ngspice evaluates them.
         let unsafe_char = |c: char| c.is_control() || ";`$\\".contains(c);
-        if expression.is_empty() || expression.contains(unsafe_char) {
+        if expression.is_empty() {
+            return invalid("it has no expression; enter one, or remove the measurement");
+        }
+        if expression.contains(unsafe_char) {
             return invalid(
                 "it needs an expression in one line, without the characters ; ` $ and \\",
             );
@@ -318,12 +327,8 @@ impl Rule {
 
 impl Setup {
     pub(crate) fn of(project: &ProjectManifest) -> Result<Self> {
-        // Without analyses, everything is up to the netlists.
-        let Some(config) = project
-            .analog_setup
-            .as_ref()
-            .filter(|setup| !setup.analyses.is_empty())
-        else {
+        // Without analyses and measurements, everything is up to the netlists.
+        let Some(config) = &project.analog_setup else {
             return Ok(Self::default());
         };
         config.analyses.iter().try_for_each(check_analysis)?;
@@ -338,7 +343,7 @@ impl Setup {
             }
             if !config.analyses.iter().any(|a| kind(a) == analysis) {
                 return Err(CoreError::Config(format!(
-                    "measurement '{name}' needs a {analysis} analysis, but none is configured"
+                    "measurement '{name}' belongs to an analysis of type '{analysis}', but none is configured; add one, or remove the measurement"
                 )));
             }
         }

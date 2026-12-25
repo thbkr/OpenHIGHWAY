@@ -1135,6 +1135,53 @@ async fn monte_carlo_runs_are_started_cancelled_and_listed() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+/// Installs something that says it is ngspice, and returns where.
+fn fake_ngspice(root: &std::path::Path) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let program = root.join("tools/bin/ngspice");
+    std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+    std::fs::write(&program, "#!/bin/sh\necho '** ngspice-99 : test'\n").unwrap();
+    std::fs::set_permissions(&program, PermissionsExt::from_mode(0o755)).unwrap();
+    root.join("tools").to_str().unwrap().into()
+}
+
+#[tokio::test]
+async fn runs_are_not_ready_without_the_tools_of_the_target() {
+    let root = new_workspace("server-preflight-tools");
+    let app = app_in(root.clone(), flow_backends());
+    std::fs::write(
+        root.join("counter.v"),
+        "module counter(input clk); endmodule",
+    )
+    .unwrap();
+    let mut project = project();
+    project["source_files"] = json!(["counter.v"]);
+    project["top_module"] = json!("counter");
+    project["config"] = json!({ "flow_home": "/nonexistent" });
+    let body = json!({ "project": project });
+    let (status, checked) = post_json(&app, "/api/project/preflight", body).await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+    assert_eq!(checked["ready"], false);
+    let issues = checked["issues"].as_array().unwrap();
+    let mut flow = issues.iter().filter(|issue| {
+        let title = issue["title"].as_str().unwrap();
+        ["OpenROAD", "Yosys", "KLayout"]
+            .iter()
+            .any(|tool| title.contains(tool))
+    });
+    let issue = flow.next().unwrap();
+    assert_eq!(issue["code"], "missing_tool", "{checked}");
+    assert_eq!(
+        issue["quick_fix"]["action"]["kind"], "switch_target",
+        "{checked}"
+    );
+    // Everything else comes with the flow.
+    assert!(flow.next().is_none(), "{checked}");
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn settings_of_analog_projects_are_checked_before_a_run() {
     let root = new_workspace("server-analog-preflight");
@@ -1144,7 +1191,7 @@ async fn settings_of_analog_projects_are_checked_before_a_run() {
     project["domain"] = json!("analog");
     project["backend_id"] = json!("spice");
     project["source_files"] = json!(["amplifier.spice"]);
-    project["config"] = json!({});
+    project["config"] = json!({ "ngspice_home": fake_ngspice(&root) });
     for (stop, ready) in [(1e9, true), (0.5, false)] {
         let sweep = json!({
             "kind": "ac", "sweep_type": "dec", "points": 10, "start_hz": 1.0, "stop_hz": stop,
@@ -1160,6 +1207,19 @@ async fn settings_of_analog_projects_are_checked_before_a_run() {
             let detail = issue["detail"].as_str().unwrap();
             assert!(detail.starts_with("invalid AC sweep"), "{detail}");
         }
+    }
+
+    // Measurements without an analysis are not ignored.
+    let peak = json!({ "name": "peak", "analysis": "tran", "expression": "max v(out)" });
+    let no_name = json!({ "name": "", "analysis": "tran", "expression": "max v(out)" });
+    for (measurement, problem) in [(peak, "'peak' belongs to"), (no_name, "has no name")] {
+        project["analog_setup"] = json!({ "analyses": [], "measurements": [measurement] });
+        let body = json!({ "project": project });
+        let (_, checked) = post_json(&app, "/api/project/preflight", body.clone()).await;
+        assert_eq!(checked["ready"], false, "{checked}");
+        let (status, refused) = post_json(&app, "/api/flow/run", body).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(refused.to_string().contains(problem), "{refused}");
     }
     std::fs::remove_dir_all(root).unwrap();
 }

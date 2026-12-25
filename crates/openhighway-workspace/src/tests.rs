@@ -212,6 +212,28 @@ fn paths_cannot_leave_the_workspace() {
     assert!(fixture.root.join("a.v").exists());
 }
 
+#[test]
+fn files_can_be_moved_into_new_directories() {
+    let fixture = Fixture::new();
+    fixture.put("rtl/a.v", "a");
+    fixture.put("rtl/b.v", "b");
+    let files = fixture.files();
+    let moved = files.rename("rtl/a.v", "sources/rtl/core/a.v").unwrap();
+    assert_eq!(moved.path, "sources/rtl/core/a.v");
+    assert_eq!(files.read("sources/rtl/core/a.v").unwrap().content, "a");
+    let moved = files.rename("rtl", "old/rtl").unwrap();
+    assert!(moved.is_dir);
+    assert!(!fixture.root.join("rtl").exists());
+
+    // Mistakes leave nothing behind.
+    let missing = files.rename("none.v", "new/none.v").unwrap_err();
+    assert!(missing.to_string().contains("'none.v'"), "{missing}");
+    assert!(files.rename("old", "old/new/old").is_err());
+    let below_a_file = files.rename("old/rtl/b.v", "sources/rtl/core/a.v/b.v");
+    assert!(below_a_file.is_err());
+    assert!(!fixture.root.join("new").exists() && !fixture.root.join("old/new").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_cannot_leave_the_workspace() {
@@ -246,6 +268,8 @@ fn symlinks_cannot_leave_the_workspace() {
     );
     assert!(files.create_dir("dir/x").is_err());
     assert!(files.rename("rtl/a.v", "dir/a.v").is_err());
+    assert!(files.rename("rtl/a.v", "dir/new/a.v").is_err());
+    assert!(!outside.join("new").exists());
     assert!(files.rename("dir/secret.txt", "stolen.txt").is_err());
     assert!(files.delete("dir/secret.txt", false).is_err());
     assert!(files.tree("dir").is_err());

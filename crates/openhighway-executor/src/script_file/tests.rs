@@ -65,7 +65,10 @@ impl ExecutionRuntime for Recorder {
         self.local.health_check().await
     }
     async fn exec(&self, req: ExecRequest, log_tx: mpsc::Sender<LogLine>) -> Result<ExecOutput> {
-        let env = req.env.iter().map(|(name, value)| format!("{name}={value}"));
+        let env = req
+            .env
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"));
         let words = std::iter::once(req.program.clone())
             .chain(req.args.iter().cloned())
             .chain(env);

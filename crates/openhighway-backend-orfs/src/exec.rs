@@ -206,6 +206,7 @@ async fn make(ctx: &ExecContext, goals: &[&str]) -> Result<()> {
 
 /// For the Environment Doctor. [`FIND_ORFS`] sets the variables, or exits with a message.
 fn tool_checks() -> Vec<ToolCheck> {
+    const ORFS: &str = "orfs";
     let check = |id, label, command: &str, hint| ToolCheck {
         id,
         label,
@@ -213,21 +214,24 @@ fn tool_checks() -> Vec<ToolCheck> {
         required: true,
         hint,
         command_hint: None,
+        part_of: Some(ORFS),
     };
     let plain = |id, label, command: &str, hint| ToolCheck {
         script: command.into(),
+        part_of: None,
         ..check(id, label, "", hint)
     };
     vec![
         ToolCheck {
             command_hint: Some(
-                "git clone --recursive https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts",
+                "git clone --recursive https://github.com/The-OpenROAD-Project/OpenROAD-flow-scripts && cd OpenROAD-flow-scripts && sudo ./setup.sh && ./build_openroad.sh --local",
             ),
+            part_of: None,
             ..check(
-                "orfs",
+                ORFS,
                 "OpenROAD-flow-scripts",
                 r#"echo "$flow""#,
-                "Install ORFS and set its location, or use the Docker image openroad/orfs.",
+                "The easiest way is the Docker image openroad/orfs, which has everything. Or build ORFS from source (see https://openroad-flow-scripts.readthedocs.io/en/latest/user/BuildLocally.html) and set 'ORFS Location' to its directory.",
             )
         },
         plain(
@@ -266,6 +270,10 @@ impl ExecutableBackend for OrfsBackend {
 
     fn tool_checks(&self) -> Vec<ToolCheck> {
         tool_checks()
+    }
+
+    fn tool_location(&self, project: &ProjectManifest) -> Option<String> {
+        flow_home(project).map(String::from)
     }
 
     /// Writes `config.mk` and the files it refers to into the run directory of the project.

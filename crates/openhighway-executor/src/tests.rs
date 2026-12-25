@@ -4,6 +4,7 @@ use crate::manager::lock;
 use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::*;
+use openhighway_workspace::Workspace;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -127,12 +128,21 @@ impl ExecutableBackend for FakeBackend {
             required,
             hint: "Install it.",
             command_hint: Some("apt install it"),
+            part_of: None,
         };
         vec![
             check("present", "echo; echo Tool 1.2", true),
             check("configured", r#"[ "$1" = /opt/tools ] && echo "$1""#, true),
             check("missing", "echo '[ERROR] not here' >&2; exit 3", false),
+            ToolCheck {
+                part_of: Some("configured"),
+                ..check("part", r#"[ "$1" = /opt/tools ]"#, true)
+            },
         ]
+    }
+
+    fn tool_location(&self, project: &ProjectManifest) -> Option<String> {
+        Some(project.config.get("tools")?.as_str()?.into())
     }
 
     async fn run_node(&self, ctx: &ExecContext, node: &FlowNode) -> Result<NodeOutcome> {
@@ -665,7 +675,12 @@ async fn the_doctor_looks_for_the_tools_of_a_backend() {
     assert_eq!(present.status, DoctorStatus::Ok);
     assert_eq!(present.detail, "Tool 1.2");
     assert_eq!(present.hint, None);
+    // What comes with a missing tool is no problem of its own.
     assert_eq!(find(&report, "configured").status, DoctorStatus::Error);
+    let part = find(&report, "part");
+    assert_eq!(part.status, DoctorStatus::Warning);
+    assert!(part.detail.contains("it needs 'Tool'"), "{part:?}");
+    assert_eq!((part.hint, part.command_hint), (None, None));
     let missing = find(&report, "missing");
     assert_eq!(missing.status, DoctorStatus::Warning);
     assert_eq!(missing.detail, "not here");
@@ -679,6 +694,50 @@ async fn the_doctor_looks_for_the_tools_of_a_backend() {
     assert!(report.ready, "{report:?}");
 
     assert!(m.run_doctor(&target, Some("unknown")).await.is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_project_is_not_ready_without_its_tools() {
+    let m = manager(&Arc::default());
+    let check = async |project: ProjectManifest| {
+        let workspace = Workspace::open(&m.workspace).unwrap();
+        let request = PreflightRequest { project };
+        m.preflight(workspace, request).await.unwrap()
+    };
+    let found = check(project(&[("tools", "/opt/tools")])).await;
+    assert!(found.ready, "{found:?}");
+    assert_eq!(found.issues.len(), 0, "{found:?}");
+
+    let found = check(project(&[])).await;
+    assert!(!found.ready);
+    let [issue] = &found.issues[..] else {
+        panic!("{found:?}");
+    };
+    assert_eq!(issue.code, "missing_tool");
+    assert_eq!(issue.severity, DiagnosticSeverity::Error);
+    assert_eq!(issue.detail, "Not found. Install it.");
+    let fix = &issue.quick_fix.as_ref().unwrap().action;
+    let QuickFixAction::SwitchTarget { target } = fix else {
+        panic!("{fix:?}");
+    };
+    assert!(matches!(target, ExecutionTargetConfig::Docker { .. }));
+
+    // Mistakes in the project are told together with those of the target.
+    let mut wrong = project(&[]);
+    wrong.top_module.clear();
+    let found = check(wrong).await;
+    let codes: Vec<&str> = found.issues.iter().map(|i| i.code.as_str()).collect();
+    assert_eq!(codes, ["invalid_config", "missing_tool"]);
+
+    let mut elsewhere = project(&[]);
+    elsewhere.target = ExecutionTargetConfig::Docker {
+        image: "-invalid".into(),
+        mounts: vec![],
+    };
+    let found = check(elsewhere).await;
+    assert!(!found.ready);
+    assert_eq!(found.issues[0].code, "target_not_ready");
 }
 
 fn axis(key: &str, values: serde_json::Value) -> SweepAxis {
@@ -767,6 +826,27 @@ async fn sweeps_run_every_combination() {
 }
 
 #[tokio::test]
+async fn sweeps_run_equal_values_once() {
+    use serde_json::json;
+    let m = manager(&Arc::default());
+    let mut stream = m.subscribe();
+    let many = vec![json!(8); 100];
+    let axes = vec![
+        axis("gain", json!([8, 8, 8.0, 10, 8])),
+        axis("power", json!(many)),
+        axis("netlist", json!(["fast", "slow", "fast"])),
+    ];
+    m.run_sweep(sweep(axes)).unwrap();
+    let last = collect_sweep(&mut stream).await.pop().unwrap();
+    let values: Vec<_> = last.axes.iter().map(|axis| json!(axis.values)).collect();
+    assert_eq!(
+        values,
+        [json!([8, 10]), json!([8]), json!(["fast", "slow"])]
+    );
+    assert_eq!(last.points.len(), 4);
+}
+
+#[tokio::test]
 async fn sweeps_go_on_after_failures() {
     use serde_json::json;
     let m = manager(&Arc::default());
@@ -803,7 +883,7 @@ async fn sweeps_can_be_cancelled_and_followed_late() {
     use serde_json::json;
     let backend = Arc::new(FakeBackend::default());
     let m = manager(&backend);
-    let mut request = sweep(vec![axis("ss", json!(["ok", "block", "ok"]))]);
+    let mut request = sweep(vec![axis("ss", json!(["ok", "block", "fine"]))]);
     request.max_parallel = Some(1);
     let id = m.run_sweep(request.clone()).unwrap();
     backend.blocked.notified().await;

@@ -11,7 +11,7 @@ use openhighway_core::{
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
 use openhighway_reports::design_report;
-use openhighway_rtl::{preflight, scan};
+use openhighway_rtl::scan;
 use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{Workspace, read_project};
 use std::path::PathBuf;
@@ -295,7 +295,7 @@ enum Commands {
         #[command(flatten)]
         workspace: WorkspaceArgs,
     },
-    /// Check a project for mistakes without starting any tool
+    /// Check a project for mistakes, and whether its execution target has the tools, without starting a run
     Check {
         /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
@@ -439,8 +439,12 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
         }
         Commands::Check { project, workspace } => {
             let project = read_project(&project)?;
-            let workspace = Workspace::open(&workspace.root()?)?;
-            let response = preflight(&workspace, &PreflightRequest { project })?;
+            let root = workspace.root()?;
+            let workspace = Workspace::open(&root)?;
+            let runs = run_manager(root);
+            let response = runs
+                .preflight(workspace, PreflightRequest { project })
+                .await?;
             for issue in &response.issues {
                 let severity = match issue.severity {
                     DiagnosticSeverity::Error => "error",

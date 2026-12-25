@@ -17,7 +17,7 @@ use serde::Deserialize;
 use std::sync::Arc;
 
 use crate::workspace::{MAX_BODY_BYTES, PathArgument, Shared, with_projects};
-use crate::{AppState, json_response};
+use crate::{AppState, blocking, json_response};
 
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
@@ -54,7 +54,11 @@ async fn import_files(State(state): Shared, Json(req): Json<ImportFilesRequest>)
 
 async fn preflight_project(State(state): Shared, Json(req): Json<PreflightRequest>) -> Response {
     let shared = state.clone();
-    with_projects(state, move |p| shared.runs.preflight(&p.workspace()?, &req)).await
+    let checked = match blocking(move || shared.projects.workspace()).await {
+        Ok(workspace) => state.runs.preflight(workspace, req).await,
+        Err(e) => Err(e),
+    };
+    json_response(checked)
 }
 
 #[derive(Deserialize)]

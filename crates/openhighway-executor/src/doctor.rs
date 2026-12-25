@@ -1,9 +1,10 @@
 //! Environment Doctor: finds out what is missing on an execution target before a flow needs it.
 
 use openhighway_core::{
-    CoreError, DoctorCheck, DoctorReport, DoctorStatus, ExecutionTargetConfig, LogLine,
-    LogSeverity, Result,
+    CoreError, DiagnosticSeverity, DoctorCheck, DoctorReport, DoctorStatus, ExecutionTargetConfig,
+    LogLine, LogSeverity, PreflightIssue, QuickFix, QuickFixAction, Result,
 };
+use openhighway_diagnostics::explain_ssh;
 use openhighway_runtime::{
     DockerImageFamily, DockerRuntime, ExecRequest, ExecutionRuntime, build_runtime,
 };
@@ -13,12 +14,15 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::script::tool_root;
 use crate::script_file;
 use crate::{ExecutableBackend, ToolCheck};
 
 /// Enough to start a container and ask a few tools for their version. A job scheduler may keep
 /// commands waiting for longer.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// The tools as a whole, if they could not be checked.
+const TOOLS: &str = "tools";
 /// Marks our lines among whatever containers and login scripts print.
 const MARKER: &str = "openhighway-check:";
 
@@ -26,6 +30,7 @@ pub(crate) async fn examine(
     target: &ExecutionTargetConfig,
     workspace_root: PathBuf,
     backends: &[&dyn ExecutableBackend],
+    tool_location: Option<&str>,
 ) -> DoctorReport {
     // Without a selected backend, images of all kinds are welcome.
     let images = match backends {
@@ -50,18 +55,14 @@ pub(crate) async fn examine(
     };
     let mut ready = checks.iter().all(|c| c.status != DoctorStatus::Error);
     if ready {
-        let tool_root = match target {
-            ExecutionTargetConfig::Local { tool_root } => tool_root.as_deref(),
-            _ => None,
-        };
-        let tool_root = tool_root.unwrap_or_default().trim();
+        let tool_root = tool_location.unwrap_or(tool_root(target)).trim();
         match find_tools(&*runtime, tool_root, backends).await {
             Ok((tools, complete)) => {
                 checks.extend(tools);
                 ready = complete;
             }
             Err(e) => {
-                let mut check = failure("tools", "EDA Tools", &e);
+                let mut check = failure(TOOLS, "EDA Tools", &e);
                 if matches!(target, ExecutionTargetConfig::Local { .. }) && cfg!(windows) {
                     check.hint = Some(
                         "Flows need a POSIX shell. Use Docker, or run OpenHIGHWAY inside WSL."
@@ -78,6 +79,90 @@ pub(crate) async fn examine(
         checks,
         ready,
     }
+}
+
+/// The errors of a report as problems of a project that would run there.
+pub(crate) fn issues(
+    report: DoctorReport,
+    target: &ExecutionTargetConfig,
+    backend: &dyn ExecutableBackend,
+) -> Vec<PreflightIssue> {
+    let is_error = |check: &DoctorCheck| check.status == DoctorStatus::Error;
+    let errors = report.checks.into_iter().filter(is_error);
+    let tools: Vec<&str> = backend.tool_checks().iter().map(|tool| tool.id).collect();
+    let issue = |check: DoctorCheck| {
+        let is_tool = tools.contains(&check.id.as_str()) || check.id == TOOLS;
+        let (code, title) = match is_tool {
+            true => ("missing_tool", "is missing on the execution target"),
+            false => ("target_not_ready", "is not ready"),
+        };
+        let sentence = |text: &str| match text.trim().trim_end_matches('.') {
+            "" => String::new(),
+            text => format!("{text}."),
+        };
+        let hint = check.hint.as_deref().map(sentence).unwrap_or_default();
+        let detail = format!("{} {hint}", sentence(&check.detail));
+        // The images have all tools.
+        let switch = match is_tool {
+            true => use_docker(target, backend.docker_images()),
+            false => None,
+        };
+        let command = check.command_hint.map(|command| QuickFix {
+            id: "run_setup_command".into(),
+            label: "Copy the command".into(),
+            description: "For a terminal on the computer that lacks it.".into(),
+            action: QuickFixAction::RunCommandHint { command },
+        });
+        PreflightIssue {
+            severity: DiagnosticSeverity::Error,
+            code: code.into(),
+            title: format!("{} {title}", check.label),
+            detail: detail.trim().into(),
+            quick_fix: switch.or(command),
+        }
+    };
+    errors.map(issue).collect()
+}
+
+/// What to tell if the target needs too long for a check before a run.
+pub(crate) fn no_answer(waited: Duration) -> PreflightIssue {
+    PreflightIssue {
+        severity: DiagnosticSeverity::Warning,
+        code: "target_not_checked".into(),
+        title: "Execution target did not answer in time".into(),
+        detail: format!(
+            "It is not known whether the tools are there, because the target did not answer within {} seconds. It may be busy.",
+            waited.as_secs()
+        ),
+        quick_fix: None,
+    }
+}
+
+/// None if the project runs in such an image already.
+fn use_docker(target: &ExecutionTargetConfig, images: &[DockerImageFamily]) -> Option<QuickFix> {
+    let family = images.first()?;
+    let mounts = match target {
+        ExecutionTargetConfig::Docker { image, .. }
+            if ["", "auto"].contains(&image.trim())
+                || images.contains(&DockerImageFamily::of(image)) =>
+        {
+            return None;
+        }
+        ExecutionTargetConfig::Docker { mounts, .. } => mounts.clone(),
+        _ => vec![],
+    };
+    let image = family.default_image();
+    Some(QuickFix {
+        id: "use_docker".into(),
+        label: format!("Run in Docker ({image})"),
+        description: "The image contains the tools and the PDKs.".into(),
+        action: QuickFixAction::SwitchTarget {
+            target: ExecutionTargetConfig::Docker {
+                image: image.into(),
+                mounts,
+            },
+        },
+    })
 }
 
 fn success(id: &str, label: &str, detail: impl Into<String>) -> DoctorCheck {
@@ -100,7 +185,29 @@ fn failure(id: &str, label: &str, error: &CoreError) -> DoctorCheck {
     }
 }
 
+/// Something that cannot be there, or cannot be checked, because of another problem. That one is reported
+/// already, and is what has to be solved.
+fn skipped(id: &str, label: &str, cause: &str) -> DoctorCheck {
+    DoctorCheck {
+        status: DoctorStatus::Warning,
+        ..success(
+            id,
+            label,
+            format!("Not checked, because it needs '{cause}', which is not ready"),
+        )
+    }
+}
+
 const DAEMON: &str = "docker_daemon";
+
+/// Starts Docker if it is installed.
+const START_DOCKER: &str = if cfg!(target_os = "macos") {
+    "open -a Docker"
+} else if cfg!(windows) {
+    "docker desktop start"
+} else {
+    "sudo systemctl start docker"
+};
 
 /// The images of ORFS have no simulators. Whoever only wants a layout does not need any.
 async fn check_simulator_image(docker: &DockerRuntime) -> DoctorCheck {
@@ -150,10 +257,12 @@ async fn check_docker(
         Err(e) => {
             let mut check = failure(DAEMON, "Docker Engine", &e);
             check.hint = Some(
-                "Install Docker, start it, and make sure that your user may access it.".into(),
+                "Install Docker (https://docs.docker.com/get-started/get-docker/), start it, and make sure that your user may access it."
+                    .into(),
             );
-            check.command_hint = Some("docker version".into());
-            return vec![check];
+            check.command_hint = Some(START_DOCKER.into());
+            let image = skipped(IMAGE, "Docker Image", &check.label);
+            return vec![check, image];
         }
     };
     checks.push(match docker.image().await {
@@ -201,6 +310,11 @@ async fn check_connection(
         host, port, user, ..
     } = target
     {
+        if let Some(problem) = explain_ssh(target, &error.to_string()) {
+            check.hint = Some(problem.summary);
+            check.command_hint = problem.command.map(|(_, command)| command);
+            return check;
+        }
         check.hint = Some(
             "Log in once in a terminal to accept the host key. Logging in must work without a password: use a key that is in the SSH agent or has no passphrase."
                 .into(),
@@ -252,6 +366,12 @@ async fn find_tools(
         let detail = detail.filter(|d| !d.is_empty());
         if is_found(tool) {
             return success(tool.id, tool.label, detail.unwrap_or("Found"));
+        }
+        let whole = tool
+            .part_of
+            .and_then(|id| unique.iter().find(|t| t.id == id));
+        if let Some(whole) = whole.filter(|whole| !is_found(whole)) {
+            return skipped(tool.id, tool.label, whole.label);
         }
         DoctorCheck {
             // Among several backends, nobody needs the tools of all.

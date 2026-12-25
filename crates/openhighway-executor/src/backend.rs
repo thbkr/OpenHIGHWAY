@@ -41,6 +41,8 @@ pub struct ToolCheck {
     /// What to do if it is missing.
     pub hint: &'static str,
     pub command_hint: Option<&'static str>,
+    /// Id of the tool that this one comes with. If that is missing, only that is reported as an error.
+    pub part_of: Option<&'static str>,
 }
 
 /// How the synthesis of a backend reads the RTL of a project.
@@ -121,6 +123,12 @@ pub trait ExecutableBackend: FlowBackend {
     /// What the Environment Doctor looks for on the execution target.
     fn tool_checks(&self) -> Vec<ToolCheck> {
         vec![]
+    }
+
+    /// Where the project says that the tools are on the execution target. Goes before the location that the
+    /// target has.
+    fn tool_location(&self, _project: &ProjectManifest) -> Option<String> {
+        None
     }
 
     /// Checks a request for a Monte Carlo analysis. Fails with `Config` if it makes no sense, or if

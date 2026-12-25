@@ -115,7 +115,9 @@ impl ScriptFile {
         let number = COUNTER.fetch_add(1, Ordering::Relaxed);
         let path = format!("{SCRIPTS_DIR}/{}-{number}.sh", ProcessTag::current());
         if code.contains('\0') {
-            return Err(CoreError::Config("a command contains a NUL character".into()));
+            return Err(CoreError::Config(
+                "a command contains a NUL character".into(),
+            ));
         }
         // Parts of it may come from files that were written on Windows. A shell takes the carriage return
         // for a part of the command.

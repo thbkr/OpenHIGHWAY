@@ -42,10 +42,15 @@ pub fn import_files_to_workspace(
     answer(state.projects.import_files(&req))
 }
 
-#[tauri::command(async)]
-pub fn preflight_project(state: Desktop, req: PreflightRequest) -> Answer<PreflightResponse> {
-    let workspace = state.workspace();
-    answer(workspace.and_then(|w| state.runs.preflight(&w, &req)))
+#[tauri::command]
+pub async fn preflight_project(
+    state: Desktop<'_>,
+    req: PreflightRequest,
+) -> Answer<PreflightResponse> {
+    answer(match state.workspace() {
+        Ok(workspace) => state.runs.preflight(workspace, req).await,
+        Err(e) => Err(e),
+    })
 }
 
 #[tauri::command]
@@ -105,14 +110,15 @@ mod tests {
         let project = json!({
             "id": "p1", "name": "Demo", "domain": "digital", "pdk": "sky130hd",
             "backend_id": "orfs", "top_module": "counter", "source_files": ["rtl/counter.v"],
-            "target": { "kind": "local" }, "config": {}, "macros": [],
+            "target": { "kind": "local" }, "config": { "flow_home": "/nonexistent" }, "macros": [],
             "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
         });
         let checked = ok(
             "preflight_project",
             json!({ "req": { "project": project } }),
         );
-        assert_eq!(checked["ready"], true);
+        assert_eq!(checked["ready"], false);
+        assert_eq!(checked["issues"][0]["code"], "missing_tool");
         let report = ok("get_design_report", json!({ "projectId": "p1" }));
         assert_eq!(report["critical_paths"], json!([]));
 

@@ -301,7 +301,7 @@ impl Workspace {
         self.entry(&relative, path)
     }
 
-    /// Moves a file or directory. Never replaces an existing one.
+    /// Moves a file or directory, and creates the directories it goes to. Never replaces an existing one.
     pub fn rename(&self, from: &str, to: &str) -> Result<WorkspaceEntry> {
         let (source, target) = (self.entry_path(from)?, self.entry_path(to)?);
         self.dir.symlink_metadata(&source).map_err(failed(from))?;
@@ -312,10 +312,30 @@ impl Workspace {
                 )));
             }
             self.require_free(&target, to)?;
-            let renamed = self.dir.rename(&source, &self.dir, &target);
-            renamed.map_err(failed(to))?;
+            let created = self.create_parents(&target, to)?;
+            if let Err(e) = self.dir.rename(&source, &self.dir, &target) {
+                for directory in created {
+                    // Only empty ones go.
+                    let _ = self.dir.remove_dir(directory);
+                }
+                return Err(failed(to)(e));
+            }
         }
         self.entry(&target, to)
+    }
+
+    /// Creates the directories above a path. Returns the new ones, the innermost first.
+    fn create_parents(&self, relative: &Path, path: &str) -> Result<Vec<PathBuf>> {
+        let parents = relative.ancestors().skip(1);
+        let parents = parents.filter(|parent| !parent.as_os_str().is_empty());
+        let missing: Vec<PathBuf> = parents
+            .take_while(|parent| self.dir.symlink_metadata(parent).is_err())
+            .map(PathBuf::from)
+            .collect();
+        if let Some(parent) = missing.first() {
+            self.dir.create_dir_all(parent).map_err(failed(path))?;
+        }
+        Ok(missing)
     }
 
     /// Renames a file to a free name next to it, so that nobody loses what they wrote.

@@ -8,6 +8,15 @@ use std::sync::LazyLock;
 /// What a line says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Signal {
+    SshNoClient,
+    SshNoHost,
+    SshRefused,
+    SshTimeout,
+    /// The server has another key than the last time.
+    SshChangedKey,
+    SshUnknownKey,
+    SshDenied,
+    SshLost,
     NoShell,
     NoDocker,
     NoImage,
@@ -47,6 +56,18 @@ pub(crate) enum Signal {
 }
 
 impl Signal {
+    /// Failed connections to a server. A changed host key also causes the message about unknown ones.
+    pub(crate) const SSH: [Self; 8] = [
+        Self::SshNoClient,
+        Self::SshNoHost,
+        Self::SshRefused,
+        Self::SshTimeout,
+        Self::SshChangedKey,
+        Self::SshUnknownKey,
+        Self::SshDenied,
+        Self::SshLost,
+    ];
+
     /// Problems with macros and power. What else the log says is then a consequence of them.
     pub(crate) const MACROS: [Self; 8] = [
         Self::UnknownInstance,
@@ -62,6 +83,26 @@ impl Signal {
 
 /// Case does not matter.
 const PATTERNS: &[(&str, Signal)] = &[
+    ("failed to run ssh", Signal::SshNoClient),
+    ("could not resolve hostname", Signal::SshNoHost),
+    ("connection refused", Signal::SshRefused),
+    ("connection timed out", Signal::SshTimeout),
+    ("operation timed out", Signal::SshTimeout),
+    ("no route to host", Signal::SshTimeout),
+    ("network is unreachable", Signal::SshTimeout),
+    (
+        "remote host identification has changed",
+        Signal::SshChangedKey,
+    ),
+    ("host key verification failed", Signal::SshUnknownKey),
+    // Followed by the kinds of login that are possible. Files have no such list.
+    ("permission denied (publickey", Signal::SshDenied),
+    ("permission denied (password", Signal::SshDenied),
+    ("permission denied (keyboard", Signal::SshDenied),
+    ("permission denied (gssapi", Signal::SshDenied),
+    ("permission denied (hostbased", Signal::SshDenied),
+    ("too many authentication failures", Signal::SshDenied),
+    ("connection to the server was lost", Signal::SshLost),
     ("failed to spawn 'sh'", Signal::NoShell),
     ("failed to spawn 'docker'", Signal::NoDocker),
     ("cannot connect to the docker daemon", Signal::NoDocker),
@@ -246,6 +287,10 @@ fn is_error(text: &str) -> bool {
 /// Patterns that are too general by themselves.
 fn is_meant(signal: Signal, text: &str, start: usize) -> bool {
     match signal {
+        // `ssh: connect to host lab port 22: Connection refused`. Tools have connections of their own.
+        Signal::SshRefused | Signal::SshTimeout => {
+            contains(text, "connect to host") || contains(text, "banner exchange")
+        }
         // `sh: 1: yosys: not found`
         Signal::NoTool if text[start..].starts_with("sh: 1: ") => text.ends_with("not found"),
         Signal::NoPdk => contains(text, "not found") && is_error(text),

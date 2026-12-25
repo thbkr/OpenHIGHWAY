@@ -38,6 +38,29 @@ pub(crate) struct ActiveSweep {
 
 pub(crate) type ActiveSweeps = Arc<Mutex<BTreeMap<String, ActiveSweep>>>;
 
+/// Without values that are there already, which would only run the same flow again.
+fn without_repeats(axis: SweepAxis) -> SweepAxis {
+    let mut values: Vec<Value> = Vec::new();
+    for value in axis.values {
+        if !values.iter().any(|known| is_same(known, &value)) {
+            values.push(value);
+        }
+    }
+    SweepAxis { values, ..axis }
+}
+
+/// Numbers can be written in several ways: `8`, `8.0` and `"8"`.
+fn is_same(a: &Value, b: &Value) -> bool {
+    let number = |value: &Value| match value {
+        Value::String(text) => text.trim().parse().ok(),
+        value => value.as_f64(),
+    };
+    match (a, b) {
+        (Value::String(a), Value::String(b)) => a.trim() == b.trim(),
+        _ => a == b || number(a).is_some_and(|a| number(b) == Some(a)),
+    }
+}
+
 /// All combinations of the values, the last axis changing fastest.
 fn combinations(axes: &[SweepAxis]) -> Result<Vec<BTreeMap<String, Value>>> {
     if axes.is_empty() {
@@ -138,6 +161,7 @@ impl Sweep {
             max_parallel,
             target_node_id,
         } = request;
+        let axes: Vec<SweepAxis> = axes.into_iter().map(without_repeats).collect();
         let points = combinations(&axes)?;
         let schema = backend.config_schema();
         let fields = schema.sections.iter().flat_map(|s| &s.fields);

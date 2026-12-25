@@ -546,6 +546,91 @@ fn missing_tools_lead_to_docker() {
 }
 
 #[test]
+fn failed_ssh_connections_are_explained() {
+    let server = |host: &str, port| ExecutionTargetConfig::SshRemote {
+        host: host.into(),
+        port,
+        user: "eda".into(),
+        remote_workdir: "~/work".into(),
+        apptainer_image: None,
+        slurm_partition: None,
+    };
+    let explain = |text: &str| {
+        let mut request = request("orfs", &[text]);
+        request.project.target = server("lab.example.org", 2222);
+        only(&request)
+    };
+    let login = "ssh -p 2222 eda@lab.example.org";
+    // What OpenSSH prints, as it gets into the log.
+    for (text, title, command) in [
+        (
+            "ssh: Could not resolve hostname lab.example.org: Name or service not known",
+            "The server name is unknown",
+            login,
+        ),
+        (
+            "ssh: connect to host lab.example.org port 2222: Connection refused",
+            "The server refused the connection",
+            login,
+        ),
+        (
+            "ssh: connect to host lab.example.org port 2222: Connection timed out",
+            "The server did not answer",
+            login,
+        ),
+        (
+            "Connection timed out during banner exchange",
+            "The server did not answer",
+            login,
+        ),
+        (
+            "No ED25519 host key is known for [lab.example.org]:2222 and you have requested strict checking.\nHost key verification failed.",
+            "The host key of the server is not accepted yet",
+            login,
+        ),
+        (
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\nHost key verification failed.",
+            "The host key of the server has changed",
+            "ssh-keygen -R \"[lab.example.org]:2222\"",
+        ),
+        (
+            "connection to the server was lost: client_loop: send disconnect: Broken pipe",
+            "The connection to the server was lost",
+            login,
+        ),
+    ] {
+        let text = format!("runtime execution error: login on 'lab.example.org' failed: {text}");
+        let found = explain(&text);
+        assert_eq!(found.rule_id, "env.ssh_connection", "{text}");
+        assert_eq!(found.title, title, "{text}");
+        assert_eq!(commands(&found), [command], "{text}");
+        assert!(found.summary.contains("lab.example.org"), "{found:?}");
+    }
+    let denied = "eda@lab.example.org: Permission denied (publickey,password).";
+    let found = explain(denied);
+    assert_eq!(found.title, "The server denied the login");
+    assert!(found.summary.contains("the user 'eda'"), "{found:?}");
+    assert_eq!(commands(&found).len(), 1);
+
+    // Files and tools have problems of the same name.
+    for text in [
+        "cp: cannot create regular file 'a': Permission denied",
+        "failed to open a.log: Permission denied (os error 13)",
+        "curl: (7) Failed to connect to localhost port 80: Connection refused",
+    ] {
+        let mut request = request("orfs", &[text]);
+        request.project.target = server("lab", 22);
+        let found = analyze(&request).diagnostics;
+        assert!(found.is_empty(), "{text}: {found:?}");
+    }
+    let local = analyze(&request("orfs", &[denied])).diagnostics;
+    assert!(local.is_empty(), "{local:?}");
+    // Nothing that a terminal would run.
+    let problem = explain_ssh(&server("$(reboot)", 22), denied).unwrap();
+    assert_eq!(problem.command, None);
+}
+
+#[test]
 fn docker_problems() {
     let docker = |image: &str| ExecutionTargetConfig::Docker {
         image: image.into(),

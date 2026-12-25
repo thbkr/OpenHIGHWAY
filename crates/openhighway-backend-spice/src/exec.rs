@@ -200,6 +200,7 @@ impl ExecutableBackend for SpiceBackend {
                 required: true,
                 hint: "Install ngspice and set its location, or use the Docker image hpretl/iic-osic-tools.",
                 command_hint: Some("sudo apt-get install ngspice"),
+                part_of: None,
             },
             ToolCheck {
                 id: "xschem",
@@ -208,6 +209,7 @@ impl ExecutableBackend for SpiceBackend {
                 required: false,
                 hint: "Only needed for schematics (.sch). Netlists work without it.",
                 command_hint: None,
+                part_of: None,
             },
             ToolCheck {
                 id: "spice_models",
@@ -216,8 +218,13 @@ impl ExecutableBackend for SpiceBackend {
                 required: false,
                 hint: "Set PDK_ROOT to the directory with the PDK, or turn off 'Load PDK Models' if the netlist includes its own.",
                 command_hint: None,
+                part_of: None,
             },
         ]
+    }
+
+    fn tool_location(&self, project: &ProjectManifest) -> Option<String> {
+        self.sweep(project).ok()?.ngspice_home
     }
 
     fn check_files(&self, project: &ProjectManifest, workspace: &Workspace) -> Result<()> {

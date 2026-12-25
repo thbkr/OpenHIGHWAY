@@ -10,6 +10,7 @@ use openhighway_workspace::is_verilog;
 
 use crate::fixes;
 use crate::scan::{Evidence, Found, Position, Signal};
+use crate::ssh;
 
 pub(crate) struct Context<'a> {
     pub(crate) request: &'a AnalyzeDiagnosticsRequest,
@@ -98,6 +99,24 @@ fn modules_in(text: &str) -> Vec<String> {
         Some(name.replace("__05F", "_"))
     });
     names.filter(|name| !name.is_empty()).collect()
+}
+
+/// The server of an SSH target cannot be reached.
+pub(crate) fn connection(cx: &Context) -> Vec<FlowDiagnostic> {
+    let Some((problem, evidence)) = ssh::find(&cx.project().target, &cx.found) else {
+        return vec![];
+    };
+    let command = problem.command.map(|(label, command)| {
+        let description = "For a terminal on this computer.";
+        fixes::command("ssh_command", label, description, command)
+    });
+    vec![cx.diagnostic(
+        "env.ssh_connection",
+        problem.title,
+        problem.summary,
+        Some(evidence),
+        command.into_iter().collect(),
+    )]
 }
 
 pub(crate) fn environment(cx: &Context) -> Vec<FlowDiagnostic> {

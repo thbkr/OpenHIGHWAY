@@ -270,6 +270,7 @@ impl ExecutableBackend for LibreLaneBackend {
                 required: true,
                 hint: "Install it with pip or Nix and set its location, or use the Docker image hpretl/iic-osic-tools.",
                 command_hint: Some("python3 -m pip install --upgrade librelane"),
+                part_of: None,
             },
             ToolCheck {
                 id: "pdk",
@@ -278,8 +279,14 @@ impl ExecutableBackend for LibreLaneBackend {
                 required: false,
                 hint: "LibreLane downloads a missing PDK during the first run.",
                 command_hint: None,
+                part_of: None,
             },
         ]
+    }
+
+    fn tool_location(&self, project: &ProjectManifest) -> Option<String> {
+        let tools = tool_settings(project, &self.config_schema()).ok()?;
+        tools.librelane_home
     }
 
     /// Writes `config.json` and the files it refers to into the run directory of the project, and finds out which stages of
