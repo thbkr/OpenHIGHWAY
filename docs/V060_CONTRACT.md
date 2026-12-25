@@ -133,3 +133,72 @@ Extends existing `GET /api/reports/:project_id` / `get_design_report { project_i
    - **Claude (`feat/v060-digital-signoff-backend`):** Rust crates (`crates/**`, `apps/server`, `apps/cli`, `apps/desktop/src-tauri`) and `docs/V060_CONTRACT.md` §6 Backend Implementation Notes if needed. Never touches `apps/desktop/ui/**` or breaks `crates/openhighway-core/src/v060.rs`.
    - **GPT (`feat/v060-digital-signoff-ui`):** `apps/desktop/ui/**` only. Never touches Rust files, `apps/desktop/ui/src/contracts/protocol.ts`, `Layout.tsx` core rendering, or `WaveViewer.tsx` core rendering.
    - **Language Policy:** Write ALL commits, PR text, docs, and code comments strictly in **English**.
+
+---
+
+## 6. Implementation Notes (Backend)
+
+What the types do not tell, and where the tools needed something else than planned above. Checked with Yosys 0.71, EQY, Verilator 5.054, Icarus Verilog and LibreLane 3 in `hpretl/iic-osic-tools`, and with `openroad/orfs`.
+
+### 6.1 Equivalence: jobs and results
+- **Overlap:** `409` if the project already has a comparison. While a comparison runs, the project cannot be cleaned (`409`).
+- **Cancelling** answers when the tools are stopped and the next comparison can start. The pending request then fails with `cancelled`, which is `400` over HTTP, as for LVS.
+- **A mismatch is a result** (`200` with `passed: false`). Errors are for what cannot be compared: `400` if the netlist does not exist or the path is outside of the workspace, `500` if Yosys cannot read the RTL or the netlist, or does not know a cell.
+- **Netlist:** the newest one of the stage and of the current backend is used. A path that someone gives must end with `.v`.
+- **The RTL is read as the synthesis reads it:** the same files, include directories, defines, parameters and frontend (`read_verilog` or `read_slang`), including those in `extra_mk_vars` and `extra_json`. This matters because a define such as `__pnr__` can change the design.
+- `checked_points` counts signals: registers and output ports, each bit on its own. Registers that the synthesis removes since they are constant or the same as others do not count.
+- **Mismatches** have the name of the register or port in the RTL. The reason tells whether there are values of the inputs and registers for which the designs differ, or whether it only could not be proven that they do the same. The latter is no proof of an error. The first 200 are listed, and `unproven_points` counts all.
+- A port that the netlist lacks is a mismatch. Ports that only the netlist has are listed in `detail`.
+- **`lec_<stage>.json`** is next to the report. It has the result and checksums of the netlist and the RTL, so that a tapeout package can tell whether a result is still valid.
+
+### 6.2 Equivalence: engines
+- **EQY is used** if it is installed, there are no macros, and there are at most 2500 signals. It gets 60 seconds. Then, or if EQY leaves something open, Yosys compares the designs, and `engine` is `yosys_equiv`. EQY starts one process for each partition, and each reads both designs again. For 1123 signals, that took more than 5 minutes, and Yosys took 3 seconds.
+- **EQY of Yosys 0.71 proves wrong netlists** with `use sat` and a depth of more than 1. The depth is therefore 1, and EQY first has to tell a small wrong design from a right one. If it does not, only Yosys is used, and `detail` says so.
+- **The image of the flow is used first,** which is `openroad/orfs` for ORFS and `hpretl/iic-osic-tools` for LibreLane. Other versions of Yosys do not recognize the same state machines as the synthesis. The netlist of an `ibex` core from ORFS (Yosys 0.68) has new codes for four of them, and Yosys 0.71 only recognizes two in the same RTL. Then nearly nothing can be proven, but with the version of the flow, all 2044 signals are after 74 seconds. The other image is used if Yosys or the cells of the PDK are missing in the first one.
+- **`openroad/orfs` has no EQY,** so `engine` is `yosys_equiv` for ORFS in Docker.
+- **Cells** get their function from the Liberty files of the PDK instead of the Verilog models. Those have user-defined primitives that Yosys cannot read. Cells for clock gating have no function in Liberty files, and are modelled.
+- **Registers are compared by name,** which the plain `equiv_make` of §1.1 cannot do for many real netlists. These cases are handled: ORFS adds `$_DFF_…` and `_reg` to names; `ihp-sg13g2` and others have registers with an inverted output only; the synthesis gives the states of state machines new codes; and registers of a flat netlist belong to instances of the RTL.
+- **Clocks and resets are compared as well.** A register at the other clock edge, or without its asynchronous reset, is a mismatch.
+- **Undefined values** of the RTL match any value of the netlist, since the synthesis may choose.
+- **Large multipliers:** both flows build them in other ways than Yosys does by default. A SAT solver cannot prove in a reasonable time that two different ones do the same if they are large, so the comparison tries the kinds of arithmetic that the flows use. If none fits, the bits that depend on the product are reported as not proven, and not as different.
+
+### 6.3 Regressions
+- **Each test has its own directory** in `/tmp` of the target. Tests cannot overwrite the files of others, and files that a testbench writes are not kept, except for its waveform.
+- **Logs** have `run_id: "regression-<project_id>"` and `node_id: "regression"`. Each line starts with the number and the top module of its test: `[2 tb_counter] …`.
+- **Failed tests:** the exit code, a time limit, and `$error` or `$fatal`. Icarus Verilog ends with exit code 0 after `$error`, so its output is checked as well.
+- **Mistakes in the settings** of any test are `400`, and nothing runs. If a file is missing, only that test fails.
+- Tests with the same sources, top module and options are only compiled once.
+- **Cancelling** answers with the final record. An application that was closed during a regression leaves a record that is shown as cancelled. Cancelling a regression that has ended returns its record, and an unknown one is `404`.
+- **Waveforms** of a regression may take 4 GiB. Those of later tests are deleted, and their `waveform_path` is empty. The files of regressions that are not among the last 20 are deleted.
+- Cleaning a project with its history deletes the waveforms, but keeps the records.
+
+### 6.4 Coverage
+- Only tests that **passed** count, since the lines that a wrong run reached are not verified. The warning lists the others.
+- A line counts as covered if any instance of the module has reached it, in any test. A line with a branch is covered if the condition was evaluated.
+- **Files that no test uses** are not in `files` and in the totals, because their lines cannot be counted without compiling them. The warning names them.
+- A file with nothing to cover has 100 %. Without any data, the totals are 0 %.
+- With `auto`, a test with coverage uses Verilator even if Icarus Verilog would be chosen without. Tests at the gate level have no coverage, because their code is the netlist.
+
+### 6.5 Timing and IR drop
+- **WNS** is the slack of the worst path, also if it is positive. **TNS** is 0 then. This is what OpenSTA calls the worst slack, and it shows how much margin a corner has.
+- **LibreLane** reports each corner in its own directory. Corners without any constrained path are left out. Only the corners with an IR analysis (by default the nominal one) are among `ir_drop`.
+- **ORFS** has one corner, which is called `typical` here and `default` in its reports. The metric names of the IR drop are `finish__design_powergrid__drop__worst__net__VDD__corner__default` in current versions, and not those of §3.1. If they are missing, the section `IR report` of the reports is used.
+- **Ground nets** have a supply of 0 V. Their `supply_v` and `drop_pct` refer to the lowest supply of the same corner.
+- An IR drop above 5 % has `passed: false`.
+
+### 6.6 Tapeout package
+- **`400`** without a final GDSII, or if `output_path` is outside of the workspace or does not end with `.zip`. **`409`** while the flow of the project runs, while another export runs, or if a file changes meanwhile. An existing file with the same name is replaced in one step, so it is never half written.
+- Results of another backend or PDK are never packed. The project may have been changed since its last run.
+- **`Final GDSII` fails** if an earlier step of the flow ran again after it, because the layout then does not belong to the netlist.
+- **`Formal LEC`:** a comparison of the netlist after place and route counts first, then one of the netlist after synthesis with a warning. If the RTL or the netlist has changed since, the item is `warn`.
+- **`IR Drop`:** up to 5 % is `pass`, up to 10 % `warn`, and more is `fail`.
+- **`Timing Signoff`:** violations of slew and capacitance limits without negative slack are `warn`.
+- **`missing` does not block** `ready_for_tapeout`, as written in §4.1. ORFS has no LVS in its flow, for example, so that item is `missing` until LVS is run from the app. `warnings` lists everything that was not checked, and says if DRC was only checked by the router. The UI should show these next to the banner.
+- `files` of the response has all files. `tapeout_manifest.json` cannot contain its own checksum, so it lists all but itself and `SHA256SUMS.txt`. That one lists all but itself.
+- `sources/` keeps the paths of the workspace, and has the headers from the include directories as well. The `.ohw` in it has no host names, user names, mounts and local paths of the execution target.
+- Reports are sorted by kind: `reports/{drc,lvs,antenna,sta/<corner>,ir_drop,lec}/`. `.sdf` and `.spef` have the category `parasitics`.
+- With an SSH target, the results are fetched from the server first.
+- To check a package: `unzip -t <file>`, and `sha256sum -c SHA256SUMS.txt` in the extracted directory.
+
+### 6.7 Command line
+`openhighway lec`, `openhighway regress` and `openhighway tapeout` do the same as the endpoints. They end with exit code 1 if the designs differ, a test fails, or the package is not ready for tapeout. The package is written in any case.
