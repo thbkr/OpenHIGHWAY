@@ -1,7 +1,9 @@
 //! Runs LibreLane through the `ExecutionRuntime` and collects its results.
 
 use async_trait::async_trait;
-use openhighway_backend_common::{padring_problem, publish_layout, read_if_exists, work_dir};
+use openhighway_backend_common::{
+    log_instance_counts, padring_problem, publish_layout, read_if_exists, work_dir,
+};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
     RunMetrics, StageCheckpoint,
@@ -355,6 +357,7 @@ impl ExecutableBackend for LibreLaneBackend {
             );
             ctx.log(LogSeverity::Info, text).await;
             return Ok(NodeOutcome {
+                failed: false,
                 warnings: completed.warnings,
                 metrics: Some(completed.metrics.clone()),
             });
@@ -364,6 +367,7 @@ impl ExecutableBackend for LibreLaneBackend {
         }
         let completed = self.run_stage(ctx, index, &progress).await?;
         let outcome = NodeOutcome {
+            failed: false,
             warnings: completed.warnings,
             metrics: Some(completed.metrics.clone()),
         };
@@ -464,6 +468,7 @@ impl LibreLaneBackend {
         // Gives `parse_metrics` the clock period.
         raw.extend(self.generate_config(&ctx.project)?.files);
         let mut metrics = self.parse_metrics(&raw)?;
+        log_instance_counts(ctx, &metrics).await;
         for line in reports::lvs_mismatches(&raw) {
             ctx.log(LogSeverity::Warning, format!("LVS: {line}")).await;
         }

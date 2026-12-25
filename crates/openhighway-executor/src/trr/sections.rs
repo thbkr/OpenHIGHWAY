@@ -139,11 +139,17 @@ impl Review<'_> {
         page.section("Power, Performance and Area");
         let d = digital.cloned().unwrap_or_default();
         let as_number = |count: Option<u64>| count.map(|count| count as f64);
+        // Those that a flow does not count among the cells of the design.
+        let counts = self.run.as_ref();
+        let counts = counts.and_then(|run| run.metrics.extra.get("instance_counts"));
+        let physical = counts.and_then(|counts| counts["physical"].as_object());
+        let physical = physical.map(|kinds| kinds.values().filter_map(Value::as_f64).sum());
         page.figures(&[
             ("Die area", d.die_area_um2, 0, "µm²"),
             ("Core area", d.core_area_um2, 0, "µm²"),
             ("Utilization", d.utilization_pct, 1, "%"),
             ("Cells", as_number(d.instance_count), 0, ""),
+            ("Fill and tap cells", physical, 0, ""),
             ("Flip-flops", as_number(d.sequential_count), 0, ""),
             ("Wire length", d.total_wirelength_um, 0, "µm"),
             ("Setup WNS", d.wns_ns, 3, "ns"),

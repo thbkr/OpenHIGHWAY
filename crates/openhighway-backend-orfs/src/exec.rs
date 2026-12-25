@@ -1,7 +1,7 @@
 //! Runs ORFS make targets through the `ExecutionRuntime` and collects their reports.
 
 use async_trait::async_trait;
-use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
+use openhighway_backend_common::{log_instance_counts, publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
     RunMetrics,
@@ -21,7 +21,9 @@ use crate::OrfsBackend;
 use crate::config::{self, CONFIG_MK, flow_home, input_files};
 use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_NETS_TCL, MACRO_PLACEMENT_TCL};
 use crate::power::PDN_MACROS_TCL;
-use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT};
+use crate::reports::{
+    self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT, TAPCELL_LOGS,
+};
 
 /// Locates ORFS wherever the runtime executes. `$1` is the configured ORFS location (may be empty).
 ///
@@ -378,11 +380,13 @@ impl ExecutableBackend for OrfsBackend {
                 )
                 .await;
                 return Ok(NodeOutcome {
+                    failed: false,
                     warnings: true,
                     metrics: None,
                 });
             }
         };
+        log_instance_counts(ctx, &metrics).await;
         if node.id == "finish" {
             let gds = format!("{}/{FINAL_GDS}", results_dir(ctx));
             match publish_layout(ctx, &gds, &mut metrics).await {
@@ -396,6 +400,7 @@ impl ExecutableBackend for OrfsBackend {
             }
         }
         Ok(NodeOutcome {
+            failed: false,
             warnings: warnings || has_violations(&node.id, &metrics),
             metrics: Some(metrics),
         })
@@ -579,6 +584,15 @@ async fn collect_metrics(ctx: &ExecContext, node_id: &str) -> Result<RunMetrics>
         .await?;
     if let Ok(report) = read(SYNTH_STAT).await {
         raw.insert(SYNTH_STAT.into(), report);
+    }
+    if matches!(node_id, "place" | "cts" | "route") {
+        for name in TAPCELL_LOGS {
+            let path = format!("{}/logs/{design}/{name}", work_dir(project));
+            if let Ok(log) = ctx.runtime.read_text_file(&path).await {
+                raw.insert(name.to_string(), log);
+                break;
+            }
+        }
     }
     if matches!(node_id, "route" | "finish")
         && let Ok(report) = read(ROUTE_DRC_RPT).await

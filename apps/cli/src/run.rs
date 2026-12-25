@@ -189,6 +189,11 @@ pub(crate) fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
                 lines.push(format!("{name}: {} {unit}", short(value)).trim_end().into());
             }
         }
+        let physical = metrics.extra.get("instance_counts").map(|c| &c["physical"]);
+        let physical = physical.and_then(serde_json::Value::as_object);
+        for (class, count) in physical.into_iter().flatten() {
+            lines.push(format!("Not among the instances: {count} {class}s").replace('_', " "));
+        }
     }
     for c in &metrics.analog_corners {
         let mut line = format!(

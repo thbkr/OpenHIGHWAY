@@ -1,6 +1,8 @@
 use super::*;
 use chrono::Utc;
-use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY, work_dir};
+use openhighway_backend_common::{
+    INSTANCE_COUNTS_KEY, LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY, work_dir,
+};
 use openhighway_core::{
     CoreError, DigitalMetrics, ExecutionTargetConfig, OverlayKind, OverlayMarker,
 };
@@ -796,6 +798,38 @@ fn partial_runs_ignore_leftovers_of_later_stages() {
     assert_eq!(place.wns_ns, Some(-2.11979));
     assert_eq!(place.drc_violations, None);
     assert_eq!(at("route").wns_ns, Some(-2.13815));
+}
+
+#[test]
+fn fill_and_tap_cells_are_no_instances_of_the_design() {
+    let metadata = json!({
+        "synth__design__instance__count": 60, "floorplan__design__instance__count": 60,
+        "detailedplace__design__instance__count": 94, "cts__design__instance__count": 98,
+        "finish__design__instance__count": 256, "finish__design__instance__count__stdcell": 98,
+        "finish__design__instance__count__class__fill_cell": 158,
+        "finish__design__instance__count__class__tap_cell": 16,
+        "finish__design__instance__count__class__sequential_cell": 22,
+    });
+    let log =
+        "OpenROAD\n[INFO TAP-0004] Inserted 2 endcaps.\n[INFO TAP-0005] Inserted 14 tapcells.\n";
+    let metadata = metadata.to_string();
+    let raw = reports(&[
+        ("metadata.json", &metadata),
+        ("2_3_floorplan_tapcell.log", log),
+    ]);
+    let counts = |node| {
+        let metrics = reports::run_metrics(&raw, node).unwrap();
+        let details = &metrics.extra[INSTANCE_COUNTS_KEY];
+        let logic = metrics.digital.unwrap().instance_count;
+        assert_eq!(details["logic"].as_u64(), logic);
+        (logic.unwrap(), details["physical"].clone())
+    };
+    assert_eq!(counts("synth"), (60, json!({})));
+    assert_eq!(counts("floorplan"), (60, json!({})));
+    assert_eq!(counts("place"), (78, json!({ "tap_cell": 16 })));
+    assert_eq!(counts("route"), (82, json!({ "tap_cell": 16 })));
+    let last = json!({ "fill_cell": 158, "tap_cell": 16 });
+    assert_eq!(counts("finish"), (82, last));
 }
 
 #[test]

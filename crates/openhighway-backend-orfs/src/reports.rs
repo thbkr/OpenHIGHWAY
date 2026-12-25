@@ -1,7 +1,7 @@
 //! Parsers for what an ORFS run leaves behind: `metadata.json`, the OpenSTA `6_finish.rpt`,
 //! the TritonRoute `5_route_drc.rpt`, and component placements from `6_final.def`.
 
-use openhighway_backend_common::OVERLAY_MARKERS_KEY;
+use openhighway_backend_common::{INSTANCE_COUNTS_KEY, InstanceCounts, OVERLAY_MARKERS_KEY};
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
 use openhighway_reports::{drc, sta, time_unit_ns, yosys};
 use serde_json::{Value, json};
@@ -15,6 +15,9 @@ pub(crate) const FINISH_RPT: &str = "6_finish.rpt";
 pub(crate) const ROUTE_DRC_RPT: &str = "5_route_drc.rpt";
 /// Written by Yosys. Unlike the metadata, it names the cells.
 pub(crate) const SYNTH_STAT: &str = "synth_stat.txt";
+/// Has the number of tap cells. The step has another number in older versions.
+pub(crate) const TAPCELL_LOGS: &[&str] =
+    &["2_3_floorplan_tapcell.log", "2_4_floorplan_tapcell.log"];
 /// `6_final.def`, or only the component lines of interest from it.
 pub(crate) const FINAL_DEF: &str = "6_final.def";
 
@@ -52,6 +55,9 @@ pub(crate) fn run_metrics(
         .as_ref()
         .map(|m| digital_metrics(m, last_node, time_unit_ns))
         .unwrap_or_default();
+    let counts = metadata.as_ref();
+    let counts = counts.and_then(|m| instance_counts(m, last_node, reports));
+    digital.instance_count = counts.as_ref().map(|c| c.logic).or(digital.instance_count);
     if let Some(stat) = reports.get(SYNTH_STAT)
         && let Some(design) = yosys::parse(stat).design(None)
     {
@@ -79,6 +85,9 @@ pub(crate) fn run_metrics(
     }
 
     let mut extra = BTreeMap::new();
+    if let Some(counts) = counts {
+        extra.insert(INSTANCE_COUNTS_KEY.into(), counts.to_json());
+    }
     if reports.contains_key(ROUTE_DRC_RPT) || reports.contains_key(FINISH_RPT) {
         extra.insert(OVERLAY_MARKERS_KEY.into(), json!(markers));
     }
@@ -89,12 +98,48 @@ pub(crate) fn run_metrics(
     })
 }
 
-fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> DigitalMetrics {
+/// The stages up to a node of the graph.
+fn stages_until(last_node: &str) -> &'static [(&'static str, &'static str)] {
     let end = METRIC_STAGES
         .iter()
         .rposition(|(node, _)| *node == last_node)
         .map_or(METRIC_STAGES.len(), |i| i + 1);
-    let stages = &METRIC_STAGES[..end];
+    &METRIC_STAGES[..end]
+}
+
+/// Those of the latest stage that tells them.
+fn instance_counts(
+    metadata: &Value,
+    last_node: &str,
+    reports: &BTreeMap<String, String>,
+) -> Option<InstanceCounts> {
+    let mut stages = stages_until(last_node).iter().rev();
+    let (node, mut counts) = stages.find_map(|(node, stage)| {
+        let counts = InstanceCounts::read(metadata, &format!("{stage}__"))?;
+        Some((*node, counts))
+    })?;
+    // Only the last stage tells the classes. Before it, the tap cells are the only physical ones. The
+    // floorplan is measured before they are inserted.
+    if !["synth", "floorplan"].contains(&node) && counts.physical.is_empty() {
+        let log = TAPCELL_LOGS.iter().find_map(|name| reports.get(*name));
+        let taps = log.map_or(0, |log| tap_cells(log));
+        if taps > 0 && taps < counts.logic {
+            counts.logic -= taps;
+            counts.physical.insert("tap_cell".into(), taps);
+        }
+    }
+    Some(counts)
+}
+
+/// `[INFO TAP-0004] Inserted 34 endcaps.` and `[INFO TAP-0005] Inserted 16 tapcells.`
+fn tap_cells(log: &str) -> u64 {
+    let lines = log.lines().filter(|line| line.contains("TAP-000"));
+    let inserted = lines.filter_map(|line| line.split_once("Inserted ")?.1.split(' ').next());
+    inserted.filter_map(|n| n.parse::<u64>().ok()).sum()
+}
+
+fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> DigitalMetrics {
+    let stages = stages_until(last_node);
     // The most recent stage that reports a value wins.
     let latest = |suffix: &str| {
         stages.iter().rev().find_map(|(_, stage)| {
@@ -130,8 +175,7 @@ fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> Digi
             }),
         utilization_pct: latest("design__instance__utilization")
             .map(|u| if u <= 1.0 { u * 100.0 } else { u }),
-        instance_count: count("design__instance__count")
-            .or_else(|| count("design__instance__count__stdcell")),
+        instance_count: count("design__instance__count__stdcell"),
         sequential_count: count("design__instance__count__seq")
             .or_else(|| count("design__instance__count__class__sequential_cell")),
         total_wirelength_um: latest("route__wirelength"),

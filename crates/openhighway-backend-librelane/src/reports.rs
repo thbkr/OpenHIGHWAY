@@ -1,7 +1,7 @@
 //! Parsers for the results of a LibreLane run: `final/metrics.json`, the DRC reports of OpenROAD,
 //! Magic and KLayout, and the LVS report of Netgen.
 
-use openhighway_backend_common::OVERLAY_MARKERS_KEY;
+use openhighway_backend_common::{INSTANCE_COUNTS_KEY, InstanceCounts, OVERLAY_MARKERS_KEY};
 use openhighway_core::{CoreError, DigitalMetrics, Result, RunMetrics};
 use openhighway_reports::{drc, yosys};
 use serde_json::{Value, json};
@@ -121,13 +121,17 @@ pub(crate) fn run_metrics(reports: &BTreeMap<String, String>) -> Result<RunMetri
         "max_slew_violations": count("design__max_slew_violation__count"),
         "max_cap_violations": count("design__max_cap_violation__count"),
     });
+    let mut extra = BTreeMap::from([
+        (OVERLAY_MARKERS_KEY.into(), json!(markers)),
+        (SIGNOFF_KEY.into(), signoff),
+    ]);
+    if let Some(counts) = InstanceCounts::read(&metrics, "") {
+        extra.insert(INSTANCE_COUNTS_KEY.into(), counts.to_json());
+    }
     Ok(RunMetrics {
         digital: Some(digital),
         analog_corners: vec![],
-        extra: BTreeMap::from([
-            (OVERLAY_MARKERS_KEY.into(), json!(markers)),
-            (SIGNOFF_KEY.into(), signoff),
-        ]),
+        extra,
     })
 }
 
@@ -147,7 +151,7 @@ fn digital_metrics(metrics: &Value, clock_period_ns: Option<f64>) -> DigitalMetr
             .or_else(|| number("design__instance__area"))
             .filter(|area| *area > 0.0 && number("design__die__area").is_none()),
         utilization_pct: number("design__instance__utilization").map(|u| u * 100.0),
-        instance_count: count("design__instance__count"),
+        instance_count: InstanceCounts::read(metrics, "").map(|counts| counts.logic),
         sequential_count: count("design__instance__count__seq"),
         total_wirelength_um: number("route__wirelength"),
         wns_ns,

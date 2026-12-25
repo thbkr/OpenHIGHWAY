@@ -177,7 +177,8 @@ fn a_floorplan_places_macros_and_pins() {
     assert_eq!(config["DIE_AREA"], json!([0.0, 0.0, 400.0, 300.0]));
     assert_eq!(config["FP_SIZING"], "absolute");
     // The larger one of opposite sides.
-    assert_eq!(config["PL_MACRO_HALO"], "10 6");
+    // Unknown to LibreLane, which would warn in every step.
+    assert_eq!(config.get("PL_MACRO_HALO"), None);
     assert_eq!(config["FP_MACRO_HORIZONTAL_HALO"], 10.0);
     assert_eq!(config["FP_MACRO_VERTICAL_HALO"], 6.0);
     // Not over the rows of cells that begin there.

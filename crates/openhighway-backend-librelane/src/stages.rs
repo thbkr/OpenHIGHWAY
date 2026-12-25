@@ -56,7 +56,6 @@ pub(crate) const STAGES: [Stage; 6] = [
             "CORE_AREA",
             "RT_MIN_LAYER",
             "RT_MAX_LAYER",
-            "PL_MACRO_HALO",
             "FP_MACRO_HORIZONTAL_HALO",
             "FP_MACRO_VERTICAL_HALO",
             "PDN_MACRO_CONNECTIONS",
