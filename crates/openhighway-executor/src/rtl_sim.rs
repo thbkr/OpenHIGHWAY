@@ -40,7 +40,7 @@ const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
 /// Pause between two batches of output, which limits the rate of events.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Must be changed whenever other things are built from the same sources.
-const CACHE_VERSION: &str = "3";
+const CACHE_VERSION: &str = "4";
 
 const SCRIPT: &str = include_str!("rtl_sim.sh");
 // Its exit codes. Those of the simulation itself are passed on.
@@ -49,6 +49,8 @@ const FILE_MISSING: i32 = 92;
 const NO_SIMULATOR: i32 = 93;
 const NO_NETLIST: i32 = 94;
 const NO_MODELS: i32 = 95;
+/// Only Verilator could be used, and the models of the cells do not work in it.
+const NEEDS_SPECIFY: i32 = 96;
 /// Exit code of a shell whose command was stopped by `SIGXFSZ`.
 const FILE_TOO_LARGE: i32 = 128 + 25;
 
@@ -99,6 +101,8 @@ pub(crate) struct Outcome {
     /// The first message of `$error` or `$fatal`. Icarus Verilog goes on after an error, and ends
     /// without a failure.
     pub(crate) reported: Option<String>,
+    /// A value in the output that has unknown bits.
+    unknown: Option<String>,
     /// File with the coverage of a test.
     pub(crate) coverage: Option<String>,
 }
@@ -125,6 +129,8 @@ struct Report {
     error: Option<String>,
     /// The first message of `$error` or `$fatal`.
     reported: Option<String>,
+    /// The first value of the simulation that has unknown bits.
+    unknown: Option<String>,
     /// Given back as soon as the program is built.
     build: Option<OwnedMutexGuard<()>>,
 }
@@ -248,6 +254,7 @@ impl Simulation {
         let mut outcome = Outcome {
             result,
             reported: None,
+            unknown: None,
             coverage: None,
         };
         let attempt = self.attempt(cancel, timeout, &mut outcome, log).await;
@@ -276,6 +283,13 @@ impl Simulation {
                 None => format!("the testbench reported an error: {line}"),
                 Some(error) => format!("{error}: {line}"),
             });
+        }
+        // Verilator has no unknown values.
+        if !cancel.is_cancelled()
+            && result.sim_mode_used != SimMode::Rtl
+            && let (Some(error), Some(value)) = (&mut result.error, &outcome.unknown)
+        {
+            *error = format!("{}. {}", error.trim_end_matches('.'), unknown_hint(value));
         }
         result.duration_ms = start.elapsed().as_millis() as u64;
         match &result.error {
@@ -393,6 +407,7 @@ impl Simulation {
         }
         outcome.result.cache_hit = report.cached;
         outcome.reported = report.reported.take();
+        outcome.unknown = report.unknown.take();
         let code = match finished {
             Some(Ok(output)) => output.exit_code,
             Some(Err(CoreError::Cancelled)) => return Err(CoreError::Cancelled),
@@ -445,7 +460,11 @@ impl Simulation {
                 return Ok(Err(self.no_simulator()));
             }
             NO_NETLIST => self.no_netlist(),
-            NO_MODELS => return Ok(Err(no_models(report.cell.as_deref()))),
+            NO_MODELS => {
+                let pdk = &self.request.project.pdk;
+                return Ok(Err(no_models(pdk, report.cell.as_deref())));
+            }
+            NEEDS_SPECIFY => return Ok(Err(self.needs_specify(report.cell.as_deref()))),
             COMPILE_FAILED => {
                 let message = report.error.unwrap_or_default();
                 let hint = if self.request.sim_mode != SimMode::Rtl
@@ -473,6 +492,20 @@ impl Simulation {
         };
         CoreError::Runtime(format!(
             "{wanted} not found on the execution target. Install it (e.g. `apt install iverilog`), or use the Docker image hpretl/iic-osic-tools."
+        ))
+    }
+
+    fn needs_specify(&self, cell: Option<&str>) -> CoreError {
+        let cell = cell.unwrap_or("the flip-flops");
+        let advice = match self.request.simulator {
+            RtlSimulator::Auto => {
+                "Install Icarus Verilog on the execution target (e.g. `apt install iverilog`), or use the Docker image hpretl/iic-osic-tools"
+            }
+            _ => "Choose Icarus Verilog (`iverilog`) for this simulation",
+        };
+        CoreError::Runtime(format!(
+            "Verilator cannot simulate netlists of '{}': the model of {cell} takes its clock and data from a `specify` block, which Verilator ignores, so that no register would ever change. {advice}.",
+            self.request.project.pdk.trim()
         ))
     }
 
@@ -705,10 +738,30 @@ struct Plan {
     dump_dirs: Vec<String>,
 }
 
-fn no_models(cell: Option<&str>) -> CoreError {
+fn no_models(pdk: &str, cell: Option<&str>) -> CoreError {
+    let pdk = pdk.trim();
+    let name = pdk.to_ascii_lowercase();
+    let is_in_image = match pdk::foundry_name(pdk) {
+        // The library sky130_fd_sc_hs is not there.
+        Some("sky130A") => name != "sky130hs",
+        Some("sky130B") => false,
+        Some(_) => true,
+        None => name == "asap7",
+    };
+    let advice = if is_in_image {
+        "Install the PDK there and set PDK_ROOT, or use the Docker image hpretl/iic-osic-tools, which has those of sky130hd, gf180, ihp-sg13g2 and asap7.".to_string()
+    } else {
+        let library = match name.as_str() {
+            "nangate45" => "Nangate45".to_string(),
+            _ => format!("'{pdk}'"),
+        };
+        format!(
+            "Neither of the Docker images openroad/orfs and hpretl/iic-osic-tools has gate-level models of {library}. Simulate the RTL instead, or use an execution target with an installation of ORFS whose directory flow/platforms/{pdk}/verilog has the models of the vendor."
+        )
+    };
     let cell = cell.map(|cell| format!(" such as {cell}"));
     CoreError::Runtime(format!(
-        "no Verilog models of the standard cells{} were found on the execution target (searched: PDK_ROOT, /foss/pdks, ORFS platforms). Install the PDK there and set PDK_ROOT, or use the Docker image hpretl/iic-osic-tools, which has those of sky130hd, gf180 and ihp-sg13g2.",
+        "no Verilog models of the standard cells{} were found on the execution target (searched: PDK_ROOT, /foss/pdks, ORFS platforms). {advice}",
         cell.unwrap_or_default()
     ))
 }
@@ -773,6 +826,9 @@ async fn record(
                 if report.running && report.reported.is_none() && is_reported_error(text) {
                     report.reported = Some(text.trim().into());
                 }
+                if report.running && report.unknown.is_none() {
+                    report.unknown = unknown_value(text).map(String::from);
+                }
                 lines.push((line.severity, text.to_string()));
             }
             if let Some(marked) = marked {
@@ -812,6 +868,56 @@ fn is_reported_error(line: &str) -> bool {
     (is_verilog(file) || is_verilog_header(file))
         && parts.next().is_some_and(is_number)
         && parts.next().is_some()
+}
+
+/// A value in the output of a testbench that has unknown bits, such as `X045e3da`, `4'b1x0x` or `xx`.
+/// Short ones may be names as well, so that something in front of them has to tell that they are not.
+fn unknown_value(line: &str) -> Option<&str> {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut rest = line;
+    loop {
+        let start = rest.find(is_part)?;
+        let word = &rest[start..];
+        let end = word.find(|c| !is_part(c)).unwrap_or(word.len());
+        let (word, after) = word.split_at(end);
+        let before = line[..line.len() - after.len() - end].trim_end();
+        rest = after;
+        // `4'b1x0x` ends here with `b1x0x`.
+        let based = before.ends_with('\'').then(|| word.get(1..)).flatten();
+        let digits = based.unwrap_or(word);
+        let is_digit = |c: char| c.is_ascii_hexdigit() || "xXzZ_".contains(c);
+        if !digits.contains(['x', 'X']) || !digits.chars().all(is_digit) {
+            continue;
+        }
+        let is_hexadecimal = digits
+            .strip_prefix("0x")
+            .or(digits.strip_prefix("0X"))
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_hexdigit()));
+        let is_word = !digits.contains(|c: char| c.is_ascii_digit())
+            && digits.contains(|c: char| c.is_ascii_hexdigit());
+        // Such as `16x8`, but not the binary `01x0`.
+        let is_size = digits.split_once('x').is_some_and(|(a, b)| {
+            [a, b].iter().all(|n| n.parse::<u32>().is_ok())
+                && digits.contains(['2', '3', '4', '5', '6', '7', '8', '9'])
+        });
+        let is_name = after.trim_start().starts_with(['=', ':', '[', '(', '.']);
+        if based.is_none() && (is_hexadecimal || is_word || is_size || is_name) {
+            continue;
+        }
+        let introduced = ["got", "is", "was", "read", "value", "actual"];
+        let last = before.rsplit(|c| !is_part(c)).next().unwrap_or_default();
+        let is_introduced = before.ends_with(['=', ':', ',', '(', '<', '>'])
+            || introduced.contains(&last.to_ascii_lowercase().as_str());
+        if based.is_some() || digits.len() >= 4 || is_introduced {
+            return Some(word);
+        }
+    }
+}
+
+fn unknown_hint(value: &str) -> String {
+    format!(
+        "The output has unknown bits ('{value}'), which may not be an error of the design: in the simulation of a netlist, registers without a reset, such as those of a memory, are X until they are written, and every comparison with X fails, while a chip has some value there. Look for the first X in the waveform, simulate the RTL for comparison, and let the testbench write each register or address before it is read, or give it a reset"
+    )
 }
 
 /// Whether the file given to `$dumpfile` is an FST file.
@@ -948,6 +1054,55 @@ mod tests {
             "initial $display(\"import \\\" package\"); reg imported, property;"
         ));
         assert!(!uses("initial assert (property);"));
+    }
+
+    #[test]
+    fn finds_unknown_values() {
+        for (line, value) in [
+            ("sum X045e3da, expected 5045e3da", Some("X045e3da")),
+            ("ERROR: tb.v:9: data = xx, expected 3f", Some("xx")),
+            ("q=x", Some("x")),
+            ("got x at 120 ns", Some("x")),
+            ("read 4'b1x0x", Some("b1x0x")),
+            ("dout:\txxxxxxxx", Some("xxxxxxxx")),
+            ("0000x1zz", Some("0000x1zz")),
+            ("count was 0x at 5", Some("0x")),
+            ("mismatch at 0x10: 0x3f, expected 0xa0", None),
+            ("exec fax ax deck", None),
+            ("matrix x1 = 5, x2=6, x[3] is 4, x: 5", None),
+            ("results/xcelium/tb.vcd", None),
+            ("size 4x4, 16x8", None),
+            ("got 01x0", Some("01x0")),
+            ("got 0 packets, expected 20", None),
+            ("", None),
+        ] {
+            assert_eq!(unknown_value(line), value, "{line}");
+        }
+    }
+
+    #[test]
+    fn images_are_only_recommended_for_what_they_have() {
+        let advice = |pdk: &str| no_models(pdk, Some("INV_X1")).to_string();
+        for pdk in [
+            "sky130hd",
+            "sky130A",
+            "gf180",
+            "gf180mcuD",
+            "ihp-sg13g2",
+            "asap7",
+        ] {
+            assert!(
+                advice(pdk).contains("or use the Docker image hpretl/iic-osic-tools"),
+                "{pdk}"
+            );
+        }
+        for pdk in ["nangate45", "sky130hs", "sky130B", "own"] {
+            let text = advice(pdk);
+            assert!(text.contains("standard cells such as INV_X1"), "{text}");
+            assert!(text.contains("Neither of the Docker images"), "{text}");
+            assert!(!text.contains("or use the Docker image"), "{text}");
+        }
+        assert!(advice("nangate45").contains("gate-level models of Nangate45"));
     }
 
     #[test]

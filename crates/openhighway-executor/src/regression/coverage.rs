@@ -92,15 +92,26 @@ impl Coverage {
         unused.map(|(path, _)| path.as_str())
     }
 
-    pub(super) fn summary(&self, warning: Option<String>) -> CoverageSummary {
-        let used = self.files.iter().filter(|(_, file)| !file.is_empty());
-        let files: Vec<FileCoverageEntry> = used.map(|(path, file)| file.entry(path)).collect();
+    /// How many files the totals are about.
+    pub(super) fn used(&self) -> usize {
+        self.files.values().filter(|file| !file.is_empty()).count()
+    }
+
+    /// `unused` are files that belong to the design although no test uses them. They are listed with
+    /// 0 %, and not in the totals, because only Verilator knows what there is to cover in them.
+    pub(super) fn summary(&self, unused: &[String], warning: Option<String>) -> CoverageSummary {
+        let is_listed = |path: &String, file: &File| !file.is_empty() || unused.contains(path);
+        let listed = self
+            .files
+            .iter()
+            .filter(|(path, file)| is_listed(path, file));
+        let files: Vec<FileCoverageEntry> = listed.map(|(path, file)| file.entry(path)).collect();
         let sum = |count: fn(&FileCoverageEntry) -> u32| files.iter().map(count).sum::<u32>();
         let (lines_hit, lines_total) = (sum(|f| f.lines_hit), sum(|f| f.lines_total));
         let (toggles_hit, toggles_total) = (sum(|f| f.toggles_hit), sum(|f| f.toggles_total));
         // Without any data, nothing is known to be covered.
         let total = |hit, total| {
-            if files.is_empty() {
+            if self.used() == 0 {
                 0.0
             } else {
                 percent(hit, total)
@@ -133,6 +144,13 @@ impl File {
         let lines_total = count(self.lines.len());
         let toggles_hit = count(self.toggles.values().filter(|is_hit| **is_hit).count());
         let toggles_total = count(self.toggles.len());
+        let percent = |hit, total| {
+            if self.is_empty() {
+                0.0
+            } else {
+                percent(hit, total)
+            }
+        };
         FileCoverageEntry {
             file_path: path.into(),
             lines_hit,
@@ -179,7 +197,7 @@ mod tests {
         let unused: Vec<&str> = coverage.unused().collect();
         assert_eq!(unused, ["rtl/b.v", "rtl/c.v"]);
 
-        let summary = coverage.summary(Some("careful".into()));
+        let summary = coverage.summary(&[], Some("careful".into()));
         assert_eq!(summary.warning.as_deref(), Some("careful"));
         let [a] = &summary.files[..] else {
             panic!("{summary:?}");
@@ -197,8 +215,14 @@ mod tests {
             + &point("rtl/b.v", 1, "v_toggle/b", "x:0->1", "", 0)
             + "C 'not a point\nC '' x\n";
         coverage.add(&second);
-        let summary = coverage.summary(None);
-        assert_eq!(summary.files.len(), 2);
+        let summary = coverage.summary(&["rtl/c.v".to_string()], None);
+        assert_eq!(coverage.used(), 2);
+        // Listed without a part in the totals.
+        let [_, _, c] = &summary.files[..] else {
+            panic!("{summary:?}");
+        };
+        assert_eq!((c.file_path.as_str(), c.lines_total), ("rtl/c.v", 0));
+        assert_eq!((c.line_pct, c.toggle_pct), (0.0, 0.0));
         assert_eq!(summary.files[0].uncovered_lines, [6]);
         assert_eq!(summary.files[1].line_pct, 100.0);
         assert_eq!((summary.total_lines_hit, summary.total_lines), (6, 7));
@@ -208,7 +232,7 @@ mod tests {
 
     #[test]
     fn nothing_is_covered_without_data() {
-        let summary = Coverage::new(&["rtl/a.v".to_string()]).summary(None);
+        let summary = Coverage::new(&["rtl/a.v".to_string()]).summary(&[], None);
         assert!(summary.files.is_empty());
         assert_eq!(summary.line_coverage_pct, 0.0);
         assert_eq!(summary.toggle_coverage_pct, 0.0);

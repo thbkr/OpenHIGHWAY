@@ -162,6 +162,28 @@ models_in() {
   return $found
 }
 
+# Prints a cell of the netlist that Verilator cannot simulate, if there is one. In the models of some
+# PDKs, flip-flops get their inputs from the delayed signals of a timing check, which are the last two
+# arguments of `$setuphold` and `$recrem`. Verilator ignores the `specify` blocks that they are in, so
+# that no flip-flop would ever change.
+needs_specify() {
+  awk '
+    NR == FNR { if (NF > 1) used[$1]; next }
+    # Other macros are used within one line at times.
+    /`endif/ { if ($1 == "`endif") depth--; next }
+    $1 == "`ifdef" || $1 == "`ifndef" {
+      depth++
+      functional[depth] = $1 == "`ifdef" && $2 == "FUNCTIONAL"
+      is_out[depth] = is_out[depth - 1] || ($1 == "`ifndef" && $2 == "FUNCTIONAL")
+      next
+    }
+    $1 == "`else" { is_out[depth] = is_out[depth - 1] || functional[depth]; next }
+    $1 == "module" { name = $2; sub(/[(;#].*/, "", name) }
+    !is_out[depth] && name in used && /[$](setuphold|recrem)/ && split($0, arguments, ",") > 7 {
+      print name; exit
+    }' "$netlist" $models
+}
+
 # --- Simulators
 
 available=
@@ -319,13 +341,19 @@ else
       exit 95
     }
   fi
-  built=
+  built= tried=
   for candidate in $available; do
     use "$candidate"
+    if [ -n "$netlist" ] && [ "$simulator" = verilator ]; then
+      cell=$(needs_specify)
+      if [ -n "$cell" ]; then say "cell:$cell"; continue; fi
+    fi
     say "simulator:$simulator"
+    tried=1
     if build "$@"; then built=1; break; fi
     rm -rf -- "${entry:?}"
   done
+  if [ -z "$tried" ]; then exit 96; fi
   if [ -z "$built" ]; then exit 90; fi
 fi
 
