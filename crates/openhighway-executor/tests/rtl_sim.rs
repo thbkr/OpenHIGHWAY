@@ -29,7 +29,7 @@ echo "hello from vvp"
 echo "a warning" >&2
 if [ -f block ]; then touch blocked; sleep 60; fi
 if [ -f fail ]; then exit 1; fi
-if grep -q dumpvars rtl/tb.v; then echo data > out.fst; else echo data > .openhighway-work/p/sim/waves.fst; fi
+if grep -q dumpvars rtl/tb.v; then echo data > out.fst; else echo data > openhighway-waves/waves.fst; fi
 "#;
 
 /// Compiles to a script that records its arguments.
@@ -44,6 +44,8 @@ chmod +x "$2/simv"
 
 const DUT: &str = "module dut(input clk, output reg [3:0] q);\n  initial q = 0;\n  always @(posedge clk) q <= q + 1;\nendmodule\n";
 const TB: &str = "`timescale 1ns/1ps\nmodule tb;\n  reg clk = 0;\n  wire [3:0] q;\n  dut u(.clk(clk), .q(q));\n  always #5 clk = ~clk;\n  initial #100 $finish;\nendmodule\n";
+
+const RESULTS: &str = ".openhighway-work/p/sim";
 
 struct Workspace(PathBuf);
 
@@ -74,6 +76,18 @@ impl Workspace {
         std::fs::read_to_string(self.0.join(path)).unwrap()
     }
 
+    /// A file that a simulation has written.
+    fn read_result(&self, path: &str) -> String {
+        self.read(&format!("{RESULTS}/{path}"))
+    }
+
+    /// Waits until the stand-in for a simulator hangs.
+    async fn wait_until_blocked(&self) {
+        while !self.0.join(RESULTS).join("run/blocked").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
     /// Directories of what was compiled.
     fn cached(&self) -> Vec<String> {
         let cache = ".openhighway-work/p/sim-cache";
@@ -82,6 +96,10 @@ impl Workspace {
         let mut names: Vec<String> = names.filter(|name| !name.starts_with('.')).collect();
         names.sort();
         names.iter().map(|name| format!("{cache}/{name}")).collect()
+    }
+
+    fn root(&self) -> std::path::Display<'_> {
+        self.0.display()
     }
 
     fn compilations(&self) -> usize {
@@ -194,12 +212,12 @@ async fn compiles_and_records_signals() {
         ]
     );
     assert_eq!(
-        workspace.read("vvp.args"),
-        format!("-n\n{dir}/simv\n-fst\n")
+        workspace.read_result("vvp.args"),
+        format!("-n\n{}/{dir}/simv\n-fst\n", workspace.root())
     );
     let dump = workspace.read(&format!("{dir}/openhighway_dump.v"));
     assert!(
-        dump.contains("$dumpfile(\".openhighway-work/p/sim/waves.fst\");")
+        dump.contains("$dumpfile(\"openhighway-waves/waves.fst\");")
             && dump.contains("$dumpvars(0, tb);"),
         "{dump}"
     );
@@ -213,9 +231,14 @@ async fn respects_the_dump_of_the_testbench() {
     workspace.write("old.vcd", "from another simulation");
     let request = workspace.fake();
     let result = workspace.manager().run_rtl_sim(request).await.unwrap();
-    assert_eq!(result.waveform_path.as_deref(), Some("out.fst"));
+    assert_eq!(
+        result.waveform_path.as_deref(),
+        Some(".openhighway-work/p/sim/out.fst")
+    );
+    assert!(!workspace.0.join("out.fst").exists());
+    assert_eq!(workspace.read("old.vcd"), "from another simulation");
     assert!(!workspace.read("iverilog.args").contains("openhighway_dump"));
-    assert!(workspace.read("vvp.args").ends_with("simv\n-fst\n"));
+    assert!(workspace.read_result("vvp.args").ends_with("simv\n-fst\n"));
 }
 
 #[tokio::test]
@@ -230,24 +253,27 @@ async fn testbenches_get_plusargs_and_directories() {
     let result = manager.run_rtl_sim(request.clone()).await.unwrap();
     assert!(result.succeeded, "{result:?}");
     assert_eq!(result.simulator_used, "iverilog");
-    let args = workspace.read("vvp.args");
+    let args = workspace.read_result("vvp.args");
     assert!(
         args.ends_with("simv\n+DUMP_VCD\n+N_CYCLES=1000\n"),
         "{args}"
     );
     assert!(!workspace.read("iverilog.args").contains('+'));
-    assert!(workspace.0.join("results/xcelium").is_dir());
+    // Nothing is written where other projects may do the same.
+    assert!(!workspace.0.join("results").exists());
 
-    std::fs::remove_dir_all(workspace.0.join("results")).unwrap();
     request.simulator = RtlSimulator::Verilator;
     let result = manager.run_rtl_sim(request).await.unwrap();
     assert!(result.succeeded, "{result:?}");
-    assert_eq!(workspace.read("simv.args"), "+DUMP_VCD\n+N_CYCLES=1000\n");
+    assert_eq!(
+        workspace.read_result("simv.args"),
+        "+DUMP_VCD\n+N_CYCLES=1000\n"
+    );
     let args = workspace.read("verilator.args");
     assert!(!args.contains('+') && !args.contains("results"), "{args}");
     assert_eq!(
         result.waveform_path.as_deref(),
-        Some("results/xcelium/tb.vcd")
+        Some(".openhighway-work/p/sim/results/xcelium/tb.vcd")
     );
 }
 
@@ -329,6 +355,113 @@ async fn failures_are_results() {
     assert!(!failed.succeeded && failed.error.is_some());
 }
 
+/// Icarus Verilog ends without a failure after `$error`.
+#[tokio::test]
+async fn errors_of_the_testbench_are_failures() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let request = workspace.fake();
+    let printing = |line: &str| {
+        let script = FAKE_VVP.replace("echo \"hello from vvp\"", &format!("echo '{line}'"));
+        workspace.write_tool("vvp", &script);
+    };
+    printing("ERROR: rtl/tb.v:12: expected 5, got 4");
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(!result.succeeded);
+    assert_eq!(
+        result.error.as_deref(),
+        Some("the testbench reported an error: ERROR: rtl/tb.v:12: expected 5, got 4")
+    );
+    // Its waveform is what helps now.
+    assert!(result.waveform_path.is_some());
+
+    printing("FATAL: rtl/tb.v:12: no answer");
+    workspace.write("fail", "");
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert_eq!(
+        result.error.as_deref(),
+        Some("the simulation failed with exit code 1: FATAL: rtl/tb.v:12: no answer")
+    );
+
+    // It is the same for a netlist.
+    std::fs::remove_file(workspace.0.join("fail")).unwrap();
+    printing("ERROR: rtl/tb.v:12: expected 5, got x");
+    let mut request = gate_level(&workspace);
+    printing("ERROR: rtl/tb.v:12: expected 5, got x");
+    let netlist = "module dut(clk, q);\n  lib__inv_1 _0_ (\n    .A(clk));\nendmodule\n";
+    let results = ".openhighway-work/p/results/test_pdk/dut/base";
+    workspace.write(&format!("{results}/1_2_yosys.v"), netlist);
+    workspace.write(&format!("{results}/6_final.v"), netlist);
+    workspace.write(
+        "tools/flow/platforms/test_pdk/verilog/lib.v",
+        "module lib__inv_1 (A);\nendmodule\n",
+    );
+    for mode in [SimMode::PostSynth, SimMode::PostPnr] {
+        request.sim_mode = mode;
+        let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert!(!result.succeeded);
+        let error = result.error.unwrap();
+        assert!(error.ends_with("expected 5, got x"), "{error}");
+    }
+
+    printing("0 errors, no warnings");
+    let result = manager.run_rtl_sim(request).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+}
+
+/// Both write `out.fst`.
+#[tokio::test]
+async fn projects_do_not_share_waveforms() {
+    let workspace = Workspace::new();
+    let dump = "initial begin $dumpfile(\"out.fst\"); $dumpvars(0, tb); end\nendmodule";
+    workspace.write("rtl/tb.v", &TB.replace("endmodule", dump));
+    let first = workspace.fake();
+    let script = FAKE_VVP.replace("echo data > out.fst", "echo \"$3\" > out.fst; sleep 0.3");
+    workspace.write_tool("vvp", &script.replace("$3", "$*"));
+    let mut second = first.clone();
+    second.project.id = "p2".into();
+    second.plusargs = vec!["+SECOND".into()];
+    let manager = workspace.manager();
+    let (first, second) = tokio::join!(manager.run_rtl_sim(first), manager.run_rtl_sim(second));
+    let waveform = |result: Result<RtlSimResult>| {
+        let result = result.unwrap();
+        assert!(result.succeeded, "{result:?}");
+        let path = result.waveform_path.unwrap();
+        let content = workspace.read(&path);
+        (path, content.contains("+SECOND"))
+    };
+    assert_eq!(waveform(first), (format!("{RESULTS}/out.fst"), false));
+    let path = ".openhighway-work/p2/sim/out.fst";
+    assert_eq!(waveform(second), (path.into(), true));
+    assert!(!workspace.0.join("out.fst").exists());
+}
+
+#[tokio::test]
+async fn cancelled_simulations_leave_no_waveform() {
+    let workspace = Workspace::new();
+    let dump = "initial begin $dumpfile(\"out.fst\"); $dumpvars(0, tb); end\nendmodule";
+    workspace.write("rtl/tb.v", &TB.replace("endmodule", dump));
+    let manager = workspace.manager();
+    let request = workspace.fake();
+    let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+    assert!(result.succeeded, "{result:?}");
+
+    let script = FAKE_VVP.replace("touch blocked", "echo partial > out.fst; touch blocked");
+    workspace.write_tool("vvp", &script);
+    workspace.write("block", "");
+    let cancel = async {
+        workspace.wait_until_blocked().await;
+        manager.cancel_rtl_sim("p").await
+    };
+    let (result, cancelled) = tokio::join!(manager.run_rtl_sim(request), cancel);
+    assert!(cancelled.cancelled);
+    assert_eq!(result.unwrap().waveform_path, None);
+    assert!(!workspace.0.join(RESULTS).join("run").exists());
+    assert!(!workspace.0.join("out.fst").exists());
+    // That of the simulation before is still complete.
+    assert_eq!(workspace.read_result("out.fst"), "data\n");
+}
+
 #[tokio::test]
 async fn invalid_requests_are_refused() {
     let workspace = Workspace::new();
@@ -365,9 +498,7 @@ async fn one_simulation_per_project_that_stops_with_the_caller() {
         let (manager, request) = (Arc::clone(&manager), workspace.fake());
         async move { manager.run_rtl_sim(request).await }
     });
-    while !workspace.0.join("blocked").exists() {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    workspace.wait_until_blocked().await;
     let second = manager.run_rtl_sim(request(RtlSimulator::Iverilog)).await;
     assert!(matches!(second, Err(CoreError::Conflict(_))));
     let cleaned = manager.clean_project("p".into(), true).await;
@@ -386,9 +517,7 @@ async fn shutdown_stops_simulations() {
     workspace.write("block", "");
     let manager = workspace.manager();
     let stop = async {
-        while !workspace.0.join("blocked").exists() {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        workspace.wait_until_blocked().await;
         manager.shutdown().await;
     };
     let (result, ()) = tokio::join!(manager.run_rtl_sim(workspace.fake()), stop);
@@ -412,7 +541,11 @@ async fn unchanged_sources_are_compiled_once() {
     assert!(!run(&|_| ()).await);
     assert!(run(&|_| ()).await);
     assert!(run(&|r| r.plusargs = vec!["+SEED=1".into()]).await);
-    assert!(workspace.read("vvp.args").ends_with("-fst\n+SEED=1\n"));
+    assert!(
+        workspace
+            .read_result("vvp.args")
+            .ends_with("-fst\n+SEED=1\n")
+    );
     assert_eq!(workspace.compilations(), 1);
 
     assert!(!run(&|r| r.clean_build = true).await);
@@ -644,8 +777,9 @@ async fn real_simulators_write_waveforms() {
         std::fs::create_dir(workspace.0.join("waves")).unwrap();
         let result = manager.run_rtl_sim(request(simulator)).await.unwrap();
         assert!(result.succeeded, "{result:?}");
-        assert_eq!(result.waveform_path.as_deref(), Some("waves/out.fst"));
-        assert!(is_not_empty(&workspace.0.join("waves/out.fst")));
+        let expected = ".openhighway-work/p/sim/waves/out.fst";
+        assert_eq!(result.waveform_path.as_deref(), Some(expected));
+        assert!(is_not_empty(&workspace.0.join(expected)));
 
         workspace.write("rtl/dut.v", "module dut(input clk\nendmodule");
         let result = manager.run_rtl_sim(request(simulator)).await.unwrap();
@@ -687,7 +821,7 @@ async fn real_verilator_runs_systemverilog() {
     assert_eq!(result.simulator_used, "verilator");
     assert!(result.stdout.contains("q=5"), "{result:?}");
     let waveform = result.waveform_path.unwrap();
-    assert_eq!(waveform, "results/xcelium/tb.vcd");
+    assert_eq!(waveform, ".openhighway-work/p/sim/results/xcelium/tb.vcd");
     assert!(is_not_empty(&workspace.0.join(waveform)));
 
     // Assertions are not ignored.

@@ -1,8 +1,10 @@
 //! RTL and gate-level simulation: compiles a testbench with Icarus Verilog or Verilator unless that
 //! was done before, runs it, and finds the waveform it wrote.
 //!
-//! Simulations run in the workspace root, like the flows, so that `$readmemh` finds the same files
-//! in both. What is compiled is kept in `sim-cache/` of the work directory, by a hash of everything
+//! Each simulation runs in a new directory with links to everything in the workspace. `$readmemh` finds
+//! the same files as in the flows, which run in the workspace root, but files that a testbench writes
+//! never collide with those of other projects. They are moved to `sim/` of the work directory in the
+//! end, unless the simulation is cancelled. What is compiled is kept in `sim-cache/` of the work directory, by a hash of everything
 //! it was made from.
 
 use openhighway_core::{
@@ -38,7 +40,7 @@ const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
 /// Pause between two batches of output, which limits the rate of events.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Must be changed whenever other things are built from the same sources.
-const CACHE_VERSION: &str = "2";
+const CACHE_VERSION: &str = "3";
 
 const SCRIPT: &str = include_str!("rtl_sim.sh");
 // Its exit codes. Those of the simulation itself are passed on.
@@ -253,6 +255,7 @@ impl Simulation {
         match attempt {
             Ok(()) => result.succeeded = true,
             Err(CoreError::Cancelled) => {
+                self.remove_partial_results().await;
                 result.error = Some("the simulation was cancelled".into());
             }
             // Mistakes in the request, as opposed to problems of the target.
@@ -264,6 +267,16 @@ impl Simulation {
                 result.error = Some(e.to_string().replace("runtime execution error: ", ""));
             }
         }
+        if !cancel.is_cancelled()
+            && let Some(line) = &outcome.reported
+        {
+            // The simulator itself may be satisfied.
+            result.succeeded = false;
+            result.error = Some(match &result.error {
+                None => format!("the testbench reported an error: {line}"),
+                Some(error) => format!("{error}: {line}"),
+            });
+        }
         result.duration_ms = start.elapsed().as_millis() as u64;
         match &result.error {
             None => {
@@ -273,6 +286,19 @@ impl Simulation {
             Some(error) => log.end(LogSeverity::Error, error.clone()).await,
         }
         Ok(outcome)
+    }
+
+    /// The waveform of a simulation that was stopped is incomplete. Its script removes it as well,
+    /// unless it was killed.
+    async fn remove_partial_results(&self) {
+        let is_remote = matches!(
+            self.request.project.target,
+            ExecutionTargetConfig::SshRemote { .. }
+        );
+        if self.test.is_none() && !is_remote {
+            let dir = format!("{}/sim/run", work_dir(&self.request.project.id));
+            let _ = tokio::fs::remove_dir_all(self.workspace_root.join(dir)).await;
+        }
     }
 
     async fn attempt(

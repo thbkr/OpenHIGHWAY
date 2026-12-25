@@ -414,13 +414,7 @@ impl Regression {
                 outcome.simulator_used = ended.result.simulator_used;
                 outcome.waveform_path = ended.result.waveform_path;
                 coverage = ended.coverage;
-                // Nobody looks at the output of so many tests.
-                match (ended.result.error, ended.reported) {
-                    (None, None) => None,
-                    (None, Some(line)) => Some(format!("the testbench reported an error: {line}")),
-                    (Some(error), None) => Some(error),
-                    (Some(error), Some(line)) => Some(format!("{error}: {line}")),
-                }
+                ended.result.error
             }
             Err(e) => Some(e.to_string().replace("runtime execution error: ", "")),
         };
