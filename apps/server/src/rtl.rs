@@ -12,7 +12,7 @@ use openhighway_core::{
 };
 use openhighway_reports::design_report;
 use openhighway_rtl::{import_filelist, scan};
-use openhighway_workspace::reveal;
+use openhighway_workspace::{FingerprintRequest, fingerprint_now, reveal};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -24,6 +24,7 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .route("/api/project/{project_id}/report", get(get_design_report))
         .route("/api/project/{project_id}/clean", post(clean_project))
         .route("/api/project/preflight", post(preflight_project))
+        .route("/api/project/fingerprint", post(fingerprint_project))
         .route("/api/rtl/scan", post(scan_rtl))
         .route("/api/rtl/import-filelist", post(read_filelist))
         .route("/api/files/import", post(import_files))
@@ -59,6 +60,14 @@ async fn preflight_project(State(state): Shared, Json(req): Json<PreflightReques
         Err(e) => Err(e),
     };
     json_response(checked)
+}
+
+/// Tells whether the results of a run are outdated. Contract: `docs/V084_UX_HARDENING_CONTRACT.md`.
+async fn fingerprint_project(
+    State(state): Shared,
+    Json(req): Json<FingerprintRequest>,
+) -> Response {
+    with_projects(state, move |p| fingerprint_now(&p.workspace_root(), &req)).await
 }
 
 #[derive(Deserialize)]

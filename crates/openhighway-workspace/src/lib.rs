@@ -12,7 +12,7 @@
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`save_layout_snapshot`]: keeps the layout of a run for as long as its history.
-//! - [`sources_fingerprint`]: tells whether the inputs of a run have changed.
+//! - [`sources_fingerprint`], [`fingerprint_now`]: tell whether the inputs of a run have changed.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
 //! - [`inspect_macro_lef`]: the size and the pins of a hard macro.
@@ -51,7 +51,9 @@ pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
-pub use fingerprint::sources_fingerprint;
+pub use fingerprint::{
+    FingerprintRequest, FingerprintResponse, fingerprint_now, sources_fingerprint,
+};
 pub use history::{append_run, load_runs, set_lvs_errors};
 pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents, pin_shapes};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};

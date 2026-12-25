@@ -1168,6 +1168,8 @@ mod flow {
         assert!(first.succeeded);
         assert_eq!(first.config_snapshot, Some(project().config));
         assert_eq!(first.target_node_id, None);
+        let now = openhighway_workspace::sources_fingerprint(&ws.0, &project()).unwrap();
+        assert_eq!(first.sources_fingerprint, Some(now));
         let snapshot = first.layout_snapshot_path.unwrap();
         let dir = format!(".openhighway-work/proj-1/runs/{}", first.run_id);
         assert_eq!(snapshot, format!("{dir}/6_final.gds"));

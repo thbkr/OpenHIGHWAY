@@ -220,3 +220,103 @@ fn fingerprints_do_not_depend_on_the_order_of_keys() {
     assert_eq!(fingerprint(r#"{"b": {"d": 3, "c": 2}, "a": 1}"#), one);
     assert_ne!(fingerprint(r#"{"b": {"d": 2, "c": 3}, "a": 1}"#), one);
 }
+
+#[test]
+fn numbers_of_the_ui_are_those_of_project_files() {
+    let fixture = Fixture::new();
+    let mut project = counter(&fixture);
+    let mut fingerprint = |value: serde_json::Value| {
+        project.config.insert("clock_period_ns".into(), value);
+        sources_fingerprint(&fixture.root, &project).unwrap()
+    };
+    let ten = fingerprint(json!(10.0));
+    assert_eq!(fingerprint(json!(10)), ten);
+    for other in [json!(10.5), json!(-10), json!("10"), json!(true)] {
+        assert_ne!(fingerprint(other), ten);
+    }
+}
+
+#[test]
+fn fingerprints_cover_included_files_that_are_not_listed() {
+    let fixture = Fixture::new();
+    let mut project = counter(&fixture);
+    fixture.put(
+        "rtl/top.sv",
+        "`include \"near.svh\"\n  `include \"bus/deep.vh\" `include \"../inc/up.vh\"\ninitial $readmemh(\"rom.hex\", rom);",
+    );
+    fixture.put("inc/listed.vh", "");
+    fixture.put(
+        "rtl/near.svh",
+        "`include \"next.vh\"\n`include \"near.svh\"",
+    );
+    fixture.put("rtl/next.vh", "");
+    fixture.put("inc/bus/deep.vh", "");
+    fixture.put("inc/up.vh", "");
+    fixture.put("rom.hex", "00");
+    fixture.put(
+        "ana/amp.spice",
+        "* amp\n.INCLUDE 'my devices.sp'\n.lib ../models.lib tt\n",
+    );
+    fixture.put("ana/my devices.sp", "");
+    fixture.put("models.lib", "");
+    fixture.put("rtl/unrelated.vh", "");
+    let sources = ["rtl/top.sv", "inc/listed.vh", "ana/amp.spice"];
+    project.source_files = sources.map(String::from).into();
+    let now = || sources_fingerprint(&fixture.root, &project).unwrap();
+    let before = now();
+    for file in [
+        "rtl/near.svh",
+        "rtl/next.vh",
+        "inc/bus/deep.vh",
+        "inc/up.vh",
+        "rom.hex",
+        "ana/my devices.sp",
+        "models.lib",
+    ] {
+        let content = read(&fixture, file);
+        fixture.put(file, &format!("{content}\n"));
+        assert_ne!(now(), before, "{file}");
+        fixture.put(file, &content);
+        assert_eq!(now(), before, "{file}");
+    }
+    fixture.put("rtl/unrelated.vh", "`define X");
+    assert_eq!(now(), before);
+
+    // Nothing outside of the workspace is read by its relative path.
+    fixture.put("rtl/top.sv", "`include \"../../outside/secret.txt\"");
+    let outside = now();
+    fixture.put("../outside/secret.txt", "changed");
+    assert_eq!(now(), outside);
+}
+
+#[cfg(unix)]
+#[test]
+fn local_tools_read_sources_outside_of_the_workspace() {
+    use openhighway_core::ExecutionTargetConfig;
+    let fixture = Fixture::new();
+    let mut project = counter(&fixture);
+    let source = fixture.root.parent().unwrap().join("outside/ip.v");
+    fixture.put("../outside/ip.v", "`include \"ip.vh\"");
+    fixture.put("../outside/ip.vh", "");
+    project.source_files = vec![source.display().to_string()];
+    let changes = |target: ExecutionTargetConfig| {
+        let mut project = project.clone();
+        project.target = target;
+        let now = || sources_fingerprint(&fixture.root, &project).unwrap();
+        ["../outside/ip.v", "../outside/ip.vh"].map(|file| {
+            let (before, content) = (now(), read(&fixture, file));
+            fixture.put(file, &format!("{content}\n"));
+            let is_changed = now() != before;
+            fixture.put(file, &content);
+            is_changed
+        })
+    };
+    let local = ExecutionTargetConfig::Local { tool_root: None };
+    assert_eq!(changes(local), [true, true]);
+    // The path is another file there.
+    let docker = ExecutionTargetConfig::Docker {
+        image: "image".into(),
+        mounts: vec![],
+    };
+    assert_eq!(changes(docker), [false, false]);
+}

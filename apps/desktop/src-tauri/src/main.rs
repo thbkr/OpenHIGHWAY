@@ -328,6 +328,7 @@ fn main() {
             rtl::import_filelist,
             rtl::import_files_to_workspace,
             rtl::preflight_project,
+            rtl::fingerprint_project,
             rtl::clean_project_work,
             rtl::reveal_in_file_manager,
             v033::create_project,

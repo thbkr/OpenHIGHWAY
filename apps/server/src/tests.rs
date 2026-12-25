@@ -732,6 +732,21 @@ async fn rtl_is_scanned_imported_and_checked() {
     let (_, checked) = check(&project).await;
     assert_eq!(checked, json!({ "issues": [], "ready": true }), "{checked}");
 
+    let fingerprint = async || {
+        let body = json!({ "project": project });
+        let (status, answer) = post("/api/project/fingerprint", body).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer.as_object().unwrap().len(), 1);
+        answer["sources_fingerprint"].as_str().unwrap().to_string()
+    };
+    let before = fingerprint().await;
+    assert_eq!((before.len(), fingerprint().await), (64, before.clone()));
+    let source = std::fs::read_to_string(root.join("rtl/counter.v")).unwrap();
+    std::fs::write(root.join("rtl/counter.v"), format!("{source}\n// edited")).unwrap();
+    assert_ne!(fingerprint().await, before);
+    std::fs::write(root.join("rtl/counter.v"), source).unwrap();
+    assert_eq!(fingerprint().await, before);
+
     for (path, expected) in [("none.v", 404), ("../", 400), ("/etc", 400)] {
         let (status, _) = post("/api/files/reveal", json!({ "path": path })).await;
         assert_eq!(status.as_u16(), expected, "{path}");
