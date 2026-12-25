@@ -13,7 +13,9 @@ pub use openhighway_viz_core::{
     Area, Chip, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins,
     macro_references, other_pins, padring_problem, placed_macros, powered_macros,
 };
-pub use openhighway_workspace::{is_circuit, is_plain_path, is_systemverilog, is_verilog_header};
+pub use openhighway_workspace::{
+    include_dirs, is_circuit, is_plain_path, is_systemverilog, is_verilog_header,
+};
 pub use power::{FIND_INSTANCES, GridStyle, MACRO_GRID, macro_grids};
 pub use settings::{Settings, check, is_identifier, is_name_char, work_dir};
 
@@ -43,18 +45,6 @@ pub fn without_circuits(project: &ProjectManifest) -> ProjectManifest {
     let mut project = project.clone();
     project.source_files.retain(|file| !is_circuit(file));
     project
-}
-
-/// Directories of the headers among the source files.
-pub fn include_dirs(sources: &[String]) -> Vec<String> {
-    let mut dirs: Vec<String> = Vec::new();
-    for file in sources.iter().filter(|file| is_verilog_header(file)) {
-        let dir = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
-        if !dirs.iter().any(|known| known == dir) {
-            dirs.push(dir.into());
-        }
-    }
-    dirs
 }
 
 /// Files of the macros that the tools read.

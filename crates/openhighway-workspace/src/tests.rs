@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::*;
 
 /// Workspace in a temporary directory, with another directory next to it.
-struct Fixture {
+pub(crate) struct Fixture {
     base: PathBuf,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
         let base =
@@ -36,13 +36,13 @@ impl Fixture {
         Workspace::open(&self.root).unwrap()
     }
 
-    fn put(&self, path: &str, content: &str) {
+    pub(crate) fn put(&self, path: &str, content: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
 
-    fn store(&self, scope: ProjectScope) -> ProjectStore {
+    pub(crate) fn store(&self, scope: ProjectScope) -> ProjectStore {
         ProjectStore::new(self.root.clone(), scope, self.base.join("recent.json"))
     }
 }
@@ -53,7 +53,7 @@ impl Drop for Fixture {
     }
 }
 
-fn record(project: &ProjectManifest, run_id: &str) -> RunRecord {
+pub(crate) fn record(project: &ProjectManifest, run_id: &str) -> RunRecord {
     RunRecord {
         run_id: run_id.into(),
         label: project.name.clone(),
@@ -212,6 +212,46 @@ fn paths_cannot_leave_the_workspace() {
     assert!(fixture.root.join("a.v").exists());
 }
 
+#[test]
+fn headers_are_found_from_the_include_directory_on() {
+    let dirs = |files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+        include_dirs(&files)
+    };
+    let found = dirs(&[
+        "sources/rtl/top.v",
+        "sources/include/bus/defs.vh",
+        "sources/include/size.svh",
+        "ip/x/a.svh",
+        "b.vh",
+    ]);
+    let wanted = ["sources/include/bus", "sources/include", "ip/x", "."];
+    assert_eq!(found, wanted);
+    assert!(dirs(&["include/top.v"]).is_empty());
+}
+
+#[test]
+fn files_can_be_moved_into_new_directories() {
+    let fixture = Fixture::new();
+    fixture.put("rtl/a.v", "a");
+    fixture.put("rtl/b.v", "b");
+    let files = fixture.files();
+    let moved = files.rename("rtl/a.v", "sources/rtl/core/a.v").unwrap();
+    assert_eq!(moved.path, "sources/rtl/core/a.v");
+    assert_eq!(files.read("sources/rtl/core/a.v").unwrap().content, "a");
+    let moved = files.rename("rtl", "old/rtl").unwrap();
+    assert!(moved.is_dir);
+    assert!(!fixture.root.join("rtl").exists());
+
+    // Mistakes leave nothing behind.
+    let missing = files.rename("none.v", "new/none.v").unwrap_err();
+    assert!(missing.to_string().contains("'none.v'"), "{missing}");
+    assert!(files.rename("old", "old/new/old").is_err());
+    let below_a_file = files.rename("old/rtl/b.v", "sources/rtl/core/a.v/b.v");
+    assert!(below_a_file.is_err());
+    assert!(!fixture.root.join("new").exists() && !fixture.root.join("old/new").exists());
+}
+
 #[cfg(unix)]
 #[test]
 fn symlinks_cannot_leave_the_workspace() {
@@ -246,6 +286,8 @@ fn symlinks_cannot_leave_the_workspace() {
     );
     assert!(files.create_dir("dir/x").is_err());
     assert!(files.rename("rtl/a.v", "dir/a.v").is_err());
+    assert!(files.rename("rtl/a.v", "dir/new/a.v").is_err());
+    assert!(!outside.join("new").exists());
     assert!(files.rename("dir/secret.txt", "stolen.txt").is_err());
     assert!(files.delete("dir/secret.txt", false).is_err());
     assert!(files.tree("dir").is_err());
@@ -411,7 +453,7 @@ fn projects_elsewhere_change_the_workspace() {
     let path = elsewhere.join("counter.ohw");
     assert_eq!(Path::new(&created.path), path);
     assert_eq!(store.workspace_root(), elsewhere);
-    assert_eq!(created.project.source_files, ["rtl/counter.v"]);
+    assert_eq!(created.project.source_files, ["sources/rtl/counter.v"]);
 
     // Sources may be relative to a directory further up.
     let inner = fixture.root.join("designs/a.ohw");
@@ -456,7 +498,7 @@ fn templates_never_replace_files() {
             .unwrap();
         assert_ne!(other.project.id, created.project.id);
     }
-    fixture.put("own/rtl/counter.v", "// mine");
+    fixture.put("own/sources/rtl/counter.v", "// mine");
     let refused = store.create_from_template("counter_sky130_orfs", "own", "x");
     assert!(matches!(refused, Err(CoreError::Conflict(_))));
     assert!(!fixture.root.join("own/x.ohw").exists());
@@ -1176,7 +1218,7 @@ fn circuits_become_projects_that_keep_their_workspace() {
     assert!(matches!(created, Err(CoreError::Config(_))));
     assert!(!destination.exists());
     let opened = store.create_project_outside(&request, &scan, &[]).unwrap();
-    assert_eq!(opened.project.source_files, ["sources/amp.spice"]);
+    assert_eq!(opened.project.source_files, ["sources/analog/amp.spice"]);
     assert_eq!(opened.project.top_module, "amp");
     assert_eq!(
         matches!(opened.project.target, ExecutionTargetConfig::Local { .. }),

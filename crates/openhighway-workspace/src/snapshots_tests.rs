@@ -1,0 +1,222 @@
+//! Tests of what is kept of each run: its layout, and the fingerprint of its inputs.
+
+use openhighway_core::{MacroReference, ProjectManifest};
+use serde_json::json;
+use std::path::PathBuf;
+
+use crate::tests::{Fixture, record};
+use crate::*;
+
+const LAYOUT: &str = ".openhighway-work/p/results/6_final.gds";
+
+fn counter(fixture: &Fixture) -> ProjectManifest {
+    let store = fixture.store(ProjectScope::Workspace);
+    let created = store.create_from_template("counter_sky130_orfs", "", "");
+    created.unwrap().project
+}
+
+fn read(fixture: &Fixture, path: &str) -> String {
+    std::fs::read_to_string(fixture.root.join(path)).unwrap()
+}
+
+/// Whether both are the same file on the disk, not only equal ones.
+#[cfg(unix)]
+fn is_same_file(fixture: &Fixture, a: &str, b: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let inode = |path: &str| fixture.root.join(path).metadata().unwrap().ino();
+    inode(a) == inode(b)
+}
+
+fn save_copy(fixture: &Fixture, run_id: &str) {
+    let files = [(PathBuf::from(LAYOUT), "6_final.gds".to_string())];
+    save_outputs(&fixture.root, run_id, &files).unwrap();
+}
+
+#[test]
+fn runs_keep_their_own_layout() {
+    let fixture = Fixture::new();
+    let save = |run_id| save_layout_snapshot(&fixture.root, "p", run_id, LAYOUT).unwrap();
+    fixture.put(LAYOUT, "first");
+    fixture.put(&format!("{LAYOUT}.markers.json"), "[1]");
+    save_copy(&fixture, "run-1");
+    let first = save("run-1");
+    assert_eq!(first, ".openhighway-work/p/runs/run-1/6_final.gds");
+    assert_eq!(read(&fixture, &format!("{first}.markers.json")), "[1]");
+    #[cfg(unix)]
+    {
+        // It takes no space, but is not tied to the file that the next run writes to.
+        assert!(is_same_file(&fixture, &first, "outputs/run-1/6_final.gds"));
+        assert!(!is_same_file(&fixture, &first, LAYOUT));
+    }
+
+    // Written in place, as `cp` in the makefile of ORFS does.
+    fixture.put(LAYOUT, "second");
+    save_copy(&fixture, "run-2");
+    let second = save("run-2");
+    assert_eq!(read(&fixture, &first), "first");
+    assert_eq!(read(&fixture, &second), "second");
+
+    // The copies in the outputs belong to the user, who may delete them.
+    std::fs::remove_dir_all(fixture.root.join("outputs")).unwrap();
+    assert_eq!(read(&fixture, &first), "first");
+}
+
+#[test]
+fn layouts_are_copied_if_they_cannot_be_linked() {
+    let fixture = Fixture::new();
+    fixture.put(LAYOUT, "layout");
+    // There is no copy, or it is another file.
+    for (run_id, copy) in [("run-1", None), ("run-2", Some("incomplete"))] {
+        if let Some(copy) = copy {
+            fixture.put(&format!("outputs/{run_id}/6_final.gds"), copy);
+        }
+        let saved = save_layout_snapshot(&fixture.root, "p", run_id, LAYOUT).unwrap();
+        fixture.put(LAYOUT, "layout");
+        assert_eq!(read(&fixture, &saved), "layout");
+        #[cfg(unix)]
+        assert!(!is_same_file(&fixture, &saved, LAYOUT));
+    }
+
+    let missing = save_layout_snapshot(&fixture.root, "p", "run-3", "missing.gds");
+    assert!(missing.is_err());
+    let work = fixture.root.join(".openhighway-work/p/runs");
+    assert!(!work.join("run-3").exists());
+    for run_id in ["", "..", "../../x", "a/b"] {
+        assert!(save_layout_snapshot(&fixture.root, "p", run_id, LAYOUT).is_err());
+    }
+}
+
+#[test]
+fn sizes_of_cells_stay_with_a_def() {
+    let fixture = Fixture::new();
+    let layout = ".openhighway-work/p/results/3_place.def";
+    fixture.put(layout, "DESIGN top ;");
+    fixture.put(&format!("{layout}.cells"), "MACRO inv");
+    let saved = save_layout_snapshot(&fixture.root, "p", "run-1", layout).unwrap();
+    assert_eq!(read(&fixture, &saved), "DESIGN top ;");
+    assert_eq!(read(&fixture, &format!("{saved}.cells")), "MACRO inv");
+}
+
+#[test]
+fn cleaning_keeps_layouts_with_the_history() {
+    let fixture = Fixture::new();
+    let clean = |keep| clean_work_dir(&fixture.root, "p", keep).unwrap();
+    fixture.put(LAYOUT, "layout");
+    let saved = save_layout_snapshot(&fixture.root, "p", "run-1", LAYOUT).unwrap();
+    let librelane = ".openhighway-work/p/runs/openhighway/final/gds/top.gds";
+    fixture.put(librelane, "12345");
+
+    assert_eq!(clean(true).removed_bytes, 6 + 5);
+    assert_eq!(read(&fixture, &saved), "layout");
+    let runs = fixture.root.join(".openhighway-work/p/runs");
+    assert!(!runs.join("openhighway").exists());
+
+    assert_eq!(clean(false).removed_bytes, 6);
+    assert!(!runs.exists());
+
+    // Nothing is left of the directory without any layouts.
+    fixture.put(librelane, "12345");
+    clean(true);
+    assert!(!runs.exists());
+}
+
+#[test]
+fn layouts_go_with_the_runs_that_leave_the_history() {
+    let fixture = Fixture::new();
+    let project = counter(&fixture);
+    fixture.put(LAYOUT, "layout");
+    let add = |index: u32| {
+        let run_id = format!("run-{index}");
+        let layout = save_layout_snapshot(&fixture.root, &project.id, &run_id, LAYOUT);
+        let mut run = record(&project, &run_id);
+        run.layout_snapshot_path = Some(layout.unwrap());
+        append_run(&fixture.root, &run).unwrap();
+    };
+    (0..202).for_each(add);
+    let runs = load_runs(&fixture.root, &project.id).unwrap();
+    assert_eq!(
+        (runs.len(), runs[0].run_id.as_str()),
+        (200, "run-2"),
+        "the oldest runs are dropped"
+    );
+    let dir = fixture.root.join(work_dir(&project.id)).join("runs");
+    assert!(!dir.join("run-0").exists() && !dir.join("run-1").exists());
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 200);
+}
+
+#[test]
+fn fingerprints_change_with_the_inputs_of_a_run() {
+    let fixture = Fixture::new();
+    let mut project = counter(&fixture);
+    let source = project.source_files[0].clone();
+    fixture.put("constraints/own.sdc", "create_clock clk");
+    fixture.put("macros/ram.gds", "ram");
+    let sdc = json!("constraints/own.sdc");
+    project.config.insert("custom_sdc_file".into(), sdc);
+    project.macros.push(MacroReference {
+        name: "ram".into(),
+        lef_path: "macros/ram.lef".into(),
+        gds_path: "macros/ram.gds".into(),
+        lib_path: None,
+        origin_um: None,
+        orientation: None,
+        power: None,
+    });
+    let of = |project: &ProjectManifest| sources_fingerprint(&fixture.root, project).unwrap();
+    let original = of(&project);
+    assert_eq!(original.len(), 64);
+    assert!(original.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    // None of these makes a difference to the results.
+    let mut same = project.clone();
+    same.id = "other".into();
+    same.name = "Other".into();
+    same.updated_at = chrono::Utc::now();
+    same.sim_files.push("sim/tb.v".into());
+    assert_eq!(of(&same), original);
+
+    type Change = fn(&mut ProjectManifest);
+    let changes: [Change; 7] = [
+        |p| p.top_module.push('x'),
+        |p| p.pdk = "gf180mcuD".into(),
+        |p| p.backend_id = "librelane".into(),
+        |p| drop(p.config.insert("core_utilization".into(), json!(31))),
+        |p| p.macros[0].origin_um = Some((1.0, 2.0)),
+        |p| p.source_files.push("sources/rtl/missing.v".into()),
+        |p| p.source_files.clear(),
+    ];
+    let mut seen = vec![original.clone()];
+    for change in changes {
+        let mut changed = project.clone();
+        change(&mut changed);
+        seen.push(of(&changed));
+    }
+    // Neither are the files themselves.
+    for file in [source.as_str(), "constraints/own.sdc", "macros/ram.gds"] {
+        let content = read(&fixture, file);
+        fixture.put(file, &format!("{content} "));
+        seen.push(of(&project));
+        fixture.put(file, &content);
+        assert_eq!(of(&project), original, "{file}");
+    }
+    std::fs::remove_file(fixture.root.join(&source)).unwrap();
+    seen.push(of(&project));
+    let count = seen.len();
+    seen.sort();
+    seen.dedup();
+    assert_eq!(seen.len(), count);
+}
+
+#[test]
+fn fingerprints_do_not_depend_on_the_order_of_keys() {
+    let fixture = Fixture::new();
+    let mut project = counter(&fixture);
+    let mut fingerprint = |value: &str| {
+        let value = serde_json::from_str(value).unwrap();
+        project.config.insert("extra".into(), value);
+        sources_fingerprint(&fixture.root, &project).unwrap()
+    };
+    let one = fingerprint(r#"{"a": 1, "b": {"c": 2, "d": 3}}"#);
+    assert_eq!(fingerprint(r#"{"b": {"d": 3, "c": 2}, "a": 1}"#), one);
+    assert_ne!(fingerprint(r#"{"b": {"d": 2, "c": 3}, "a": 1}"#), one);
+}

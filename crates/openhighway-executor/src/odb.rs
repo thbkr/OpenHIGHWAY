@@ -12,6 +12,8 @@ use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::script_file;
+
 /// Writes the current database of OpenROAD to the path in `OPENHIGHWAY_DEF`, unless
 /// `OPENHIGHWAY_WRITE_DEF` is 0.
 ///
@@ -253,7 +255,7 @@ impl Extraction {
             plain_output: false,
             cancel: cancel.clone(),
         };
-        let (output, message) = tokio::join!(runtime.exec(request, tx), collect);
+        let (output, message) = tokio::join!(script_file::exec(runtime, request, tx), collect);
         match output?.exit_code {
             0 => {}
             TOOL_MISSING => {

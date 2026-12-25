@@ -30,6 +30,7 @@ mod rtl_sim;
 mod run;
 mod schematic;
 mod script;
+mod script_file;
 mod slurm;
 pub mod spice;
 mod svg;

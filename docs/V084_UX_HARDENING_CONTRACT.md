@@ -136,3 +136,38 @@ Strict ownership: `apps/desktop/ui/**` ONLY. Never modify Rust files, `protocol.
 - **Backend (`Claude`):** `RUSTFLAGS="-D warnings" cargo test --workspace` + `apps/desktop/src-tauri` + live container checks (100 KB script short CLI test, `sources/{rtl,include,analog}` + `Add Folder` tree preservation, Run Snapshot hardlink/config/fingerprint, Preflight missing-tool fail, Sweep dedup, Analog empty/unmatched `.meas` 400).
 - **Frontend (`Batch 1` & `Batch 2`):** `npm run typecheck`, `npm run build` (zero chunk-size warnings!), all existing + new Node tests, all existing + new Chromium regression suites (0px overflow at `1366×768` & desktop/split/detached, 0 extra Layout renders).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be written strictly in **English**.
+
+---
+
+## 5. Backend Notes
+
+What section 1 does not tell, and where the tools needed something else than planned. Checked with ORFS in `openroad/orfs`, with LibreLane 3.1, Verilator 5.054, Icarus Verilog and ngspice in `hpretl/iic-osic-tools`, and with a real SSH server.
+
+### 5.1 Scripts as files (§1.1)
+- The file holds the arguments and the variables of a script as well, because a project may have hundreds of sources. What is left on the command line is `sh .openhighway-work/.scripts/<id>.sh`. The longest `docker run` of a complete flow with LEC, simulation and a sweep has 519 characters.
+- On an SSH server, a script deletes its own file as soon as the shell has opened it, because nobody else could if the connection breaks.
+- Files of applications that no longer run are deleted at the start, when the workspace is changed, and by a clean. Files of another computer that uses the same workspace are left alone for a week.
+
+### 5.2 Project folders (§1.2)
+- **Which folders:** a project gets the folders of its domain: `sources/rtl`, `sources/include`, `sim` and `macros` for digital ones, `sources/analog` for analog ones, and all of them for mixed-signal ones. `constraints`, `logs` and `outputs` are always there. Projects from before keep their folders.
+- **`Add Folder`:** RTL and circuits keep their directories below `sources/rtl/` and `sources/analog/`. All headers of the directory stay in place with them if any `` `include `` in it names a directory, or if two of its headers have the same name. Otherwise they go to `sources/include/`.
+- **Two headers with the same name** in different directories: Yosys, slang and Icarus Verilog take the one next to the source file. Icarus does since this version (`-grelative-include`). **Verilator always takes the first one**, and has no option to change that, so its lint and simulations can use another header than the synthesis. Rename one of them, or simulate with Icarus.
+- **Names (`UX-53`):** a name with letters outside of ASCII gets the 32-bit FNV-1a of its trimmed UTF-8 text as eight hex digits: `내 칩` is `project-663b34f6`, `다른 칩` is `project-c05b1cc5`, and `Chip 칩` is `chip-<hash>`. A preview in the UI has to compute the same.
+- **`PDN_TCL` and `FOOTPRINT_TCL`** are only in the schema of ORFS. LibreLane has no variables of these names. `PNR_SDC_FILE` is only in that of LibreLane. Preflight reports `missing_script` for a script that does not exist. With an own `PDN_TCL`, it no longer asks for the power connections of macros.
+
+### 5.3 Run snapshots (§1.3)
+- **The hard link goes to the copy in `outputs/<run_id>/`**, not to the result of the flow. ORFS writes `6_final.gds` with `cp` into the existing file, so a link to the result would show the layout of run #2 for run #1, which is what the snapshot is there to prevent. The copy exists anyway, so the snapshot takes no extra space. It stays if `outputs/` is deleted. If there is no such copy, or no hard links, it is a copy.
+- A program that writes into the file in `outputs/<run_id>/` changes the snapshot as well.
+- `.gds.markers.json` and `.def.cells` are next to the layout, so the viewer shows the violations and cells of that run.
+- `layout_snapshot_path` is empty if no stage with a layout has succeeded, for circuits, and for the points of sweeps and of the auto-tuner. A run to `synth` has none.
+- **`sources_fingerprint`** covers more than the sources, top module, PDK, backend and config: also macros, floorplan and analyses, and the content of all files that these name, such as an own SDC. The name of the project, its target and its testbenches make no difference. The order of keys does not either. There is no route for the fingerprint of the current state, so for now the UI can only compare runs with each other.
+- `config_snapshot` is `project.config` as it was sent, without defaults.
+- **Cleaning:** LibreLane has its results in `runs/openhighway`, next to the snapshots. With `keep_history=true`, these are deleted and the snapshots stay. When a run leaves the history (200 runs), its snapshot is deleted.
+
+### 5.4 Before a run (§1.4)
+- **Preflight (`UX-2`)** runs the checks of the Doctor on the target. New codes: `target_not_ready` (no Docker daemon, no login), `missing_tool`, and the warning `target_not_checked` if the target has not answered after 45 s, for example on a slow network. Quick Fixes switch to Docker, or give a command.
+- **Doctor (`UX-54`):** what depends on something that is missing is a `warning` that says `Not checked, because it needs '…', which is not ready`.
+- **Sweeps (`UX-14`):** `8`, `8.0` and `"8"` are the same value.
+- **Measurements (`#65`, `UX-45`):** nothing is enabled automatically. A measurement without a name, an expression or a matching analysis is a `400` that names it, and an error in Preflight. **Projects that have run with such measurements before now have to be corrected**, since these were ignored.
+- **SSH (`UX-38`):** the rule is `env.ssh_connection`. It tells apart: unknown host, no route, refused, timeout, login not accepted, unknown host key, changed host key, and a missing `ssh`. Doctor and Preflight give the same hints.
+- **Moving files (`UX-46`):** missing directories are created. If the move fails, they are removed again.

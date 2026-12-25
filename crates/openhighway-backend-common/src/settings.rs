@@ -136,12 +136,20 @@ impl<'a> Settings<'a> {
         Ok(text)
     }
 
-    /// Path of a constraint file in the workspace.
-    pub fn optional_sdc_file(&self, key: &str) -> Result<Option<String>> {
+    /// Path of a file in the workspace, with one of the extensions of the field.
+    pub fn optional_file(&self, key: &str) -> Result<Option<String>> {
+        let extensions = match self.value(key).1 {
+            ConfigFieldType::FilePath { extensions } => extensions.as_slice(),
+            _ => &[],
+        };
+        let kinds: Vec<String> = extensions.iter().map(|e| format!(".{e}")).collect();
         self.optional_checked(
             key,
-            &format!("'{key}' (a path of an .sdc file inside the workspace)"),
-            is_sdc_file,
+            &format!(
+                "'{key}' (a path of a {} file inside the workspace)",
+                kinds.join(" or ")
+            ),
+            |path| is_workspace_file(path, extensions),
         )
     }
 
@@ -235,10 +243,12 @@ fn is_verilog_value(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || "_'.+-".contains(c))
 }
 
-/// A `.sdc` file that cannot be outside of the workspace.
-fn is_sdc_file(path: &str) -> bool {
-    let is_sdc = path.rsplit_once('.');
-    is_sdc.is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("sdc"))
+/// Whether a path has one of the extensions and cannot be outside of the workspace.
+fn is_workspace_file(path: &str, extensions: &[String]) -> bool {
+    let is_kind = path
+        .rsplit_once('.')
+        .is_some_and(|(_, e)| extensions.iter().any(|known| known.eq_ignore_ascii_case(e)));
+    is_kind
         && is_plain_path(path)
         && !path.starts_with('/')
         && !path.split('/').any(|part| part == "..")

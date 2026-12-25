@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::macro_stubs::{MacroModule, macro_modules};
 use crate::run::blocking;
 use crate::script::tool_root;
+use crate::script_file;
 
 /// Result of a node that ran to completion. Failures are reported as `Err` instead, unless they leave results.
 #[derive(Debug, Default)]
@@ -40,6 +41,8 @@ pub struct ToolCheck {
     /// What to do if it is missing.
     pub hint: &'static str,
     pub command_hint: Option<&'static str>,
+    /// Id of the tool that this one comes with. If that is missing, only that is reported as an error.
+    pub part_of: Option<&'static str>,
 }
 
 /// How the synthesis of a backend reads the RTL of a project.
@@ -120,6 +123,12 @@ pub trait ExecutableBackend: FlowBackend {
     /// What the Environment Doctor looks for on the execution target.
     fn tool_checks(&self) -> Vec<ToolCheck> {
         vec![]
+    }
+
+    /// Where the project says that the tools are on the execution target. Goes before the location that the
+    /// target has.
+    fn tool_location(&self, _project: &ProjectManifest) -> Option<String> {
+        None
     }
 
     /// Checks a request for a Monte Carlo analysis. Fails with `Config` if it makes no sense, or if
@@ -285,7 +294,7 @@ impl ExecContext {
         env: BTreeMap<String, String>,
     ) -> Result<ExecOutput> {
         let req = self.request(program, args, env);
-        self.runtime.exec(req, self.log_tx.clone()).await
+        script_file::exec(&*self.runtime, req, self.log_tx.clone()).await
     }
 
     /// Runs a command and returns its stdout lines instead of logging them.
@@ -305,7 +314,7 @@ impl ExecContext {
             lines
         };
         let req = self.request(program, args, BTreeMap::new());
-        let (output, lines) = tokio::join!(self.runtime.exec(req, tx), collect);
+        let (output, lines) = tokio::join!(script_file::exec(&*self.runtime, req, tx), collect);
         Ok((output?, lines))
     }
 

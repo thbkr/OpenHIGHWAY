@@ -43,6 +43,9 @@ const RESERVED_VARIABLES: [&str; 23] = [
     "SHELL",
 ];
 
+/// Tcl scripts of the user, by the variable of ORFS, which is also the name of the setting.
+const SCRIPTS: [&str; 2] = ["PDN_TCL", "FOOTPRINT_TCL"];
+
 pub(crate) const CONFIG_MK: &str = "config.mk";
 pub(crate) const CONSTRAINT_SDC: &str = "constraint.sdc";
 const PADRING_TCL: &str = "padring.tcl";
@@ -138,7 +141,7 @@ pub(crate) fn generate(
             frontend += &format!("export SYNTH_SLANG_ARGS = {SLANG_SINGLE_UNIT}\n");
         }
     }
-    let custom_sdc = settings.optional_sdc_file("custom_sdc_file")?;
+    let custom_sdc = settings.optional_file("custom_sdc_file")?;
     let sdc_file = match &custom_sdc {
         Some(path) => format!("export SDC_FILE = {path}"),
         None => {
@@ -219,6 +222,13 @@ pub(crate) fn generate(
         }
         None => (design, clock_port),
     };
+    // They replace what comes from the floorplan editor.
+    let mut own_scripts = String::new();
+    for key in SCRIPTS {
+        if let Some(path) = settings.optional_file(key)? {
+            own_scripts += &format!("export {key} = {path}\n");
+        }
+    }
     let tuning = tuning(&settings, pdk)?;
     let extra = extra_variables(&settings)?;
 
@@ -232,7 +242,7 @@ pub(crate) fn generate(
          {frontend}\
          {sdc_file}\n\n\
          {size}\n\
-         {macros}\
+         {macros}{own_scripts}\
          export PLACE_DENSITY    = {density:.2}\n\
          export ABC_AREA         = {abc_area}\n\
          {tuning}{extra}",
@@ -437,7 +447,10 @@ fn is_plain_value_char(c: char) -> bool {
 pub(crate) fn input_files(project: &ProjectManifest, schema: &ConfigSchema) -> Result<Vec<String>> {
     let mut files = without_circuits(project).source_files;
     files.extend(macro_files(project));
-    files.extend(Settings::new(project, schema).optional_sdc_file("custom_sdc_file")?);
+    let settings = Settings::new(project, schema);
+    for key in ["custom_sdc_file"].iter().chain(&SCRIPTS) {
+        files.extend(settings.optional_file(key)?);
+    }
     Ok(files)
 }
 

@@ -197,8 +197,8 @@ pub(crate) fn unplaced_problems(
     problems.collect()
 }
 
-/// Whether the additional settings of the backend already say how macros are connected. Those of
-/// another backend may be left from before it was changed.
+/// Whether the settings of the backend already say how macros are connected. Those of another backend may
+/// be left from before it was changed.
 pub fn has_own_connections(project: &ProjectManifest) -> bool {
     let (key, names) = match project.backend_id.as_str() {
         // The second one is the name in OpenLane.
@@ -206,7 +206,13 @@ pub fn has_own_connections(project: &ProjectManifest) -> bool {
             "extra_json",
             &["PDN_MACRO_CONNECTIONS", "FP_PDN_MACRO_HOOKS"][..],
         ),
-        _ => ("extra_mk_vars", &["PDN_TCL"][..]),
+        _ => {
+            let script = project.config.get("PDN_TCL").and_then(Value::as_str);
+            if script.is_some_and(|path| !path.trim().is_empty()) {
+                return true;
+            }
+            ("extra_mk_vars", &["PDN_TCL"][..])
+        }
     };
     map_setting(project, key)
         .is_some_and(|settings| names.iter().any(|name| settings.contains_key(*name)))

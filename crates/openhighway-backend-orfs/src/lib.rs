@@ -72,6 +72,12 @@ impl FlowBackend for OrfsBackend {
         let text = |key, label, description| {
             optional(key, label, description, ConfigFieldType::String, None)
         };
+        let file = |key, label, description, extension: &str| {
+            let kind = ConfigFieldType::FilePath {
+                extensions: vec![extension.into()],
+            };
+            optional(key, label, description, kind, None)
+        };
         let area = |key, label, description| {
             optional(key, label, description, ConfigFieldType::String, Some("µm"))
         };
@@ -173,10 +179,11 @@ impl FlowBackend for OrfsBackend {
                             unit: Some("ns".into()),
                             advanced: false,
                         },
-                        text(
+                        file(
                             "custom_sdc_file",
                             "Custom SDC File",
                             "Constraints of your own, e.g. constraints/top.sdc. Replaces the generated ones, so clock port and period have no effect",
+                            "sdc",
                         ),
                         float(
                             "setup_slack_margin",
@@ -259,6 +266,18 @@ impl FlowBackend for OrfsBackend {
                             500.0,
                             0.5,
                             Some("µm"),
+                        ),
+                        file(
+                            "PDN_TCL",
+                            "Power Grid Script",
+                            "Tcl script that defines the power grid instead of the one of the platform, and connects the macros",
+                            "tcl",
+                        ),
+                        file(
+                            "FOOTPRINT_TCL",
+                            "Footprint Script",
+                            "Tcl script that places I/O pads and pins in the new floorplan. Replaces the padring of the floorplan editor",
+                            "tcl",
                         ),
                         ConfigField {
                             key: "place_density".into(),

@@ -10,6 +10,9 @@ mod fixes;
 mod macros;
 mod rules;
 mod scan;
+mod ssh;
+
+pub use ssh::{SshProblem, explain_ssh};
 
 /// Diagnostics in the order in which they should be solved: problems of the environment first,
 /// then those of the sources, then those of the layout.
@@ -37,6 +40,7 @@ fn analyze_with(
         read,
     };
     let mut diagnostics: Vec<FlowDiagnostic> = [
+        rules::connection,
         rules::environment,
         rules::rtl,
         rules::spice,

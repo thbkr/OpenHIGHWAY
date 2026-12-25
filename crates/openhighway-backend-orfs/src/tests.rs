@@ -437,6 +437,12 @@ fn a_power_grid_is_only_generated_if_it_is_needed() {
     let files = files.unwrap();
     assert!(!files.contains_key("pdn_macros.tcl"));
     assert!(files["config.mk"].contains("PDN_TCL = scripts/pdn.tcl\n"));
+    let files = with_power(|p| {
+        p.config.insert("PDN_TCL".into(), json!("scripts/pdn.tcl"));
+    });
+    let files = files.unwrap();
+    assert!(!files.contains_key("pdn_macros.tcl"));
+    assert!(files["config.mk"].contains("export PDN_TCL = scripts/pdn.tcl\n"));
 }
 
 #[test]
@@ -582,6 +588,31 @@ fn a_custom_sdc_file_replaces_the_generated_one() {
 }
 
 #[test]
+fn scripts_of_the_user_are_files_with_an_extension() {
+    let schema = OrfsBackend::new().config_schema();
+    let fields = || schema.sections.iter().flat_map(|section| &section.fields);
+    for (key, extension) in [
+        ("custom_sdc_file", "sdc"),
+        ("PDN_TCL", "tcl"),
+        ("FOOTPRINT_TCL", "tcl"),
+    ] {
+        let field = fields().find(|field| field.key == key).unwrap();
+        let wanted = json!({ "type": "file_path", "extensions": [extension] });
+        assert_eq!(json!(field.field_type), wanted, "{key}");
+    }
+
+    let mut project = sample_project();
+    let config = json!({ "PDN_TCL": "tcl/pdn.tcl", "FOOTPRINT_TCL": "tcl/pads.tcl" });
+    project.config.extend(config.as_object().unwrap().clone());
+    let mk = &config::generate(&project, &schema, None).unwrap().files["config.mk"];
+    assert!(mk.contains("\nexport PDN_TCL = tcl/pdn.tcl\nexport FOOTPRINT_TCL = tcl/pads.tcl\n"));
+    assert_eq!(
+        config::input_files(&project, &schema).unwrap(),
+        ["src/counter.v", "tcl/pdn.tcl", "tcl/pads.tcl"]
+    );
+}
+
+#[test]
 fn extra_variables_come_last() {
     let extra = json!({
         "extra_mk_vars": {
@@ -624,6 +655,10 @@ fn rejects_unsafe_advanced_settings() {
         json!({"custom_sdc_file": "/etc/top.sdc"}),
         json!({"custom_sdc_file": "top.tcl"}),
         json!({"custom_sdc_file": "a b.sdc"}),
+        json!({"PDN_TCL": "../pdn.tcl"}),
+        json!({"PDN_TCL": "pdn.sdc"}),
+        json!({"FOOTPRINT_TCL": "/etc/pads.tcl"}),
+        json!({"FOOTPRINT_TCL": "$(X).tcl"}),
         json!({"core_aspect_ratio": 6}),
         json!({"core_margin": -1}),
         json!({"min_routing_layer": "met1 met2"}),
@@ -1123,6 +1158,53 @@ mod flow {
         let some = outputs(&partial.record);
         assert!(some.iter().any(|n| n == "3_place.def"), "{some:?}");
         assert!(!some.iter().any(|n| n.starts_with("6_")), "{some:?}");
+    }
+
+    #[tokio::test]
+    async fn runs_keep_their_settings_and_layouts() {
+        let ws = Workspace::new("snapshots");
+        let read = |path: &str| std::fs::read_to_string(ws.0.join(path)).unwrap();
+        let first = run(&ws, project(), None).await.record;
+        assert!(first.succeeded);
+        assert_eq!(first.config_snapshot, Some(project().config));
+        assert_eq!(first.target_node_id, None);
+        let snapshot = first.layout_snapshot_path.unwrap();
+        let dir = format!(".openhighway-work/proj-1/runs/{}", first.run_id);
+        assert_eq!(snapshot, format!("{dir}/6_final.gds"));
+        assert!(ws.0.join(format!("{snapshot}.markers.json")).is_file());
+        let layout = read(&snapshot);
+
+        // The same inputs again, but only a part of the flow.
+        let partial = run(&ws, project(), Some("place")).await.record;
+        assert_eq!(partial.target_node_id.as_deref(), Some("place"));
+        assert_eq!(partial.sources_fingerprint, first.sources_fingerprint);
+        let placed = partial.layout_snapshot_path.unwrap();
+        assert!(placed.ends_with(&format!("{}/3_place.def", partial.run_id)));
+        assert_eq!(read(&placed), "place database\n");
+        assert_eq!(read(&format!("{placed}.cells")), "MACRO cell\n");
+
+        // Tools may write into the existing files.
+        let results = format!(
+            ".openhighway-work/proj-1/results/{}/{}/base",
+            first.pdk,
+            project().top_module
+        );
+        for file in ["6_final.gds", "3_place.def"] {
+            std::fs::write(ws.0.join(&results).join(file), "of the next run").unwrap();
+        }
+        assert_eq!(read(&snapshot), layout);
+        assert_eq!(read(&placed), "place database\n");
+
+        let mut changed = project();
+        let utilization = changed.config.insert("core_utilization".into(), json!(51));
+        assert_ne!(utilization, Some(json!(51)));
+        // There is no layout after the synthesis.
+        let other = run(&ws, changed.clone(), Some("synth")).await.record;
+        assert!(other.succeeded);
+        assert_ne!(other.sources_fingerprint, first.sources_fingerprint);
+        assert_eq!(other.config_snapshot, Some(changed.config));
+        assert_eq!(other.layout_snapshot_path, None);
+        assert_eq!(read(&snapshot), layout);
     }
 
     #[tokio::test]

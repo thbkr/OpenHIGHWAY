@@ -16,7 +16,8 @@ use openhighway_rtl::{gate_level_sources, testbench_top};
 use openhighway_runtime::agent_protocol::check_relative_path;
 use openhighway_runtime::{ExecRequest, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{
-    Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
+    Workspace, include_dirs, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
+    work_dir,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -30,6 +31,7 @@ use crate::live_log::{LiveLog, Output};
 use crate::manager::lock;
 use crate::pdk;
 use crate::script::{self, IMAGES};
+use crate::script_file;
 
 /// Testbenches without `$finish` never end by themselves.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -40,7 +42,7 @@ const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
 /// Pause between two batches of output, which limits the rate of events.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Must be changed whenever other things are built from the same sources.
-const CACHE_VERSION: &str = "4";
+const CACHE_VERSION: &str = "5";
 
 const SCRIPT: &str = include_str!("rtl_sim.sh");
 // Its exit codes. Those of the simulation itself are passed on.
@@ -386,7 +388,7 @@ impl Simulation {
         let finished = {
             let run = async {
                 let record = record(rx, &mark, &mut report, &mut outcome.result, log);
-                tokio::join!(runtime.exec(request, tx), record).0
+                tokio::join!(script_file::exec(runtime, request, tx), record).0
             };
             tokio::pin!(run);
             // The script limits the simulation itself. This is for compilers that hang.
@@ -557,10 +559,13 @@ impl Simulation {
             self.files.clone()
         };
         let mut includes: Vec<String> = Vec::new();
-        for file in &self.files {
-            let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
-            let option = format!("-I{parent}");
-            if (is_verilog_header(file) || is_verilog(file)) && !includes.contains(&option) {
+        let rtl = self.files.iter();
+        let rtl = rtl.filter(|file| is_verilog_header(file) || is_verilog(file));
+        let parents = rtl.map(|file| file.rsplit_once('/').map_or(".", |(parent, _)| parent));
+        let around = include_dirs(&self.files);
+        for dir in parents.chain(around.iter().map(String::as_str)) {
+            let option = format!("-I{dir}");
+            if !includes.contains(&option) {
                 includes.push(option);
             }
         }

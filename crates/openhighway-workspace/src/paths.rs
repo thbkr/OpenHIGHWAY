@@ -54,6 +54,26 @@ pub fn is_verilog_header(path: &str) -> bool {
     has_extension(path, &["vh", "svh", "h", "inc"])
 }
 
+/// Where the tools look for headers: in the directories of all headers among some files, and in those
+/// around them that are named like `include`, because `` `include "bus/defs.vh" `` starts there.
+pub fn include_dirs(files: &[String]) -> Vec<String> {
+    let mut dirs: Vec<String> = Vec::new();
+    for file in files.iter().filter(|file| is_verilog_header(file)) {
+        let own = file.rsplit_once('/').map_or(".", |(dir, _)| dir);
+        let around = own.rmatch_indices('/').map(|(end, _)| &own[..end]);
+        let around = around.filter(|dir| {
+            let name = dir.rsplit('/').next().unwrap_or(dir).to_ascii_lowercase();
+            ["include", "includes", "inc"].contains(&name.as_str())
+        });
+        for dir in std::iter::once(own).chain(around) {
+            if !dirs.iter().any(|known| known == dir) {
+                dirs.push(dir.into());
+            }
+        }
+    }
+    dirs
+}
+
 /// Files that are named as SystemVerilog, including headers.
 pub fn is_systemverilog(path: &str) -> bool {
     has_extension(path, &["sv", "svh"])

@@ -39,6 +39,7 @@ use crate::regression::{ActiveRegressions, Regression, saved_regressions};
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
+use crate::script_file::remove_stale_scripts;
 use crate::slurm;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 use crate::tapeout::Tapeout;
@@ -61,6 +62,10 @@ struct ActiveRun {
 /// How long a request to cancel a simulation, LVS, LEC, regression or Monte Carlo analysis waits for its
 /// end.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
+
+/// How long the checks before a run wait for the execution target. Commands of a busy cluster can stay in
+/// the queue for longer, which is no reason against a run.
+const TARGET_WAIT: Duration = Duration::from_secs(45);
 
 /// Simulations or comparisons in progress, by project.
 pub(crate) type ActiveJobs = Arc<Mutex<HashMap<String, ActiveJob>>>;
@@ -178,6 +183,7 @@ impl RunManager {
         workspace_root: PathBuf,
         backends: impl IntoIterator<Item = Arc<dyn ExecutableBackend>>,
     ) -> Self {
+        remove_stale_scripts(&workspace_root);
         Self {
             workspace_root: RwLock::new(workspace_root),
             backends: backends.into_iter().map(|b| (b.info().id, b)).collect(),
@@ -208,6 +214,7 @@ impl RunManager {
 
     /// Changes the project directory for future runs. Active ones keep theirs.
     pub fn set_workspace_root(&self, workspace_root: PathBuf) {
+        remove_stale_scripts(&workspace_root);
         let root = self.workspace_root.write();
         *root.unwrap_or_else(PoisonError::into_inner) = workspace_root;
     }
@@ -223,7 +230,7 @@ impl RunManager {
             Some(id) => vec![&**self.backend(id)?],
             None => self.backends().collect(),
         };
-        Ok(doctor::examine(target, self.workspace_root(), &backends).await)
+        Ok(doctor::examine(target, self.workspace_root(), &backends, None).await)
     }
 
     /// All backends, ordered by id.
@@ -237,34 +244,42 @@ impl RunManager {
             .ok_or_else(|| CoreError::NotFound(format!("backend '{id}'")))
     }
 
-    /// Like [`openhighway_rtl::preflight`], which only knows the settings of digital projects. For
-    /// others, the backend checks them.
-    pub fn preflight(
+    /// Finds out whether a run of a project could begin: checks its files and settings, and whether the
+    /// execution target has the tools, as [`Self::run_doctor`] does. Dropping the future stops it.
+    pub async fn preflight(
         &self,
-        workspace: &Workspace,
-        request: &PreflightRequest,
+        workspace: Workspace,
+        request: PreflightRequest,
     ) -> Result<PreflightResponse> {
-        let mut response = openhighway_rtl::preflight(workspace, request)?;
-        let project = &request.project;
-        if !matches!(project.domain, DesignDomain::Digital)
-            && let Ok(backend) = self.backend(&project.backend_id)
-            && let Err(e) = backend
-                .generate_config(project)
-                .and_then(|_| backend.check_files(project, workspace))
-        {
-            let detail = match e {
-                CoreError::Config(detail) => detail,
-                e => e.to_string(),
-            };
-            response.ready = false;
-            response.issues.push(PreflightIssue {
-                severity: DiagnosticSeverity::Error,
-                code: "invalid_config".into(),
-                title: "Setting is not valid".into(),
-                detail,
-                quick_fix: None,
-            });
-        }
+        let backend = self.backend(&request.project.backend_id).cloned().ok();
+        let target = request.project.target.clone();
+        let location = backend
+            .as_ref()
+            .and_then(|backend| backend.tool_location(&request.project));
+        let checked = {
+            let backend = backend.clone();
+            blocking(move || check_project(&workspace, &request, backend.as_deref()))
+        };
+        let Some(backend) = &backend else {
+            return checked.await;
+        };
+        let backends = [&**backend];
+        let examined = doctor::examine(
+            &target,
+            self.workspace_root(),
+            &backends,
+            location.as_deref(),
+        );
+        let examined = tokio::time::timeout(TARGET_WAIT, examined);
+        let (response, report) = tokio::join!(checked, examined);
+        let mut response = response?;
+        let issues = match report {
+            Ok(report) => doctor::issues(report, &target, &**backend),
+            Err(_) => vec![doctor::no_answer(TARGET_WAIT)],
+        };
+        let is_error = |issue: &PreflightIssue| issue.severity == DiagnosticSeverity::Error;
+        response.ready &= !issues.iter().any(is_error);
+        response.issues.extend(issues);
         Ok(response)
     }
 
@@ -1083,7 +1098,11 @@ impl RunManager {
         };
         let root = self.workspace_root();
         // Goes on if the client disconnects, and so does the claim.
-        blocking(move || clean_work_dir(&root, &claim.project_id, keep_history)).await
+        blocking(move || {
+            remove_stale_scripts(&root);
+            clean_work_dir(&root, &claim.project_id, keep_history)
+        })
+        .await
     }
 
     /// Cancels everything that runs, refuses new requests, and waits until every process has been
@@ -1130,6 +1149,37 @@ impl RunManager {
         };
         let _ = tokio::time::timeout(CANCEL_WAIT, all_ended).await;
     }
+}
+
+/// Like [`openhighway_rtl::preflight`], which only knows the settings of digital projects. For others, the
+/// backend checks them.
+fn check_project(
+    workspace: &Workspace,
+    request: &PreflightRequest,
+    backend: Option<&dyn ExecutableBackend>,
+) -> Result<PreflightResponse> {
+    let mut response = openhighway_rtl::preflight(workspace, request)?;
+    let project = &request.project;
+    if !matches!(project.domain, DesignDomain::Digital)
+        && let Some(backend) = backend
+        && let Err(e) = backend
+            .generate_config(project)
+            .and_then(|_| backend.check_files(project, workspace))
+    {
+        let detail = match e {
+            CoreError::Config(detail) => detail,
+            e => e.to_string(),
+        };
+        response.ready = false;
+        response.issues.push(PreflightIssue {
+            severity: DiagnosticSeverity::Error,
+            code: "invalid_config".into(),
+            title: "Setting is not valid".into(),
+            detail,
+            quick_fix: None,
+        });
+    }
+    Ok(response)
 }
 
 pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

@@ -27,7 +27,10 @@ pub(crate) struct Template {
     sources: &'static [(&'static str, &'static str)],
 }
 
-const COUNTER: (&str, &str) = ("rtl/counter.v", include_str!("templates/counter/counter.v"));
+const COUNTER: (&str, &str) = (
+    "sources/rtl/counter.v",
+    include_str!("templates/counter/counter.v"),
+);
 
 const TEMPLATES: [Template; 3] = [
     Template {
@@ -88,7 +91,7 @@ const TEMPLATES: [Template; 3] = [
             })
         },
         sources: &[(
-            "spice/opamp.spice",
+            "sources/analog/opamp.spice",
             include_str!("templates/opamp/opamp.spice"),
         )],
     },
@@ -137,7 +140,7 @@ pub(crate) fn create(
         "" => template.name,
         name => name,
     };
-    let stem = file_stem(name).unwrap_or_else(|| template.file_stem.into());
+    let stem = file_stem(name);
     let path = inside(&format!("{stem}.{OHW_EXTENSION}"));
 
     let now = Utc::now();
@@ -188,15 +191,29 @@ pub(crate) fn create(
     Ok((path, project))
 }
 
-/// File name for a project name: `My Chip (v2)` becomes `my_chip_v2`.
-pub(crate) fn file_stem(name: &str) -> Option<String> {
+/// File name for a project name: `My Chip (v2)` becomes `my_chip_v2`. Names with letters that a file name
+/// should not have get a hash instead of them, so that they stay different: `project-1f2e3d4c`.
+pub(crate) fn file_stem(name: &str) -> String {
     let words = name.split(|c: char| !c.is_ascii_alphanumeric() && c != '-');
     let words: Vec<String> = words
         .map(|w| w.trim_matches('-').to_ascii_lowercase())
         .filter(|w| !w.is_empty())
         .collect();
     let stem: String = words.join("_").chars().take(64).collect();
-    (!stem.is_empty()).then_some(stem)
+    let is_complete = !name.chars().any(|c| !c.is_ascii() && c.is_alphanumeric());
+    match stem.as_str() {
+        "" => format!("project-{}", short_hash(name)),
+        stem if is_complete => stem.into(),
+        stem => format!("{stem}-{}", short_hash(name)),
+    }
+}
+
+/// 32-bit FNV-1a of the UTF-8 text, which is easy to compute in the UI as well.
+fn short_hash(text: &str) -> String {
+    let hash = text.trim().bytes().fold(0x811c_9dc5_u32, |hash, byte| {
+        (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+    });
+    format!("{hash:08x}")
 }
 
 /// Projects with the same id would share their results.

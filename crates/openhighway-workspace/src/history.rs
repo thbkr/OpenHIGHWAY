@@ -5,6 +5,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::snapshots::delete_snapshot;
 use crate::{atomic, work_dir};
 
 /// Records include the markers of violations, so the file would grow without a limit.
@@ -62,6 +63,13 @@ pub fn append_run(workspace_root: &Path, record: &RunRecord) -> Result<()> {
     };
     runs.retain(|run| run.run_id != record.run_id);
     runs.push(record.clone());
-    runs.drain(..runs.len().saturating_sub(MAX_RUNS));
-    Ok(atomic::write_path(&path, &serde_json::to_vec(&runs)?)?)
+    let kept = runs.split_off(runs.len().saturating_sub(MAX_RUNS));
+    atomic::write_path(&path, &serde_json::to_vec(&kept)?)?;
+    for run in runs {
+        // Nobody can open it any more. If it cannot be deleted, it only takes up space.
+        if run.layout_snapshot_path.is_some() {
+            let _ = delete_snapshot(workspace_root, &record.project_id, &run.run_id);
+        }
+    }
+    Ok(())
 }

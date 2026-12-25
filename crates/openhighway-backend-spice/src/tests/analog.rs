@@ -152,10 +152,7 @@ fn configured_analyses_run_one_after_the_other() {
 #[test]
 fn projects_without_configured_analyses_are_unchanged() {
     let before = decks(&sample_project());
-    let mut project = configured(vec![], vec![measure("x", "tran", "max v(out)")]);
-    assert_eq!(decks(&project), before);
-    project.analog_setup = Some(AnalogSetupConfig::default());
-    assert_eq!(decks(&project), before);
+    assert_eq!(decks(&configured(vec![], vec![])), before);
     // Otherwise, there is a preview of the testbench.
     let files = decks(&configured(vec![OP], vec![]));
     assert_eq!(files.len(), before.len() + 1);
@@ -288,6 +285,33 @@ fn rejects_invalid_or_unsafe_analyses() {
     ];
     let result = SpiceBackend::new().generate_config(&configured(vec![TRAN], twice));
     assert!(result.unwrap_err().to_string().contains("defined twice"));
+}
+
+#[test]
+fn measurements_are_never_ignored() {
+    let problem = |analyses, measurement| {
+        let project = configured(analyses, vec![measurement]);
+        match SpiceBackend::new().generate_config(&project) {
+            Err(CoreError::Config(problem)) => problem,
+            other => panic!("{other:?}"),
+        }
+    };
+    let gain = || measure("gain", "ac", "max vdb(out)");
+    for analyses in [vec![], vec![TRAN]] {
+        let text = problem(analyses, gain());
+        assert!(
+            text.contains("'gain' belongs to an analysis of type 'ac'"),
+            "{text}"
+        );
+    }
+    for analyses in [vec![], vec![TRAN]] {
+        let text = problem(analyses.clone(), measure(" ", "tran", "max v(out)"));
+        assert!(text.contains("'max v(out)' has no name"), "{text}");
+        let text = problem(analyses, measure("peak", "tran", " "));
+        assert!(text.contains("'peak': it has no expression"), "{text}");
+    }
+    let nothing = configured(vec![], vec![]);
+    assert!(Setup::of(&nothing).unwrap().is_empty());
 }
 
 #[test]

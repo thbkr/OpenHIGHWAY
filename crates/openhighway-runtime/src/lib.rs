@@ -25,7 +25,7 @@ mod ssh;
 pub use console::hide_console_window;
 pub use docker::{CONTAINER_WORKSPACE, DockerImageFamily, DockerRuntime};
 pub use locate::find_program;
-pub use orphans::remove_orphaned_containers;
+pub use orphans::{ProcessTag, remove_orphaned_containers};
 use process::StreamedProcess;
 pub use ssh::{SshRemoteRuntime, SshTarget};
 
@@ -53,6 +53,12 @@ pub struct ExecOutput {
 #[async_trait]
 pub trait ExecutionRuntime: Send + Sync {
     fn kind_name(&self) -> &'static str;
+
+    /// The workspace root if commands run right there, also if they see it through a mount. `None` if
+    /// they run in a copy on another computer.
+    fn local_root(&self) -> Option<&Path> {
+        None
+    }
 
     /// Verifies that the target (local binary, Docker daemon, or SSH agent) is reachable.
     async fn health_check(&self) -> Result<String>;
@@ -131,6 +137,10 @@ impl LocalRuntime {
 impl ExecutionRuntime for LocalRuntime {
     fn kind_name(&self) -> &'static str {
         "local"
+    }
+
+    fn local_root(&self) -> Option<&Path> {
+        Some(&self.workspace_root)
     }
 
     async fn health_check(&self) -> Result<String> {

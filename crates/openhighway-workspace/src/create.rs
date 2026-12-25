@@ -22,6 +22,11 @@ use crate::projects::{ProjectScope, ProjectStore};
 use crate::templates::{file_stem, unique_id};
 
 const SOURCES_DIR: &str = "sources";
+const RTL_DIR: &str = "sources/rtl";
+/// Where synthesis, lint and simulators look for headers.
+const INCLUDE_DIR: &str = "sources/include";
+/// Netlists, and schematics with their symbols.
+const ANALOG_DIR: &str = "sources/analog";
 const SIM_DIR: &str = "sim";
 const CONSTRAINTS_DIR: &str = "constraints";
 const MACROS_DIR: &str = "macros";
@@ -202,13 +207,13 @@ fn subcircuits(texts: &[String]) -> Vec<&str> {
     names
 }
 
-/// Whether a file is included with a directory in front, so that it has to stay where it is.
-fn includes_directories(text: &str) -> bool {
-    text.lines().any(|line| {
-        let file = line.trim_start().strip_prefix("`include");
-        let file = file.and_then(|rest| rest.split('"').nth(1));
-        file.is_some_and(|file| file.trim_start_matches("./").contains('/'))
-    })
+/// The files that a text includes with a directory in front, such as `../include/defs.vh`.
+fn includes_with_directories(text: &str) -> impl Iterator<Item = &str> {
+    let files = text.lines().filter_map(|line| {
+        let file = line.trim_start().strip_prefix("`include")?;
+        Some(file.split('"').nth(1)?.trim_start_matches("./"))
+    });
+    files.filter(|file| file.contains('/'))
 }
 
 /// What the files say about the design.
@@ -443,6 +448,112 @@ fn legacy_part(inner: &str) -> &str {
     rest
 }
 
+/// The name of a file without directories.
+fn file_name(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// The directories of a path without characters that the tools do not support. The file keeps its name.
+fn plain_dirs(path: &str) -> String {
+    let Some((dirs, name)) = path.rsplit_once('/') else {
+        return path.into();
+    };
+    let dirs = dirs.split('/').map(|dir| {
+        let plain = |c: char| {
+            if is_plain_path(&format!("_{c}")) {
+                c
+            } else {
+                '_'
+            }
+        };
+        let dir: String = dir.chars().map(plain).collect();
+        // It would look like an option.
+        match dir.strip_prefix('-') {
+            Some(rest) => format!("_{rest}"),
+            None => dir,
+        }
+    });
+    format!("{}/{name}", dirs.collect::<Vec<_>>().join("/"))
+}
+
+/// The directory of the project for each file, by what is in it. `texts` belong to the files in the same
+/// order.
+fn directories(imports: &[Import], texts: &[String], domain: DesignDomain) -> Vec<&'static str> {
+    let is_used_by = |name: &str, is_kind: fn(&str) -> bool| {
+        let mut others = imports.iter().zip(texts);
+        others.any(|(other, text)| is_kind(&other.inner) && text.contains(name))
+    };
+    let directory = |import: &Import| {
+        let name = file_name(&import.inner);
+        match import.folder {
+            Folder::Sources => {}
+            folder => return folder.name(),
+        }
+        if is_verilog(name) {
+            RTL_DIR
+        } else if is_circuit(name) || domain == DesignDomain::Analog {
+            ANALOG_DIR
+        } else if is_ambiguous(name) && is_used_by(name, is_circuit) && !is_used_by(name, is_rtl) {
+            // Netlists have such files as well.
+            ANALOG_DIR
+        } else if is_verilog_header(name) {
+            INCLUDE_DIR
+        } else {
+            SOURCES_DIR
+        }
+    };
+    let mut directories: Vec<&str> = imports.iter().map(directory).collect();
+
+    // Headers of an imported directory stay next to its RTL if they are found by their place in it, or if
+    // there are several with the same name.
+    let is_header = |i: &usize| directories[*i] == INCLUDE_DIR && imports[*i].is_copied;
+    let mut count: HashMap<String, usize> = HashMap::new();
+    for i in (0..imports.len()).filter(is_header) {
+        let name = file_name(&imports[i].inner).to_lowercase();
+        *count.entry(name).or_default() += 1;
+    }
+    let mut fixed: HashSet<usize> = HashSet::new();
+    for (i, (import, text)) in imports.iter().zip(texts).enumerate() {
+        let is_repeated = || is_header(&i) && count[&file_name(&import.inner).to_lowercase()] > 1;
+        let includes = || includes_with_directories(text).next().is_some();
+        if (import.is_listed && is_rtl(&import.inner) && includes()) || is_repeated() {
+            fixed.insert(import.chosen);
+        }
+    }
+    let stays: Vec<usize> = (0..imports.len())
+        .filter(is_header)
+        .filter(|i| !imports[*i].is_chosen && fixed.contains(&imports[*i].chosen))
+        .collect();
+    for i in stays {
+        directories[i] = RTL_DIR;
+    }
+    directories
+}
+
+/// The places in the new project that have a file.
+#[derive(Default)]
+struct Places(HashSet<String>);
+
+impl Places {
+    /// Names differ in more than case, for the sake of Windows and macOS.
+    fn key(directory: &str, path: &str) -> String {
+        format!("{directory}/{path}").to_lowercase()
+    }
+
+    fn is_free(&self, directory: &str, path: &str) -> bool {
+        !self.0.contains(&Self::key(directory, path))
+    }
+
+    /// Takes the first path that is free. There always is one with a number in front of the last one.
+    fn take(&mut self, directory: &str, mut paths: Vec<String>) -> String {
+        let last = paths.pop().expect("there is at least one path");
+        let numbered = (2..).map(|number| format!("{number}/{last}"));
+        let mut paths = paths.into_iter().chain([last.clone()]).chain(numbered);
+        let path = paths.find(|path| self.0.insert(Self::key(directory, path)));
+        format!("{directory}/{}", path.expect("numbers do not end"))
+    }
+}
+
 /// Decides where each file goes. `texts` belong to the files in the same order.
 fn place(
     imports: &mut [Import],
@@ -461,13 +572,6 @@ fn place(
     // Files in one of them already have their place.
     let inside_folder =
         |real: &Path| folders.map(|folder| real.starts_with(project_dir.join(folder.name())));
-    let keeps_directories: HashSet<usize> = imports
-        .iter()
-        .zip(texts)
-        .filter(|(import, text)| import.is_listed && includes_directories(text))
-        .map(|(import, _)| import.chosen)
-        .collect();
-
     for import in imports.iter_mut() {
         let inside = import.real.strip_prefix(&destination.real_root).ok();
         if inside_folder(&import.real).contains(&true)
@@ -491,35 +595,93 @@ fn place(
         import.is_copied = true;
     }
 
-    let name_of = |path: &str| path.rsplit('/').next().unwrap_or(path).to_string();
-    // Names in one folder differ in more than case, for the sake of Windows and macOS.
-    let mut count: HashMap<(Folder, String), usize> = HashMap::new();
-    let copied = |import: &&mut Import| import.is_copied;
-    for import in imports.iter_mut().filter(copied) {
-        let name = name_of(&import.inner).to_lowercase();
-        *count.entry((import.folder, name)).or_default() += 1;
-    }
-    let mut taken: HashSet<String> = HashSet::new();
-    for import in imports.iter_mut().filter(copied) {
-        let name = name_of(&import.inner).to_lowercase();
-        let is_unique = count[&(import.folder, name)] == 1;
-        let mut path = match is_unique && !keeps_directories.contains(&import.chosen) {
-            true => legacy_part(&import.inner).to_string(),
-            false => import.inner.clone(),
-        };
-        // Two directories may have the same file inside.
-        let mut number = 1;
-        while !taken.insert(format!("{}/{}", import.folder.name(), path.to_lowercase())) {
-            number += 1;
-            let chosen = Path::new(request.import_paths[import.chosen].trim());
-            let chosen = chosen.file_name().unwrap_or_default().to_string_lossy();
-            path = match (chosen == import.inner.as_str(), number) {
-                (false, 2) => format!("{chosen}/{}", import.inner),
-                _ => format!("{number}/{}", import.inner),
-            };
+    let directories = directories(imports, texts, request.domain);
+    let copied: Vec<usize> = (0..imports.len())
+        .filter(|i| imports[*i].is_copied)
+        .collect();
+    // Imported directories with RTL or circuits look the same in the project.
+    let (trees, others): (Vec<usize>, Vec<usize>) = copied.iter().partition(|i| {
+        !imports[**i].is_chosen && [RTL_DIR, ANALOG_DIR].contains(&directories[**i])
+    });
+    let name_of_chosen = |chosen: usize| {
+        let name = Path::new(request.import_paths[chosen].trim()).file_name();
+        name.map(|name| name.to_string_lossy().into_owned())
+    };
+    let mut places = Places::default();
+    let mut paths: Vec<(usize, String)> = Vec::new();
+    for chosen in 0..request.import_paths.len() {
+        let tree = || trees.iter().filter(|i| imports[**i].chosen == chosen);
+        let numbers = (2..).map(|number| format!("{number}/"));
+        let prefixes = std::iter::once(String::new())
+            .chain(name_of_chosen(chosen).map(|name| plain_dirs(&format!("{name}/"))))
+            .chain(numbers);
+        let path = |prefix: &str, i: usize| format!("{prefix}{}", plain_dirs(&imports[i].inner));
+        // All of them move if one has to, because they may know each other by their places.
+        let mut prefixes = prefixes
+            .filter(|prefix| tree().all(|i| places.is_free(directories[*i], &path(prefix, *i))));
+        let prefix = prefixes.next().expect("numbers do not end");
+        for i in tree() {
+            let path = places.take(directories[*i], vec![path(&prefix, *i)]);
+            paths.push((*i, path));
         }
-        import.path = destination.inside(&format!("{}/{path}", import.folder.name()));
-        import.file.target = PathBuf::from(&import.path);
+    }
+
+    // The other files are sorted by their role.
+    let mut count: HashMap<(&str, String), usize> = HashMap::new();
+    for i in &others {
+        let name = file_name(&imports[*i].inner).to_lowercase();
+        *count.entry((directories[*i], name)).or_default() += 1;
+    }
+    let keeps_directories: HashSet<usize> = imports
+        .iter()
+        .zip(texts)
+        .filter(|(import, text)| {
+            import.is_listed && includes_with_directories(text).next().is_some()
+        })
+        .map(|(import, _)| import.chosen)
+        .collect();
+    let included: HashSet<&str> = texts
+        .iter()
+        .flat_map(|text| includes_with_directories(text))
+        .map(|path| path.trim_start_matches("../"))
+        .filter(|path| path.contains('/') && is_plain_path(path))
+        .collect();
+    for i in others {
+        let (import, directory) = (&imports[i], directories[i]);
+        let name = file_name(&import.inner);
+        let is_unique = count[&(directory, name.to_lowercase())] == 1;
+        let mut candidates: Vec<String> = Vec::new();
+        if directory == INCLUDE_DIR {
+            // So that `include "bus/defs.vh"` finds it.
+            let real = portable(&import.real);
+            let mut included = included.iter().filter(|path| {
+                let before = real.strip_suffix(**path);
+                before.is_some_and(|before| before.ends_with('/'))
+            });
+            candidates.extend(included.next().map(|path| path.to_string()));
+        }
+        if import.is_chosen {
+            if is_unique {
+                candidates.push(name.into());
+            }
+            let parent = import.real.parent().and_then(Path::file_name);
+            let parent = parent.map(|parent| parent.to_string_lossy());
+            candidates.extend(parent.map(|parent| plain_dirs(&format!("{parent}/{name}"))));
+            candidates.push(name.into());
+        } else {
+            if is_unique && !keeps_directories.contains(&import.chosen) {
+                candidates.push(plain_dirs(legacy_part(&import.inner)));
+            }
+            candidates.push(plain_dirs(&import.inner));
+            let around = name_of_chosen(import.chosen);
+            let around = around.map(|around| plain_dirs(&format!("{around}/{}", import.inner)));
+            candidates.extend(around);
+        }
+        paths.push((i, places.take(directory, candidates)));
+    }
+    for (i, path) in paths {
+        imports[i].path = destination.inside(&path);
+        imports[i].file.target = PathBuf::from(&imports[i].path);
     }
 }
 
@@ -581,7 +743,7 @@ impl ProjectStore {
         let backend_id = required(&request.backend_id, "the backend")?;
         let pdk = required(&request.pdk, "the PDK")?;
         let destination = self.destination(&request.destination_dir, temporary)?;
-        let slug = file_stem(name).unwrap_or_else(|| "project".into());
+        let slug = file_stem(name);
         let path = destination.inside(&format!("{slug}.{OHW_EXTENSION}"));
         // `Path::exists` is false for links that lead nowhere.
         if destination.root.join(&path).symlink_metadata().is_ok() {
@@ -648,7 +810,15 @@ impl ProjectStore {
         std::fs::create_dir_all(&destination.root).map_err(failed(&request.destination_dir))?;
         let workspace = Workspace::open(&destination.root)?;
         check_free(&workspace, &imports)?;
-        for folder in [SOURCES_DIR, SIM_DIR, CONSTRAINTS_DIR, LOGS_DIR, OUTPUTS_DIR] {
+        let parts: &[&str] = match request.domain {
+            DesignDomain::Digital => &[RTL_DIR, INCLUDE_DIR, SIM_DIR, MACROS_DIR],
+            DesignDomain::Analog => &[ANALOG_DIR],
+            DesignDomain::MixedSignal => &[RTL_DIR, INCLUDE_DIR, ANALOG_DIR, SIM_DIR, MACROS_DIR],
+        };
+        for folder in parts
+            .iter()
+            .chain(&[CONSTRAINTS_DIR, LOGS_DIR, OUTPUTS_DIR])
+        {
             let folder = destination.inside(folder);
             let created = workspace.dir.create_dir_all(&folder);
             created.map_err(failed(&folder))?;

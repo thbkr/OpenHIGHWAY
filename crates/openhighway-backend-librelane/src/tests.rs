@@ -401,6 +401,15 @@ fn with_settings(settings: Value) -> Result<Value> {
 }
 
 #[test]
+fn constraints_are_a_file_with_an_extension() {
+    let schema = LibreLaneBackend::new().config_schema();
+    let mut fields = schema.sections.iter().flat_map(|section| &section.fields);
+    let field = fields.find(|field| field.key == "PNR_SDC_FILE").unwrap();
+    let wanted = json!({ "type": "file_path", "extensions": ["sdc"] });
+    assert_eq!(json!(field.field_type), wanted);
+}
+
+#[test]
 fn advanced_settings_have_the_types_that_librelane_expects() {
     let config = with_settings(json!({
         "VERILOG_DEFINES": "SYNTHESIS DEPTH=16",
