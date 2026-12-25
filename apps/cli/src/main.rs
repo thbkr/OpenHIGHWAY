@@ -214,7 +214,7 @@ enum Commands {
     Trr {
         /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
-        /// The report (.html) [default: outputs/<top module>_trr_<time>.html]
+        /// The report (.html) [default: outputs/<project>/<top module>_trr_<time>.html]
         #[arg(long, value_name = "FILE")]
         output: Option<String>,
         /// Leave out the picture of the layout

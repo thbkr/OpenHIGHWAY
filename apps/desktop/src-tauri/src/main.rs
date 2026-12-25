@@ -275,7 +275,7 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
 async fn remove_orphaned_containers() {
     // Fails without Docker, which is optional.
     if let Ok(count @ 1..) = openhighway_executor::remove_orphaned_containers().await {
-        eprintln!("removed {count} containers of applications that crashed");
+        eprintln!("containers of crashed applications removed: {count}");
     }
 }
 

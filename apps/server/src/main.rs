@@ -101,7 +101,7 @@ async fn main() {
 async fn remove_orphaned_containers() {
     match openhighway_executor::remove_orphaned_containers().await {
         Ok(0) => {}
-        Ok(count) => tracing::info!("removed {count} containers of applications that crashed"),
+        Ok(count) => tracing::info!("containers of crashed applications removed: {count}"),
         // Docker is optional.
         Err(e) => tracing::debug!("no search for containers of earlier applications: {e}"),
     }
