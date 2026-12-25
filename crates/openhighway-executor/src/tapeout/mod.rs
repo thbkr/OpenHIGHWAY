@@ -9,9 +9,7 @@ use openhighway_core::{
 use openhighway_reports::design_report;
 use openhighway_rtl::lexer::is_identifier;
 use openhighway_runtime::{DockerImageFamily, build_runtime};
-use openhighway_workspace::{
-    OUTPUTS_DIR, Workspace, is_verilog_header, load_runs, portable_path, work_dir,
-};
+use openhighway_workspace::{OUTPUTS_DIR, Workspace, load_runs, work_dir};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -436,12 +434,14 @@ impl Tapeout {
             }
         }
         if request.include_sources {
-            let headers = self.headers();
+            // Without them, the sources are of no use.
+            let headers = self.rtl.as_ref().map(|rtl| rtl.headers(root));
             let constraints = SDC_SETTINGS
                 .iter()
                 .filter_map(|key| project.config.get(*key));
             let constraints = constraints.filter_map(Value::as_str).map(str::trim);
-            let sources = project.source_files.iter().chain(&headers);
+            let headers = headers.iter().flatten();
+            let sources = project.source_files.iter().chain(headers);
             let sources = sources.map(String::as_str).chain(constraints);
             for file in sources.filter(|file| !file.is_empty()) {
                 // The path must not lead out of the directory where the package is unpacked.
@@ -483,24 +483,6 @@ impl Tapeout {
             }
             Err(e) => warnings.push(format!("A file is not in the package: {e}.")),
         }
-    }
-
-    /// Files that the sources include. Without them, the sources are of no use.
-    fn headers(&self) -> Vec<String> {
-        let dirs = self.rtl.iter().flat_map(|rtl| &rtl.include_dirs);
-        let mut headers = Vec::new();
-        for dir in dirs {
-            let entries = self.workspace_root.join(dir).read_dir();
-            let paths = entries.into_iter().flatten().flatten();
-            let paths = paths.filter_map(|entry| {
-                let path = entry.path();
-                let relative = path.strip_prefix(&self.workspace_root).ok()?;
-                Some(portable_path(relative)).filter(|_| path.is_file())
-            });
-            headers.extend(paths.filter(|path| is_verilog_header(path)));
-        }
-        headers.sort();
-        headers
     }
 
     /// The project without names of computers and users, which are of no concern to others.

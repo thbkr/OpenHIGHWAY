@@ -190,7 +190,7 @@ What the types do not tell, and where the tools needed something else than plann
 - **`400`** without a final GDSII, or if `output_path` is outside of the workspace or does not end with `.zip`. **`409`** while the flow of the project runs, while another export runs, or if a file changes meanwhile. An existing file with the same name is replaced in one step, so it is never half written.
 - Results of another backend or PDK are never packed. The project may have been changed since its last run.
 - **`Final GDSII` fails** if an earlier step of the flow ran again after it, because the layout then does not belong to the netlist.
-- **`Formal LEC`:** a comparison of the netlist after place and route counts first, then one of the netlist after synthesis with a warning. If the RTL or the netlist has changed since, the item is `warn`.
+- **`Formal LEC`:** a comparison of the netlist after place and route counts first, then one of the netlist after synthesis with a warning. If the netlist, the RTL, or a header in its include directories has changed since the comparison began, the item is `warn`.
 - **`IR Drop`:** up to 5 % is `pass`, up to 10 % `warn`, and more is `fail`.
 - **`Timing Signoff`:** violations of slew and capacitance limits without negative slack are `warn`.
 - **`missing` does not block** `ready_for_tapeout`, as written in §4.1. ORFS has no LVS in its flow, for example, so that item is `missing` until LVS is run from the app. `warnings` lists everything that was not checked, and says if DRC was only checked by the router. The UI should show these next to the banner.

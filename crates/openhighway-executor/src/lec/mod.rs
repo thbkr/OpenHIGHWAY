@@ -232,6 +232,9 @@ impl Lec {
         let stage = self.request.target_stage;
         let project = &self.request.project;
         let runtime = build_runtime(&project.target, self.workspace_root.clone(), images);
+        // Before the tools read it. If it changes while they work, the result is not about the new one.
+        let (rtl, root) = (self.rtl.clone(), self.workspace_root.clone());
+        let rtl_sha256 = blocking(move || Ok(rtl_digest(&rtl, &root))).await?;
         let macros = self.macro_libraries();
         let files = self.rtl.files.iter().chain(&macros).chain(&self.netlist);
         // What is on the server only does not have to be sent there.
@@ -260,7 +263,7 @@ impl Lec {
         result.duration_ms = start.elapsed().as_millis() as u64;
         let saved = SavedLec {
             netlist_sha256: compared.value("sha256").map(String::from),
-            rtl_sha256: rtl_digest(&self.rtl, &self.workspace_root),
+            rtl_sha256,
             result: result.clone(),
         };
         let (root, id) = (self.workspace_root.clone(), project.id.clone());
@@ -431,13 +434,14 @@ fn is_remote(target: &ExecutionTargetConfig) -> bool {
     matches!(target, ExecutionTargetConfig::SshRemote { .. })
 }
 
-/// Changes if the RTL or the way to read it does. None if a file is missing.
+/// Changes if the RTL, a header that it can include, or the way to read it does. None if a file is
+/// missing.
 pub(crate) fn rtl_digest(rtl: &RtlOptions, workspace_root: &Path) -> Option<String> {
     let mut hash = Sha256::new();
     hash.update(format!("{rtl:?}\0"));
-    for file in &rtl.files {
+    for file in rtl.files.iter().chain(&rtl.headers(workspace_root)) {
         let content = std::fs::read(workspace_root.join(file)).ok()?;
-        hash.update(content.len().to_le_bytes());
+        hash.update(format!("{file}\0{}\0", content.len()));
         hash.update(content);
     }
     Some(format!("{:x}", hash.finalize()))

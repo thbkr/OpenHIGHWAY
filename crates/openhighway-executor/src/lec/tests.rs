@@ -152,5 +152,16 @@ fn the_digest_is_about_everything_that_is_read() {
     write("b.v", "module b; wire w; endmodule");
     assert_ne!(rtl_digest(&options, &root).unwrap(), first);
     assert_eq!(rtl_digest(&rtl(&["c.v"]), &root), None);
+
+    // Sources can include headers that are not among them.
+    std::fs::create_dir_all(root.join("inc")).unwrap();
+    write("inc/width.vh", "`define WIDTH 4");
+    let mut options = options;
+    options.include_dirs = vec!["inc".into()];
+    let first = rtl_digest(&options, &root).unwrap();
+    write("inc/notes.txt", "not read");
+    assert_eq!(rtl_digest(&options, &root).unwrap(), first);
+    write("inc/width.vh", "`define WIDTH 5");
+    assert_ne!(rtl_digest(&options, &root).unwrap(), first);
     std::fs::remove_dir_all(&root).unwrap();
 }
