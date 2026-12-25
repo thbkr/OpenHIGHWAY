@@ -1,6 +1,6 @@
 import type { FloorplanIssue, PadringGenerateRequest, PadringGenerateResponse } from "../contracts/protocol";
 import { edges } from "../floorplan";
-import { onEdge } from "../padring";
+import { onEdge } from "../padringModel";
 import { workspacePath, type WorkspaceClient } from "./workspace";
 
 export async function mockPadring(client: WorkspaceClient, req: PadringGenerateRequest): Promise<PadringGenerateResponse> {

@@ -3,7 +3,7 @@ import { ArrowDown, ArrowLeft, ArrowUp, Plus, X } from "lucide-react";
 import type { PadPlacement, PadRole, PadringPlan, PadringGenerateResponse, PinEdge, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { edges } from "./floorplan";
-import { addPad, initialRing, movePad, onEdge } from "./padring";
+import { addPad, initialRing, movePad, onEdge } from "./padringModel";
 
 const roles: Record<PadRole, string> = {
   digital_in: "Digital In", digital_out: "Digital Out", digital_inout: "Digital Inout", analog_io: "Analog IO",

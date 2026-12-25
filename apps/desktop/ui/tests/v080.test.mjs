@@ -9,7 +9,7 @@ const load = path => vite.ssrLoadModule("/src/" + path + ".ts");
 const { createClient } = await load("transport/client");
 const { MockTransport, projects: [project] } = await load("transport/mockClient");
 const { patchPlan } = await load("floorplan");
-const { addPad, movePad, onEdge, initialRing } = await load("padring");
+const { addPad, movePad, onEdge, initialRing } = await load("padringModel");
 const { mergeTunes, validKnobs } = await load("autoTuneModel");
 const target = { kind: "local" };
 const cosim = { project, digital_top: project.top_module, analog_netlist: "amp.spice", tran_stop_ns: 120,
