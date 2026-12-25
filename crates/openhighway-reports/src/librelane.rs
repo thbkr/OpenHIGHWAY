@@ -4,7 +4,9 @@ use openhighway_core::{DesignReport, Result};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-use crate::{Found, critical_paths, directories, modified, name, read, sta, yosys};
+use crate::corners::{Corner, corner_in_report};
+use crate::ir_drop::IrDrop;
+use crate::{Found, ReportedPath, critical_paths, directories, modified, name, read, sta, yosys};
 
 /// Liberty files of all PDKs that LibreLane supports use nanoseconds.
 const TIME_UNIT_NS: f64 = 1.0;
@@ -82,17 +84,50 @@ pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
         };
         times.push(time);
         report.stage = stage_of(&steps, step);
+        let config = json(&run.join("resolved.json")).unwrap_or_default();
+        let metrics = json(&step.dir.join("state_out.json"));
+        let metrics = metrics.and_then(|mut state| state.get_mut("metrics").map(Value::take));
+        let metrics = metrics.unwrap_or_default();
         let mut paths = Vec::new();
-        for corner in &corners {
-            for file in ["max.rpt", "min.rpt"] {
-                let text = read(&corner.join(file)).unwrap_or_default();
-                let found = sta::timing_paths(&text).into_iter();
-                paths.extend(found.map(|path| (path, TIME_UNIT_NS)));
-            }
+        for dir in &corners {
+            let [setup, hold] = ["max.rpt", "min.rpt"].map(|file| {
+                let text = read(&dir.join(file)).unwrap_or_default();
+                (corner_in_report(&text), sta::timing_paths(&text))
+            });
+            let corner = if *dir == step.dir {
+                let default = || config.get("DEFAULT_CORNER")?.as_str().map(String::from);
+                setup.0.or_else(default).unwrap_or_else(|| "default".into())
+            } else {
+                name(dir)
+            };
+            report
+                .sta_corners
+                .extend(summary(dir, &corner, &metrics, [&setup.1, &hold.1]));
+            let found = setup.1.into_iter().chain(hold.1);
+            paths.extend(found.map(|path| ReportedPath {
+                path,
+                unit: TIME_UNIT_NS,
+                corner: Some(corner.clone()),
+            }));
         }
+        // In the order of the configuration, which starts with the typical ones.
+        let order = config.get("STA_CORNERS").and_then(Value::as_array);
+        let order: Vec<&str> = order
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect();
+        let position = |name: &str| order.iter().position(|corner| *corner == name);
+        report.sta_corners.sort_by_cached_key(|corner| {
+            let position = position(&corner.corner_name);
+            (position.unwrap_or(order.len()), corner.corner_name.clone())
+        });
         report.critical_paths = critical_paths(paths);
-        report.power = power(&run, &corners);
+        report.power = power(&config, &corners);
         break;
+    }
+    if let Some(drop) = ir_drop(&run, &steps) {
+        report.ir_drop = drop.summaries(|corner| corner.into());
     }
     Ok(times
         .into_iter()
@@ -145,13 +180,64 @@ fn corners(step: &Path) -> Result<Vec<PathBuf>> {
     Ok(dirs)
 }
 
+fn json(path: &Path) -> Option<Value> {
+    serde_json::from_str(&read(path)?).ok()
+}
+
+/// Timing and power of a corner: from the metrics of the step, or else from its reports.
+fn summary(
+    dir: &Path,
+    name: &str,
+    metrics: &Value,
+    [setup, hold]: [&[sta::Path]; 2],
+) -> Option<openhighway_core::StaCornerSummary> {
+    let metric = |what: &str| metrics.get(format!("{what}__corner:{name}"))?.as_f64();
+    // `nom_tt_025C_1v80: 5.65`, below a title.
+    let reported = |file: &str| {
+        let text = read(&dir.join(file))?;
+        let mut lines = text.lines().rev();
+        lines.find_map(|line| line.rsplit_once(':')?.1.trim().parse::<f64>().ok())
+    };
+    let worst = |paths: &[sta::Path]| paths.iter().map(|path| path.slack).reduce(f64::min);
+    let corner = Corner {
+        setup_wns: metric("timing__setup__ws")
+            .or_else(|| reported("ws.max.rpt"))
+            .or_else(|| worst(setup)),
+        setup_tns: metric("timing__setup__tns").or_else(|| reported("tns.max.rpt")),
+        hold_wns: metric("timing__hold__ws")
+            .or_else(|| reported("ws.min.rpt"))
+            .or_else(|| worst(hold)),
+        hold_tns: metric("timing__hold__tns").or_else(|| reported("tns.min.rpt")),
+        max_slew_violations: metric("design__max_slew_violation__count"),
+        max_cap_violations: metric("design__max_cap_violation__count"),
+        total_power_mw: read(&dir.join("power.rpt")).and_then(|text| sta::power(&text)?.total_mw),
+    };
+    corner.summary(name, TIME_UNIT_NS)
+}
+
+/// Voltage drop of the last step that has analyzed it.
+fn ir_drop(run: &Path, steps: &[Step]) -> Option<IrDrop> {
+    let mut steps = steps.iter().rev();
+    let step = steps.find(|step| step.name.starts_with("openroad-irdrop"))?;
+    let mut drop = IrDrop::default();
+    let files = [
+        step.dir.join("or_metrics_out.json"),
+        run.join("final/metrics.json"),
+    ];
+    for file in files {
+        if drop.is_empty()
+            && let Some(metrics) = json(&file)
+        {
+            drop.add_metrics(&metrics, "");
+        }
+    }
+    drop.add_report(&read(&step.dir.join("irdrop.rpt")).unwrap_or_default());
+    Some(drop)
+}
+
 /// Power at the default corner. Unlike timing, the worst one would be misleading.
-fn power(run: &Path, corners: &[PathBuf]) -> Option<openhighway_core::PowerBreakdown> {
-    let config = read(&run.join("resolved.json"));
-    let config = config.and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let default = config
-        .as_ref()
-        .and_then(|c| c.get("DEFAULT_CORNER")?.as_str());
+fn power(config: &Value, corners: &[PathBuf]) -> Option<openhighway_core::PowerBreakdown> {
+    let default = config.get("DEFAULT_CORNER").and_then(Value::as_str);
     let is_default = |corner: &&PathBuf| Some(name(corner).as_str()) == default;
     let is_typical = |corner: &&PathBuf| name(corner).starts_with("nom_tt");
     let corner = corners.iter().find(is_default);
