@@ -4,6 +4,8 @@ import { listen } from "@tauri-apps/api/event";
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import type { WorkspaceClient } from "./workspace";
 import type {
+  LayoutSignoffOverlays, LayoutInspectRequest, LayoutInspectResponse, CdcAuditRequest, CdcAuditResponse,
+  SdcAuditRequest, SdcAuditResponse, TrrReportRequest, TrrReportResponse,
   LecRequest, LecResult, RegressionRequest, RegressionRecord, TapeoutExportRequest, TapeoutExportResponse,
   AnalogVerifyRequest, AnalogVerifyResult, AnalogPexRequest, AnalogPexResult,
   PackageAnalogMacroRequest, PackageAnalogMacroResponse,
@@ -67,6 +69,11 @@ export interface OpenHighwayClient extends WorkspaceClient {
   startRtlRegression(req: RegressionRequest): Promise<RegressionRecord>;
   cancelRtlRegression(regId: string): Promise<RegressionRecord>;
   listRtlRegressions(projectId: string): Promise<RegressionRecord[]>;
+  getLayoutOverlays(projectId: string): Promise<LayoutSignoffOverlays>;
+  inspectLayoutPoint(req: LayoutInspectRequest): Promise<LayoutInspectResponse>;
+  runCdcAudit(req: CdcAuditRequest): Promise<CdcAuditResponse>;
+  runSdcAudit(req: SdcAuditRequest): Promise<SdcAuditResponse>;
+  generateTrrReport(req: TrrReportRequest): Promise<TrrReportResponse>;
   exportTapeoutPackage(req: TapeoutExportRequest): Promise<TapeoutExportResponse>;
   getDesignReport(projectId: string): Promise<DesignReport>;
   inspectMacroLef(req: InspectMacroLefRequest): Promise<MacroLefInfo>;
@@ -272,6 +279,21 @@ class TauriTransport implements OpenHighwayClient {
   }
   listRtlRegressions(projectId: string) {
     return invoke<RegressionRecord[]>("list_rtl_regressions", { project_id: projectId });
+  }
+  getLayoutOverlays(projectId: string) {
+    return invoke<LayoutSignoffOverlays>("get_layout_overlays", { project_id: projectId });
+  }
+  inspectLayoutPoint(req: LayoutInspectRequest) {
+    return invoke<LayoutInspectResponse>("inspect_layout_point", { req });
+  }
+  runCdcAudit(req: CdcAuditRequest) {
+    return invoke<CdcAuditResponse>("run_cdc_audit", { req });
+  }
+  runSdcAudit(req: SdcAuditRequest) {
+    return invoke<SdcAuditResponse>("run_sdc_audit", { req });
+  }
+  generateTrrReport(req: TrrReportRequest) {
+    return invoke<TrrReportResponse>("generate_trr_report", { req });
   }
   exportTapeoutPackage(req: TapeoutExportRequest) {
     return invoke<TapeoutExportResponse>("export_tapeout_package", { req });
@@ -565,6 +587,21 @@ class HttpTransport implements OpenHighwayClient {
   }
   listRtlRegressions(projectId: string) {
     return this.json<RegressionRecord[]>(`/api/rtl/regression?project_id=${encodeURIComponent(projectId)}`);
+  }
+  getLayoutOverlays(projectId: string) {
+    return this.json<LayoutSignoffOverlays>("/api/viz/overlays/" + encodeURIComponent(projectId));
+  }
+  inspectLayoutPoint(req: LayoutInspectRequest) {
+    return this.json<LayoutInspectResponse>("/api/viz/inspect-point", "POST", req);
+  }
+  runCdcAudit(req: CdcAuditRequest) {
+    return this.json<CdcAuditResponse>("/api/rtl/cdc-audit", "POST", req);
+  }
+  runSdcAudit(req: SdcAuditRequest) {
+    return this.json<SdcAuditResponse>("/api/digital/sdc-audit", "POST", req);
+  }
+  generateTrrReport(req: TrrReportRequest) {
+    return this.json<TrrReportResponse>("/api/digital/trr-report", "POST", req);
   }
   exportTapeoutPackage(req: TapeoutExportRequest) {
     return this.json<TapeoutExportResponse>("/api/digital/tapeout-export", "POST", req);

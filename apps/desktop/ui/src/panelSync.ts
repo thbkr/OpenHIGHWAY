@@ -1,7 +1,7 @@
 import type { LecState } from "./useLec";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { DetachedPanelKind, FlowNode, LecTargetStage, LogLine, LvsResult, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
+import type { DetachedPanelKind, FlowNode, LecTargetStage, LogLine, LvsResult, SignoffOverlayMarker, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
 import type { SourceLocation } from "./Sources";
 
 export type Context = OpenedProject & {
@@ -26,6 +26,7 @@ export type Action =
   | { type: "dock"; panel: DetachedPanelKind }
   | { type: "show"; name: string; location?: SourceLocation }
   | { type: "edit"; project: ProjectManifest; saved?: ProjectManifest }
+  | { type: "probe"; marker: SignoffOverlayMarker }
   | { type: "review"; id?: string }
   | { type: "layout" | "waveforms"; doc: string }
   | { type: "runLvs" | "cancelLvs" }

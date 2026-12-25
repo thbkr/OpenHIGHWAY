@@ -1,15 +1,17 @@
+import { drawSignoff, type SignoffScene } from "./signoffCanvas";
+import { useCamera, useInspection, useSignoff, type Camera, type ViewOptions } from "./LayoutSignoff";
+import type { LayoutInspectRequest, SignoffOverlayMarker } from "./contracts/protocol";
 import { FloorplanEditor } from "./FloorplanEditor";
 import { Splitter } from "./Splitter";
 import { memo, useEffect, useMemo, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
-import type { ProjectManifest, ExternalViewerKind, ExternalViewerStatus, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, ViewportRequest } from "./contracts/protocol";
+import type { ProjectManifest, ExternalViewerKind, ExternalViewerStatus, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, RunRecord, ViewportRequest } from "./contracts/protocol";
 import { NetlistInspector } from "./NetlistInspector";
-import { attachRuler, matchesPreset, presets } from "./layoutTools";
+import { attachRuler, matchesPreset, presets, rulerPoint } from "./layoutTools";
 import type { OpenHighwayClient } from "./transport/client";
 
 const demo = "demo_soc";
 const defLayers = ["Core area", "Fill / tap", "Cells", "Macros", "Pins"];
-type Camera = { x: number; y: number; zoom: number };
 type Bounds = LayoutInfo["bounds_um"];
 
 function fit([x0, y0, x1, y1]: Bounds): Camera {
@@ -36,7 +38,7 @@ function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
   if (!Array.isArray(markers)) return [];
   return markers.filter(
     (m): m is OverlayMarker =>
-      (m?.kind === "drc_violation" || m?.kind === "timing_path") &&
+      (m?.kind === "drc_violation" || m?.kind === "timing_path" || m?.kind === "antenna_violation") &&
       typeof m.id === "string" &&
       typeof m.label === "string" &&
       (m.details === null || typeof m.details === "string") &&
@@ -46,7 +48,7 @@ function diagnostics(metrics?: RunMetrics): OverlayMarker[] {
   );
 }
 
-function focusMarker(marker: OverlayMarker, [left, bottom, right, top]: Bounds): Camera {
+function focusMarker(marker: SignoffOverlayMarker, [left, bottom, right, top]: Bounds): Camera {
   const [x0, y0, x1, y1] = marker.bounds_um;
   const zoom = 0.7 * Math.min((right - left) / (x1 - x0), (top - bottom) / (y1 - y0));
   return { ...fit(marker.bounds_um), zoom: Math.max(0.25, Math.min(128, zoom || 1)) };
@@ -69,28 +71,6 @@ function visibleLayersKey(visible?: ViewportRequest["visible_layers"]): string {
   return visible?.length ? visible.map(([l, d]) => `${l}/${d}`).join(",") : "*";
 }
 
-function drawMarkers(ctx: CanvasRenderingContext2D, width: number, height: number, bounds: Bounds, markers: OverlayMarker[]) {
-  const [left, bottom, right, top] = bounds;
-  const sx = width / (right - left);
-  const sy = height / (top - bottom);
-  const pixel = width / (ctx.canvas.clientWidth || width);
-  ctx.lineWidth = 2 * pixel;
-  for (const marker of markers) {
-    const [x0, y0, x1, y1] = marker.bounds_um;
-    const { x, y } = fit(marker.bounds_um);
-    // Match the renderer's upward Y axis and keep subpixel violations visible.
-    const w = Math.max(6 * pixel, (x1 - x0) * sx);
-    const h = Math.max(6 * pixel, (y1 - y0) * sy);
-    const px = (x - left) * sx - w / 2;
-    const py = (top - y) * sy - h / 2;
-    const color = marker.kind === "drc_violation" ? "#ff7889" : "#f3b95e";
-    ctx.fillStyle = color + "30";
-    ctx.strokeStyle = color;
-    ctx.fillRect(px, py, w, h);
-    ctx.strokeRect(px, py, w, h);
-  }
-}
-
 type FrameSnapshot = {
   canvas: HTMLCanvasElement;
   bounds: Bounds;
@@ -102,8 +82,11 @@ function Frame({
   info,
   camera,
   visible,
-  overlays,
-  markers,
+  scene,
+  inspect,
+  projectId,
+  animate,
+  remoteCamera,
   ruler = 0,
   move,
 }: {
@@ -111,8 +94,11 @@ function Frame({
   info: LayoutInfo;
   camera: Camera;
   visible?: ViewportRequest["visible_layers"];
-  overlays: boolean;
-  markers?: OverlayMarker[];
+  scene?: SignoffScene;
+  inspect?: (req: LayoutInspectRequest) => void;
+  projectId?: string;
+  animate?: Camera;
+  remoteCamera?: Camera;
   ruler?: number;
   move?: (c: Camera) => void;
 }) {
@@ -129,10 +115,10 @@ function Frame({
   sizeRef.current = size;
   const visibleRef = useRef(visible);
   visibleRef.current = visible;
-  const overlaysRef = useRef(overlays);
-  overlaysRef.current = overlays;
-  const markersRef = useRef(markers);
-  markersRef.current = markers;
+  const signoff = useRef<HTMLCanvasElement>(null);
+  const sceneRef = useRef(scene);
+  sceneRef.current = scene;
+  const transition = useRef(0);
   const moveRef = useRef(move);
   moveRef.current = move;
 
@@ -161,7 +147,7 @@ function Frame({
   }, [info, ruler]);
 
   const currentStyleKey = () =>
-    `${info.document_id}|${overlaysRef.current ? 1 : 0}|${visibleLayersKey(visibleRef.current)}`;
+    `${info.document_id}|${visibleLayersKey(visibleRef.current)}`;
 
   function flushCameraToReact() {
     const cam = liveCamera.current;
@@ -200,9 +186,7 @@ function Frame({
         ctx.drawImage(snap.canvas, dstX, dstY, dstW, dstH);
       }
     }
-    if (overlaysRef.current && markersRef.current) {
-      drawMarkers(ctx, width, height, target, markersRef.current);
-    }
+    if (signoff.current && sceneRef.current) drawSignoff(signoff.current, width, height, target, sceneRef.current);
     measurement.current?.draw(target);
   }
 
@@ -243,7 +227,8 @@ function Frame({
           height_px: reqH,
           world_bounds_um: reqBounds,
           visible_layers: visibleRef.current ?? [],
-          show_overlays: overlaysRef.current,
+          // Never bake markers into a cached bitmap. All marker filters are client-side.
+          show_overlays: false,
         };
 
         try {
@@ -251,7 +236,7 @@ function Frame({
           if (!mounted.current) break;
           if (pixels.length !== reqW * reqH * 4) throw new Error("Invalid RGBA8 frame length");
 
-          // Ignore frames rendered for an outdated layer/overlay selection, but always keep pan/zoom frames.
+          // Ignore frames rendered for an outdated layer selection, but always keep pan/zoom frames.
           if (reqStyleKey === currentStyleKey()) {
             const backing = offscreen.current ?? (offscreen.current = document.createElement("canvas"));
             if (backing.width !== reqW) backing.width = reqW;
@@ -312,21 +297,53 @@ function Frame({
   // Respond to external camera changes (Fit, Zoom +/- buttons, DRC marker jump, coordinate jump).
   useEffect(() => {
     if (camera === lastReported.current) return;
-    liveCamera.current = camera;
+    syncCamera.current = false;
+    cancelAnimationFrame(transition.current);
     if (settleTimer.current !== undefined) {
       window.clearTimeout(settleTimer.current);
       settleTimer.current = undefined;
     }
+    if (animate === camera && !matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      const from = liveCamera.current, start = performance.now();
+      const step = (now: number) => {
+        const t = 1 - Math.pow(1 - Math.min(1, Math.max(0, now - start) / 200), 3);
+        liveCamera.current = t === 1 ? camera : {
+          x: from.x + t * (camera.x - from.x), y: from.y + t * (camera.y - from.y),
+          zoom: from.zoom * Math.pow(camera.zoom / from.zoom, t),
+        };
+        present();
+        if (t < 1) transition.current = requestAnimationFrame(step);
+        else requestBackendRender(false);
+      };
+      transition.current = requestAnimationFrame(step);
+      return () => cancelAnimationFrame(transition.current);
+    }
+    liveCamera.current = camera;
     present();
-    requestBackendRender(false);
+    if (remoteCamera === camera) {
+      // A peer can send multiple HUD updates during a drag. Refine once when motion stops.
+      requestBackendRender(true);
+      settleTimer.current = window.setTimeout(() => {
+        settleTimer.current = undefined;
+        requestBackendRender(false);
+      }, WHEEL_SETTLE_MS);
+    } else requestBackendRender(false);
   }, [camera]);
 
-  // Respond to size, layer visibility, overlay toggle, or document/client changes.
+  // A scene edit never invalidates the binary bitmap or joins the backend render queue.
+  useEffect(() => {
+    const { width, height } = sizeRef.current;
+    if (scene && signoff.current && width && height) {
+      drawSignoff(signoff.current, width, height, worldBounds(info.bounds_um, liveCamera.current, width, height), scene);
+    }
+  }, [scene]);
+
+  // Respond to size, layer visibility, or document/client changes.
   useEffect(() => {
     if (!size.width || !size.height) return;
     present();
     requestBackendRender(false);
-  }, [client, info, visible, overlays, markers, size]);
+  }, [client, info, visible, size]);
 
   // Attach wheel listener once per document instead of tearing it down on every camera change.
   useEffect(() => {
@@ -334,6 +351,7 @@ function Frame({
     const canvas = ref.current!;
     function zoomAt(e: WheelEvent) {
       e.preventDefault();
+      cancelAnimationFrame(transition.current);
       const box = canvas.getBoundingClientRect();
       const cam = liveCamera.current;
       const zoom = Math.min(128, Math.max(0.25, cam.zoom * Math.exp(-e.deltaY * 0.002)));
@@ -375,10 +393,19 @@ function Frame({
       <canvas
         ref={ref}
         aria-label="Binary RGBA8 layout"
-        className={ruler ? "measuring" : undefined}
-        title={ruler ? "Click two points or drag to measure" : move ? "Scroll to zoom · Drag to pan" : undefined}
+        className={ruler || inspect ? "measuring" : undefined}
+        title={inspect ? "Click to inspect" : ruler ? "Click two points or drag to measure" : move ? "Scroll to zoom · Drag to pan" : undefined}
         onPointerDown={(e) => {
           if (ruler || !move || e.button !== 0) return;
+          if (inspect) {
+            const canvas = e.currentTarget;
+            const rect = canvas.getBoundingClientRect();
+            const bounds = worldBounds(info.bounds_um, liveCamera.current, canvas.width, canvas.height);
+            const [x_um, y_um] = rulerPoint((e.clientX - rect.left) / rect.width, (e.clientY - rect.top) / rect.height, bounds);
+            inspect({ document_id: info.document_id, project_id: projectId, visible_layers: visible,
+              x_um, y_um, radius_um: 2 * (bounds[2] - bounds[0]) / rect.width });
+            return;
+          }
           e.currentTarget.setPointerCapture(e.pointerId);
           if (settleTimer.current !== undefined) {
             window.clearTimeout(settleTimer.current);
@@ -391,6 +418,7 @@ function Frame({
         onPointerMove={(e) => {
           const d = drag.current;
           if (!move || !d) return;
+          if (!d.moved) cancelAnimationFrame(transition.current);
           d.moved = true;
           const s = scale(info.bounds_um, d.start, e.currentTarget.clientWidth, e.currentTarget.clientHeight);
           liveCamera.current = {
@@ -402,6 +430,7 @@ function Frame({
           requestBackendRender(true);
         }}
       />
+      {scene && <canvas ref={signoff} aria-hidden="true" className="signoff-overlay" />}
       {!!ruler && <>
         <canvas ref={overlay} aria-hidden="true" className="ruler-overlay" />
         <output ref={readout} className="ruler-readout" aria-label="Ruler measurement" />
@@ -418,8 +447,8 @@ const DocumentView = memo(function DocumentView({
   client,
   documentId,
   metrics,
-  preview,
-}: DocumentProps & { preview?: boolean }) {
+  view,
+}: DocumentProps & { view?: ViewOptions }) {
   const [info, setInfo] = useState<LayoutInfo>();
   const [error, setError] = useState("");
   useEffect(() => {
@@ -443,8 +472,8 @@ const DocumentView = memo(function DocumentView({
         {error || "Loading layout…"}
       </span>
     );
-  if (preview) return <Frame client={client} info={info} camera={fit(info.bounds_um)} overlays={false} />;
-  return <Viewer client={client} info={info} metrics={metrics} />;
+  if (!view) return <Frame client={client} info={info} camera={fit(info.bounds_um)} />;
+  return <Viewer view={view} client={client} info={info} metrics={metrics} />;
 });
 
 export function LayoutPreview({ client, documentId, open }: DocumentProps & { open: () => void }) {
@@ -454,7 +483,7 @@ export function LayoutPreview({ client, documentId, open }: DocumentProps & { op
         Layout preview <Expand size={15} />
       </span>
       {documentId && !/\.odb$/i.test(documentId)
-        ? <DocumentView key={documentId} client={client} documentId={documentId} preview />
+        ? <DocumentView key={documentId} client={client} documentId={documentId} />
         : <span className="layout-message">Open Layout</span>}
     </button>
   );
@@ -467,7 +496,8 @@ const viewers = [
   ["surfer", "Surfer"],
 ] as const;
 
-function ExtractedLayout({ client, project, odb_path }: {
+function ExtractedLayout({ client, project, odb_path, view }: {
+  view: ViewOptions;
   client: OpenHighwayClient; project: ProjectManifest; odb_path: string;
 }) {
   const [def, setDef] = useState("");
@@ -485,7 +515,7 @@ function ExtractedLayout({ client, project, odb_path }: {
   }, [client, project, odb_path]);
   if (error) return <div className="layout-message" role="alert">{error}</div>;
   if (!def) return <div className="layout-message" role="status">Extracting DEF from {odb_path}…</div>;
-  return <DocumentView client={client} documentId={def} />;
+  return <DocumentView client={client} documentId={def} view={view} />;
 }
 
 export function viewerProps(status?: ExternalViewerStatus, failed = false) {
@@ -496,8 +526,10 @@ export function viewerProps(status?: ExternalViewerStatus, failed = false) {
 }
 
 export function Layout({
-  client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument, update, locked,
+  view, runs, client, documentId: result, metrics, checkpoints, checkpointError, artifact, refresh, project, onDocument, update, locked,
 }: DocumentProps & {
+  view: ViewOptions;
+  runs: RunRecord[];
   update: (project: ProjectManifest) => void;
   locked: boolean;
   checkpoints: StageCheckpoint[];
@@ -531,6 +563,10 @@ export function Layout({
     [cp.def_path, cp.odb_path, cp.gds_path].flatMap((file) => file ? [{ label: cp.label, file }] : []),
   );
 
+  const runLayouts = runs.flatMap((run, i) => {
+    const file = layoutDocument(run.metrics);
+    return file ? [{ file, label: "Run #" + (i + 1) + " · " + run.label }] : [];
+  });
   const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
   const synth = /(^|[\\/])1_synth(?:[._-]|$)/i.test(documentId) || stage?.node_id === "synth" || stage?.label === "1_synth";
   const editor = mode === "floorplan";
@@ -582,6 +618,10 @@ export function Layout({
               Run result
             </button>
           )}
+          {!!runLayouts.length && <select aria-label="Run layout" value="" onChange={e => open(e.target.value)}>
+            <option value="" disabled>Run layouts</option>
+            {runLayouts.map(({ label, file }) => <option key={label} value={file}>{label}</option>)}
+          </select>}
           <select aria-label="Stage checkpoint" value={files.some((f) => f.file === documentId) ? documentId : ""}
             onChange={(e) => open(e.target.value)}>
             <option value="" disabled>Stage checkpoints</option>
@@ -620,9 +660,9 @@ export function Layout({
       ) : inspect ? (
         <NetlistInspector key={revision} client={client} projectId={project.id} />
       ) : /\.odb$/i.test(physical) ? (
-        <ExtractedLayout key={revision} client={client} project={project} odb_path={physical} />
+        <ExtractedLayout key={revision} client={client} project={project} odb_path={physical} view={view} />
       ) : (client.mode === "mock" && physical === demo) || /\.(def|gds|gdsii)$/i.test(physical) ? (
-        <DocumentView key={revision} client={client} documentId={physical}
+        <DocumentView key={revision} client={client} documentId={physical} view={view}
           metrics={documentId === result ? metrics : undefined} />
       ) : (
         <div className="layout-message">
@@ -637,28 +677,39 @@ function Viewer({
   client,
   info,
   metrics,
+  view,
 }: {
+  view: ViewOptions;
   client: OpenHighwayClient;
   info: LayoutInfo;
   metrics?: RunMetrics;
 }) {
   const { layers, bounds_um: bounds } = info;
   const [left, bottom, right, top] = bounds;
-  const markers = useMemo(() => diagnostics(metrics), [metrics]);
-  const [camera, move] = useState(() => fit(bounds));
+  const fallback = useMemo(() => diagnostics(metrics).map<SignoffOverlayMarker>(marker =>
+    ({ ...marker, severity: marker.kind === "drc_violation" ? "error" : "info" })), [metrics]);
+  const { camera, move, remoteCamera } = useCamera(fit(bounds), view);
+  const [animate, setAnimate] = useState<Camera>();
+  function focus(marker: SignoffOverlayMarker) {
+    const target = focusMarker(marker, bounds);
+    setAnimate(target);
+    move(target);
+  }
+  useEffect(() => { if (view.focus) focus(view.focus); }, [view.focus]);
+  const host = useRef<HTMLDivElement>(null);
   const [ruler, setRuler] = useState(0);
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]")) return;
-      if (event.key === "Escape") setRuler(0);
+      if (document.querySelectorAll(".layout").length > 1 && !host.current?.contains(document.activeElement)) return;
+      if (event.key === "Escape") { setRuler(0); inspection.enable(false); }
       if (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable]")) return;
-      if (event.key.toLowerCase() === "r") setRuler(n => n ? 0 : 1);
+      if (event.key.toLowerCase() === "r") toggleRuler();
     }
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
   }, []);
   const [hidden, setHidden] = useState<Set<string>>(new Set());
-  const [overlays, setOverlays] = useState(true);
   const visible = useMemo<ViewportRequest["visible_layers"]>(
     () =>
       hidden.size
@@ -666,6 +717,16 @@ function Viewer({
         : [],
     [hidden, layers],
   );
+  const inspection = useInspection(client, visible);
+  const sidebar = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (inspection.enabled && sidebar.current) sidebar.current.scrollTop = 0;
+  }, [inspection.enabled, inspection.hit]);
+  const { controls, scene } = useSignoff(client, view, fallback, inspection.hit, focus);
+  function toggleRuler() {
+    inspection.enable(false);
+    setRuler(n => n ? 0 : 1);
+  }
   function toggle(key: string) {
     const next = new Set(hidden);
     if (next.has(key)) next.delete(key);
@@ -674,7 +735,7 @@ function Viewer({
     setHidden(next.size === layers.length ? new Set() : next);
   }
   return (
-    <div className="layout">
+    <div className="layout" ref={host} tabIndex={-1}>
       <div className="viewport">
         <div className="strip">
           <strong title={info.document_id}>{info.top_cell}</strong>
@@ -682,36 +743,45 @@ function Viewer({
             {Number((right - left).toPrecision(6))} × {Number((top - bottom).toPrecision(6))} µm
           </small>
           <div className="spacer" />
-          <button aria-pressed={!!ruler} title="Ruler (R)" onClick={() => setRuler(n => n ? 0 : 1)}>
+          <button aria-pressed={!!ruler} title="Ruler (R)" onClick={toggleRuler}>
             <Ruler /> Ruler
           </button>
+          <button aria-pressed={inspection.enabled} onClick={() => {
+            setRuler(0);
+            inspection.enable(!inspection.enabled);
+          }}>Inspect</button>
           {/* Keep the toolbar height constant when the ruler toggles in a narrow pane. */}
           <button style={{ visibility: ruler ? "visible" : "hidden" }} disabled={!ruler}
             onClick={() => setRuler(n => n + 1)}>Clear</button>
-          <button
-            aria-label="Zoom out"
-            onClick={() => move({ ...camera, zoom: Math.max(0.25, camera.zoom / 1.5) })}
-          >
-            <Minus />
-          </button>
-          <code>{Math.round(camera.zoom * 100)}%</code>
-          <button
-            aria-label="Zoom in"
-            onClick={() => move({ ...camera, zoom: Math.min(128, camera.zoom * 1.5) })}
-          >
-            <Plus />
-          </button>
-          <button onClick={() => move(fit(bounds))}>
-            <Expand /> Fit
-          </button>
+          <div className="zoom-controls">
+            <button
+              aria-label="Zoom out"
+              onClick={() => move({ ...camera, zoom: Math.max(0.25, camera.zoom / 1.5) })}
+            >
+              <Minus />
+            </button>
+            <code>{Math.round(camera.zoom * 100)}%</code>
+            <button
+              aria-label="Zoom in"
+              onClick={() => move({ ...camera, zoom: Math.min(128, camera.zoom * 1.5) })}
+            >
+              <Plus />
+            </button>
+            <button onClick={() => move(fit(bounds))}>
+              <Expand /> Fit
+            </button>
+          </div>
         </div>
         <Frame
           client={client}
           info={info}
           camera={camera}
           visible={visible}
-          overlays={overlays}
-          markers={info.overlay_markers ? undefined : markers}
+          projectId={view.projectId}
+          inspect={inspection.enabled ? inspection.inspect : undefined}
+          scene={scene}
+          animate={animate}
+          remoteCamera={remoteCamera}
           ruler={ruler}
           move={move}
         />
@@ -726,7 +796,9 @@ function Viewer({
         </div>
       </div>
       <Splitter pane="layers" />
-      <div className="layers">
+      <div className="layers" ref={sidebar}>
+        {inspection.panel}
+        {controls}
         <h3>
           <Layers /> Layers <small>{layers.length - hidden.size}/{layers.length}</small>
           <button className="push" disabled={!hidden.size} onClick={() => setHidden(new Set())}>
@@ -751,38 +823,6 @@ function Viewer({
                 <i style={{ background: layer.color_hex }} />
                 <code>{name ? name + " (" + key + ")" : key}</code>
               </label>
-            );
-          })}
-        </div>
-        <label>
-          <input type="checkbox" checked={overlays} onChange={() => setOverlays(!overlays)} /> Show overlays
-          <small className="push">{info.overlay_markers || markers.length}</small>
-        </label>
-        <h3>
-          Diagnostics <small className="push">{markers.length}</small>
-        </h3>
-        <div className="diagnostics">
-          {!markers.length && (
-            <small>{info.overlay_markers ? "Marker details unavailable." : "No DRC or timing markers."}</small>
-          )}
-          {markers.map((marker) => {
-            const camera = focusMarker(marker, bounds);
-            const drc = marker.kind === "drc_violation";
-            return (
-              <button
-                key={marker.id}
-                title={marker.details ?? marker.label}
-                onClick={() => {
-                  setOverlays(true);
-                  move(camera);
-                }}
-              >
-                <span className={drc ? "red" : "amber"}>{drc ? "DRC" : "Timing"}</span>
-                {marker.label}
-                <code>
-                  {camera.x.toFixed(2)}, {camera.y.toFixed(2)} µm
-                </code>
-              </button>
             );
           })}
         </div>

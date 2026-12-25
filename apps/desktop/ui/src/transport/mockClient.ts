@@ -5,14 +5,14 @@ import { overlay } from "./mockWaveforms";
 import { topModuleError } from "../hdl";
 import { proControls } from "./mockProConfig";
 import { mockDigitalConfig } from "./mockDigitalConfig";
-import { MockDigital } from "./mockDigital";
+import { MockSignoff, inspectPoint } from "./mockSignoff";
 import { simulate } from "./simulate";
 import type { OpenHighwayClient } from "./client";
 import type {
   AnalogVerifyRequest, AnalogPexRequest, PackageAnalogMacroRequest,
   AnalogOpReportRequest, MonteCarloRequest, SchematicPreviewRequest, WaveformOverlayRequest,
   BackendInfo, ConfigField, ConfigSchema, FlowGraph, GeneratedConfigBundle,
-  HardwareProfile, LayoutInfo, ProjectManifest, ViewportRequest,
+  HardwareProfile, LayoutInspectRequest, LayoutInfo, ProjectManifest, ViewportRequest,
 } from "../contracts/protocol";
 
 export { projects, runs } from "../demo";
@@ -22,7 +22,7 @@ export { sampleSession } from "./simulate";
  * Standalone MockTransport so GPT can develop & iterate on the entire UI
  * without needing Docker, ORFS, or a running Rust backend.
  */
-export class MockTransport extends MockDigital implements OpenHighwayClient {
+export class MockTransport extends MockSignoff implements OpenHighwayClient {
   mode = "mock" as const;
 
   private physical = new MockPhysical(this, event => this.listeners.forEach(f => f(event)));
@@ -299,6 +299,11 @@ export class MockTransport extends MockDigital implements OpenHighwayClient {
   async cleanProjectWork(projectId: string, keepHistory = true) {
     if (this.simulation?.projectId === projectId) throw new Error("Wait for the active flow to finish before cleaning.");
     return this.cleanDigitalWork(projectId, keepHistory);
+  }
+
+  async inspectLayoutPoint(req: LayoutInspectRequest) {
+    await this.describeLayout(req.document_id);
+    return inspectPoint(req);
   }
 
   async describeLayout(documentId: string): Promise<LayoutInfo> {

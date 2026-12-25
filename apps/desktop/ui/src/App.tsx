@@ -23,7 +23,7 @@ import type {
   ConfigSchema, DetachedPanelKind, LecTargetStage,
   FlowGraph,
   GeneratedConfigBundle,
-  ProjectManifest, RtlScanReport,
+  ProjectManifest, RtlScanReport, SignoffOverlayMarker,
   QuickFixAction,
   OpenedProject,
   StageCheckpoint,
@@ -205,9 +205,13 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [showSources, setShowSources] = useState(false);
   const [checkpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
-  const [artifact, setArtifact] = useState(detached === "layout" ? route?.doc : undefined);
+  const [{ artifact, focus }, setLayoutTarget] = useState<{ artifact?: string; focus?: SignoffOverlayMarker }>({
+    artifact: detached === "layout" ? route?.doc : undefined,
+  });
   const [waveform, setWaveform] = useState(detached === "waveforms" ? route?.doc : undefined);
   const [remote, setRemote] = useState<Context>();
+  const [synced, setSynced] = useState(false);
+  const [compareSync, setCompareSync] = useState(false);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [checkpointRevision, reloadCheckpoints] = useState(0);
   const [catalog, setCatalog] = useState(() => demo
@@ -231,7 +235,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [maximized, maximize] = useState(false);
   const visible = (name: string) => tab === name || right === name;
   const pane = (name: string) => ({ className: "workspace", hidden: !visible(name),
-    "data-pane": name, style: { gridColumn: right === name ? 3 : 1 } });
+    "data-pane": name, style: { gridColumn: tab === name ? 1 : 3 } });
   function setTab(name: string) {
     if (detached) {
       if (name !== tab) link.send({ type: "show", name });
@@ -338,8 +342,9 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setRemote(value);
     if (flow.review !== value.review || (value.project.id !== project.id && value.review)) flow.selectRun(value.review);
     setStage(value.stage);
-    if (value.artifact !== artifact && (remote?.artifact !== value.artifact || value.project.id !== project.id)) {
-      setArtifact(value.artifact);
+    const switched = value.project.id !== project.id;
+    if (value.artifact !== artifact && (switched || (!synced && remote?.artifact !== value.artifact))) {
+      setLayoutTarget({ artifact: value.artifact });
       setLayoutRevision(n => n + 1);
     }
     if (remote?.waveform !== value.waveform) setWaveform(value.waveform);
@@ -355,6 +360,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         if (action.location) goTo(action.location);
         setTab(action.name);
         break;
+      case "probe": probe(action.marker); break;
       case "layout": viewArtifact(action.doc, false); break;
       case "waveforms": setWaveform(action.doc); break;
       case "edit":
@@ -380,7 +386,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   }
   function selectRun(id?: string) {
     if (detached) link.send({ type: "review", id });
-    setArtifact(undefined);
+    setLayoutTarget({});
     select(undefined);
     collapse(false);
     flow.selectRun(id);
@@ -433,9 +439,18 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     return () => { active = false; };
   }, [client, project.id, project.backend_id, opened, flow.running, checkpointRevision]);
 
-  function viewArtifact(path?: string, show = true) {
+  function probe(marker: SignoffOverlayMarker) {
+    if (detached) return link.send({ type: "probe", marker });
+    const latest = layoutDocument(flow.runs.at(-1)?.metrics);
+    const checkpoint = [...checkpoints].reverse().find(c => c.def_path || c.gds_path);
+    const path = latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
+    if (!path) return setProjectError("No physical layout is available for this marker.");
+    viewArtifact(path, true, marker);
+  }
+
+  function viewArtifact(path?: string, show = true, marker?: SignoffOverlayMarker) {
     if (detached) link.send({ type: "layout", doc: path ?? documentId });
-    setArtifact(path);
+    setLayoutTarget({ artifact: path, focus: marker });
     setLayoutRevision((n) => n + 1);
     if (show) setTab("Layout");
   }
@@ -465,6 +480,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   function loadProject({ project: next, path, runs }: OpenedProject) {
     if (!backends.some((b) => b.id === next.backend_id)) throw new Error("Unsupported project backend.");
     setTargets({});
+    setSynced(false);
+    setCompareSync(false);
     remember(next, path);
     setSnapshot(next);
     goTo(undefined);
@@ -479,7 +496,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     setSourceDirty(false);
     setProjectError("");
     setOpened((n) => n + 1);
-    setArtifact(undefined);
+    setLayoutTarget({});
     flow.restoreRuns(next.id, runs);
     change(next, false);
   }
@@ -574,7 +591,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
       void selectProject({ project: { ...example, target: project.target }, path: "" });
       return;
     }
-    setArtifact(undefined);
+    setLayoutTarget({});
     change({
       ...project,
       backend_id: id,
@@ -608,7 +625,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     check(undefined);
     select(id);
     collapse(false);
-    setArtifact(undefined);
+    setLayoutTarget({});
     if (current) flow.start(project, id);
   }
   function fix(action: QuickFixAction, rerun = false) {
@@ -646,6 +663,12 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     return "Ready";
   }
   const selection = { nodes, selected, select };
+  const comparing = tab === "Layout" && right === "Layout";
+  const layoutProps = {
+    client, project, update: change, locked, documentId, checkpoints, checkpointError, metrics,
+    refresh: () => reloadCheckpoints(n => n + 1),
+    runs: flow.runs,
+  };
   return (
     <div className={detached ? "detached" : "workbench"} data-nav-hidden={navHidden} data-dock={collapsed ? "collapsed" : maximized ? "maximized" : "normal"}>
       {detached ? <PanelBar panel={detached} name={project.name} path={projectPath}
@@ -657,7 +680,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
           preflight={() => check({ auto: false })}
           sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
           cleaned={() => {
-            setArtifact(undefined);
+            setLayoutTarget({});
             flow.resetRegressions();
             bumpCleanRevision(n => n + 1);
             reloadCheckpoints(n => n + 1);
@@ -781,7 +804,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
             <Columns2 />Split View
           </button>
           {right && <select value={right} aria-label="Right tab" onChange={e => secondary(e.target.value)}>
-            {tabs.map(([name]) => <option key={name} disabled={name === tab}>{name}</option>)}
+            {tabs.map(([name]) => <option key={name} disabled={name === tab && name !== "Layout"}>{name}</option>)}
           </select>}
         </nav>}
         {topError && tab !== "Flow Config" && (
@@ -821,6 +844,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               project={manifest} locked={locked} lec={lecState}
               command={stage => detached && remote ? link.send({ type: "lec", stage }) : runLec(stage)}
               progress={liveVerification ? displayLogs.at(-1)?.text : undefined}
+              probe={probe} jump={jump} generate={generate}
               openReport={path => jump({ path, generated: true })}
               physical={project.backend_id === "spice" && <Suspense fallback="Loading signoff…">
                 <AnalogSignoff client={client} project={project} update={change} locked={locked}
@@ -869,22 +893,20 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
               }} />
           </div>}
           {visible("Layout") && <div {...pane("Layout")}>
-            <Layout
-              update={change} locked={locked}
+            <Layout {...layoutProps}
+              view={{ projectId: project.id, focus, synced, setSynced }}
               onDocument={doc => {
-                setArtifact(doc);
-                if (detached) link.send({ type: "layout", doc });
+                setLayoutTarget({ artifact: doc });
+                if (detached && !synced) link.send({ type: "layout", doc });
               }}
               key={`${project.id}:${project.backend_id}:${flow.selected?.run_id ?? flow.runId}:${documentId}:${layoutRevision}`}
-              client={client}
-              documentId={documentId}
               artifact={artifact}
-              checkpoints={checkpoints}
-              checkpointError={checkpointError}
-              refresh={() => reloadCheckpoints((n) => n + 1)}
-              project={project}
-              metrics={metrics}
             />
+          </div>}
+          {comparing && <div className="workspace" data-pane="Layout comparison" style={{ gridColumn: 3 }}>
+            <Layout {...layoutProps} key={opened + ":" + cleanRevision}
+              view={{ projectId: project.id, synced: compareSync, setSynced: setCompareSync }}
+              artifact={artifact} onDocument={() => {}} />
           </div>}
           {(visible("Sources") || showSources) && (
             <div {...pane("Sources")}>

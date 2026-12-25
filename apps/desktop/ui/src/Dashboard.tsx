@@ -1,3 +1,8 @@
+import { Audits, type AuditProps } from "./Audits";
+import { TrrReport } from "./TrrReport";
+import { useOverlays } from "./LayoutSignoff";
+import { timingMarker } from "./signoffCanvas";
+import type { SignoffOverlayMarker } from "./contracts/protocol";
 import { DigitalTable } from "./DigitalTable";
 import { FormalLec, SignoffTables, Tapeout, type DigitalProps } from "./DigitalSignoff";
 import { DeviceInspector } from "./DeviceInspector";
@@ -326,7 +331,7 @@ function CornerMatrix({ corners }: { corners: AnalogCornerMetrics[] }) {
 }
 
 export function Dashboard({
-  physical,
+  physical, jump, generate, probe,
   lvs, lvsEnabled, lvsProgress,
   client,
   open,
@@ -339,7 +344,8 @@ export function Dashboard({
   selected,
   selectRun,
   live,
-}: Pick<Verification, "lvs"> & DigitalProps & {
+}: Pick<Verification, "lvs"> & DigitalProps & AuditProps & {
+  probe: (marker: SignoffOverlayMarker) => void;
   physical?: React.ReactNode;
   lvsEnabled: boolean;
   lvsProgress?: string;
@@ -359,7 +365,8 @@ export function Dashboard({
   const [pvt, setPvt] = useState(analog);
   const [details, showReport] = useState(false);
   if (details && digital) return <ReportPanel client={client} projectId={projectId}
-    revision={reportRevision} live={live} back={() => showReport(false)} />;
+    probe={probe} revision={reportRevision} live={live} back={() => showReport(false)} />;
+  const audits = digital && <Audits key={reportRevision} {...{ project, client, locked, jump, generate }} />;
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const latest = !selected || selected.run_id === runs.at(-1)?.run_id;
@@ -400,6 +407,7 @@ export function Dashboard({
           <FileChartColumn />Design Report
         </button>}
         {digital && <Tapeout {...{ project, client, locked }} />}
+        <TrrReport {...{ project, client, locked }} />
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
           <div className="checks">
@@ -424,6 +432,7 @@ export function Dashboard({
       {analog ? (
         <>
           {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
+          {audits}
           {summary && <CornerOverview summary={summary} />}
         </>
       ) : (
@@ -434,6 +443,7 @@ export function Dashboard({
             </div>}
             {latest && <LvsPanel lvs={lvs} />}
             {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
+            {audits}
             <Summary data={data} />
             {signoff && <SignoffChecks data={signoff} />}
           </div>
@@ -545,7 +555,8 @@ export function Dashboard({
   );
 }
 
-function ReportPanel({ client, projectId, revision, live, back }: {
+function ReportPanel({ client, projectId, revision, live, back, probe }: {
+  probe: (marker: SignoffOverlayMarker) => void;
   client: OpenHighwayClient;
   projectId: string;
   revision: number;
@@ -567,6 +578,10 @@ function ReportPanel({ client, projectId, revision, live, back }: {
     return () => { active = false; };
   }, [client, projectId, revision, live, retry]);
 
+  const overlays = useOverlays(client, projectId, retry + revision);
+  const paths = report?.critical_paths.slice(0, limit || undefined) ?? [];
+  const probes = paths.map(path => timingMarker(path, overlays.data?.markers ?? []));
+  const violations = overlays.data?.markers.filter(m => m.kind === "drc_violation" || m.kind === "antenna_violation");
   const hasCorners = report?.critical_paths.some(p => !!p.corner);
   const power = report?.power;
   const parts = [
@@ -614,13 +629,25 @@ function ReportPanel({ client, projectId, revision, live, back }: {
         {report.critical_paths.length ? <DigitalTable title="Critical Timing Paths"
           columns={["Rank", ...(hasCorners ? ["Corner"] : []), "Type", "Startpoint → Endpoint", "Slack (ns)",
             "Arrival (ns)", "Required (ns)", "Logic levels"]}
-          rows={report.critical_paths.slice(0, limit || undefined).map(p => [
+          onRowClick={i => { const marker = probes[i]; if (marker) probe(marker); }}
+          rows={paths.map((p, i) => [
             "#" + p.rank, ...(hasCorners ? [p.corner || "—"] : []), <span className="path-type">{p.path_type}</span>,
-            <code className="path-name">{p.startpoint} → {p.endpoint}</code>,
+            probes[i] ? <button className="probe-link path-name" title="Focus in Layout">{p.startpoint} → {p.endpoint}</button>
+              : <code className="path-name" title="No matching layout marker">{p.startpoint} → {p.endpoint}</code>,
             <span className={p.slack_ns < 0 ? "red" : "green"}>{fmt(p.slack_ns, 3, true)}</span>,
             fmt(p.arrival_ns, 3), fmt(p.required_ns, 3), p.logic_levels,
           ])} /> : <p>No timing paths available.</p>}
       </section>
+      {overlays.error && <small className="amber">Layout markers unavailable · {overlays.error}</small>}
+      {!!violations?.length && <section className="panel">
+        <h3 className="panel-title">Signoff Overlays</h3>
+        <DigitalTable title="Signoff Overlays" columns={["Marker", "Severity", "Rule", "Details"]}
+          onRowClick={i => probe(violations[i])} rows={violations.map(m => [
+            <button className="probe-link" title="Focus in Layout">
+              {m.kind === "drc_violation" ? "DRC" : "Antenna"} · {m.label}
+            </button>, m.severity, m.rule, m.details,
+          ])} />
+      </section>}
       <section className="panel">
         <h3 className="panel-title">Hierarchy Area Breakdown</h3>
         {report.hierarchy_area.length ? <div className="table-wrap">

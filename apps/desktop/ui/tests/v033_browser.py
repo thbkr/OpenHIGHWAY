@@ -47,6 +47,7 @@ responses = {
         combinational_count=290, cell_area_um2=523.75, top_module="frontend_core",
         cell_types=[dict(cell_name="sky130_fd_sc_hd__dfxtp_1", category="sequential", count=12)],
         modules=[dict(module_name="u_core", instance_count=302)], ports=[dict(name="data", direction="input", width=8)]),
+    "/api/viz/overlays/mychip": dict(project_id="mychip", markers=[], heatmaps=[]),
     "/api/viz/extract-odb": dict(def_path="cache/2_floorplan.def"),
     "/api/files/tree": [dict(name=p.split("/")[-1], path=p, is_dir=p in folders) for p in folders + files],
     "/api/files/read": dict(path=sources[0], content="package types_pkg; endpackage"),
