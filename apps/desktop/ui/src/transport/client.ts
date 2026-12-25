@@ -462,7 +462,7 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
-class HttpTransport implements OpenHighwayClient {
+export class HttpTransport implements OpenHighwayClient {
   mode = "http" as const;
 
   constructor(private readonly baseUrl = "") {}

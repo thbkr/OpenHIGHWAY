@@ -129,6 +129,33 @@ END ram_pdn`);
     this.put("wave.vcd", "$timescale 1ns $end\n");
   }
 
+  // The offline workspace exists only in memory. Carry saved files, never the
+  // workbench's unsaved edits, across a reload of this tab.
+  preserveForReload(path: string, project: ProjectManifest) {
+    const files = new Set([path, ...project.source_files, ...(project.sim_files ?? [])]);
+    for (const file of this.entries.keys()) {
+      if (file.startsWith(".openhighway-work/" + project.id + "/lec/")) files.add(file);
+    }
+    const entries = [...files].flatMap(file => {
+      const content = this.entries.get(file)?.content;
+      return content === undefined ? [] : [[file, content]];
+    });
+    try {
+      sessionStorage.setItem("openhighway.mock.files", JSON.stringify({ path, entries }));
+    } catch { /* Storage may be unavailable or full. */ }
+  }
+
+  restoreForReload(path: string) {
+    const key = "openhighway.mock.files";
+    const raw = sessionStorage.getItem(key);
+    if (!raw) return;
+    sessionStorage.removeItem(key);
+    const saved = JSON.parse(raw);
+    if (saved.path === path) {
+      for (const [file, content] of saved.entries) this.put(workspacePath(file), content);
+    }
+  }
+
   private require(path: string) {
     const entry = this.entries.get(path);
     if (!entry) throw new Error("Path not found: " + path);

@@ -2,6 +2,7 @@ import type { WaveformInfo, WaveformSignalInfo as Signal } from "./contracts/pro
 import type { Camera } from "./waveformCanvas";
 
 export function constant(signal: Signal) {
+  if (signal.domain === "digital" || /^dig_/i.test(signal.name)) return false;
   return signal.kind === "other" || /_pkg(?:\.|$)/i.test(signal.scope);
 }
 

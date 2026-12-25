@@ -1,3 +1,4 @@
+import { trialNumber } from "./autoTuneModel";
 import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
@@ -126,6 +127,18 @@ function Picker({
   );
 }
 
+function rememberSession(mode: string, path: string, manager = false) {
+  const key = "openhighway.project." + mode;
+  try {
+    if (path) sessionStorage.setItem(key, path);
+    else sessionStorage.removeItem(key);
+    if (mode === "mock") {
+      if (manager) sessionStorage.setItem("openhighway.mock.manager", "1");
+      else sessionStorage.removeItem("openhighway.mock.manager");
+    }
+  } catch { /* Storage can be disabled in the webview. */ }
+}
+
 async function loadServices() {
   const client = await createClient();
   const [hw, backends] = await Promise.all([client.probeHardware(), client.listBackends()]);
@@ -133,16 +146,39 @@ async function loadServices() {
   return { client, hw, backends, demo };
 }
 
+type Services = Awaited<ReturnType<typeof loadServices>>;
+
+async function restoreSession({ client, backends, demo }: Services): Promise<OpenedProject | undefined> {
+  if (detached) return;
+  let path: string | null = null;
+  try {
+    if (demo && sessionStorage.getItem("openhighway.mock.manager")) return;
+    path = sessionStorage.getItem("openhighway.project." + client.mode);
+  } catch { /* Use the normal start screen if storage is unavailable. */ }
+  if (!path) return demo ? { project: demo.projects[0], path: "", runs: demo.runs } : undefined;
+  try {
+    if (demo && client instanceof demo.MockTransport) client.restoreForReload(path);
+    const opened = await client.openProject(path);
+    if (backends.some(b => b.id === opened.project.backend_id)) return opened;
+  } catch { /* The project may have moved since the last page load. */ }
+  rememberSession(client.mode, "", true);
+}
+
 export function App() {
   const [initial, setInitial] = useState<OpenedProject>();
   const [busy, setBusy] = useState(false);
-  const [services, connect] = useState<Awaited<ReturnType<typeof loadServices>>>();
+  const [services, connect] = useState<Services>();
   const [error, fail] = useState("");
   useEffect(() => {
     let active = true;
     loadServices()
-      .then((value) => {
-        if (active) connect(value);
+      .then(async value => {
+        if (!active) return;
+        const opened = await restoreSession(value);
+        if (active) {
+          setInitial(opened);
+          connect(value);
+        }
       })
       .catch((e) => {
         if (active) fail(String(e));
@@ -179,8 +215,6 @@ export function App() {
         close={() => void services.client.closeDetachedWindow("panel-" + detached)} />
       <p className="empty">{error || "Waiting for the main window to share its project…"}</p>
     </div>;
-  if (services.demo)
-    return <Workbench {...services} initial={{ project: services.demo.projects[0], path: "", runs: services.demo.runs }} />;
   if (!initial) return <>
     <ProjectTools client={services.client} backends={services.backends} locked={busy} setBusy={setBusy}
       reportError={fail} confirmSwitch={() => true} opened={value => {
@@ -189,13 +223,28 @@ export function App() {
       }} />
     {error && <div role="alert" className="error">{error}<button onClick={() => fail("")}>Dismiss</button></div>}
   </>;
-  return <Workbench {...services} initial={initial} />;
+  return <Workbench {...services} initial={initial} toManager={() => {
+    rememberSession(services.client.mode, "", true);
+    setInitial(undefined);
+    void services.client.setWindowTitle("OpenHIGHWAY").catch(() => {});
+  }} />;
 }
 
-function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<typeof loadServices>> & { initial: OpenedProject }) {
+function Workbench({ client, hw, backends, demo, initial, toManager }: Services & {
+  initial: OpenedProject; toManager?: () => void;
+}) {
   const first = initial.project;
   const [projectPath, bind] = useState(initial.path);
+  useEffect(() => {
+    if (!detached) rememberSession(client.mode, projectPath);
+  }, [client.mode, projectPath]);
   const [snapshot, setSnapshot] = useState(first);
+  useEffect(() => {
+    if (detached || !projectPath || !demo || !(client instanceof demo.MockTransport)) return;
+    const preserve = () => client.preserveForReload(projectPath, snapshot);
+    window.addEventListener("pagehide", preserve);
+    return () => window.removeEventListener("pagehide", preserve);
+  }, [client, demo, projectPath, snapshot]);
   const [sourceDirty, setSourceDirty] = useState(false);
   const [opened, setOpened] = useState(0);
   const [location, goTo] = useState<SourceLocation | undefined>(
@@ -217,8 +266,10 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
   const [compareSync, setCompareSync] = useState(false);
   const [layoutRevision, setLayoutRevision] = useState(0);
   const [checkpointRevision, reloadCheckpoints] = useState(0);
-  const [catalog, setCatalog] = useState(() => demo
-    ? demo.projects.map(project => ({ project, path: "" })) : [{ project: first, path: projectPath }]);
+  const [catalog, setCatalog] = useState(() => [
+    { project: first, path: projectPath },
+    ...(demo?.projects ?? []).filter(p => p.id !== first.id).map(project => ({ project, path: "" })),
+  ]);
   const [sourceBusy, setSourceBusy] = useState(false);
   const [projectBusy, setProjectBusy] = useState(false);
   const [projectError, setProjectError] = useState("");
@@ -671,6 +722,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
     if (!flow.connected) return "Connecting to events…";
     if (flow.cancelling) return "Cancelling…";
     if (flow.running) return client.mode === "mock" ? "Simulating" : "Running";
+    const tune = flow.tunes.find(run => !run.completed && !run.cancelled);
+    if (tune) return "Auto-Tuning · Trial " + trialNumber(tune) + " / " + tune.max_trials;
     return "Ready";
   }
   const selection = { nodes, selected, select };
@@ -686,7 +739,7 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         connected={flow.connected} close={dockBack} /> : <>
       <header>
         <Brand />
-        <ProjectTools resetLayout={reset} backends={backends}
+        <ProjectTools resetLayout={reset} toManager={toManager!} backends={backends}
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
           sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.tunes, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
@@ -980,6 +1033,8 @@ function Workbench({ client, hw, backends, demo, initial }: Awaited<ReturnType<t
         {...selection}
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
+        fresh={!liveVerification && !remote?.active && flow.fresh}
+        openHistory={flow.runs.length ? () => selectRun(flow.runs.at(-1)?.run_id) : undefined}
         archivedId={liveVerification ? undefined : flow.archivedId}
         loading={!liveVerification && !link.remote && flow.loadingLogs}
         logs={displayLogs}

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { Brush, ClipboardCheck, ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
 import type {
-  DoctorReport, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry, SaveProjectResponse,
+  DoctorReport, ExecutionTargetConfig, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry, SaveProjectResponse,
 } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { workspacePath } from "./transport/workspace";
@@ -69,6 +69,7 @@ type Props = {
   dirty: boolean;
   cleaned: () => void;
   resetLayout: () => void;
+  toManager: () => void;
   sweepActive: boolean;
   preflight: () => void;
   saved: (value: SaveProjectResponse) => void;
@@ -83,6 +84,10 @@ export function ProjectTools(props: Props) {
   const [panel, setPanel] = useState<Panel>();
   const [error, setError] = useState("");
   const [recent, setRecent] = useState<RecentProjectEntry[]>();
+  const [inspectTarget, setInspectTarget] = useState<ExecutionTargetConfig>();
+  const [inspectBackend, setInspectBackend] = useState<string>();
+  const doctorTarget = inspectTarget ?? project?.target ?? defaultTarget();
+  const doctorBackend = inspectBackend ?? project?.backend_id ?? backends.find(b => b.id === "orfs")?.id ?? backends[0]?.id;
   const [doctor, setDoctor] = useState<DoctorReport>();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -91,6 +96,8 @@ export function ProjectTools(props: Props) {
 
   function close() {
     setRemoved(undefined);
+    setInspectTarget(undefined);
+    setInspectBackend(undefined);
     setPanel(undefined);
     setError("");
   }
@@ -103,7 +110,7 @@ export function ProjectTools(props: Props) {
         const data = await client.listRecentProjects();
         if (active) setRecent(data);
       } else if (panel === "Environment Doctor") {
-        const data = await client.runDoctor(project?.target ?? defaultTarget(), project?.backend_id ?? "orfs");
+        const data = await client.runDoctor(doctorTarget, doctorBackend);
         if (active) setDoctor(data);
       }
     }
@@ -114,7 +121,7 @@ export function ProjectTools(props: Props) {
     load().catch((e) => { if (active) setError(String(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [client, panel, project?.target, project?.backend_id, retry]);
+  }, [client, panel, project?.target, project?.backend_id, inspectTarget, inspectBackend, retry]);
 
   async function perform(action: () => Promise<void>) {
     if (locked) return;
@@ -288,6 +295,7 @@ export function ProjectTools(props: Props) {
             <button onClick={() => setPanel("Create New Project")}><FilePlus2 />Create New Project</button>
             <button onClick={openWithPicker}><FolderOpen />Open…</button>
             <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
+            <button onClick={() => { if (confirmSwitch()) props.toManager(); }}>Project Manager</button>
             <hr />
             <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
             <button onClick={() => save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
@@ -310,11 +318,30 @@ export function ProjectTools(props: Props) {
       </>}
       {panel && (
         <Modal title={panel} close={close} busy={saving}>
+          {panel === "Environment Doctor" && <div className="doctor-controls">
+            <label>Target
+              <select value={doctorTarget.kind} onChange={e => {
+                const kind = e.target.value;
+                setInspectTarget(project?.target.kind === kind ? project.target :
+                  kind === "docker" ? { kind, image: "", mounts: [] } : { kind: "local" });
+              }}>
+                <option value="local">Local</option>
+                <option value="docker">Docker</option>
+                {project?.target.kind === "ssh_remote" && <option value="ssh_remote">Project SSH target</option>}
+              </select>
+            </label>
+            <label>Backend
+              <select value={doctorBackend} onChange={e => setInspectBackend(e.target.value)}>
+                {backends.map(({ id }) => <option key={id} value={id}>{id}</option>)}
+              </select>
+            </label>
+          </div>}
           {loading && <p role="status">Loading…</p>}
           {error && <div className="error" role="alert">{error}</div>}
           {project && panel === "Clean Build" && <>
             {removed == null ? <>
               <p>Remove build artifacts for <strong>{project.name}</strong>? Sources, run history and sweep history are preserved.</p>
+              <p className="amber">On backends that support trial cleanup, cleaning without Keep history also removes saved Auto-Tune trial directories.</p>
               <code>.openhighway-work/{project.id}/</code>
               <div className="actions">
                 <button disabled={saving} className="cancel" onClick={close}>Cancel</button>

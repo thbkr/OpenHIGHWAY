@@ -16,9 +16,11 @@ def verification(page, url):
         return dict(id=scope + "." + name, scope=scope, name=name, bit_width=8 if name.startswith("data") else 1,
                     domain="digital", kind=kind)
 
-    signals = [signal("types_pkg", "constant"), signal("tb.dut", "BITS", "other"),
+    signals = [dict(signal("types_pkg", "constant"), domain="analog"), dict(signal("tb.dut", "BITS", "other"), domain="analog"),
                signal("tb", "rst_n"), signal("tb", "clk"), signal("tb.dut", "valid")]
     signals += [signal("tb.dut", f"data{i}") for i in range(50)]
+    signals += [dict(signal("tb.dut", name, "other"), domain=domain, bit_width=8)
+                for name, domain in [("dig_bridge", "analog"), ("gpio_bridge", "digital")]]
     info = dict(document_id="outputs/test.fst", format="fst", signals=signals, x_bounds=[0, 1000],
                 x_unit="ns", x_axis_label="Time", x_is_log=False)
     sim = dict(succeeded=True, waveform_path=info["document_id"], duration_ms=320,
@@ -128,6 +130,9 @@ def verification(page, url):
     expect(page.locator(".scope-list")).to_contain_text("types_pkg")
     expect(page.locator(".signal-list")).to_contain_text("BITS")
     page.get_by_label("Hide parameters/constants").check()
+    page.get_by_label("Find signals").fill("bridge")
+    expect(page.locator(".signal-list")).to_contain_text("dig_bridge")
+    expect(page.locator(".signal-list")).to_contain_text("gpio_bridge")
     page.get_by_label("Find signals").fill("data")
     click("Add All")
     scroll = page.locator(".wave-scroll")

@@ -64,6 +64,7 @@ export abstract class MockDigital extends MockAnalysis {
       await this.writeWorkspaceFile(report_path, [...log, detail, ...mismatches.map(m => m.signal + " " + m.reason)].join("\n"), true);
       const result = { target_stage, engine, passed: synth, checked_points: 128, unproven_points: mismatches.length,
         netlist_path: netlist_path || dir + (synth ? "/1_synth.v" : "/6_final.v"), report_path, mismatches, duration_ms: 1050, detail };
+      await this.writeWorkspaceFile(dir + "/lec/lec_" + target_stage + ".json", JSON.stringify({ result }));
       this.latest.set(id, result);
       return result;
     } finally { this.checks.delete(id); }

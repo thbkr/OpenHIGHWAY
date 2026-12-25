@@ -47,3 +47,7 @@
   .ring-grid { grid-template-columns: minmax(0, 1fr) }
   .ring-diagram svg { max-height: 260px }
 }
+.tuner .active-trial, .tuner .running-trial td { background: #302b49; color: #ddd4ff }
+.tuner .active-trial { padding: 10px; border-left: 3px solid var(--accent); overflow-wrap: anywhere }
+.tuner .active-trial code { display: block; margin-top: 5px; white-space: normal }
+.tuner .running-trial td:nth-child(2) { font-weight: 650 }

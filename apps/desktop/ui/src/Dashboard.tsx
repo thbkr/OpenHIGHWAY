@@ -50,7 +50,14 @@ function hasSynthesis(data: DigitalMetrics) {
   return data.synth_area_um2 != null || data.instance_count != null || data.sequential_count != null;
 }
 
-function Summary({ data }: { data: DigitalMetrics }) {
+export function powerBasis(backend: string, corners?: DesignReport["sta_corners"], total?: number | null) {
+  const matches = corners?.filter(c => total != null && c.total_power_mw != null &&
+    Math.abs(c.total_power_mw - total) <= 1e-6 * Math.max(Math.abs(total), 1));
+  if (matches?.length === 1) return "STA corner · " + matches[0].corner_name;
+  return backend === "librelane" ? "Single STA corner · default or fallback" : "Stage power report";
+}
+
+function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
   const cards = [
     [Box, "Synth Cell Area (µm²)", fmt(data.synth_area_um2), "", "purple"],
     [Cpu, "Instances", fmt(data.instance_count, 0), "", "blue"],
@@ -80,6 +87,9 @@ function Summary({ data }: { data: DigitalMetrics }) {
           <strong className={label === "WNS / TNS" ? color : ""}>
             {value} <small>{unit}</small>
           </strong>
+          {label === "Total power" && <small className="power-basis">
+            {backend === "librelane" ? "Worst STA corner" : "Latest reporting stage"}
+          </small>}
         </div>
       ))}
     </div>
@@ -454,7 +464,7 @@ export function Dashboard({
             {latest && <LvsPanel lvs={lvs} />}
             {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
             {audits}
-            <Summary data={data} />
+            <Summary data={data} backend={project.backend_id} />
             {signoff && <SignoffChecks data={signoff} />}
           </div>
           {compact ? <button className="panel inspect-link" onClick={() => open("1_synth")}>
@@ -622,6 +632,7 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
       <section className="panel power-report">
         <h3>Power Breakdown <code className="push">{fmt(total, 3)} mW</code></h3>
         {power ? <>
+          <small className="power-basis">{powerBasis(report.backend_id, report.sta_corners, total)}</small>
           <div className="power-bar">
             {parts.map(([label, value, color]) => <i key={label} style={{ background: color,
               width: (sum ? 100 * (value ?? 0) / sum : 0) + "%" }} />)}

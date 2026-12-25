@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { AutoTuneKnob, AutoTuneObjective, AutoTuneRecord, ConfigField, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { knobFor, validKnobs } from "./autoTuneModel";
+import { knobFor, trialNumber, validKnobs } from "./autoTuneModel";
 
 const objectives: Record<AutoTuneObjective, string> = {
   close_timing: "Close Timing", max_fmax: "Max Fmax", min_area: "Min Area",
@@ -33,6 +33,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   const numeric = fields.filter(f => ["float", "integer"].includes(f.field_type.type));
   const unused = numeric.filter(f => !knobs.some(k => k.key === f.key));
   const active = tunes.find(r => !r.completed && !r.cancelled);
+  const runningTrial = active?.trials.find(t => t.status === "running");
   const run = tunes.find(r => r.tune_id === selected) ?? active ?? tunes[0];
   const noValidTrial = run?.completed && !run.cancelled && !run.converged && run.best_trial_index == null;
   const best = noValidTrial ? undefined : run?.best_overrides;
@@ -93,10 +94,14 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
           <button type="button" aria-label={"Remove " + k.key} onClick={() => edit(knobs.filter(v => v !== k))}><X /></button>
         </div>;
       })}
+      {active && runningTrial && <div className="active-trial">
+        <b>Trial {trialNumber(active)} / {active.max_trials} · Running</b>
+        <code>{settings(runningTrial.overrides) || "Baseline settings"}</code>
+      </div>}
       <div className="ade-row actions">
         <button className="primary" disabled={locked || busy || !!active || !valid}><Play />Start Auto-Tune</button>
         <button className="cancel" type="button" disabled={busy || !active} onClick={() => void submit(true)}>Cancel</button>
-        {active && <button type="button" onClick={() => select(active.tune_id)}>Running · {active.completed_trials} / {active.max_trials}</button>}
+        {active && <button type="button" onClick={() => select(active.tune_id)}>Running · {trialNumber(active)} / {active.max_trials}</button>}
       </div>
     </form>
     {(error || listError) && <div role="alert" className="red">{error || listError}</div>}
@@ -123,7 +128,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
         <thead><tr>{["Trial", "Overrides", "Rationale", "Score", "Constraints Met", "WNS (ns)", "Fmax (MHz)", "Area (µm²)", "DRC", "Power (mW)"].map(s => <th key={s}>{s}</th>)}</tr></thead>
         <tbody>{run.trials.map(t => {
           const m = t.metrics?.digital;
-          return <tr key={t.index} className={t.index === run.best_trial_index ? "current" : ""}>
+          return <tr key={t.index} className={t === runningTrial ? "running-trial" : t.index === run.best_trial_index ? "current" : ""}>
             <td data-label="Trial">{t.index === run.best_trial_index && "★ "}{t.index} · {t.status}</td>
             <td data-label="Overrides">{settings(t.overrides) || "Baseline"}</td>
             <td data-label="Rationale">{t.rationale}{t.error && <div className="red">{t.error}</div>}</td>

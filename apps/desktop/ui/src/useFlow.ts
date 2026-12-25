@@ -110,6 +110,15 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const previousScope = useRef(scope);
   const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
   const connected = !!graph && graph === subscribedGraph;
+  // Restore progress even when the Auto-Tune panel has not been mounted yet.
+  useEffect(() => {
+    if (!connected || project.domain === "analog") return;
+    let active = true;
+    client.listAutoTunes(project.id).then(records => {
+      if (active) mergeAutoTunes(records);
+    }).catch(() => { /* The Auto-Tune panel offers a separate history read. */ });
+    return () => { active = false; };
+  }, [client, project.id, project.domain, connected, mergeAutoTunes]);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
 
@@ -339,6 +348,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     },
     logRevision,
     archivedId,
+    fresh: !session.runId && !session.logs.length && !review && !running,
     loadingLogs: !!archivedId && !loaded,
     logs, dockLogs, outcomes,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
