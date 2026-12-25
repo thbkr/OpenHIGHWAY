@@ -1862,3 +1862,14 @@ export interface AutoTuneRecord {
   cancelled: boolean;
   trials: AutoTuneTrial[];
 }
+
+// --- v0.8.4 Contracts (crates/openhighway-workspace/src/fingerprint.rs) ---
+
+export interface FingerprintRequest {
+  project: ProjectManifest;
+}
+
+export interface FingerprintResponse {
+  sources_fingerprint: string;
+}
+
