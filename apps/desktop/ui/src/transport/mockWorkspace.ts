@@ -345,6 +345,10 @@ END ram_pdn`);
     return { path: file.path, size_bytes: file.size_bytes!, modified_at: file.modified_at };
   }
 
+  mirrorWorkspaceFile(path: string, content: string) {
+    this.put(workspacePath(path), content);
+  }
+
   async createWorkspaceDir(path: string) {
     return this.put(workspacePath(path));
   }

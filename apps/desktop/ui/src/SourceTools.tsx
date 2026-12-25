@@ -1,5 +1,5 @@
 import { DeepScan, SdcButton, type GenerateSdc } from "./RtlActions";
-import { needsSdc } from "./rtlTools";
+import { mergeSources, needsSdc } from "./rtlTools";
 import type { Verification } from "./Verification";
 import { useState } from "react";
 import { FileInput, Files, FolderInput, FolderOpen, ScanSearch } from "lucide-react";
@@ -20,12 +20,34 @@ function Paths({ title, paths }: { title: string; paths: string[] }) {
   </section>;
 }
 
-export function SourceTools({ lint, sourceDir, client, disabled, selected, project, apply, generate, clocks, refresh }: Pick<Verification, "lint"> & {
+function changes(scan: RtlScanReport, project: ProjectManifest) {
+  const merged = mergeSources(project, scan.rtl_files, [...scan.testbench_files, ...scan.sim_helper_files], scan);
+  return merged.design.length + merged.simulation.length + +(merged.project.top_module !== project.top_module);
+}
+
+function ScanChoices({ scan, project }: { scan: RtlScanReport; project: ProjectManifest }) {
+  const { design, simulation, project: next } = mergeSources(project, scan.rtl_files,
+    [...scan.testbench_files, ...scan.sim_helper_files], scan);
+  return <dl className="scan-choices">
+    <dt>Merge</dt>
+    <dd>{changes(scan, project)
+      ? <>Adds {design.length} design and {simulation.length} simulation files. Keeps {project.source_files.length} existing sources
+        and top <code>{next.top_module || "—"}</code>.</>
+      : "Every detected file is already in the project."}</dd>
+    <dt>Replace</dt>
+    <dd>Removes {project.source_files.length} existing sources, uses {scan.rtl_files.length} detected files, and sets top <code>
+      {scan.suggested_top_module || project.top_module || "—"}</code>{scan.suggested_clock_port && <> and clock <code>{scan.suggested_clock_port}</code></>}.</dd>
+  </dl>;
+}
+
+export function SourceTools({ lint, sourceDir, client, disabled, reading, selected, project, apply, generate, clocks, refresh }: Pick<Verification, "lint"> & {
   generate: GenerateSdc;
   clocks: string[];
   sourceDir: string;
   client: OpenHighwayClient;
   disabled: boolean;
+  /** Revealing a file changes nothing, so it only waits for other reads. */
+  reading: boolean;
   selected?: string;
   project: ProjectManifest;
   apply: (next: ProjectManifest, report?: RtlScanReport) => void;
@@ -36,6 +58,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
   const [error, fail] = useState("");
   const [input, edit] = useState("");
   const [imported, setImported] = useState<ImportFilesResponse>();
+  const [added, report] = useState("");
   const [filelists, setFilelists] = useState<string[]>([]);
   const [list, setList] = useState<ImportFilelistResponse>();
   const [defines, setUseDefines] = useState(false);
@@ -62,14 +85,39 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
 
   async function copy(source_paths: string[]) {
     const result = await client.importFilesToWorkspace({ source_paths, target_dir: sourceDir });
+    report("");
     setImported(result);
     refresh();
+  }
+
+  async function add(files: string[]) {
+    let sources: string[] = [], simulation: string[] = [];
+    let found: RtlScanReport | undefined;
+    const rtl = files.filter(path => /\.s?vh?$/i.test(path));
+    if (digital && rtl.length) {
+      found = await client.scanRtlProject({ paths: rtl });
+      sources = found.rtl_files;
+      simulation = [...found.testbench_files, ...found.sim_helper_files];
+    }
+    if (project.domain !== "digital")
+      sources = [...sources, ...files.filter(path => /\.(spice|sp|spi|cir|ckt|cdl|sch)$/i.test(path))];
+    const merged = mergeSources(project, sources, simulation, found);
+    const known = new Set([...sources, ...simulation]);
+    const other = files.filter(path => !known.has(path)).length;
+    if (merged.design.length || merged.simulation.length) apply(merged.project);
+    report([
+      merged.design.length || merged.simulation.length
+        ? `Added ${merged.design.length} design and ${merged.simulation.length} simulation files. Existing sources kept.`
+        : "No new design or simulation files to add.",
+      other ? `${other} other ${other === 1 ? "file stays" : "files stay"} in the workspace only.` : "",
+    ].filter(Boolean).join(" "));
   }
 
   function start(next: Panel) {
     show(next);
     edit("");
     setImported(undefined);
+    report("");
     setList(undefined);
     setUseDefines(false);
     setRevealed("");
@@ -93,7 +141,14 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
     });
   }
 
+  function mergeScan(result: RtlScanReport) {
+    apply(mergeSources(project, result.rtl_files, [...result.testbench_files, ...result.sim_helper_files], result).project, result);
+    show(undefined);
+  }
+
   function applyScan(result: RtlScanReport) {
+    if (project.source_files.length && !window.confirm("Replace all " + project.source_files.length +
+      " design sources with the detected RTL? The top module and clock may also change.")) return;
     const config = { ...project.config };
     if (result.suggested_clock_port) config[libre ? "CLOCK_PORT" : "clock_port"] = result.suggested_clock_port;
     apply({ ...project, config, source_files: result.rtl_files,
@@ -126,7 +181,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
         <DeepScan {...{ client, project, apply, disabled, generate }} />
         {needsSdc(project, clocks) && <SdcButton {...{ generate, disabled }} />}
       </>}
-      <button className="push" disabled={disabled} title={selected || "Workspace root"}
+      <button className="push" disabled={reading} title={selected || "Workspace root"}
         onClick={() => start("Reveal")}><FolderOpen />{reveal}</button>
     </div>
     {panel && <Modal title={panel === "Reveal" ? reveal : panel} busy={busy} close={() => show(undefined)}>
@@ -137,10 +192,14 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
         imported ? <>
           <Paths title={"Copied into " + sourceDir + "/"} paths={imported.imported_paths} />
           {!!imported.skipped.length && <Paths title="Skipped" paths={imported.skipped} />}
+          {added ? <p role="status" className="green">{added}</p>
+            : <small>Adding files keeps your existing sources and top module.</small>}
           <div className="actions">
-            <button className="cancel" onClick={() => show(undefined)}>Done</button>
-            {digital && <button className="primary" disabled={!imported.imported_paths.length}
+            {digital && !added && <button className="cancel" disabled={!imported.imported_paths.length}
               onClick={() => void perform(() => detect(imported.imported_paths))}>Auto-Detect RTL</button>}
+            <button className={added ? "primary" : "cancel"} onClick={() => show(undefined)}>Done</button>
+            {!added && <button className="primary" disabled={disabled || !imported.imported_paths.length}
+              onClick={() => void perform(() => add(imported.imported_paths))}>Add imported files to project</button>}
           </div>
         </> : <form onSubmit={e => { e.preventDefault(); void perform(() => copy(paths)); }}>
           <label>{client.mode === "tauri" ? "Host" : "Workspace-relative"} paths · one per line
@@ -200,10 +259,11 @@ export function SourceTools({ lint, sourceDir, client, disabled, selected, proje
         <Paths title="RTL compile order · packages first" paths={scan.rtl_files} />
         <Paths title="Testbenches · excluded" paths={scan.testbench_files} />
         <Paths title="Assertions & simulation helpers · excluded" paths={scan.sim_helper_files} />
-        <small>Apply replaces project sources and updates the top and clock when detected.</small>
+        <ScanChoices {...{ scan, project }} />
         <div className="actions">
           {imported && <button className="cancel" onClick={() => void perform(() => detect([]))}>Scan workspace</button>}
-          <button className="primary" disabled={disabled || !scan.rtl_files.length} onClick={() => applyScan(scan)}>Apply RTL</button>
+          <button className="danger" disabled={disabled || !scan.rtl_files.length} onClick={() => applyScan(scan)}>Replace all sources</button>
+          <button className="primary" disabled={disabled || !changes(scan, project)} onClick={() => mergeScan(scan)}>Merge into existing sources</button>
         </div>
       </>}
     </Modal>}

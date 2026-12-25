@@ -10,6 +10,8 @@ import {
 } from "./floorplan";
 import { scanProjectTop } from "./rtlTools";
 import { FloorplanCanvas } from "./FloorplanCanvas";
+import { useUndo } from "./undoStack";
+import { UndoControls } from "./UndoControls";
 import type { OpenHighwayClient } from "./transport/client";
 import "./floorplan.css";
 
@@ -147,13 +149,13 @@ function PowerPins({ power, change }: {
   </>;
 }
 
-function PinEditor({ groups, save }: { groups: IoPinGroup[]; save: (groups: IoPinGroup[]) => void }) {
+function PinEditor({ groups, save }: { groups: IoPinGroup[]; save: (groups: IoPinGroup[], removed?: string) => void }) {
   const [edge, setEdge] = useState<PinEdge>("north");
   const [input, edit] = useState("");
   const [spacing, setSpacing] = useState(1);
   const first = groups.findIndex(g => g.edge === edge);
-  function replace(i: number, next: IoPinGroup) {
-    save(groups.flatMap((g, j) => i !== j ? [g] : next.patterns.length ? [next] : []));
+  function replace(i: number, next: IoPinGroup, removed?: string) {
+    save(groups.flatMap((g, j) => i !== j ? [g] : next.patterns.length ? [next] : []), removed);
   }
   return <>
     <h3>IO pin order</h3>
@@ -179,7 +181,7 @@ function PinEditor({ groups, save }: { groups: IoPinGroup[]; save: (groups: IoPi
         <button aria-label={"Move " + pattern + " up"} disabled={!j} onClick={() => replace(i, reorder(g, j, -1))}><ArrowUp /></button>
         <button aria-label={"Move " + pattern + " down"} disabled={j === g.patterns.length - 1}
           onClick={() => replace(i, reorder(g, j, 1))}><ArrowDown /></button>
-        <button aria-label={"Remove " + pattern} onClick={() => replace(i, { ...g, patterns: g.patterns.filter((_, k) => k !== j) })}><X /></button>
+        <button aria-label={"Remove " + pattern} onClick={() => replace(i, { ...g, patterns: g.patterns.filter((_, k) => k !== j) }, "Removed " + pattern + " from " + edge)}><X /></button>
       </div>)}
     </div>)}
   </>;
@@ -195,7 +197,8 @@ function Inspector({ instances, detected, selected, select, change, remove }: {
 }) {
   const listId = useId();
   const p = instances[selected];
-  const [name, edit] = useState(p?.instance_name ?? "");
+  const [draft, edit] = useState<string>();
+  const name = draft ?? p?.instance_name ?? "";
   if (!p) return <small>Place a macro from the library to edit its instance.</small>;
   function unique(value: string) {
     return !!value.trim() && !instances.some((m, i) => i !== selected && m.instance_name === value.trim());
@@ -214,7 +217,7 @@ function Inspector({ instances, detected, selected, select, change, remove }: {
         edit(next);
         if (unique(next))
           change({ instance_name: next.trim() });
-      }} onBlur={() => edit(p.instance_name)} /></label>
+      }} onBlur={() => edit(undefined)} /></label>
       <datalist id={listId}>{choices.map(value => <option key={value} value={value} />)}</datalist>
       {!valid ? <small className="red">Enter a unique name.</small> : !choices.includes(name) &&
         <small className="amber">No matching RTL instance detected. Verify this name before running the flow.</small>}
@@ -258,6 +261,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
   const [treeError, fail] = useState("");
   const listId = useId();
   const validation = useValidation(client, project);
+  const undo = useUndo(project, update, locked);
   const [detected, setDetected] = useState<RtlMacroInstance[]>();
   const [scanError, setScanError] = useState("");
   const hasMacros = project.macros.length > 0;
@@ -314,14 +318,15 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     return () => { active = false; clearTimeout(timer); };
   }, [client, project.macros, lef, revision]);
 
+  // Detected power pins fill in on their own, so they are not an undo step.
   useEffect(() => {
     if (locked) return;
     const macros = seedPower(project.macros, abstracts);
     if (macros.some((m, i) => m !== project.macros[i])) update({ ...project, macros });
   }, [abstracts, project, locked, update]);
 
-  function patch(changes: Partial<FloorplanPlan>) {
-    update({ ...project, floorplan: patchPlan(project, changes) });
+  function patch(changes: Partial<FloorplanPlan>, removed?: string) {
+    undo.edit({ ...project, floorplan: patchPlan(project, changes) }, removed);
   }
   function move(index: number, p: MacroInstancePlacement) {
     patch({ macro_placements: instances.map((m, i) => i === index ? p : m) });
@@ -354,7 +359,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
   const duplicate = draft && typeof draft !== "string" && project.macros.some(m => m.name === draft.macro_name);
 
   if (ring) return <Suspense fallback="Loading padring…">
-    <Padring {...{ project, client, locked }} save={padring => patch({ padring })} close={() => showRing(false)} />
+    <Padring {...{ project, client, locked, undo }} save={(padring, removed) => patch({ padring }, removed)} close={() => showRing(false)} />
   </Suspense>;
   return <div className="floorplan" ref={editor} tabIndex={-1} onKeyDown={e => {
     if (locked || !current || current.locked || e.ctrlKey || e.metaKey || e.altKey || e.repeat ||
@@ -369,7 +374,8 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
       <div className="fp-legend"><button className="purple" onClick={() => showRing(true)}>I/O Padring</button><span>µm · Snap {plan.snap_grid_um}</span>
         <span className="green">┄ Core</span><span className="amber">■ IO</span>
         <span>{instances.length} {instances.length === 1 ? "instance" : "instances"}</span>
-        {current && <code className="purple">{current.instance_name} · {current.orientation}{current.locked && " · Locked"}</code>}</div>
+        {current && <code className="purple">{current.instance_name} · {current.orientation}{current.locked && " · Locked"}</code>}
+        <UndoControls {...undo} /></div>
       <FloorplanCanvas {...{ plan, library, selected, locked, move }} issues={validation.result?.issues ?? []}
         select={i => { select(i); show("Inspector"); }} />
     </div>
@@ -377,7 +383,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
       <div className="fp-tabs">{panels.map(p => <button key={p} aria-pressed={panel === p} onClick={() => show(p)}>{p}</button>)}</div>
       <fieldset className="fp-body" key={panel} disabled={locked}>
         {panel === "Library" && <>
-          {project.domain !== "digital" && <PackageMacro {...{ client, project, update, locked }} />}
+          {project.domain !== "digital" && <PackageMacro {...{ client, project, locked }} update={undo.edit} />}
           <h3>Macro library<button className="push" title="Refresh workspace and LEFs"
             onClick={() => { setAbstracts(new Map()); refresh(r => r + 1); }}><RefreshCw /></button></h3>
           {!projectBounds(project).die && layouts.length > 0 &&
@@ -392,10 +398,10 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
             return <div className="fp-card" key={i}>
               <div className="fp-row"><code title={m.lef_path}>{m.name}</code>
                 <button className="red" disabled={used} title={used ? "Remove its instances first" : "Remove macro"}
-                  aria-label={"Remove " + m.name} onClick={() => update({ ...project, macros: project.macros.filter(v => v !== m) })}><X /></button></div>
+                  aria-label={"Remove " + m.name} onClick={() => undo.edit({ ...project, macros: project.macros.filter(v => v !== m) }, "Removed macro " + m.name)}><X /></button></div>
               {info ? <small>{info.width_um} × {info.height_um} µm · {info.pins.length} pins</small>
                 : <small className="amber">{String(abstracts.get(m.lef_path) ?? "Reading LEF…")}</small>}
-              <PowerPins power={m.power} change={power => update({
+              <PowerPins power={m.power} change={power => undo.edit({
                 ...project, macros: project.macros.map((macro, index) => index === i ? { ...macro, power } : macro),
               })} />
               <button className="purple" disabled={!info || !detected} onClick={() => info && place(m.name, info)}>+ Place Instance</button>
@@ -411,7 +417,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
           <button className="purple" disabled={!draft || typeof draft === "string" || !!duplicate || !/\.gds(ii)?$/i.test(gds) || (!!lib && !/\.lib(?:\.gz)?$/i.test(lib))}
             onClick={() => {
               if (!draft || typeof draft === "string") return;
-              update({ ...project, macros: [...project.macros, {
+              undo.edit({ ...project, macros: [...project.macros, {
                 name: draft.macro_name, lef_path: lef, gds_path: gds, lib_path: lib || null, power: detectedPower(draft),
               }] });
               setLef(""); setGds(""); setLib("");
@@ -420,10 +426,10 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
         </>}
         {panel === "Inspector" && <Inspector key={selected} detected={detected ?? []} {...{ instances, selected, select }}
           change={fields => move(selected, { ...current, ...fields })}
-          remove={() => { patch({ macro_placements: instances.filter((_, i) => i !== selected) }); select(0); show("Library"); }} />}
-        {panel === "IO pins" && <PinEditor groups={plan.io_pin_groups} save={io_pin_groups => patch({ io_pin_groups })} />}
+          remove={() => { patch({ macro_placements: instances.filter((_, i) => i !== selected) }, "Removed " + current.instance_name); select(0); show("Library"); }} />}
+        {panel === "IO pins" && <PinEditor groups={plan.io_pin_groups} save={(io_pin_groups, removed) => patch({ io_pin_groups }, removed)} />}
         {panel === "Bounds" && <Bounds {...{ plan, patch, client, locked }} documents={layouts}
-          apply={(die, core) => update(applyBounds(project, die, core))} />}
+          apply={(die, core) => undo.edit(applyBounds(project, die, core))} />}
       </fieldset>
     </div>
     <ValidationBar {...validation} />

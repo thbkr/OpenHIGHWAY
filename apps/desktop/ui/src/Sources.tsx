@@ -2,7 +2,8 @@ import { SchematicPreview } from "./SchematicPreview";
 import type { GenerateSdc } from "./RtlActions";
 import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { createPortal } from "react-dom";
 import { EditorState } from "@codemirror/state";
 import {
   EditorView,
@@ -27,7 +28,8 @@ import { ArrowDown, ArrowUp, ChevronDown, FileCode2, FilePlus2, FolderPlus, Penc
 import type { ProjectManifest, RtlScanReport, WorkspaceEntry } from "./contracts/protocol";
 import { inside, parentDir, workspacePath } from "./transport/workspace";
 import { SourceTools } from "./SourceTools";
-import type { OpenHighwayClient } from "./transport/client";
+import { HttpError, saveFailure, type OpenHighwayClient } from "./transport/client";
+import type { projectReferences } from "./projectRefs";
 import { projectFolders } from "./projectFile";
 import { packagesFirst } from "./hdl";
 import { WorkspaceHeader, WorkspaceTree } from "./WorkspaceTree";
@@ -55,10 +57,23 @@ const colors = syntaxHighlighting(
 );
 
 export type SourceLocation = { path: string; generated?: boolean; line?: number | null; column?: number | null };
-type Buffer = { location?: SourceLocation; path: string; saved: string; text: string };
+// The version changes when text is replaced by anything other than typing.
+type Buffer = { location?: SourceLocation; path: string; saved: string; text: string; version: number };
+type Conflict = { path: string; missing: boolean; settle: (choice: "overwrite" | "reload" | "cancel") => void };
+export type SourcesHandle = {
+  /** The open file, when it has unsaved edits. Current even before the workbench renders again. */
+  draft: () => string | undefined;
+  /**
+   * Save the open file. Resolves to false when the user cancels a conflict with
+   * the copy on disk, and rejects when it cannot be written.
+   */
+  save: (onConflict?: () => void) => Promise<boolean>;
+  /** Another window wrote this file. */
+  fileSaved: (path: string, content: string) => void;
+};
 type Action = "Add Sim Files" | "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
-function Editor({ location, path, text, edit }: { location?: SourceLocation; path: string; text: string; edit: (text: string) => void }) {
+function Editor({ location, path, text, version, edit }: Pick<Buffer, "location" | "path" | "text" | "version"> & { edit: (text: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
   const onEdit = useRef(edit);
@@ -87,6 +102,20 @@ function Editor({ location, path, text, edit }: { location?: SourceLocation; pat
     editor.current = view;
     return () => view.destroy();
   }, [path]);
+  // Replace only the part that differs so the cursor and scroll position stay put.
+  useEffect(() => {
+    const view = editor.current;
+    if (!view) return;
+    const old = view.state.doc.toString();
+    const next = view.state.toText(text).toString();
+    if (old === next) return;
+    const shared = Math.min(old.length, next.length);
+    let start = 0;
+    while (start < shared && old[start] === next[start]) start++;
+    let end = 0;
+    while (end < shared - start && old[old.length - 1 - end] === next[next.length - 1 - end]) end++;
+    view.dispatch({ changes: { from: start, to: old.length - end, insert: next.slice(start, next.length - end) } });
+  }, [version]);
   useEffect(() => {
     const view = editor.current;
     if (!view || !location) return;
@@ -105,7 +134,16 @@ function parents(path: string) {
   return dirs;
 }
 
-export default function Sources({ lint, onDocument, location, client, active, project, apply, generate, clocks, cleanRevision, projectPath, locked, update, relocate, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
+function gone(e: unknown) {
+  return e instanceof HttpError ? e.status === 404 : /not found|no such file|does not exist|cannot find/i.test(String(e));
+}
+
+export default function Sources({ ref, lint, onDocument, onSaved, location, client, active, project, apply, generate, clocks, cleanRevision, projectPath, locked, update, relocate, references, relink, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
+  ref?: Ref<SourcesHandle>;
+  onSaved: (path: string, content: string) => void;
+  references: (path: string) => ReturnType<typeof projectReferences>;
+  /** Follow a rename or deletion in the project and save the project file. */
+  relink: (old: string, to: string | undefined, projectPath: string) => Promise<void>;
   location?: SourceLocation;
   onDocument: (path?: string) => void;
   client: OpenHighwayClient;
@@ -145,11 +183,19 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   const [revision, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<Action>();
+  const [conflict, settleConflict] = useState<Conflict>();
+  // A newer copy saved by another window while this one has unsaved edits.
+  const [external, setExternal] = useState<{ path: string; content: string }>();
   const [error, setError] = useState("");
   const dirty = !!buffer && buffer.text !== buffer.saved;
   const dir = entry?.is_dir ? entry.path : parentDir(entry?.path ?? "");
   const included = !!entry && sources.includes(entry.path);
+  // A running job locks changes on disk. Browsing and reading only wait for each other.
   const disabled = locked || busy;
+  const latest = useRef({ buffer, locked, entries });
+  useLayoutEffect(() => { latest.current = { buffer, locked, entries }; });
+  const pending = useRef<Conflict | undefined>(undefined);
+  useEffect(() => () => pending.current?.settle("cancel"), []);
 
   useEffect(() => { dirtyChanged(dirty); }, [dirty, dirtyChanged]);
 
@@ -170,8 +216,8 @@ export default function Sources({ lint, onDocument, location, client, active, pr
     expand(new Set(parents(path ?? "")));
   }, [project.id, projectPath]);
 
-  async function perform(fn: () => Promise<void>) {
-    if (disabled) return;
+  async function perform(fn: () => Promise<unknown>, reading = false) {
+    if (reading ? busy : disabled) return;
     setBusy(true);
     setError("");
     try {
@@ -192,7 +238,12 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   async function read(item: WorkspaceEntry) {
     const file = await client.readWorkspaceFile(item.path);
     select(item);
-    setBuffer({ path: file.path, saved: file.content, text: file.content });
+    open(file.path, file.content);
+  }
+
+  function open(path: string, content: string, location?: SourceLocation) {
+    setExternal(undefined);
+    setBuffer(prev => ({ location, path, saved: content, text: content, version: (prev?.version ?? 0) + 1 }));
   }
 
   useEffect(() => {
@@ -210,7 +261,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
     reveal({ path, name: path.split("/").pop()!, is_dir: false });
     setBusy(true);
     client.readWorkspaceFile(path).then((file) => {
-      if (active) setBuffer({ location, path: file.path, saved: file.content, text: file.content });
+      if (active) open(file.path, file.content, location);
     }, (e) => { if (active) setError(String(e)); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
@@ -232,7 +283,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
     } else if (/\.ohw$/i.test(item.path)) {
       select(item);
     } else if (discard()) {
-      void perform(() => read(item));
+      void perform(() => read(item), true);
     }
   }
 
@@ -248,42 +299,84 @@ export default function Sources({ lint, onDocument, location, client, active, pr
     setError("");
   }
 
-  async function write(path: string, text: string, create: boolean) {
+  async function write(path: string, text: string, fresh: boolean, createDirs = fresh) {
     if (path === projectPath || /\.ohw$/i.test(path)) throw new Error("Use File → Save As for project files.");
-    const file = await client.writeWorkspaceFile(path, text, create);
-    setBuffer((prev) => ({ path: file.path, saved: text, text: prev && !create ? prev.text : text }));
+    let file;
+    try { file = await client.writeWorkspaceFile(path, text, createDirs); }
+    catch (e) { throw new Error(saveFailure(e)); }
+    setBuffer(prev => prev && !fresh ? { ...prev, saved: text }
+      : { path: file.path, saved: text, text, version: (prev?.version ?? 0) + 1 });
+    setExternal(undefined);
+    onSaved(file.path, text);
     reveal({ path: file.path, name: file.path.split("/").pop()!, is_dir: false });
     refresh((n) => n + 1);
+  }
+
+  // Another editor or a git pull may have changed the file since it was opened.
+  async function store(onConflict?: () => void) {
+    const file = latest.current.buffer;
+    if (!file) return true;
+    if (latest.current.locked) throw new Error("Wait for the running job to finish before saving " + file.path + ".");
+    let disk: string | undefined;
+    try { disk = (await client.readWorkspaceFile(file.path)).content; }
+    catch (e) { if (!gone(e)) throw new Error(saveFailure(e)); }
+    if (disk !== file.saved && disk !== file.text) {
+      onConflict?.();
+      const choice = await new Promise<Parameters<Conflict["settle"]>[0]>(resolve => {
+        pending.current = { path: file.path, missing: disk === undefined, settle: resolve };
+        settleConflict(pending.current);
+      });
+      pending.current = undefined;
+      settleConflict(undefined);
+      if (choice === "cancel") return false;
+      if (choice === "reload") {
+        open(file.path, disk!);
+        return true;
+      }
+    }
+    await write(file.path, file.text, false, disk === undefined);
+    return true;
   }
 
   function save(as: boolean) {
     if (!buffer || disabled) return;
     if (as) show("Save File As");
-    else void perform(() => write(buffer.path, buffer.text, false));
+    else void perform(() => store());
   }
 
+  useImperativeHandle(ref, () => ({
+    draft() {
+      const { buffer } = latest.current;
+      return buffer && buffer.text !== buffer.saved ? buffer.path : undefined;
+    },
+    async save(onConflict) {
+      setBusy(true);
+      setError("");
+      try { return await store(onConflict); }
+      finally { setBusy(false); }
+    },
+    fileSaved(path, content) {
+      const { buffer: open, entries } = latest.current;
+      if (open?.path === path) {
+        const clean = open.text === open.saved;
+        if (open.text === content) setBuffer({ ...open, saved: content });
+        else if (clean) setBuffer({ ...open, saved: content, text: content, version: open.version + 1 });
+        setExternal(clean || open.text === content ? undefined : { path, content });
+      }
+      if (!entries.some(e => e.path === path)) refresh(n => n + 1);
+    },
+  }));
+
+  // The workbench handles Ctrl+S for sources and the project together.
   useEffect(() => {
     function shortcut(e: KeyboardEvent) {
-      if (!active || !buffer || !saveShortcut(e) || document.querySelector("dialog[open]")) return;
+      if (!active || !buffer || !saveShortcut(e) || !e.shiftKey || document.querySelector("dialog[open]")) return;
       e.preventDefault();
-      if (!e.repeat) save(e.shiftKey);
+      if (!e.repeat) save(true);
     }
     document.addEventListener("keydown", shortcut);
     return () => document.removeEventListener("keydown", shortcut);
   });
-
-  function remapFiles(old: string, to?: string) {
-    const move = (p: string) => !inside(p, old) ? p : to ? to + p.slice(old.length) : "";
-    const remap = (files: string[]) => [...new Set(files.map(move).filter(Boolean))];
-    const config = { ...project.config };
-    for (const key of ["custom_sdc_file", "PNR_SDC_FILE"]) {
-      const path = config[key];
-      if (typeof path !== "string" || !inside(path, old)) continue;
-      if (to) config[key] = move(path);
-      else delete config[key];
-    }
-    apply({ ...project, config, source_files: remap(sources), sim_files: project.sim_files && remap(simulation) });
-  }
 
   function addSim(files: string[]) {
     const sim_files = [...new Set([...simulation, ...files])];
@@ -338,27 +431,29 @@ export default function Sources({ lint, onDocument, location, client, active, pr
         const result = await client.deleteWorkspaceEntry(old, entry.is_dir);
         if (!result.deleted) throw new Error("Delete failed.");
         if (buffer && inside(buffer.path, old)) setBuffer(undefined);
-        if (projectPath && inside(projectPath, old)) relocate("");
+        const home = inside(projectPath, old) ? "" : projectPath;
+        if (home !== projectPath) relocate(home);
         select(undefined);
-        remapFiles(old);
+        await relink(old, undefined, home);
       } else {
         const moved = await client.renameWorkspaceEntry(old, path);
         const move = (p: string) => inside(p, old) ? moved.path + p.slice(old.length) : p;
         if (buffer) setBuffer((prev) => prev && { ...prev, path: move(prev.path) });
-        if (projectPath && inside(projectPath, old)) relocate(move(projectPath));
-        remapFiles(old, moved.path);
+        if (move(projectPath) !== projectPath) relocate(move(projectPath));
+        await relink(old, moved.path, move(projectPath));
         reveal(moved);
       }
     }
     refresh((n) => n + 1);
   }
 
+  const used = action === "Delete" && entry ? references(entry.path) : [];
   const initial = action === "Rename / Move" ? entry?.path :
     action === "Save File As" ? buffer?.path : dir ? dir + "/" : workspace ? "" : root;
   return (
     <div className="sources">
       <div className="source-header">
-        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply, generate, clocks }} selected={entry?.path} refresh={() => refresh(n => n + 1)} />
+        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply, generate, clocks }} selected={entry?.path} refresh={() => refresh(n => n + 1)} reading={busy} />
         <LintPanel lint={lint} />
       </div>
       <aside>
@@ -380,7 +475,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
                 <li key={path}>
                   <small>{i + 1}</small>
                   <button className="source-path" title={path} aria-label={"Open " + path}
-                    disabled={disabled} aria-pressed={buffer?.path === path}
+                    disabled={busy} aria-pressed={buffer?.path === path}
                     onClick={() => choose({ path, name, is_dir: false })}>
                     <span>{name}</span>
                     {name !== path && <small>{path.slice(0, -name.length)}</small>}
@@ -400,7 +495,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
           <details open className="source-group" key={title}>
             <summary><ChevronDown />{title} <small>({paths.length})</small></summary>
             {paths.map(path => <div key={path}>
-              <button title={path} aria-pressed={buffer?.path === path} disabled={disabled}
+              <button title={path} aria-pressed={buffer?.path === path} disabled={busy}
                 onClick={() => choose({ path, name: path.split("/").pop()!, is_dir: false })}>{path}</button>
               {paths === simulation && <button disabled={disabled} title="Remove simulation source"
                 aria-label={"Remove " + path} onClick={() => apply({ ...project, sim_files: simulation.filter(p => p !== path) })}><X /></button>}
@@ -422,7 +517,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
           </div>
           <div className="file-tree">
             <WorkspaceTree key={JSON.stringify([project.id, projectPath])} client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
-              select={choose} sources={[...sources, ...simulation, ...constraints]} disabled={disabled} />
+              select={choose} sources={[...sources, ...simulation, ...constraints]} disabled={busy} />
           </div>
           {entry && (
             <div className="tree-selection">
@@ -457,9 +552,17 @@ export default function Sources({ lint, onDocument, location, client, active, pr
           <button className="push" disabled={disabled || !buffer} onClick={() => save(false)} title="Save file (Ctrl+S)"><Save />Save</button>
           <button disabled={disabled || !buffer} onClick={() => save(true)} title="Save file as (Ctrl+Shift+S)"><SaveAll />Save As…</button>
         </div>
+        {external && external.path === buffer?.path && <div className="error notice" role="alert">
+          {external.path} was saved in another window. This window has different unsaved edits.
+          <button onClick={() => open(external.path, external.content)}>Reload</button>
+          <button onClick={() => {
+            setBuffer(prev => prev && { ...prev, saved: external.content });
+            setExternal(undefined);
+          }}>Keep my edits</button>
+        </div>}
         {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
         {canPreview && schematic && <SchematicPreview key={buffer.saved} path={buffer.path} {...{ client, project, dirty }} />}
-        {buffer ? <Editor location={buffer.location} path={buffer.path} text={buffer.text} edit={(text) => setBuffer((b) => b && { ...b, text })} />
+        {buffer ? <Editor location={buffer.location} path={buffer.path} text={buffer.text} version={buffer.version} edit={(text) => setBuffer((b) => b && { ...b, text })} />
           : <p className="empty">{busy ? "Loading…" : "Select a text file or create one in the workspace."}</p>}
       </div>
       {action && (
@@ -480,11 +583,18 @@ export default function Sources({ lint, onDocument, location, client, active, pr
                     setSimPaths((e.target.checked ? [...paths, path] : paths.filter(p => p !== path)).join("\n"))} />{path}</label>;
                 })}
               </div></fieldset>
-            </> : action === "Delete" ? (
+            </> : action === "Delete" ? <>
               <p>Permanently delete <strong>{entry?.path}</strong>{entry?.is_dir && " and all its contents"}?
                 {buffer && dirty && inside(buffer.path, entry!.path) && " Unsaved changes will be lost."}</p>
-            ) : (
-              <label>Workspace path<input name="path" required autoFocus defaultValue={initial} spellCheck={false} /></label>
+              {!!used.length && <div className="delete-warning">
+                <strong className="amber">This project uses {entry?.is_dir ? "files in this folder" : "this file"}.</strong>
+                <ul>{used.map((use, i) => <li key={i}>{use.label}{use.path !== entry?.path && <> · <code>{use.path}</code></>}</li>)}</ul>
+                <small>{used.some(use => /^Macro .* (LEF|GDS)$/.test(use.label))
+                  ? "Macros keep a missing LEF or GDS path until you relink or remove them. Other references" : "These references"
+                } are removed{/\.ohw$/i.test(projectPath) && " and the project file is saved"}.</small>
+              </div>}
+            </> : (
+              <label>Workspace path<input name="path" required defaultValue={initial} spellCheck={false} /></label>
             )}
             {error && <div className="error" role="alert">{error}</div>}
             <div className="actions">
@@ -496,6 +606,17 @@ export default function Sources({ lint, onDocument, location, client, active, pr
           </form>
         </Modal>
       )}
+      {conflict && createPortal(
+        <Modal title="File changed on disk" close={() => conflict.settle("cancel")}>
+          <p><strong>{conflict.path}</strong> {conflict.missing
+            ? "no longer exists on disk. It was moved or deleted after you opened it."
+            : "was modified outside this window after you opened it."}</p>
+          <div className="actions">
+            <button className="cancel" onClick={() => conflict.settle("cancel")}>Cancel</button>
+            {!conflict.missing && <button className="cancel" onClick={() => conflict.settle("reload")}>Reload from disk</button>}
+            <button className="danger" onClick={() => conflict.settle("overwrite")}>{conflict.missing ? "Write file again" : "Overwrite disk"}</button>
+          </div>
+        </Modal>, document.body)}
     </div>
   );
 }

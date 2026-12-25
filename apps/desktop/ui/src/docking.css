@@ -42,6 +42,10 @@
 .panes[data-split=true] { grid-template-columns: var(--pane-split, 49%) 6px minmax(0,1fr) }
 .resize-split { grid-area: 1 / 2; background: #414356 }
 .workspace { grid-row: 1; min-width: 0; container-type: inline-size }
+/* Hidden tabs keep their size, scroll position and canvases. display: none would resize every canvas to zero.
+   A fixed box never adds scrollable overflow, also when it is larger than a window that shrank meanwhile. */
+.workspace[hidden] { display: block; position: fixed; top: 0; left: 0; pointer-events: none }
+.workspace[hidden], .workspace[hidden] * { visibility: hidden !important }
 nav { flex-wrap: wrap; height: auto; min-height: 41px; overflow: visible; padding-right: 6px; row-gap: 2px }
 nav button { font-size: 12px; padding: 0 10px; border: 0; height: 39px }
 .tab-pair { display: flex; border-right: 1px solid var(--line) }
@@ -77,7 +81,7 @@ nav .split-toggle { color: #c4b7ff; margin-inline: auto 3px }
   header { flex-wrap: wrap; align-content: center; row-gap: 3px; white-space: normal }
   header fieldset { flex-basis: 60%; order: 4 }
   header .actions button { height: 26px }
-  header .brand, footer span:last-child { display: none }
+  header .brand, footer > span:last-child { display: none }
   header .file-button, header .doctor-button { padding: 4px }
   .file-menu { left: 5px }
 }

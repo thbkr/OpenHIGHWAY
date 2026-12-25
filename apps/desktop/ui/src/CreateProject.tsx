@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
 import type { BackendInfo, CreateProjectRequest, DesignDomain, ExecutionTargetConfig } from "./contracts/protocol";
 import { effectiveDestination, projectFilePath, projectFolderPreview } from "./projectFile";
@@ -10,12 +10,13 @@ export function defaultTarget(): ExecutionTargetConfig {
     ? { kind: "docker", image: "", mounts: [] } : { kind: "local" };
 }
 
-export function CreateProject({ client, backends, busy, close, create }: {
+export function CreateProject({ client, backends, busy, close, create, changed }: {
   client: OpenHighwayClient;
   backends: BackendInfo[];
   busy: boolean;
   close: () => void;
   create: (req: CreateProjectRequest) => void;
+  changed: (edited: boolean) => void;
 }) {
   const [name, setName] = useState("");
   const [dir, setDir] = useState("");
@@ -28,6 +29,11 @@ export function CreateProject({ client, backends, busy, close, create }: {
   const [kind, setKind] = useState(defaultTarget().kind);
   const [error, fail] = useState("");
   const [picking, setPicking] = useState(false);
+  const [ssh, setSsh] = useState(false);
+  const edited = !!(name.trim() || dir.trim() || paths.trim()) || ssh;
+  // Before the next key press, so that Esc right after typing still asks.
+  useLayoutEffect(() => { changed(edited); }, [changed, edited]);
+  useLayoutEffect(() => () => changed(false), [changed]);
   const choices = backends.filter(b => b.supported_domains.includes(domain));
   const backend = choices.find(b => b.id === id) ?? choices[0];
   const selected = backend?.supported_pdks.includes(pdk) ? pdk : backend?.supported_pdks[0];
@@ -73,7 +79,7 @@ export function CreateProject({ client, backends, busy, close, create }: {
   }
 
   return <form className="create-project" onSubmit={e => { e.preventDefault(); submit(e.currentTarget); }}>
-    <label>Project name<input autoFocus required placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
+    <label>Project name<input required placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
     <label>{directoryLabel}
       <span className="input-row">
         <input required aria-label={directoryLabel} value={dir} onChange={e => setDir(e.target.value)}
@@ -104,7 +110,8 @@ export function CreateProject({ client, backends, busy, close, create }: {
         <option value="local">Local</option><option value="docker">Docker</option><option value="ssh_remote">Lab SSH Server</option>
       </select></label>
       {kind === "ssh_remote" && <>
-        <label>Host<input name="host" required /></label><label>User<input name="user" required /></label>
+        <label>Host<input name="host" required pattern="[^\s\-]\S*" onChange={() => setSsh(true)} /></label>
+        <label>User<input name="user" pattern="[^\s\-]\S*" placeholder="Optional — uses ~/.ssh/config" onChange={() => setSsh(true)} /></label>
         <label>Port<input name="port" type="number" min="1" max="65535" required defaultValue="22" /></label>
         <label>Remote directory<input name="workdir" required defaultValue="~/openhighway" /></label>
       </>}

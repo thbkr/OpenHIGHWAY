@@ -13,6 +13,8 @@ export interface WorkspaceClient {
   listWorkspaceTree(dir?: string): Promise<WorkspaceEntry[]>;
   readWorkspaceFile(path: string): Promise<WorkspaceFileContent>;
   writeWorkspaceFile(path: string, content: string, createDirs?: boolean): Promise<WriteFileResponse>;
+  /** Offline windows keep separate files. Copy one that another window saved. */
+  mirrorWorkspaceFile?(path: string, content: string): void;
   createWorkspaceDir(path: string): Promise<WorkspaceEntry>;
   renameWorkspaceEntry(from: string, to: string): Promise<WorkspaceEntry>;
   deleteWorkspaceEntry(path: string, recursive?: boolean): Promise<{ deleted: boolean }>;

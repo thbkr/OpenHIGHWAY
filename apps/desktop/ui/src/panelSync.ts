@@ -27,78 +27,154 @@ export type Action =
   | { type: "physical"; command: PhysicalCommand }
   | { type: "dock"; panel: DetachedPanelKind }
   | { type: "show"; name: string; location?: SourceLocation }
-  | { type: "edit"; project: ProjectManifest; saved?: ProjectManifest }
+  | { type: "edit"; project: ProjectManifest }
+  | { type: "saved"; project: ProjectManifest; path: string }
   | { type: "probe"; marker: SignoffOverlayMarker }
   | { type: "review"; id?: string }
   | { type: "layout" | "waveforms"; doc: string }
   | { type: "runLvs" | "cancelLvs" }
-  | { type: "clear" | "unfilter" };
+  | { type: "clear" | "unclear" | "unfilter" };
 
 type Message = { id: string; owner?: string } & (
   { type: "hello" } | { type: "context"; value: Context } |
-  { type: "logs"; offset: number; lines: LogLine[]; verification: boolean } | { type: "action"; action: Action }
+  { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } | { type: "action"; action: Action } |
+  { type: "file_saved"; path: string; content: string } |
+  { type: "draft"; window: string; path?: string } |
+  { type: "save_drafts"; request: string } |
+  { type: "drafts_saved"; request: string; window: string; error?: string }
 );
+
+/** What the other windows need from this one's Sources editor. */
+export type SourcePeer = {
+  fileSaved: (path: string, content: string) => void;
+  /** Rejects when the draft is still unsaved. */
+  saveDraft: () => Promise<void>;
+};
 
 export const channelName = "openhighway-sync";
 export function logOffset(previous: LogLine[], lines: LogLine[]) {
   return previous.length && lines[previous.length - 1] === previous.at(-1) ? previous.length : 0;
 }
 
+const uuid = () => crypto.randomUUID?.() ?? String(Math.random());
+
 // A detached window follows one main window, even across project switches.
 // The native/WS subscription remains active when no opener is available.
-export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean,
-  receive: (value: Context) => void, dispatch: (action: Action) => void) {
-  const [remote, setRemote] = useState<{ lines: LogLine[]; verification: boolean }>();
+export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean, cleared: boolean,
+  receive: (value: Context) => void, dispatch: (action: Action) => void, draft: string | undefined, peer: SourcePeer) {
+  const [remote, setRemote] = useState<{ lines: LogLine[]; verification: boolean; cleared: boolean }>();
   const channel = useRef<BroadcastChannel | undefined>(undefined);
   const owner = useRef<string | undefined>(undefined);
-  const state = useRef({ context, logs, verification, receive, dispatch });
-  useLayoutEffect(() => { state.current = { context, logs, verification, receive, dispatch }; });
+  // Unsaved source files in the other windows of this project, by window.
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const self = useRef("");
+  const replies = useRef(new Map<string, (window: string, error?: string) => void>());
+  const state = useRef({ context, logs, verification, cleared, receive, dispatch, draft, peer });
+  useLayoutEffect(() => { state.current = { context, logs, verification, cleared, receive, dispatch, draft, peer }; });
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
     const port = new BroadcastChannel(channelName);
     channel.current = port;
-    if (!detached) owner.current = crypto.randomUUID?.() ?? String(Math.random());
+    if (!detached) owner.current = uuid();
+    self.current = uuid();
+    function postDraft(path = state.current.draft) {
+      port.postMessage({ type: "draft", id: state.current.context.project.id, owner: owner.current, window: self.current, path });
+    }
     function hello() {
       port.postMessage({ type: "hello", id: state.current.context.project.id, owner: owner.current });
     }
     port.onmessage = ({ data }: MessageEvent<Message>) => {
       const current = state.current;
       const id = current.context.project.id;
+      // Workspace paths mean the same file in every window, whichever project it shows.
+      if (data.type === "file_saved") return current.peer.fileSaved(data.path, data.content);
       if (data.owner && owner.current && data.owner !== owner.current) return;
       if (!data.owner && data.id && data.id !== id) return;
+      if (detached && !owner.current && data.id !== id) return;
+      if (data.type === "draft") {
+        const { window: from, path } = data;
+        return setDrafts(({ [from]: _, ...rest }) => path ? { ...rest, [from]: path } : rest);
+      }
+      if (data.type === "save_drafts") {
+        if (!current.draft) return;
+        const reply = (error?: string) => port.postMessage({
+          type: "drafts_saved", id, owner: owner.current, request: data.request, window: self.current, error });
+        current.peer.saveDraft().then(() => reply(), e => reply(e instanceof Error ? e.message : String(e)));
+        return;
+      }
+      if (data.type === "drafts_saved") {
+        // The window clears its draft only after it renders again. The job that waits for this reply must not ask twice.
+        if (!data.error) setDrafts(({ [data.window]: _, ...rest }) => rest);
+        return replies.current.get(data.request)?.(data.window, data.error);
+      }
+      if (data.type === "hello" && current.draft) postDraft();
       if (detached) {
-        if (!owner.current && data.id !== id) return;
         if (data.type === "context") {
           owner.current = data.owner;
           current.receive(data.value);
         } else if (data.type === "logs") {
           setRemote(prev => ({
             lines: data.offset ? [...(prev?.lines ?? []).slice(0, data.offset), ...data.lines] : data.lines,
-            verification: data.verification,
+            verification: data.verification, cleared: data.cleared,
           }));
         }
       } else if (data.type === "hello") {
         port.postMessage({ id, owner: owner.current, type: "context", value: current.context });
-        port.postMessage({ id, owner: owner.current, type: "logs", lines: current.logs, verification: current.verification, offset: 0 });
+        port.postMessage({ id, owner: owner.current, type: "logs", lines: current.logs, verification: current.verification,
+          cleared: current.cleared, offset: 0 });
       } else if (data.type === "action" && data.id === id) current.dispatch(data.action);
     };
+    const leave = () => { if (state.current.draft) postDraft(""); };
+    window.addEventListener("pagehide", leave);
     if (detached) hello();
-    return () => { port.close(); channel.current = undefined; };
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      port.close();
+      channel.current = undefined;
+    };
   }, [detached]);
 
   const id = context.project.id;
   useEffect(() => {
     if (!detached) channel.current?.postMessage({ id, owner: owner.current, type: "context", value: context });
   }, [detached, id, context]);
+  useEffect(() => {
+    channel.current?.postMessage({ type: "draft", id, owner: owner.current, window: self.current, path: draft });
+  }, [id, draft]);
   const previous = useRef<LogLine[]>([]);
   useEffect(() => {
     if (detached) return;
     const offset = logOffset(previous.current, logs);
-    channel.current?.postMessage({ id, owner: owner.current, type: "logs", lines: logs.slice(offset), verification, offset });
+    channel.current?.postMessage({ id, owner: owner.current, type: "logs", lines: logs.slice(offset), verification, cleared, offset });
     previous.current = logs;
-  }, [detached, id, logs, verification]);
+  }, [detached, id, logs, verification, cleared]);
   function send(action: Action) {
     channel.current?.postMessage({ id, owner: owner.current, type: "action", action });
   }
-  return { remote, send };
+  function fileSaved(path: string, content: string) {
+    channel.current?.postMessage({ type: "file_saved", id, path, content });
+  }
+  /** Ask the other windows to save their drafts. Rejects with the first problem. */
+  function saveDrafts() {
+    const waiting = new Set(Object.keys(drafts));
+    if (!waiting.size) return Promise.resolve();
+    const request = uuid();
+    return new Promise<void>((resolve, reject) => {
+      const timer = setTimeout(() => finish("Another window did not save " + Object.values(drafts).join(", ") +
+        ". Save it there, or run without saving."), 8000);
+      function finish(error?: string) {
+        clearTimeout(timer);
+        replies.current.delete(request);
+        if (error) reject(new Error(error));
+        else resolve();
+      }
+      replies.current.set(request, (from, error) => {
+        waiting.delete(from);
+        if (error) finish(error);
+        else if (!waiting.size) finish();
+      });
+      channel.current?.postMessage({ type: "save_drafts", id, owner: owner.current, request });
+    });
+  }
+  return { remote, send, fileSaved, drafts: Object.values(drafts), saveDrafts };
 }

@@ -1,13 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Brush, ClipboardCheck, ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
 import type {
-  DoctorReport, ExecutionTargetConfig, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry, SaveProjectResponse,
+  DoctorReport, ExecutionTargetConfig, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry,
 } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { workspacePath } from "./transport/workspace";
 import { CreateProject, defaultTarget } from "./CreateProject";
 import { Modal, saveShortcut } from "./Modal";
-import { exportProject } from "./projectFile";
+import { exportProject, saveDestination, suggestedSavePath } from "./projectFile";
 
 type Panel = "Create New Project" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
 
@@ -72,7 +71,9 @@ type Props = {
   toManager: () => void;
   sweepActive: boolean;
   preflight: () => void;
-  saved: (value: SaveProjectResponse) => void;
+  /** Save the open source and the project. False means the project needs Save As. */
+  save: () => Promise<boolean>;
+  saveAs: (path: string) => Promise<void>;
   importFile: (file: File) => void;
 });
 
@@ -93,6 +94,13 @@ export function ProjectTools(props: Props) {
   const [saving, setSaving] = useState(false);
   const [removed, setRemoved] = useState<number>();
   const [retry, setRetry] = useState(0);
+  // Unsaved input in the Create New Project form.
+  const [draft, setDraft] = useState(false);
+
+  function dismiss() {
+    if (panel === "Create New Project" && draft && !window.confirm("Discard the new project details?")) return;
+    close();
+  }
 
   function close() {
     setRemoved(undefined);
@@ -158,28 +166,14 @@ export function ProjectTools(props: Props) {
     }
   }
 
-
-
-  function suggestedSavePath() {
-    return (
-      (path || project?.top_module || "project").replace(/\.(ohw|json)$/i, "") +
-      (path.endsWith(".ohw") ? "-copy" : "") +
-      ".ohw"
-    );
-  }
-
-  function save(as: boolean) {
-    if (!project || locked) return;
-    if (!as && /\.ohw$/i.test(path)) {
-      void perform(async () => props.saved(await client.saveProject(path, project)));
-      return;
-    }
+  async function save(as: boolean) {
+    if (!project) return;
+    if (!as && await props.save()) return;
+    if (locked) return;
     if (client.pickSaveProjectPath) {
       void perform(async () => {
-        const picked = await client.pickSaveProjectPath!(suggestedSavePath());
-        if (!picked) return;
-        const dest = /\.(ohw|json)$/i.test(picked) ? picked : picked + ".ohw";
-        props.saved(await client.saveProjectAs(dest, project));
+        const picked = await client.pickSaveProjectPath!(suggestedSavePath(path, project));
+        if (picked) await props.saveAs(/\.(ohw|json)$/i.test(picked) ? picked : picked + ".ohw");
       });
     } else {
       setPanel("Save Project As");
@@ -205,7 +199,7 @@ export function ProjectTools(props: Props) {
       e.preventDefault();
       if (e.repeat || document.querySelector("dialog[open]")) return;
       menu.current?.hidePopover();
-      save(e.shiftKey);
+      void save(e.shiftKey);
     }
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
@@ -237,21 +231,15 @@ export function ProjectTools(props: Props) {
     });
   }, [launch, locked, panel]);
 
-  function projectLocation(input: string) {
-    return client.mode === "tauri" ? input : workspacePath(input);
-  }
-
   function submit(form: HTMLFormElement) {
     const data = new FormData(form);
     const field = (key: string) => String(data.get(key) ?? "").trim();
     if (panel === "Open Project") return open(field("path"));
     if (project && panel === "Save Project As") {
       void perform(async () => {
-        const input = field("path");
-        if (!input) throw new Error("Enter a project file name.");
-        const dest = projectLocation(/\.ohw$/i.test(input) ? input : input + ".ohw");
+        const dest = saveDestination(field("path"), client.mode === "tauri");
         if (dest === path) throw new Error("Choose a new path or use Save.");
-        props.saved(await client.saveProjectAs(dest, project));
+        await props.saveAs(dest);
       });
     }
   }
@@ -297,8 +285,8 @@ export function ProjectTools(props: Props) {
             <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
             <button onClick={() => { if (confirmSwitch()) props.toManager(); }}>Project Manager</button>
             <hr />
-            <button onClick={() => save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
-            <button onClick={() => save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
+            <button onClick={() => void save(false)}><Save />Save<small className="push">Ctrl+S</small></button>
+            <button onClick={() => void save(true)}><SaveAll />Save As…<small className="push">Ctrl+Shift+S</small></button>
             <hr />
             <button onClick={props.preflight}><ClipboardCheck />Preflight</button>
             <button disabled={props.sweepActive} onClick={() => setPanel("Clean Build")}><Brush />Clean Build</button>
@@ -317,7 +305,7 @@ export function ProjectTools(props: Props) {
         </button>
       </>}
       {panel && (
-        <Modal title={panel} close={close} busy={saving}>
+        <Modal title={panel} close={dismiss} busy={saving}>
           {panel === "Environment Doctor" && <div className="doctor-controls">
             <label>Target
               <select value={doctorTarget.kind} onChange={e => {
@@ -351,7 +339,7 @@ export function ProjectTools(props: Props) {
           </>}
           {doctor && <Doctor report={doctor} />}
           {panel === "Recent Projects" && recentList}
-          {panel === "Create New Project" && <CreateProject {...{ client, backends, close }} busy={locked || saving}
+          {panel === "Create New Project" && <CreateProject {...{ client, backends }} close={dismiss} changed={setDraft} busy={locked || saving}
             create={req => {
               if (confirmSwitch()) void perform(async () => opened(await client.createProject(req)));
             }} />}
@@ -360,9 +348,9 @@ export function ProjectTools(props: Props) {
               <label>
                 {panel === "Open Project" ? "Project path (.ohw or .json)" : "New project path (.ohw)"}
                 <div className="input-row">
-                  <input name="path" required spellCheck={false} autoFocus
+                  <input name="path" required spellCheck={false}
                     placeholder="designs/counter.ohw"
-                    defaultValue={panel === "Save Project As" ? suggestedSavePath() : ""} />
+                    defaultValue={panel === "Save Project As" ? suggestedSavePath(path, project) : ""} />
                 </div>
               </label>
               <small>{client.mode === "tauri" ? "Choose a folder or enter an absolute or workspace-relative path." : "Paths are relative to the workspace."}</small>

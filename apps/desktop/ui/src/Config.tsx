@@ -183,14 +183,15 @@ export function Config({
             <input type="checkbox" checked={advanced} onChange={() => setAdvanced(!advanced)} /> Advanced
           </label>
           <button
-            title="Reset defaults"
+            title="Reset every flow parameter to its default"
             disabled={disabled}
             onClick={() => {
+              if (!window.confirm("Reset all flow parameters to their defaults? This also clears linked constraint files.")) return;
               update({});
               reset(revision + 1);
             }}
           >
-            <RotateCcw />
+            <RotateCcw />Reset defaults
           </button>
         </div>
         {scanTools}

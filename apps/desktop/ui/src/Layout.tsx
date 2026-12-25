@@ -711,6 +711,7 @@ function Viewer({
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
       if (event.repeat || event.ctrlKey || event.metaKey || event.altKey || document.querySelector("dialog[open]")) return;
+      if (host.current?.closest("[hidden]")) return;
       if (document.querySelectorAll(".layout").length > 1 && !host.current?.contains(document.activeElement)) return;
       if (event.key === "Escape") { setRuler(0); inspection.enable(false); }
       if (event.target instanceof Element && event.target.closest("input, select, textarea, [contenteditable]")) return;

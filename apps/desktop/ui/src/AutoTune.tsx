@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { AutoTuneKnob, AutoTuneObjective, AutoTuneRecord, ConfigField, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
+import { useRunGuard } from "./SaveGuard";
 import { knobFor, trialNumber, validKnobs } from "./autoTuneModel";
 
 const objectives: Record<AutoTuneObjective, string> = {
@@ -15,12 +16,14 @@ export type TuneProps = {
   tunes: AutoTuneRecord[];
   mergeTunes: (runs: AutoTuneRecord[]) => void;
   connected: boolean;
+  jobsActive: boolean;
 };
 
-export function AutoTune({ client, project, fields, locked, apply, tunes, mergeTunes, connected }: TuneProps & {
+export function AutoTune({ client, project, fields, locked, apply, tunes, mergeTunes, connected, jobsActive }: TuneProps & {
   client: OpenHighwayClient; project: ProjectManifest; fields: ConfigField[]; locked: boolean;
   apply: (config: ProjectManifest["config"]) => void;
 }) {
+  const guard = useRunGuard();
   const [objective, choose] = useState<AutoTuneObjective>("close_timing");
   const [limit, setLimit] = useState(8);
   const [timing, setTiming] = useState(true);
@@ -62,7 +65,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   }
 
   return <div className="ade lab-panel tuner">
-    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !active && valid) void submit(false); }}>
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !jobsActive && !busy && !active && valid) guard("Auto-Tune", () => void submit(false)); }}>
       <h3>Adaptive PPA Auto-Tuner</h3>
       <div className="ade-fields">
         <label>Objective<select value={objective} onChange={e => choose(e.target.value as AutoTuneObjective)}>
@@ -99,7 +102,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
         <code>{settings(runningTrial.overrides) || "Baseline settings"}</code>
       </div>}
       <div className="ade-row actions">
-        <button className="primary" disabled={locked || busy || !!active || !valid}><Play />Start Auto-Tune</button>
+        <button className="primary" disabled={locked || jobsActive || busy || !!active || !valid}><Play />Start Auto-Tune</button>
         <button className="cancel" type="button" disabled={busy || !active} onClick={() => void submit(true)}>Cancel</button>
         {active && <button type="button" onClick={() => select(active.tune_id)}>Running · {trialNumber(active)} / {active.max_trials}</button>}
       </div>

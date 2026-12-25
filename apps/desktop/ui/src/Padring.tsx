@@ -1,9 +1,12 @@
-import { useEffect, useState } from "react";
+import { useContext, useEffect, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, Plus, X } from "lucide-react";
 import type { PadPlacement, PadRole, PadringPlan, PadringGenerateResponse, PinEdge, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { edges } from "./floorplan";
 import { scanProjectTop } from "./rtlTools";
+import type { Undo } from "./undoStack";
+import { UndoControls } from "./UndoControls";
+import { PaneVisible } from "./Pane";
 import { addPad, importRtlPorts, initialRing, movePad, onEdge, padCenters } from "./padringModel";
 
 const roles: Record<PadRole, string> = {
@@ -66,8 +69,9 @@ function RingDiagram({ plan }: { plan: PadringPlan }) {
   </div>;
 }
 
-export function Padring({ project, client, save, close, locked }: {
-  project: ProjectManifest; client: OpenHighwayClient; save: (ring: PadringPlan) => void; close: () => void; locked: boolean;
+export function Padring({ project, client, undo, save, close, locked }: {
+  project: ProjectManifest; client: OpenHighwayClient; undo: Undo;
+  save: (ring: PadringPlan, removed?: string) => void; close: () => void; locked: boolean;
 }) {
   const [edge, choose] = useState<PinEdge>("north");
   const [generating, pending] = useState(false);
@@ -77,19 +81,20 @@ export function Padring({ project, client, save, close, locked }: {
   const busy = generating || scanning;
   const [error, fail] = useState("");
   const [preview, show] = useState<{ project: ProjectManifest; data: PadringGenerateResponse; write: boolean }>();
+  const visible = useContext(PaneVisible);
   const plan = initialRing(project);
   const pads = plan.pads ?? [];
   const row = onEdge(pads, edge);
   const result = preview?.project === project ? preview.data : undefined;
-  function patch(fields: Partial<PadringPlan>) {
+  function patch(fields: Partial<PadringPlan>, removed?: string) {
     fail("");
     report("");
-    save({ ...plan, ...fields });
+    save({ ...plan, ...fields }, removed);
   }
-  // Discard a pending result if another pane edits or locks the project.
+  // Discard a pending result if another pane edits or locks the project, or this one is hidden.
   useEffect(() => {
     if (!scanRequest) return;
-    if (locked || scanRequest !== project) { setScanRequest(undefined); return; }
+    if (locked || !visible || scanRequest !== project) { setScanRequest(undefined); return; }
     let active = true;
     async function importPorts() {
       try {
@@ -105,7 +110,7 @@ export function Padring({ project, client, save, close, locked }: {
     }
     void importPorts();
     return () => { active = false; };
-  }, [scanRequest, client, project, locked]);
+  }, [scanRequest, client, project, locked, visible]);
 
   async function generate(write_files: boolean) {
     pending(true);
@@ -124,6 +129,7 @@ export function Padring({ project, client, save, close, locked }: {
       <button className="purple" disabled={locked || busy || !plan.enabled}
         title="Append unmapped top-level signals and preserve existing pads"
         onClick={() => { fail(""); report(""); setScanRequest(project); }}>Import RTL Ports</button>
+      <UndoControls {...undo} />
       <label className="push"><input type="checkbox" checked={!!plan.enabled} disabled={locked || busy}
         onChange={e => patch({ enabled: e.target.checked })} />Enable Full-Chip Padring</label>
     </div>
@@ -166,7 +172,7 @@ export function Padring({ project, client, save, close, locked }: {
                 }}>{edges.map(side => <option key={side} value={side}>{sideName(side)}</option>)}</select>
                 <button className="push" aria-label="Move pad up" disabled={!i} onClick={() => patch({ pads: movePad(pads, p, edge, i - 1) })}><ArrowUp /></button>
                 <button aria-label="Move pad down" disabled={i === row.length - 1} onClick={() => patch({ pads: movePad(pads, p, edge, i + 1) })}><ArrowDown /></button>
-                <button aria-label="Remove pad" onClick={() => patch({ pads: movePad(pads, p) })}><X /></button>
+                <button aria-label="Remove pad" onClick={() => patch({ pads: movePad(pads, p) }, "Removed pad " + p.instance_name)}><X /></button>
               </div>
             </div>;
           })}

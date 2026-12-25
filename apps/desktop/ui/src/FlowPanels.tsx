@@ -25,7 +25,10 @@ import {
   Workflow,
   X,
 } from "lucide-react";
-import type { FlowNode, LogLine, NodeStatus, RunRecord, StageCheckpoint } from "./contracts/protocol";
+import type {
+  FlowDiagnostic, FlowNode, LogLine, NodeStatus, QuickFixAction, RunRecord, StageCheckpoint,
+} from "./contracts/protocol";
+import type { RunResult } from "./jobStatus";
 
 const icons = {
   pending: Circle,
@@ -163,13 +166,20 @@ const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts", "Diagnostics"] as 
 const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox, Stethoscope];
 type DockProps = Selection & {
   pop?: () => void; maximize: () => void; maximized: boolean;
-  fresh: boolean; openHistory?: () => void;
+  fresh: boolean; cleared: boolean; restore: () => void;
+  /** Opens a tab from outside, such as Diagnostics from the failure banner. */
+  request?: number; handled: () => void;
   archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+export function Dock({ fresh, cleared, restore, request, handled, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
   const parent = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (request === undefined) return;
+    setTab(request);
+    handled();
+  }, [request]);
   const filtered = useMemo(() => {
     const needle = query.trim().toLowerCase();
     const lines =
@@ -199,6 +209,14 @@ export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId,
   useEffect(() => {
     if (!collapsed && follow && rows.length) virtual.scrollToIndex(rows.length - 1, { align: "end" });
   }, [rows.length, follow, virtual, collapsed, tab, selected?.id, query, virtual.scrollRect?.height]);
+  // Reading older lines pauses the follow mode. Returning to the end resumes it.
+  const offset = useRef(0);
+  function scrolled({ scrollTop, scrollHeight, clientHeight }: HTMLDivElement) {
+    const gap = scrollHeight - clientHeight - scrollTop;
+    if (scrollTop < offset.current && gap > 24) setFollow(false);
+    else if (scrollTop > offset.current && gap < 4) setFollow(true);
+    offset.current = scrollTop;
+  }
   return (
     <section className="dock">
       <div className="dock-head">
@@ -241,10 +259,10 @@ export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId,
                 onChange={(e) => search(e.target.value)}
               />
             </label>
-            <button title="Follow latest" aria-pressed={follow} onClick={() => setFollow(!follow)}>
+            <button title={follow ? "Follow latest" : "Follow latest · Paused"} aria-label="Follow latest" aria-pressed={follow} onClick={() => setFollow(!follow)}>
               <ArrowDownToLine />
             </button>
-            <button title="Clear logs" onClick={clear}>
+            <button title="Clear logs from view" aria-label="Clear logs" onClick={clear}>
               <Trash2 />
             </button>
           </>
@@ -260,12 +278,11 @@ export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId,
         </>}
       </div>
       {!collapsed && tab === 4 && diagnostics}
-      {!collapsed && fresh && !tab && !selected && !query && <div className="session-note">
+      {!collapsed && fresh && !archivedId && !cleared && !tab && !selected && !query && <div className="session-note">
         No live logs yet in this session.
-        {openHistory && <button className="purple" onClick={openHistory}>View latest run logs</button>}
       </div>}
       {!collapsed && tab !== 4 && (
-        <div className="logs" ref={parent}>
+        <div className="logs" ref={parent} onScroll={tab < 3 ? e => scrolled(e.currentTarget) : undefined}>
           {tab === 3 ? (
             artifacts.length ? (
               artifacts.map((a) => (
@@ -296,6 +313,9 @@ export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId,
                 );
               })}
             </div>
+          ) : cleared && !selected && !query ? (
+            <p role="status">Logs cleared from view; saved log intact.
+              <button className="purple" onClick={restore}>Show again</button></p>
           ) : fresh && !tab && !archivedId && !selected && !query ? null : (
             <p>{selected || query ? "No matching entries." : archivedId && tab === 0 ? "No saved logs for this run." : "No " + tabs[tab].toLowerCase() + "."}</p>
           )}
@@ -303,4 +323,36 @@ export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId,
       )}
     </section>
   );
+}
+
+/** The outcome of a run that needs attention, with the fix that is most likely to help. */
+export function RunBanner({ result, items, disabled, locked, apply, again, diagnostics, dismiss }: {
+  result: RunResult & { run: RunRecord };
+  items: FlowDiagnostic[];
+  disabled: boolean;
+  locked: boolean;
+  apply: (action: QuickFixAction) => void;
+  again: () => void;
+  diagnostics: () => void;
+  dismiss: () => void;
+}) {
+  const [applied, setApplied] = useState("");
+  const found = useMemo(() => {
+    for (const item of items) {
+      const fix = item.quick_fixes.find(q => q.action.kind !== "run_command_hint");
+      if (fix) return { title: item.title, fix };
+    }
+  }, [items]);
+  const title = found?.title ?? items[0]?.title;
+  return <div className={"run-banner " + result.level} role="alert">
+    {result.level === "error" ? <CircleX /> : <TriangleAlert />}
+    <span><strong>{result.text}</strong>{applied ? " · Applied " + applied : title && " · " + title}</span>
+    {found && !applied && <button className="purple" disabled={locked} title={found.fix.description} onClick={() => {
+      if (found.fix.action.kind !== "open_file") setApplied(found.fix.label);
+      apply(found.fix.action);
+    }}>{found.fix.label}</button>}
+    {applied && <button className="purple" disabled={disabled} onClick={again}>Run again</button>}
+    <button onClick={diagnostics}>Open Diagnostics{items.length > 0 && " (" + items.length + ")"}</button>
+    <button aria-label="Dismiss run result" onClick={dismiss}><X /></button>
+  </div>;
 }

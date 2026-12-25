@@ -1,6 +1,5 @@
-import { useEffect, useRef } from "react";
 import { Box, Server } from "lucide-react";
-import { ModalClose } from "./Modal";
+import { ModalClose, useDialog } from "./Modal";
 import type { ExecutionTargetConfig } from "./contracts/protocol";
 
 export type ConfigurableTarget = Exclude<ExecutionTargetConfig, { kind: "local" }>;
@@ -14,15 +13,10 @@ export function TargetSettings({
   apply: (target: ConfigurableTarget) => void;
   close: () => void;
 }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const element = dialog.current!;
-    element.showModal();
-    return () => element.close();
-  }, []);
+  const dialog = useDialog(close);
 
   return (
-    <dialog ref={dialog} className="target-settings" aria-labelledby="target-title" onCancel={close}>
+    <dialog {...dialog} className="target-settings" aria-labelledby="target-title">
       <form
         onSubmit={(e) => {
           e.preventDefault();
@@ -77,7 +71,7 @@ export function TargetSettings({
               <input
                 name="user"
                 defaultValue={target.user}
-                placeholder="Use SSH config"
+                placeholder="Optional — uses ~/.ssh/config"
                 pattern="[^\s\-]\S*"
               />
             </label>

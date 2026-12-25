@@ -3,6 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
 import type { RunnerProps } from "./SimulationRunner";
+import { useRunGuard } from "./SaveGuard";
 
 export type CosimStream = {
   cosimLogs: LogLine[];
@@ -13,6 +14,7 @@ const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direc
 
 export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, open }: CosimStream &
   Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { open: (path: string) => void }) {
+  const guard = useRunGuard();
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
   const setup = {
     digital_top: project.domain === "mixed_signal" ? project.top_module : "",
@@ -80,7 +82,7 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
   }
 
   return <div className="ade lab-panel cosim">
-    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) void start(); }}>
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) guard("The co-simulation", () => void start()); }}>
       <h3>Mixed-Signal Co-Simulation <small>Verilator + ngspice</small></h3>
       <fieldset className="ade-fields" disabled={locked || busy}>
         <label>Digital Top<input name="digital_top" required pattern=".*\S.*" value={setup.digital_top ?? ""}

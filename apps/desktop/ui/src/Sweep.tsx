@@ -1,5 +1,6 @@
 import { AutoTune, type TuneProps } from "./AutoTune";
 import { useState } from "react";
+import { useRunGuard } from "./SaveGuard";
 import { Play, Plus, X } from "lucide-react";
 import type { ConfigField, ConfigSchema, FlowNode, ProjectManifest, SweepAxis, SweepPoint, SweepRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -131,12 +132,15 @@ function Results({ sweep, apply, locked }: {
   </div>;
 }
 
-export function Sweep({ tune, monteCarlo, project, client, schema, nodes, records, listError, apply, locked }: {
-  tune: TuneProps;
+export function Sweep({ tune, monteCarlo, project, client, schema, nodes, records, listError, apply, locked, jobsActive }: {
+  tune: Omit<TuneProps, "jobsActive">;
   monteCarlo?: React.ReactNode;
   project: ProjectManifest; client: OpenHighwayClient; schema: ConfigSchema; nodes: FlowNode[];
   records: SweepRecord[]; listError: string; apply: (overrides: ProjectManifest["config"]) => void; locked: boolean;
+  /** Another background job is running. Results can still be applied. */
+  jobsActive: boolean;
 }) {
+  const guard = useRunGuard();
   const fields = schema.sections.flatMap(s => s.fields).filter(f => !["file_list", "key_value_map"].includes(f.field_type.type));
   function draft(field: ConfigField): Draft {
     return { field, text: initialAxis(field, project.config, client.mode === "mock") };
@@ -183,12 +187,12 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
     {canTune && <button aria-pressed={mode === "tune"} onClick={() => show("tune")}>Auto-Tune</button>}
   </div>;
   if (mode === "tune") return <div className="sweep">{modes}
-    <AutoTune {...tune} {...{ client, project, fields, locked, apply }} />
+    <AutoTune {...tune} {...{ client, project, fields, locked, jobsActive, apply }} />
   </div>;
   if (mode === "mc" && monteCarlo) return <div className="sweep">{modes}{monteCarlo}</div>;
   return <div className="sweep">
     {modes}
-    <form onSubmit={e => { e.preventDefault(); void submit(false); }}>
+    <form onSubmit={e => { e.preventDefault(); guard("The sweep", () => void submit(false)); }}>
       <div className="strip">
         <input aria-label="Sweep name" required value={name} onChange={e => rename(e.target.value)} />
         <select aria-label="Target stage" value={target} onChange={e => setTarget(e.target.value)}>
@@ -198,7 +202,7 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
         <label>Parallel <input type="number" min={1} max={64} required value={parallel} onChange={e => setParallel(+e.target.value)} /></label>
         <code className={count > 64 || !count ? "red" : "green"}>{count} / 64 points</code>
         <div className="actions">
-          <button className="primary" disabled={locked || busy || active || !count || count > 64 || !name.trim()}><Play />Run Sweep</button>
+          <button className="primary" disabled={locked || jobsActive || busy || active || !count || count > 64 || !name.trim()}><Play />Run Sweep</button>
           <button type="button" className="cancel" disabled={busy || !active} onClick={() => void submit(true)}>Cancel</button>
         </div>
       </div>
