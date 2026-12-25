@@ -26,8 +26,8 @@ pub use def::{NetTerminal, PlacedDesign, PlacedInstance, PlacedNet, PlacedPin, W
 pub use document::{LayerInfo, LayoutDocument, LayoutInfo};
 pub use floorplan::{
     Area, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, check_area, die_size, edge_pins,
-    inspect_macro_lef, is_pin_name, macro_references, other_pins, placed_macros, powered_macros,
-    validate_floorplan,
+    generate_padring, inspect_macro_lef, is_pin_name, macro_references, other_pins, placed_macros,
+    powered_macros, validate_floorplan,
 };
 pub use gds_edit::{MacroGdsEdit, edit_macro_gds};
 pub use heatmap::{heatmap, heatmap_bins};
