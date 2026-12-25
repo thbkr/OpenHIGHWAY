@@ -1,11 +1,11 @@
 //! Parsers for the results of a LibreLane run: `final/metrics.json`, the DRC reports of OpenROAD,
 //! Magic and KLayout, and the LVS report of Netgen.
 
-use openhighway_backend_common::{MAX_DRC_MARKERS, OVERLAY_MARKERS_KEY, drc_markers, numbers};
-use openhighway_core::{CoreError, DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
-use openhighway_reports::yosys;
+use openhighway_backend_common::OVERLAY_MARKERS_KEY;
+use openhighway_core::{CoreError, DigitalMetrics, Result, RunMetrics};
+use openhighway_reports::{drc, yosys};
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 use crate::config::CONFIG_JSON;
 
@@ -70,23 +70,23 @@ pub(crate) fn run_metrics(reports: &BTreeMap<String, String>) -> Result<RunMetri
         .iter()
         .find_map(|(name, text)| name.ends_with(".drc").then_some(text))
     {
-        let (found, total) = drc_markers(report);
-        route_drc_count.get_or_insert(total);
-        markers.extend(found);
+        let violations = drc::route(report);
+        route_drc_count.get_or_insert(violations.total);
+        markers.extend(violations.markers());
     }
     let mut magic_count = count("magic__drc_error__count");
     if let Some(report) = find(reports, &MAGIC_DRC) {
-        let (found, total) = magic_markers(report);
-        magic_count.get_or_insert(total);
-        markers.extend(found);
+        let violations = drc::magic(report);
+        magic_count.get_or_insert(violations.total);
+        markers.extend(violations.markers());
     }
     let mut klayout_count = count("klayout__drc_error__count");
     if let Some(report) = find(reports, &KLAYOUT_DRC) {
-        let (found, total) = klayout_markers(report);
-        klayout_count.get_or_insert(total);
-        markers.extend(found);
+        let violations = drc::klayout(report);
+        klayout_count.get_or_insert(violations.total);
+        markers.extend(violations.markers());
     }
-    markers.truncate(MAX_DRC_MARKERS);
+    markers.truncate(drc::MAX_DRC_MARKERS);
 
     let lvs_result = reports.get(LVS).and_then(|report| lvs_result(report));
     let lvs_errors = count("design__lvs_error__count").or_else(|| {
@@ -202,126 +202,6 @@ fn parse_python_json(text: &str) -> Result<Value> {
     }
     serde_json::from_str(&cleaned)
         .map_err(|e| CoreError::Config(format!("{METRICS} is not valid: {e}")))
-}
-
-/// Parses Magic violations: a rule, a separator, its boxes, a separator, the next rule, ...
-/// Returns capped markers and the total violation count.
-fn magic_markers(report: &str) -> (Vec<OverlayMarker>, u64) {
-    let mut markers = Vec::new();
-    let mut total = 0u64;
-    let mut rule = "";
-    for line in report.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with("---") || line.contains("[INFO]") {
-            continue;
-        }
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let coordinates: Vec<f64> = words
-            .iter()
-            .filter_map(|word| word.strip_suffix("um")?.parse().ok())
-            .collect();
-        if words.len() != 4 || coordinates.len() != 4 {
-            rule = line;
-            continue;
-        }
-        total += 1;
-        if markers.len() < MAX_DRC_MARKERS {
-            // `Metal1 spacing < 0.14um (met1.2)`: the short name is in the last parentheses.
-            let name = rule
-                .strip_suffix(')')
-                .and_then(|r| r.rsplit_once('('))
-                .map_or(rule, |(_, name)| name);
-            markers.push(OverlayMarker {
-                id: format!("magic-{total}"),
-                kind: OverlayKind::DrcViolation,
-                label: format!("{name} (Magic)"),
-                bounds_um: bounds(&coordinates).expect("four coordinates"),
-                details: Some(rule.into()),
-            });
-        }
-    }
-    (markers, total)
-}
-
-/// Parses a KLayout report database. Returns capped markers and the total violation count.
-fn klayout_markers(report: &str) -> (Vec<OverlayMarker>, u64) {
-    let (head, items) = report.split_once("<items>").unwrap_or((report, ""));
-    let top_cell = element(head, "top-cell").map(unescape);
-    let mut descriptions = HashMap::new();
-    for category in head.split("<category>").skip(1) {
-        if let (Some(name), Some(text)) =
-            (element(category, "name"), element(category, "description"))
-        {
-            descriptions.insert(unescape(name), unescape(text));
-        }
-    }
-
-    let mut markers = Vec::new();
-    let mut total = 0u64;
-    for item in items.split("<item>").skip(1) {
-        total += 1;
-        if markers.len() == MAX_DRC_MARKERS {
-            continue;
-        }
-        // Positions inside of other cells are relative to these.
-        let cell = element(item, "cell").map(unescape);
-        if top_cell.is_some() && cell != top_cell {
-            continue;
-        }
-        let shapes: Vec<f64> = item
-            .split("<value>")
-            .skip(1)
-            .filter_map(|value| {
-                let (kind, shape) = value.split("</value>").next()?.split_once(':')?;
-                let known = ["box", "edge", "edge-pair", "polygon"].contains(&kind.trim());
-                known.then(|| numbers(shape))
-            })
-            .flatten()
-            .collect();
-        let Some(bounds_um) = bounds(&shapes) else {
-            continue;
-        };
-        let rule = unescape(element(item, "category").unwrap_or("?"));
-        let rule = rule.trim_matches('\'');
-        markers.push(OverlayMarker {
-            id: format!("klayout-{total}"),
-            kind: OverlayKind::DrcViolation,
-            label: format!("{rule} (KLayout)"),
-            bounds_um,
-            details: descriptions.get(rule).cloned().filter(|d| !d.is_empty()),
-        });
-    }
-    (markers, total)
-}
-
-/// Bounding box of `x, y, x, y, ...`.
-fn bounds(coordinates: &[f64]) -> Option<[f64; 4]> {
-    if coordinates.len() < 4 || coordinates.len() % 2 != 0 {
-        return None;
-    }
-    let start = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
-    Some(coordinates.chunks(2).fold(start, |b, p| {
-        [
-            b[0].min(p[0]),
-            b[1].min(p[1]),
-            b[2].max(p[0]),
-            b[3].max(p[1]),
-        ]
-    }))
-}
-
-/// Text of the first XML element with this name.
-fn element<'a>(xml: &'a str, name: &str) -> Option<&'a str> {
-    let (_, rest) = xml.split_once(&format!("<{name}>"))?;
-    let (text, _) = rest.split_once(&format!("</{name}>"))?;
-    Some(text.trim())
-}
-
-fn unescape(text: &str) -> String {
-    text.replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'")
-        .replace("&amp;", "&")
 }
 
 /// The conclusion of Netgen, e.g. `Circuits match uniquely.`

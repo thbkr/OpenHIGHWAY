@@ -4,7 +4,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::SystemTime;
 
-use crate::def::cells_path;
+use crate::def::{PlacedDesign, cells_path};
 use crate::document::{LayoutDocument, is_def};
 use crate::overlay::markers_path;
 
@@ -13,30 +13,46 @@ pub const DEMO_DOCUMENT_ID: &str = "demo_soc";
 
 /// Layouts can take gigabytes, so only a few stay loaded.
 const OPEN_DOCUMENTS: usize = 3;
+const OPEN_DESIGNS: usize = 2;
 
 /// Opens layouts of a workspace by `document_id`: the path of a GDSII or DEF file relative to
 /// the workspace, or [`DEMO_DOCUMENT_ID`].
 pub struct LayoutStore {
     workspace_root: RwLock<PathBuf>,
     demo: Arc<LayoutDocument>,
-    documents: Mutex<VecDeque<Arc<Entry>>>,
+    documents: Cache<LayoutDocument>,
+    designs: Cache<PlacedDesign>,
 }
 
-struct Entry {
+/// The files that were used last.
+struct Cache<T> {
+    entries: Mutex<VecDeque<Arc<Entry<T>>>>,
+    capacity: usize,
+}
+
+struct Entry<T> {
     path: PathBuf,
     /// Locked while loading, so simultaneous requests for a document load it once.
-    loaded: Mutex<Option<(FileStamp, Arc<LayoutDocument>)>>,
+    loaded: Mutex<Option<(FileStamp, Arc<T>)>>,
 }
 
 /// Changes when the layout, its markers or its cell sizes are replaced, e.g. by another run.
 type FileStamp = [Option<(SystemTime, u64)>; 3];
+
+fn stamp(files: [PathBuf; 3]) -> FileStamp {
+    files.map(|file| {
+        let metadata = std::fs::metadata(file).ok()?;
+        Some((metadata.modified().ok()?, metadata.len()))
+    })
+}
 
 impl LayoutStore {
     pub fn new(workspace_root: PathBuf) -> Self {
         Self {
             workspace_root: RwLock::new(workspace_root),
             demo: Arc::new(LayoutDocument::synthetic_demo()),
-            documents: Mutex::default(),
+            documents: Cache::new(OPEN_DOCUMENTS),
+            designs: Cache::new(OPEN_DESIGNS),
         }
     }
 
@@ -44,7 +60,8 @@ impl LayoutStore {
     pub fn set_workspace_root(&self, workspace_root: PathBuf) {
         let root = self.workspace_root.write();
         *root.unwrap_or_else(PoisonError::into_inner) = workspace_root;
-        lock(&self.documents).clear();
+        lock(&self.documents.entries).clear();
+        lock(&self.designs.entries).clear();
     }
 
     /// Returns the document in its current state, loading it if necessary. Blocking: large files
@@ -53,50 +70,81 @@ impl LayoutStore {
         if document_id == DEMO_DOCUMENT_ID {
             return Ok(Arc::clone(&self.demo));
         }
+        let path = self.path(document_id, |path| {
+            let is_gds = path
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("gds"));
+            is_gds || is_def(path)
+        })?;
+        let stamp = stamp([path.clone(), markers_path(&path), cells_path(&path)]);
+        let load = || LayoutDocument::open(document_id, &path);
+        self.documents.get(&path, stamp, load)
+    }
+
+    /// The names, positions and connections in a DEF, given like a document. Blocking, too.
+    pub fn design(&self, document_id: &str) -> Result<Arc<PlacedDesign>> {
+        let path = self.path(document_id, is_def)?;
+        let stamp = stamp([path.clone(), PathBuf::new(), cells_path(&path)]);
+        let load = || PlacedDesign::open(&path);
+        self.designs.get(&path, stamp, load)
+    }
+
+    /// Location of a document that exists.
+    fn path(&self, document_id: &str, is_known: impl Fn(&Path) -> bool) -> Result<PathBuf> {
         let relative = Path::new(document_id);
         let inside = relative
             .components()
             .all(|c| matches!(c, Component::Normal(_) | Component::CurDir));
-        let is_gds = relative
-            .extension()
-            .is_some_and(|e| e.eq_ignore_ascii_case("gds"));
-        if !inside || !(is_gds || is_def(relative)) {
+        if !inside || !is_known(relative) {
             return Err(CoreError::Config(format!(
                 "'{document_id}' is not a .gds or .def file inside the workspace"
             )));
         }
         let root = self.workspace_root.read();
         let path = root.unwrap_or_else(PoisonError::into_inner).join(relative);
-        let stamp = [path.clone(), markers_path(&path), cells_path(&path)].map(|p| {
-            let metadata = std::fs::metadata(p).ok()?;
-            Some((metadata.modified().ok()?, metadata.len()))
-        });
-        if stamp[0].is_none() {
+        if !path.exists() {
             return Err(CoreError::NotFound(format!("layout '{document_id}'")));
         }
+        Ok(path)
+    }
+}
 
-        let entry = self.entry(&path);
+impl<T> Cache<T> {
+    fn new(capacity: usize) -> Self {
+        Self {
+            entries: Mutex::default(),
+            capacity,
+        }
+    }
+
+    fn get(
+        &self,
+        path: &Path,
+        stamp: FileStamp,
+        load: impl FnOnce() -> Result<T>,
+    ) -> Result<Arc<T>> {
+        let entry = self.entry(path);
         let mut loaded = lock(&entry.loaded);
-        if let Some((_, document)) = loaded.as_ref().filter(|(s, _)| *s == stamp) {
-            return Ok(Arc::clone(document));
+        if let Some((_, value)) = loaded.as_ref().filter(|(s, _)| *s == stamp) {
+            return Ok(Arc::clone(value));
         }
         // Free the outdated version first; both might not fit into memory.
         *loaded = None;
-        let document = Arc::new(LayoutDocument::open(document_id, &path)?);
-        *loaded = Some((stamp, Arc::clone(&document)));
-        Ok(document)
+        let value = Arc::new(load()?);
+        *loaded = Some((stamp, Arc::clone(&value)));
+        Ok(value)
     }
 
-    fn entry(&self, path: &Path) -> Arc<Entry> {
-        let mut documents = lock(&self.documents);
-        let entry = match documents
+    fn entry(&self, path: &Path) -> Arc<Entry<T>> {
+        let mut entries = lock(&self.entries);
+        let entry = match entries
             .iter()
             .position(|e| e.path.as_os_str() == path.as_os_str())
         {
-            Some(i) => documents.remove(i).expect("position is valid"),
+            Some(i) => entries.remove(i).expect("position is valid"),
             None => {
-                if documents.len() == OPEN_DOCUMENTS {
-                    documents.pop_front();
+                if entries.len() == self.capacity {
+                    entries.pop_front();
                 }
                 Arc::new(Entry {
                     path: path.into(),
@@ -104,7 +152,7 @@ impl LayoutStore {
                 })
             }
         };
-        documents.push_back(Arc::clone(&entry));
+        entries.push_back(Arc::clone(&entry));
         entry
     }
 }

@@ -5,16 +5,22 @@
 //! - [`netlist_summary`]: tells what the netlist after synthesis consists of.
 //! - [`analog_op_report`]: the operating point of every transistor of an analog circuit.
 //! - [`key_reports`]: the files that are worth keeping of a run.
+//! - [`layout_overlays`] and [`inspect_layout_point`]: what the reports say about places of a layout.
+//! - [`sdc_audit`]: what the timing constraints of a project miss.
+//! - [`drc`]: parsers for violations of design rules.
 //! - [`sta`]: parsers for the output of OpenSTA.
 //! - [`yosys`]: a parser for the output of the Yosys command `stat`.
 
 mod corners;
 mod devices;
+pub mod drc;
 mod ir_drop;
+mod layout;
 mod librelane;
 mod netlist;
 mod orfs;
 mod pdk_cells;
+mod setup;
 pub mod sta;
 mod units;
 pub mod yosys;
@@ -26,14 +32,21 @@ use std::collections::HashSet;
 use std::fs::Metadata;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::SystemTime;
 
 pub use devices::{
     DEVICE_PARAMETERS, DEVICE_TABLE, DeviceTable, analog_op_report, parse_device_table,
 };
+pub use layout::{inspect_layout_point, layout_overlays};
 pub use netlist::netlist_summary;
 pub use openhighway_rtl::platform_time_unit_ns;
-pub use orfs::{TIMING_REPORT as ORFS_TIMING_REPORT, stage_reports as orfs_stage_reports};
+pub use orfs::{
+    SETUP_CHECKS as ORFS_SETUP_CHECKS, TIMING_REPORT as ORFS_TIMING_REPORT,
+    VOLTAGES as ORFS_VOLTAGES, layout_reports as orfs_layout_reports,
+    stage_reports as orfs_stage_reports,
+};
+pub use setup::{sdc_audit, setup_checks};
 pub use units::time_unit_ns;
 
 pub const MAX_SETUP_PATHS: usize = 10;
@@ -41,15 +54,18 @@ pub const MAX_HOLD_PATHS: usize = 5;
 
 /// Timing, power and area of the latest results of a project. Empty if there are none yet.
 pub fn design_report(workspace_root: &Path, project_id: &str) -> Result<DesignReport> {
-    let work = workspace_root.join(work_dir(project_id));
-    // A project may have been moved from one backend to the other. The latest results count.
-    let found = [orfs::find(&work)?, librelane::find(&work)?];
-    let latest = found.into_iter().flatten().max_by_key(|f| f.modified);
+    let latest = latest(&workspace_root.join(work_dir(project_id)))?;
     let report = latest.map(|f| f.report).unwrap_or_default();
     Ok(DesignReport {
         project_id: project_id.into(),
         ..report
     })
+}
+
+/// A project may have been moved from one backend to the other. The latest results count.
+fn latest(work: &Path) -> Result<Option<Found>> {
+    let found = [orfs::find(work)?, librelane::find(work)?];
+    Ok(found.into_iter().flatten().max_by_key(|f| f.modified))
 }
 
 /// Metrics and reports of the given stages that people want to keep, if the backend has any. Some
@@ -66,6 +82,8 @@ pub fn key_reports(work: &Path, backend_id: &str, nodes: &[String]) -> Result<Ve
 struct Found {
     modified: SystemTime,
     report: DesignReport,
+    /// More about the critical paths of the report, in the same order.
+    paths: Vec<CriticalPath>,
 }
 
 /// A path that a flow reported.
@@ -74,10 +92,21 @@ struct ReportedPath {
     /// Time unit of the report in ns.
     unit: f64,
     corner: Option<String>,
+    /// The report.
+    file: Rc<Path>,
+}
+
+struct CriticalPath {
+    timing: TimingPath,
+    /// Cells in signal order.
+    cells: Vec<String>,
+    /// The report, and where the path starts in it.
+    file: Rc<Path>,
+    line: u32,
 }
 
 /// The most critical paths, setup first. Each kind is ranked on its own, the worst slack first.
-fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<TimingPath> {
+fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<CriticalPath> {
     let slack = |reported: &ReportedPath| reported.path.slack * reported.unit;
     paths.sort_by(|a, b| slack(a).partial_cmp(&slack(b)).unwrap_or(Ordering::Equal));
     let mut critical = Vec::new();
@@ -90,23 +119,34 @@ fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<TimingPath> {
         let own = paths.iter().filter(|ReportedPath { path, .. }| {
             path.path_type == kind && seen.insert((&path.startpoint, &path.endpoint))
         });
-        for (rank, ReportedPath { path, unit, corner }) in (1..).zip(own.take(limit)) {
+        for (rank, reported) in (1..).zip(own.take(limit)) {
+            let ReportedPath { path, unit, .. } = reported;
             let ns = |time: f64| Some(round(time * unit)).filter(|t| t.is_finite());
-            critical.push(TimingPath {
+            let timing = TimingPath {
                 rank,
                 path_type: name.into(),
                 startpoint: path.startpoint.clone(),
                 endpoint: path.endpoint.clone(),
                 clock_group: Some(path.group.clone()).filter(|g| !g.is_empty()),
-                corner: corner.clone(),
+                corner: reported.corner.clone(),
                 slack_ns: round(path.slack * unit),
                 arrival_ns: ns(path.arrival),
                 required_ns: ns(path.required),
                 logic_levels: Some(path.logic_levels()),
+            };
+            critical.push(CriticalPath {
+                timing,
+                cells: path.instances.clone(),
+                file: Rc::clone(&reported.file),
+                line: path.line,
             });
         }
     }
     critical
+}
+
+fn timing(paths: &[CriticalPath]) -> Vec<TimingPath> {
+    paths.iter().map(|path| path.timing.clone()).collect()
 }
 
 /// Removes the noise that changing the unit adds to a number, such as 0.30000000000000004.

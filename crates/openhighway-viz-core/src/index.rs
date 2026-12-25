@@ -3,7 +3,7 @@
 use rayon::prelude::*;
 use std::ops::Range;
 
-use crate::geometry::{Bounds, EMPTY, union};
+use crate::geometry::{Bounds, EMPTY, intersects, union};
 
 const FANOUT: usize = 16;
 
@@ -129,10 +129,48 @@ impl PackedTree {
     }
 }
 
+/// Finds items of a slice by position, which stays in its order.
+#[derive(Debug, Default)]
+pub(crate) struct SpatialIndex {
+    order: Vec<u32>,
+    tree: PackedTree,
+}
+
+impl SpatialIndex {
+    pub(crate) fn new(count: usize, bounds: impl Fn(usize) -> Bounds + Sync) -> Self {
+        let mut order: Vec<u32> = (0..count as u32).collect();
+        sort_spatially(&mut order, |i| bounds(*i as usize));
+        let tree = PackedTree::new(&order, |i| bounds(*i as usize));
+        Self { order, tree }
+    }
+
+    /// Indices of all items that touch a box, in ascending order. `bounds` must be the same as before.
+    pub(crate) fn touching(&self, view: Bounds, bounds: impl Fn(usize) -> Bounds) -> Vec<usize> {
+        let mut found = Vec::new();
+        let mut stack: Vec<NodeId> = self.tree.root().into_iter().collect();
+        while let Some(node) = stack.pop() {
+            if !intersects(self.tree.bounds(node), &view) {
+                continue;
+            }
+            match self.tree.children(node, self.order.len()) {
+                Children::Nodes(range) => stack.extend(range.map(|index| NodeId {
+                    level: node.level - 1,
+                    index,
+                })),
+                Children::Items(range) => {
+                    let items = self.order[range].iter().map(|i| *i as usize);
+                    found.extend(items.filter(|i| intersects(&bounds(*i), &view)));
+                }
+            }
+        }
+        found.sort_unstable();
+        found
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geometry::intersects;
 
     #[test]
     fn hilbert_curve_visits_neighbours() {

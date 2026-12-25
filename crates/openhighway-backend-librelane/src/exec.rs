@@ -126,7 +126,7 @@ for step in "$run_dir"/[0-9]*-*; do
     for file in "$step"/*.def "$step"/*.odb; do
       if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
     done
-    for file in "$step"/reports/stat.rpt "$step"/irdrop.rpt; do
+    for file in "$step"/reports/stat.rpt "$step"/irdrop.rpt "$step"/reports/antenna.rpt "$step"/net-*.csv "$step"/*.h.json; do
       if [ -s "$file" ]; then echo "openhighway-report:$file"; fi
     done
     case ${step##*/} in
@@ -138,7 +138,8 @@ for step in "$run_dir"/[0-9]*-*; do
 done
 if [ -n "$timing" ]; then
   find "$timing" -type f \( -name max.rpt -o -name min.rpt -o -name power.rpt -o -name 'ws.m??.rpt' \
-    -o -name 'tns.m??.rpt' -o -name state_out.json \) -size -32768k |
+    -o -name 'tns.m??.rpt' -o -name checks.rpt \
+    -o -name state_out.json \) -size -32768k |
     sed 's/^/openhighway-report:/'
 fi
 for file in "$run_dir"/final/def/*.def "$run_dir"/final/odb/*.odb "$run_dir"/final/gds/*.gds; do

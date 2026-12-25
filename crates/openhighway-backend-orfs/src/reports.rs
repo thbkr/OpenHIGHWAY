@@ -1,9 +1,9 @@
 //! Parsers for what an ORFS run leaves behind: `metadata.json`, the OpenSTA `6_finish.rpt`,
 //! the TritonRoute `5_route_drc.rpt`, and component placements from `6_final.def`.
 
-use openhighway_backend_common::{OVERLAY_MARKERS_KEY, drc_markers};
+use openhighway_backend_common::OVERLAY_MARKERS_KEY;
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
-use openhighway_reports::{sta, time_unit_ns, yosys};
+use openhighway_reports::{drc, sta, time_unit_ns, yosys};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
 
@@ -62,9 +62,9 @@ pub(crate) fn run_metrics(
 
     let mut markers = Vec::new();
     if let Some(report) = reports.get(ROUTE_DRC_RPT) {
-        let (drc_markers, total) = drc_markers(report);
-        digital.drc_violations.get_or_insert(total);
-        markers.extend(drc_markers);
+        let violations = drc::route(report);
+        digital.drc_violations.get_or_insert(violations.total);
+        markers.extend(violations.markers());
     }
     if let Some(report) = reports.get(FINISH_RPT) {
         let placements = reports
