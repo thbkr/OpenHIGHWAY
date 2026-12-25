@@ -87,7 +87,7 @@ Shared Rust types live in `crates/openhighway-core/src/v070.rs`, mirrored 1-to-1
   - **Embedded Layout Snapshot PNG** (when `include_layout_snapshot: true` and a GDS/DEF layout exists): rendered headlessly via `openhighway-renderer`'s `CpuTileBackend` (e.g. `1024×768`) and embedded as a `data:image/png;base64,...` image!
   - PPA KPIs, Multi-Corner STA table, Top Critical Paths, Static IR Drop table, Hierarchy Area breakdown, Formal LEC summary, latest RTL Regression & Coverage summary, CDC/RDC matrix & violations, SDC audit summary, and (for analog/mixed-signal projects) Analog PVT corner matrix & latest Monte Carlo yield summary.
 - Escapes all dynamic text strictly (`&`, `<`, `>`, `"`, `'`) to prevent HTML injection.
-- **Tapeout ZIP Integration:** When `export_tapeout_package` runs and a TRR report exists for the current top module under `outputs/`, automatically include the latest TRR `.html` as `reports/trr_signoff_report.html` inside the Tapeout ZIP archive!
+- **Tapeout ZIP Integration (updated in v0.8.1, `docs/V081_WAVE1_CONTRACT.md`):** TRR lookup MUST be scoped by `project_id` (plus matching backend/PDK), never by `top_module` alone, so two projects sharing the same top module name can never leak a TRR report into another project's Tapeout ZIP! When a matching TRR report exists for the current project, automatically include the latest TRR `.html` as `reports/trr_signoff_report.html` inside the Tapeout ZIP archive.
 
 ---
 

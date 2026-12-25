@@ -103,7 +103,7 @@ Extends existing `GET /api/reports/:project_id` / `get_design_report { project_i
     5. `Timing Signoff (STA)` (`pass` when all corners setup/hold >= 0, `fail` when negative slack, `missing` if unavailable)
     6. `IR Drop (PSM <= 5%)` (`pass` when all nets <= 5%, `warn`/`fail` when > 5%, `missing` if unavailable)
     7. `Formal LEC` (`pass` if latest LEC passed, `fail` if failed, `missing` if not run)
-  - `ready_for_tapeout` is `true` iff Final GDSII is `pass` and NO checklist item has status `"fail"`.
+  - **Updated in v0.8.1 (`docs/V081_WAVE1_CONTRACT.md`):** `ready_for_tapeout` is `true` **only** when Final GDSII is `"pass"`, no checklist item is `"fail"`, required signoff gates (`DRC Clean`, `LVS Clean`, `Antenna Clean`, `Timing Signoff (STA)`, `Formal LEC`) are not `"missing"`, no stale-RTL/stale-netlist `"warn"` is present, and the target PDK is a manufacturable foundry PDK (educational PDKs such as `nangate45` and `asap7` must report `ready_for_tapeout: false`).
 
 ---
 
