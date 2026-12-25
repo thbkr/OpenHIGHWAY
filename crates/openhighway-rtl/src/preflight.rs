@@ -271,6 +271,17 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
             checks.add_macro_problems(unplaced_problems(project, &design.instances));
         }
     }
+    if project.backend_id == "orfs" {
+        for key in ["PDN_TCL", "FOOTPRINT_TCL"] {
+            let path = text(project, key);
+            if !path.is_empty()
+                && let Located::Missing = locate(workspace, project, &path)?
+            {
+                let detail = format!("'{path}' ({key}) does not exist in the workspace.");
+                checks.add(Error, "missing_script", "Script is missing", detail);
+            }
+        }
+    }
     let mut has_constraints = false;
     for key in keys.constraints {
         let path = text(project, key);

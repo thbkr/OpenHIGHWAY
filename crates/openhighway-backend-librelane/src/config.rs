@@ -110,7 +110,7 @@ pub(crate) fn generate(
     {
         config.insert("SYNTH_STRATEGY".into(), json!(strategy));
     }
-    if let Some(file) = settings.optional_sdc_file("PNR_SDC_FILE")? {
+    if let Some(file) = settings.optional_file("PNR_SDC_FILE")? {
         config.insert("PNR_SDC_FILE".into(), json!(file));
     }
     for key in ["FP_ASPECT_RATIO", "GRT_ADJUSTMENT"] {

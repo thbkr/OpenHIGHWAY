@@ -437,6 +437,12 @@ fn a_power_grid_is_only_generated_if_it_is_needed() {
     let files = files.unwrap();
     assert!(!files.contains_key("pdn_macros.tcl"));
     assert!(files["config.mk"].contains("PDN_TCL = scripts/pdn.tcl\n"));
+    let files = with_power(|p| {
+        p.config.insert("PDN_TCL".into(), json!("scripts/pdn.tcl"));
+    });
+    let files = files.unwrap();
+    assert!(!files.contains_key("pdn_macros.tcl"));
+    assert!(files["config.mk"].contains("export PDN_TCL = scripts/pdn.tcl\n"));
 }
 
 #[test]
@@ -582,6 +588,31 @@ fn a_custom_sdc_file_replaces_the_generated_one() {
 }
 
 #[test]
+fn scripts_of_the_user_are_files_with_an_extension() {
+    let schema = OrfsBackend::new().config_schema();
+    let fields = || schema.sections.iter().flat_map(|section| &section.fields);
+    for (key, extension) in [
+        ("custom_sdc_file", "sdc"),
+        ("PDN_TCL", "tcl"),
+        ("FOOTPRINT_TCL", "tcl"),
+    ] {
+        let field = fields().find(|field| field.key == key).unwrap();
+        let wanted = json!({ "type": "file_path", "extensions": [extension] });
+        assert_eq!(json!(field.field_type), wanted, "{key}");
+    }
+
+    let mut project = sample_project();
+    let config = json!({ "PDN_TCL": "tcl/pdn.tcl", "FOOTPRINT_TCL": "tcl/pads.tcl" });
+    project.config.extend(config.as_object().unwrap().clone());
+    let mk = &config::generate(&project, &schema, None).unwrap().files["config.mk"];
+    assert!(mk.contains("\nexport PDN_TCL = tcl/pdn.tcl\nexport FOOTPRINT_TCL = tcl/pads.tcl\n"));
+    assert_eq!(
+        config::input_files(&project, &schema).unwrap(),
+        ["src/counter.v", "tcl/pdn.tcl", "tcl/pads.tcl"]
+    );
+}
+
+#[test]
 fn extra_variables_come_last() {
     let extra = json!({
         "extra_mk_vars": {
@@ -624,6 +655,10 @@ fn rejects_unsafe_advanced_settings() {
         json!({"custom_sdc_file": "/etc/top.sdc"}),
         json!({"custom_sdc_file": "top.tcl"}),
         json!({"custom_sdc_file": "a b.sdc"}),
+        json!({"PDN_TCL": "../pdn.tcl"}),
+        json!({"PDN_TCL": "pdn.sdc"}),
+        json!({"FOOTPRINT_TCL": "/etc/pads.tcl"}),
+        json!({"FOOTPRINT_TCL": "$(X).tcl"}),
         json!({"core_aspect_ratio": 6}),
         json!({"core_margin": -1}),
         json!({"min_routing_layer": "met1 met2"}),

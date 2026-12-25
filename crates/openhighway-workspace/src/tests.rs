@@ -213,6 +213,24 @@ fn paths_cannot_leave_the_workspace() {
 }
 
 #[test]
+fn headers_are_found_from_the_include_directory_on() {
+    let dirs = |files: &[&str]| {
+        let files: Vec<String> = files.iter().map(|file| file.to_string()).collect();
+        include_dirs(&files)
+    };
+    let found = dirs(&[
+        "sources/rtl/top.v",
+        "sources/include/bus/defs.vh",
+        "sources/include/size.svh",
+        "ip/x/a.svh",
+        "b.vh",
+    ]);
+    let wanted = ["sources/include/bus", "sources/include", "ip/x", "."];
+    assert_eq!(found, wanted);
+    assert!(dirs(&["include/top.v"]).is_empty());
+}
+
+#[test]
 fn files_can_be_moved_into_new_directories() {
     let fixture = Fixture::new();
     fixture.put("rtl/a.v", "a");

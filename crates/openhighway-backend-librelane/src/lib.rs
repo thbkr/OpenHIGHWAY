@@ -165,10 +165,14 @@ impl FlowBackend for LibreLaneBackend {
                             "Verilog Defines",
                             "Macros separated by spaces, e.g. SYNTHESIS DATA_W=32",
                         ),
-                        text(
+                        optional(
                             "PNR_SDC_FILE",
                             "Custom SDC File",
                             "Constraints of your own for the implementation, e.g. constraints/top.sdc. Signoff uses those of LibreLane unless SIGNOFF_SDC_FILE is set in the additional settings",
+                            ConfigFieldType::FilePath {
+                                extensions: vec!["sdc".into()],
+                            },
+                            None,
                         ),
                     ],
                 },

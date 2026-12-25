@@ -643,6 +643,10 @@ fn preflight_finds_problems_of_settings() {
     let missing = check("orfs", json!({"custom_sdc_file": "none.sdc"}));
     assert_eq!(codes(&missing), ["missing_constraints"]);
     assert!(!missing.ready);
+    let script = json!({"custom_sdc_file": "top.sdc", "PDN_TCL": "none.tcl"});
+    let missing = check("orfs", script);
+    assert_eq!(codes(&missing), ["missing_script"]);
+    assert!(!missing.ready);
 
     let wide = |config: Value| {
         let mut all = json!({"clock_port": "sys_clk"});
