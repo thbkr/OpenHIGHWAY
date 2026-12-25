@@ -203,6 +203,7 @@ async fn compiles_and_records_signals() {
             &format!("{dir}/simv"),
             "-s",
             "tb",
+            "-grelative-include",
             "-Irtl",
             "-Iinc",
             "rtl/dut.v",
@@ -730,6 +731,7 @@ async fn gate_level_simulations_use_the_netlist() {
     assert_eq!(
         args,
         [
+            "-grelative-include",
             "-DFUNCTIONAL",
             "-DUNIT_DELAY=#0",
             "-Irtl",

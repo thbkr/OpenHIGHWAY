@@ -42,7 +42,7 @@ const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
 /// Pause between two batches of output, which limits the rate of events.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Must be changed whenever other things are built from the same sources.
-const CACHE_VERSION: &str = "4";
+const CACHE_VERSION: &str = "5";
 
 const SCRIPT: &str = include_str!("rtl_sim.sh");
 // Its exit codes. Those of the simulation itself are passed on.

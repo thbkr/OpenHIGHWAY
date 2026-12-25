@@ -230,7 +230,10 @@ mod tests {
     #[test]
     fn files_of_dead_processes_are_known_by_their_names() {
         let own = ProcessTag::current();
-        assert_eq!(ProcessTag::parse(&format!("{own}-1.sh")).as_ref(), Some(own));
+        assert_eq!(
+            ProcessTag::parse(&format!("{own}-1.sh")).as_ref(),
+            Some(own)
+        );
         assert_eq!(own.is_gone(), Some(false));
         let earlier = ProcessTag {
             start: "1".into(),

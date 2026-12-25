@@ -36,7 +36,7 @@ if has verilator; then
   verilator --lint-only -Wall -Wno-DECLFILENAME -Wno-fatal $timing $LINT_INCLUDES ${LINT_TOP:+--top-module "$LINT_TOP"} $LINT_RULES "$@"
 elif has iverilog; then
   say tool:iverilog
-  iverilog -g2012 -tnull -Wall $LINT_INCLUDES ${LINT_TOP:+-s "$LINT_TOP"} "$@"
+  iverilog -g2012 -grelative-include -tnull -Wall $LINT_INCLUDES ${LINT_TOP:+-s "$LINT_TOP"} "$@"
 else
   exit 93
 fi

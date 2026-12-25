@@ -254,7 +254,7 @@ build_iverilog() {
     write_dump_module fst "(0, $SIM_TOP)" ""
     set -- "$@" -s openhighway_dump "$entry/openhighway_dump.v"
   fi
-  iverilog -g2012 -M "$entry/read" -o "$binary" -s "$SIM_TOP" $defines $SIM_INCLUDES "$@" $netlist $models || return 1
+  iverilog -g2012 -M "$entry/read" -o "$binary" -s "$SIM_TOP" -grelative-include $defines $SIM_INCLUDES "$@" $netlist $models || return 1
   sort -u "$entry/read" > "$entry/inputs"
 }
 
