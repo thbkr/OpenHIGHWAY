@@ -21,6 +21,13 @@
 # SIM_PLUSARGS    Arguments for the simulation, without spaces and special characters.
 # SIM_TIMEOUT     Seconds that the simulation may take.
 # SIM_FILE_LIMIT  Limit for every file that is written, in blocks of 512 bytes.
+#
+# Only for tests of a regression, several of which may run at the same time:
+#
+# SIM_TEST        Number of the test.
+# SIM_RESULTS     Directory for its waveform and its coverage.
+# SIM_COVERAGE    1 to collect the coverage, which only Verilator can do.
+# SIM_PARALLEL    How many tests run at the same time.
 
 if [ -n "$SIM_TOOLS" ]; then PATH="$SIM_TOOLS:$SIM_TOOLS/bin:$PATH"; export PATH; fi
 
@@ -31,12 +38,54 @@ say() { printf '%s%s\n' "$SIM_MARK" "$1"; }
 say begin
 say begin >&2
 
-cache=$SIM_WORK/sim-cache
-waves=$SIM_WORK/sim
-mkdir -p -- "$cache" "$waves" || exit 1
-: > "$waves/started"
-rm -f -- "$waves/waves.vcd" "$waves/waves.fst" "$waves/timeout"
-while [ "$SIM_DIRS" -gt 0 ]; do mkdir -p -- "$1"; shift; SIM_DIRS=$((SIM_DIRS - 1)); done
+workspace=$PWD
+if [ -z "$SIM_TEST" ]; then
+  cache=$SIM_WORK/sim-cache
+  waves=$SIM_WORK/sim
+  kept_builds=8
+  mkdir -p -- "$cache" "$waves" || exit 1
+  : > "$waves/started"
+  rm -f -- "$waves/waves.vcd" "$waves/waves.fst" "$waves/timeout"
+else
+  cache=$SIM_WORK/regression-cache
+  # In the directory where the test runs.
+  waves=openhighway-waves
+  kept_builds=32
+  mkdir -p -- "$cache" "$SIM_RESULTS" || exit 1
+fi
+
+# Tests would overwrite the files of each other, so each one runs in a directory of its own, which has
+# links to everything in the workspace. Waveforms are left out, so that new ones do not end up there.
+link_all() {
+  find "$1" -mindepth 1 -maxdepth 1 ! -name .git ! -name '*.vcd' ! -name '*.fst' \
+    -exec sh -c 'to=$1; shift; ln -s -- "$@" "$to/"' sh "$2" {} +
+}
+enter_scratch() {
+  scratch_root=${TMPDIR:-/tmp}
+  # What is left of tests that were killed. None takes a day.
+  find "$scratch_root"/openhighway-sim.* -prune -user "$(id -u)" -mtime +0 -exec rm -rf -- {} + 2>/dev/null
+  scratch=$(mktemp -d "$scratch_root/openhighway-sim.XXXXXX") || exit 1
+  trap 'rm -rf -- "$scratch"' EXIT
+  # The trap above is not used if a signal ends the shell.
+  trap 'exit 143' HUP INT TERM
+  link_all "$workspace" "$scratch"
+}
+# A directory for waveforms. It must not be a link either.
+make_dir() {
+  if [ -z "$SIM_TEST" ]; then mkdir -p -- "$1"; return; fi
+  rest=$1/ made=
+  while [ -n "$rest" ]; do
+    made=$made/${rest%%/*} rest=${rest#*/}
+    if [ -L "$scratch$made" ]; then
+      rm -f -- "$scratch$made"
+      mkdir -- "$scratch$made" && link_all "$workspace$made" "$scratch$made"
+    else
+      mkdir -p -- "$scratch$made"
+    fi
+  done
+}
+if [ -n "$SIM_TEST" ]; then enter_scratch; make_dir "$waves"; fi
+while [ "$SIM_DIRS" -gt 0 ]; do make_dir "$1"; shift; SIM_DIRS=$((SIM_DIRS - 1)); done
 
 missing=
 for file in $SIM_HEADERS "$@"; do
@@ -215,7 +264,13 @@ static const auto previous = std::signal(SIGTERM, stop);
 END
   # Verilator before 5.038 ignores assertions unless told otherwise, so that a testbench would pass
   # whatever they say.
-  verilator --binary --timing --assert "$trace" -Wno-fatal -j 0 --top-module "$SIM_TOP" \
+  if [ "$SIM_COVERAGE" = 1 ]; then set -- --coverage-line --coverage-toggle "$@"; fi
+  jobs=0
+  if [ "${SIM_PARALLEL:-1}" -gt 1 ]; then
+    jobs=$(($(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 1) / SIM_PARALLEL))
+    if [ "$jobs" -lt 1 ]; then jobs=1; fi
+  fi
+  verilator --binary --timing --assert "$trace" -Wno-fatal -j "$jobs" --top-module "$SIM_TOP" \
     --Mdir "$entry/obj" -o simv $defines $SIM_INCLUDES "$@" $netlist $models openhighway_stop.cpp || return 1
   # `targets : files`
   sed 's/^[^:]*: *//' "$entry/obj/V${SIM_TOP}__ver.d" | tr ' ' '\n' | grep -v -e '^$' -e 'verilator_bin' |
@@ -260,17 +315,28 @@ else
   if [ -z "$built" ]; then exit 90; fi
 fi
 
-# The latest ones stay.
+# The latest ones stay, and those that another test may be using.
 touch -- "$entry"
-ls -1td -- "$cache"/*/ | tail -n +9 | while read -r old; do rm -rf -- "${old:?}"; done
+ls -1td -- "$cache"/*/ | tail -n "+$((kept_builds + 1))" | while read -r old; do
+  if [ -z "$SIM_TEST" ] || [ -n "$(find "$old" -prune -mmin +120)" ]; then rm -rf -- "${old:?}"; fi
+done
 
 # --- Run
 
 set -- $SIM_PLUSARGS
+if [ -n "$SIM_TEST" ]; then
+  binary=$workspace/$binary
+  cd "$scratch" || exit 1
+fi
+collects=
 if [ "$simulator" = iverilog ]; then
   if [ -z "$dumps" ] || [ "$SIM_FORMAT" = fst ]; then set -- -fst "$@"; fi
   set -- vvp -n "$binary" "$@"
 else
+  if [ "$SIM_COVERAGE" = 1 ]; then
+    collects=1
+    set -- "+verilator+coverage+file+$scratch/openhighway-coverage.dat" "$@"
+  fi
   set -- "$binary" "$@"
 fi
 # Otherwise, output would only arrive in large blocks.
@@ -298,11 +364,27 @@ if [ -f "$waves/timeout" ]; then say timeout:; fi
 
 latest=
 while read -r file; do
-  if [ ! -s "$file" ] || [ "$waves/started" -nt "$file" ]; then continue; fi
+  if [ ! -s "$file" ]; then continue; fi
+  if [ -z "$SIM_TEST" ] && [ "$waves/started" -nt "$file" ]; then continue; fi
   if [ -z "$latest" ] || [ "$file" -nt "$latest" ]; then latest=$file; fi
 done <<END
 $(find . \( -name .git -o -name .openhighway-work -o -name .venv -o -name node_modules -o -name target \) -prune -o -type f \( -name '*.vcd' -o -name '*.fst' \) -print
 find "$waves" -type f \( -name '*.vcd' -o -name '*.fst' \) -print)
 END
-if [ -n "$latest" ]; then say "waveform:$latest"; fi
+if [ -z "$SIM_TEST" ]; then
+  if [ -n "$latest" ]; then say "waveform:$latest"; fi
+  exit "$code"
+fi
+
+# --- What stays of a test
+
+cd "$workspace" || exit 1
+# Arguments: name of the mark, file in the directory of the test, file to keep it in.
+keep() {
+  if cp -- "$scratch/$2" "$SIM_RESULTS/$3"; then say "$1:$SIM_RESULTS/$3"; fi
+}
+if [ -n "$latest" ]; then keep waveform "$latest" "test_$SIM_TEST.${latest##*.}"; fi
+if [ -n "$collects" ] && [ "$code" = 0 ] && [ -s "$scratch/openhighway-coverage.dat" ]; then
+  keep coverage openhighway-coverage.dat "coverage_$SIM_TEST.dat"
+fi
 exit "$code"

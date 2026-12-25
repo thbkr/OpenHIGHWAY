@@ -2,10 +2,12 @@ use chrono::Utc;
 use openhighway_core::{
     AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
     DeepScanResponse, DesignDomain, DiagnosticSeverity, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, LvsResult, MonteCarloRecord, MonteCarloRequest,
-    PreflightIssue, PreflightRequest, PreflightResponse, ProjectManifest, Result, RtlLintRequest,
-    RtlLintResponse, RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord,
-    SchematicPreviewRequest, SchematicPreviewResponse, SweepRecord, SweepRequest,
+    ExtractOdbDefRequest, ExtractOdbDefResponse, LecRequest, LecResult, LvsResult,
+    MonteCarloRecord, MonteCarloRequest, PreflightIssue, PreflightRequest, PreflightResponse,
+    ProjectManifest, RegressionRecord, RegressionRequest, Result, RtlLintRequest, RtlLintResponse,
+    RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SchematicPreviewRequest,
+    SchematicPreviewResponse, SweepRecord, SweepRequest, TapeoutExportRequest,
+    TapeoutExportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{Workspace, append_run, clean_work_dir, load_runs, set_lvs_errors};
@@ -22,15 +24,18 @@ use crate::analog::AnalogJobs;
 use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
+use crate::lec::Lec;
 use crate::lint::Lint;
 use crate::live_log::LiveLog;
 use crate::lvs::{self, Lvs};
 use crate::monte_carlo::{ActiveMonteCarlo, MonteCarlo, saved_monte_carlo};
 use crate::odb::Extraction;
+use crate::regression::{ActiveRegressions, Regression, saved_regressions};
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
+use crate::tapeout::Tapeout;
 
 /// Project directory that relative source paths refer to: `OPENHIGHWAY_WORKSPACE` if set,
 /// otherwise the current directory.
@@ -46,7 +51,8 @@ struct ActiveRun {
     cancel: CancellationToken,
 }
 
-/// How long a request to cancel a simulation, LVS or Monte Carlo analysis waits for its end.
+/// How long a request to cancel a simulation, LVS, LEC, regression or Monte Carlo analysis waits for its
+/// end.
 const CANCEL_WAIT: Duration = Duration::from_secs(15);
 
 /// Simulations or comparisons in progress, by project.
@@ -67,11 +73,16 @@ pub struct RunManager {
     active: Arc<Mutex<HashMap<String, ActiveRun>>>,
     sweeps: ActiveSweeps,
     monte_carlo: ActiveMonteCarlo,
+    regressions: ActiveRegressions,
     simulating: ActiveJobs,
     /// Projects with a database that is being read.
     extracting: Projects,
     /// Projects with a layout that is being compared to its netlist.
     comparing: ActiveJobs,
+    /// Projects with a netlist that is being compared to the RTL.
+    proving: ActiveJobs,
+    /// Projects with a layout that is being packed.
+    packing: ActiveJobs,
     /// Projects with an analog layout that is being worked on.
     pub(crate) analog: AnalogJobs,
     /// OpenROAD needs much memory, so databases are read one after the other.
@@ -156,9 +167,12 @@ impl RunManager {
             active: Arc::default(),
             sweeps: ActiveSweeps::default(),
             monte_carlo: ActiveMonteCarlo::default(),
+            regressions: ActiveRegressions::default(),
             simulating: ActiveJobs::default(),
             extracting: Projects::default(),
             comparing: ActiveJobs::default(),
+            proving: ActiveJobs::default(),
+            packing: ActiveJobs::default(),
             analog: AnalogJobs::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
@@ -462,6 +476,75 @@ impl RunManager {
         blocking(move || saved_monte_carlo(&root, &project_id, active)).await
     }
 
+    /// Validates the request, then runs many testbenches in the background. `RegressionUpdated` events
+    /// tell about its progress. Its output is published as the log of a run with the id
+    /// `regression-<project id>`. Returns the record as it is at the start.
+    pub async fn start_rtl_regression(
+        &self,
+        request: RegressionRequest,
+    ) -> Result<RegressionRecord> {
+        let project_id = request.project.id.clone();
+        // Before all files are read, and again in the end.
+        self.require_no_regression(&lock(&self.regressions), &project_id)?;
+        let (root, hub) = (self.workspace_root(), Arc::clone(&self.hub));
+        let regression = blocking(move || Regression::new(request, root, hub)).await?;
+        let record = regression.record().clone();
+        {
+            let mut active = lock(&self.regressions);
+            self.require_no_regression(&active, &project_id)?;
+            self.require_not_cleaning(&project_id)?;
+            if self.tasks.is_closed() {
+                return Err(CoreError::Runtime("shutting down".into()));
+            }
+            active.insert(record.reg_id.clone(), regression.handle());
+        }
+        let active = Arc::clone(&self.regressions);
+        self.tasks.spawn(regression.execute(active));
+        Ok(record)
+    }
+
+    fn require_no_regression(
+        &self,
+        active: &BTreeMap<String, crate::regression::Handle>,
+        project_id: &str,
+    ) -> Result<()> {
+        let mut active = active.iter();
+        match active.find(|(_, regression)| regression.project_id == project_id) {
+            Some((id, _)) => Err(CoreError::Conflict(format!(
+                "project '{project_id}' already has an active regression ('{id}')"
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    /// Stops a regression, and waits until all simulations are stopped and the next one can be started.
+    /// Returns the final record, also if it has just ended by itself.
+    pub async fn cancel_rtl_regression(&self, reg_id: &str) -> Result<RegressionRecord> {
+        let regression = lock(&self.regressions).get(reg_id).cloned();
+        let Some(regression) = regression else {
+            let finished = self.hub.finished_regression(reg_id);
+            return finished
+                .ok_or_else(|| CoreError::NotFound(format!("active regression '{reg_id}'")));
+        };
+        regression.cancel.cancel();
+        // Processes that do not react are stopped in the end, too.
+        let _ = tokio::time::timeout(CANCEL_WAIT, regression.ended.cancelled()).await;
+        let record = lock(&regression.record).clone();
+        Ok(record)
+    }
+
+    /// Regressions of a project including an active one, the latest one last.
+    pub async fn list_rtl_regressions(&self, project_id: String) -> Result<Vec<RegressionRecord>> {
+        let root = self.workspace_root();
+        // Before reading the file: one is saved before it is removed here.
+        let active: Vec<RegressionRecord> = {
+            let active = lock(&self.regressions);
+            let own = active.values().filter(|r| r.project_id == project_id);
+            own.map(|r| lock(&r.record).clone()).collect()
+        };
+        blocking(move || saved_regressions(&root, &project_id, active)).await
+    }
+
     /// Simulates a testbench with Icarus Verilog or Verilator and waits for the result. Failures of
     /// the tools are part of it, and so is a cancellation. Its output is published while it runs,
     /// as the log of a run with the id `sim-<project id>`. Dropping the future stops the simulation.
@@ -483,13 +566,13 @@ impl RunManager {
         };
         let hub = Arc::clone(&self.hub);
         let mut log = LiveLog::create("sim", hub, &project_id, root).await;
-        let result = simulation
+        let outcome = simulation
             .run(&cancel, rtl_sim::timeout(), &mut log)
             .await?;
         if self.stopping.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        Ok(result)
+        Ok(outcome.result)
     }
 
     /// Stops the simulation of a project, and waits until the next one can be started. Tells
@@ -578,6 +661,86 @@ impl RunManager {
         }
     }
 
+    /// Proves with EQY or Yosys that a netlist of a project does the same as its RTL. Mismatches are the
+    /// result. Its progress is published while it runs, as the log of a run with the id
+    /// `lec-<project id>`. Fails with `Cancelled` if it is cancelled. Dropping the future stops it.
+    pub async fn run_formal_lec(&self, request: LecRequest) -> Result<LecResult> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let backend = self.backend(&request.project.backend_id)?;
+        let rtl = backend.rtl_options(&request.project)?;
+        let images = backend.docker_images();
+        let cancel = self.stopping.child_token();
+        let _proving = {
+            // The netlist would be replaced meanwhile.
+            let active = lock(&self.active);
+            if active.values().any(|run| run.project_id == project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' has an active run; wait for its end before LEC"
+                )));
+            }
+            let mut proving = lock(&self.proving);
+            self.require_not_cleaning(&project_id)?;
+            if proving.contains_key(&project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "LEC of project '{project_id}' is already running"
+                )));
+            }
+            JobClaim::new(&self.proving, &mut proving, &project_id, &cancel)
+        };
+        let directory = root.clone();
+        let comparison = blocking(move || Lec::new(request, rtl, directory)).await?;
+        let hub = Arc::clone(&self.hub);
+        let mut log = LiveLog::create("lec", hub, &project_id, root).await;
+        comparison.run(images, &cancel, &mut log).await
+    }
+
+    /// Stops the LEC of a project, and waits until the next one can be started. Tells whether there
+    /// was one. The pending [`Self::run_formal_lec`] fails with `Cancelled`.
+    pub async fn cancel_formal_lec(&self, project_id: &str) -> CancelLvsResponse {
+        CancelLvsResponse {
+            cancelled: cancel_job(&self.proving, project_id).await,
+        }
+    }
+
+    /// Packs the final layout of a project into a .zip file, with everything that tells how good it is.
+    /// Fails with `Config` if there is none. Dropping the future stops it.
+    pub async fn export_tapeout_package(
+        &self,
+        request: TapeoutExportRequest,
+    ) -> Result<TapeoutExportResponse> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let backend = Arc::clone(self.backend(&request.project.backend_id)?);
+        let images = backend.docker_images();
+        let cancel = self.stopping.child_token();
+        let packing = {
+            // It would replace the files meanwhile.
+            let active = lock(&self.active);
+            if active.values().any(|run| run.project_id == project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' has an active run; wait for its end before the export"
+                )));
+            }
+            let mut packing = lock(&self.packing);
+            self.require_not_cleaning(&project_id)?;
+            if packing.contains_key(&project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' is already being exported"
+                )));
+            }
+            JobClaim::new(&self.packing, &mut packing, &project_id, &cancel)
+        };
+        let tapeout = blocking(move || {
+            // What an older run has made can be packed even if the settings are wrong by now.
+            let rtl = backend.rtl_options(&request.project).ok();
+            let config = backend.generate_config(&request.project);
+            let config = config.map(|config| config.files).unwrap_or_default();
+            Tapeout::new(request, rtl, config, root)
+        });
+        tapeout.await?.run(images, cancel, packing).await
+    }
+
     /// Makes a DEF of an OpenROAD database, unless there is one that is up to date. Dropping the
     /// future stops OpenROAD.
     pub async fn extract_odb_def(
@@ -636,9 +799,9 @@ impl RunManager {
         Ok(())
     }
 
-    /// Deletes the results of a project, by default except for its history of runs, sweeps and Monte
-    /// Carlo analyses. Fails with `Conflict` while something runs, and nothing can start before it is
-    /// done.
+    /// Deletes the results of a project, by default except for its history of runs, sweeps, Monte Carlo
+    /// analyses and regressions. Fails with `Conflict` while something runs, and nothing can start before it
+    /// is done.
     pub async fn clean_project(
         &self,
         project_id: String,
@@ -648,9 +811,12 @@ impl RunManager {
             let active = lock(&self.active);
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
+            let regressions = lock(&self.regressions);
             let simulating = lock(&self.simulating);
             let extracting = lock(&self.extracting);
             let comparing = lock(&self.comparing);
+            let proving = lock(&self.proving);
+            let packing = lock(&self.packing);
             let analog = self.analog.all().map(|(what, jobs)| (what, lock(jobs)));
             let mut analog = analog.iter();
             let running = if active.values().any(|r| r.project_id == project_id) {
@@ -659,12 +825,18 @@ impl RunManager {
                 Some("sweep")
             } else if monte_carlo.values().any(|r| r.project_id == project_id) {
                 Some("Monte Carlo analysis")
+            } else if regressions.values().any(|r| r.project_id == project_id) {
+                Some("regression")
             } else if simulating.contains_key(&project_id) {
                 Some("simulation")
             } else if extracting.contains(&project_id) {
                 Some("extraction of a layout")
             } else if comparing.contains_key(&project_id) {
                 Some("LVS")
+            } else if proving.contains_key(&project_id) {
+                Some("LEC")
+            } else if packing.contains_key(&project_id) {
+                Some("export")
             } else {
                 let job = analog.find(|(_, jobs)| jobs.contains_key(&project_id));
                 job.map(|(what, _)| *what)
@@ -696,15 +868,22 @@ impl RunManager {
             let active = lock(&self.active);
             let sweeps = lock(&self.sweeps);
             let monte_carlo = lock(&self.monte_carlo);
+            let regressions = lock(&self.regressions);
             self.tasks.close();
             self.stopping.cancel();
             active.values().for_each(|run| run.cancel.cancel());
             sweeps.values().for_each(|sweep| sweep.cancel.cancel());
             monte_carlo.values().for_each(|run| run.cancel.cancel());
+            regressions.values().for_each(|run| run.cancel.cancel());
         }
         self.tasks.wait().await;
         // They belong to whoever asked for them, but their containers would outlive the application.
-        let jobs = [&self.simulating, &self.comparing];
+        let jobs = [
+            &self.simulating,
+            &self.comparing,
+            &self.proving,
+            &self.packing,
+        ];
         let analog = self.analog.all().map(|(_, jobs)| jobs);
         let ended: Vec<CancellationToken> = jobs
             .into_iter()

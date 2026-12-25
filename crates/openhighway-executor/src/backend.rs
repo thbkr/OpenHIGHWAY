@@ -36,6 +36,22 @@ pub struct ToolCheck {
     pub command_hint: Option<&'static str>,
 }
 
+/// How the synthesis of a backend reads the RTL of a project.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RtlOptions {
+    /// Relative to the workspace, like the other paths.
+    pub files: Vec<String>,
+    pub include_dirs: Vec<String>,
+    /// `NAME` or `NAME=VALUE`
+    pub defines: Vec<String>,
+    /// Parameters of the top module.
+    pub parameters: Vec<(String, String)>,
+    /// Reads SystemVerilog with slang instead of Yosys, with these arguments.
+    pub slang: Option<Vec<String>>,
+    /// Whether registers lose the values that they have at the start.
+    pub drops_initial_values: bool,
+}
+
 /// A `FlowBackend` whose flow graph can be executed.
 ///
 /// Implementations must do all command and file work through [`ExecContext::runtime`] (or the
@@ -56,6 +72,14 @@ pub trait ExecutableBackend: FlowBackend {
     /// Checks files of the workspace that `generate_config` cannot look for, before anything starts.
     fn check_files(&self, _project: &ProjectManifest, _workspace: &Workspace) -> Result<()> {
         Ok(())
+    }
+
+    /// How the synthesis reads the RTL. Fails with `Config` if the backend has none.
+    fn rtl_options(&self, project: &ProjectManifest) -> Result<RtlOptions> {
+        Err(CoreError::Config(format!(
+            "backend '{}' does not synthesize RTL",
+            project.backend_id
+        )))
     }
 
     /// Docker images that have the tools of this backend, preferred first. Selected

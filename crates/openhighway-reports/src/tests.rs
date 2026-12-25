@@ -850,3 +850,233 @@ mod devices {
         }
     }
 }
+
+/// What OpenROAD prints for a net.
+fn ir_report(net: &str, corner: &str, supply: &str, worst: &str) -> String {
+    format!(
+        "[INFO PSM-0040] All shapes on net {net} are connected.\n\
+         ########## IR report #################\n\
+         Net              : {net}\n\
+         Corner           : {corner}\n\
+         Total power      : 9.16e-04 W\n\
+         Supply voltage   : {supply} V\n\
+         Worstcase voltage: 1.80e+00 V\n\
+         Average voltage  : 1.80e+00 V\n\
+         Average IR drop  : 1.80e-04 V\n\
+         Worstcase IR drop: {worst} V\n\
+         Percentage drop  : 0.03 %\n\
+         ######################################\n"
+    )
+}
+
+#[test]
+fn tells_the_timing_at_every_corner_of_librelane() {
+    let ws = Fixture::new("librelane-corners");
+    let run = "runs/openhighway";
+    let config = r#"{"DEFAULT_CORNER": "nom_tt_025C_1v80",
+        "STA_CORNERS": ["nom_tt_025C_1v80", "min_ff_n40C_1v95", "max_ss_100C_1v60"]}"#;
+    ws.file(&format!("{run}/resolved.json"), config, 95);
+    let step = format!("{run}/55-openroad-stapostpnr");
+    ws.file(
+        &format!("{step}/nom_tt_025C_1v80/max.rpt"),
+        TYPICAL_SETUP,
+        70,
+    );
+    ws.file(
+        &format!("{step}/nom_tt_025C_1v80/power.rpt"),
+        LIBRELANE_POWER,
+        70,
+    );
+    ws.file(&format!("{step}/max_ss_100C_1v60/max.rpt"), SLOW_SETUP, 70);
+    ws.file(&format!("{step}/max_ss_100C_1v60/min.rpt"), SLOW_HOLD, 70);
+    ws.file(
+        &format!("{step}/min_ff_n40C_1v95/max.rpt"),
+        "No paths found.",
+        70,
+    );
+    let slack =
+        |title: &str, value: &str| format!("\n=====\n{title}\n======\nmin_ff_n40C_1v95: {value}\n");
+    for (file, text) in [
+        ("ws.max.rpt", slack("Worst Slack (Setup)", "1e+30")),
+        ("ws.min.rpt", slack("Worst Slack (Hold)", "-0.0213")),
+        (
+            "tns.min.rpt",
+            slack("Total Negative Slack (Hold)", "-0.125"),
+        ),
+    ] {
+        ws.file(&format!("{step}/min_ff_n40C_1v95/{file}"), &text, 70);
+    }
+    let state = r#"{"def": "top.def", "metrics": {
+        "timing__setup__ws__corner:nom_tt_025C_1v80": 5.6535320247726295,
+        "timing__setup__tns__corner:nom_tt_025C_1v80": 0,
+        "timing__hold__ws__corner:nom_tt_025C_1v80": 0.3150645944427341,
+        "timing__hold__tns__corner:nom_tt_025C_1v80": 0,
+        "design__max_slew_violation__count__corner:nom_tt_025C_1v80": 3,
+        "design__max_cap_violation__count__corner:nom_tt_025C_1v80": 0,
+        "timing__setup__ws": -7}}"#;
+    ws.file(&format!("{step}/state_out.json"), state, 70);
+
+    let report = ws.report();
+    let [typical, fast, slow] = &report.sta_corners[..] else {
+        panic!("{:?}", report.sta_corners);
+    };
+    assert_eq!(typical.corner_name, "nom_tt_025C_1v80");
+    assert_eq!(typical.setup_wns_ns, Some(5.653532));
+    assert_eq!(typical.setup_tns_ns, Some(0.0));
+    assert_eq!(typical.hold_wns_ns, Some(0.315065));
+    assert_eq!(typical.max_slew_violations, Some(3));
+    assert_eq!(typical.max_cap_violations, Some(0));
+    assert_eq!(typical.total_power_mw, Some(11.62956));
+    assert!(!typical.passed, "slew violations");
+    // Without metrics, the reports have the same.
+    assert_eq!(fast.corner_name, "min_ff_n40C_1v95");
+    assert_eq!(fast.setup_wns_ns, None);
+    assert_eq!(fast.hold_wns_ns, Some(-0.0213));
+    assert_eq!(fast.hold_tns_ns, Some(-0.125));
+    assert!(!fast.passed);
+    // And if there is only a list of paths, the worst one counts.
+    assert_eq!(slow.corner_name, "max_ss_100C_1v60");
+    assert_eq!(slow.setup_wns_ns, Some(-2.590738));
+    assert!(slow.hold_wns_ns.unwrap() > 0.0);
+    assert_eq!(slow.setup_tns_ns, None);
+    assert!(!slow.passed);
+    let worst = &report.critical_paths[0];
+    assert_eq!(worst.corner.as_deref(), Some("max_ss_100C_1v60"));
+    assert!(report.ir_drop.is_empty());
+}
+
+#[test]
+fn names_the_corner_of_steps_that_have_only_one() {
+    let ws = Fixture::new("librelane-one-corner");
+    let path = "runs/openhighway/36-openroad-stamidpnr/max.rpt";
+    ws.file(path, TYPICAL_SETUP, 5);
+    let title = "======================= nom_tt_025C_1v80 Corner =======";
+    let named = ws.report().sta_corners;
+    let expected = match TYPICAL_SETUP.contains(title) {
+        true => "nom_tt_025C_1v80",
+        false => "default",
+    };
+    assert_eq!(named[0].corner_name, expected);
+    ws.file(path, &format!("{title}\n{TYPICAL_SETUP}"), 5);
+    let report = ws.report();
+    assert_eq!(report.sta_corners[0].corner_name, "nom_tt_025C_1v80");
+    assert!(report.sta_corners[0].passed);
+}
+
+#[test]
+fn reads_the_voltage_drop_of_librelane() {
+    let ws = Fixture::new("librelane-drop");
+    let run = "runs/openhighway";
+    ws.file(
+        &format!("{run}/12-openroad-staprepnr/max.rpt"),
+        TYPICAL_SETUP,
+        20,
+    );
+    let step = format!("{run}/56-openroad-irdropreport");
+    let corner = "nom_tt_025C_1v80";
+    let report = ir_report("VPWR", corner, "1.80e+00", "5.67e-04")
+        + &ir_report("VGND", corner, "0.00e+00", "9.10e-02");
+    ws.file(&format!("{step}/irdrop.rpt"), &report, 10);
+    let [power, ground] = &ws.report().ir_drop[..] else {
+        panic!("{:?}", ws.report().ir_drop);
+    };
+    assert_eq!(power.net_name, "VPWR");
+    assert_eq!(power.corner_name.as_deref(), Some(corner));
+    assert_eq!(power.supply_v, Some(1.8));
+    assert_eq!(power.worst_drop_mv, 0.567);
+    assert_eq!(power.avg_drop_mv, Some(0.18));
+    assert_eq!(power.drop_pct, Some(0.0315));
+    assert!(power.passed);
+    // The drop of the ground is compared to the supply, too.
+    assert_eq!(
+        (ground.net_name.as_str(), ground.supply_v),
+        ("VGND", Some(1.8))
+    );
+    assert_eq!(ground.worst_drop_mv, 91.0);
+    assert!(!ground.passed, "more than 5 %: {ground:?}");
+
+    // The metrics have more digits.
+    let metrics = r#"{
+        "design_powergrid__voltage__worst__net:VPWR__corner:nom_tt_025C_1v80": 1.79943,
+        "design_powergrid__drop__average__net:VPWR__corner:nom_tt_025C_1v80": 0.000179757,
+        "design_powergrid__drop__worst__net:VPWR__corner:nom_tt_025C_1v80": 0.000566734,
+        "design_powergrid__voltage__worst__net:VGND__corner:nom_tt_025C_1v80": 0.000473811,
+        "design_powergrid__drop__worst__net:VGND__corner:nom_tt_025C_1v80": 0.000473811,
+        "design_powergrid__drop__worst__net:VGND": 0.000473811,
+        "flow__errors__count": 0}"#;
+    ws.file(&format!("{step}/or_metrics_out.json"), metrics, 10);
+    let precise = ws.report().ir_drop;
+    assert_eq!(precise.len(), 2);
+    assert_eq!(precise[0].worst_drop_mv, 0.566734);
+    assert_eq!(precise[1].worst_drop_mv, 0.473811);
+    assert!(precise.iter().all(|net| net.passed));
+    // They are enough to know the supply.
+    std::fs::remove_file(ws.0.join(format!(".openhighway-work/p/{step}/irdrop.rpt"))).unwrap();
+    let without_report = ws.report().ir_drop;
+    assert_eq!(without_report[0].supply_v, Some(1.8));
+    assert_eq!(without_report[1].supply_v, Some(1.8));
+    assert_eq!(without_report[1].drop_pct, Some(0.026323));
+}
+
+#[test]
+fn tells_the_timing_and_the_voltage_drop_of_orfs() {
+    let ws = Fixture::new("orfs-signoff");
+    let dir = "reports/asap7/top/base";
+    let finish = "worst slack max 2.12\ntns max 0.00\nmax slew violation count 0\n";
+    ws.file(&format!("{dir}/6_finish.rpt"), finish, 50);
+    ws.file(&format!("{dir}/6_openhighway_timing.rpt"), ORFS_TIMING, 10);
+    let metadata = r#"{"run__flow__platform__time_units": "1ps",
+        "cts__timing__setup__ws": -99,
+        "finish__timing__setup__ws": -12.5, "finish__timing__setup__tns": -40,
+        "finish__timing__hold__ws": 1e30, "finish__timing__hold__tns": 0,
+        "finish__timing__drv__max_slew": 0, "finish__timing__drv__max_cap": 2,
+        "finish__power__total": 0.000897919,
+        "finish__design_powergrid__drop__average__net__VDD__corner__default": 0.0171,
+        "finish__design_powergrid__drop__worst__net__VDD__corner__default": 0.0385,
+        "finish__design_powergrid__voltage__worst__net__VDD__corner__default": 0.7315,
+        "finish__design_powergrid__drop__worst__net__VSS__corner__default": 0.0386,
+        "finish__design_powergrid__voltage__worst__net__VSS__corner__default": 0.0386}"#;
+    ws.file(&format!("{dir}/metadata.json"), metadata, 40);
+    let report = ws.report();
+    let [corner] = &report.sta_corners[..] else {
+        panic!("{:?}", report.sta_corners);
+    };
+    assert_eq!(corner.corner_name, "typical");
+    assert_eq!(corner.setup_wns_ns, Some(-0.0125));
+    assert_eq!(corner.setup_tns_ns, Some(-0.04));
+    assert_eq!(corner.hold_wns_ns, None);
+    assert_eq!(corner.max_cap_violations, Some(2));
+    assert!(corner.total_power_mw.is_some());
+    assert!(!corner.passed);
+    assert_eq!(report.critical_paths[0].corner.as_deref(), Some("typical"));
+    let nets: Vec<_> = report.ir_drop.iter().collect();
+    assert_eq!(nets.len(), 2);
+    assert_eq!(
+        (nets[0].supply_v, nets[0].drop_pct),
+        (Some(0.77), Some(5.0))
+    );
+    assert!(nets[0].passed, "5 % is allowed");
+    assert_eq!(nets[0].avg_drop_mv, Some(17.1));
+    assert!(!nets[1].passed);
+    assert_eq!(nets[1].corner_name.as_deref(), Some("typical"));
+
+    // The metrics are left from an earlier run.
+    ws.file(&format!("{dir}/6_finish.rpt"), finish, 5);
+    let report = ws.report();
+    assert_eq!(report.sta_corners[0].setup_wns_ns, Some(0.00212));
+    assert!(report.sta_corners[0].passed);
+    assert!(report.ir_drop.is_empty());
+    // Or the flow has been run again up to an earlier stage.
+    let earlier = "worst slack max -3\ntns max -5\n";
+    ws.file(&format!("{dir}/4_cts_final.rpt"), earlier, 4);
+    ws.file(&format!("{dir}/metadata.json"), metadata, 3);
+    std::fs::remove_file(ws.0.join(format!(".openhighway-work/p/{dir}/6_finish.rpt"))).unwrap();
+    std::fs::remove_file(ws.0.join(format!(
+        ".openhighway-work/p/{dir}/6_openhighway_timing.rpt"
+    )))
+    .unwrap();
+    let report = ws.report();
+    assert_eq!(report.stage.as_deref(), Some("cts"));
+    assert_eq!(report.sta_corners[0].setup_wns_ns, Some(-0.099));
+    assert!(report.ir_drop.is_empty(), "only known in the end");
+}

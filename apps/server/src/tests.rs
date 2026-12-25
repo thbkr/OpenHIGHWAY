@@ -1198,3 +1198,111 @@ async fn a_project_has_one_analog_job_that_can_be_cancelled() {
     }
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// With stand-ins for Yosys and Icarus Verilog that do not end by themselves.
+#[cfg(unix)]
+#[tokio::test]
+async fn digital_signoff_is_served() {
+    use std::os::unix::fs::PermissionsExt;
+    let root = new_workspace("server-digital-signoff");
+    let app = app_in(root.clone(), flow_backends());
+    let write = |path: &str, text: &str| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    };
+    let block = format!("#!/bin/sh\n: > '{}/started'\nsleep 60\n", root.display());
+    for tool in ["yosys", "iverilog", "vvp"] {
+        let path = format!("tools/bin/{tool}");
+        write(&path, &block);
+        let executable = std::fs::Permissions::from_mode(0o755);
+        std::fs::set_permissions(root.join(path), executable).unwrap();
+    }
+    write("counter.v", "module counter; endmodule\n");
+    let mut project = project();
+    project["target"] = json!({ "kind": "local", "tool_root": root.join("tools").to_str() });
+    let request = |more: Value| {
+        let mut request = json!({ "project": project });
+        let more = more.as_object().unwrap().clone();
+        request.as_object_mut().unwrap().extend(more);
+        request
+    };
+    let started = async || {
+        while !root.join("started").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        std::fs::remove_file(root.join("started")).unwrap();
+    };
+    let clean = async || post_json(&app, "/api/project/p1/clean", json!({})).await.0;
+
+    // --- LEC
+    let lec = "/api/digital/lec";
+    let compare = request(json!({ "target_stage": "post_synth" }));
+    let (status, reply) = post_json(&app, lec, compare.clone()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let results = ".openhighway-work/p1/results/sky130hd/counter/base";
+    write(
+        &format!("{results}/1_2_yosys.v"),
+        "module counter; endmodule\n",
+    );
+    let pending = tokio::spawn({
+        let (app, compare) = (app.clone(), compare.clone());
+        async move { post_json(&app, lec, compare).await }
+    });
+    started().await;
+    let (status, reply) = post_json(&app, lec, compare).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(clean().await, StatusCode::CONFLICT);
+    let cancel = format!("{lec}/cancel");
+    for (project_id, cancelled) in [("p2", false), ("p1", true), ("p1", false)] {
+        let (_, reply) = post_json(&app, &cancel, json!({ "project_id": project_id })).await;
+        assert_eq!(reply, json!({ "cancelled": cancelled }));
+    }
+    assert!(!pending.await.unwrap().0.is_success());
+
+    // --- Regressions
+    let start = "/api/rtl/regression/start";
+    let (status, reply) = post_json(&app, start, request(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    write(
+        "tb.v",
+        "module tb; counter c(); initial $finish; endmodule\n",
+    );
+    let test = json!({ "testbench_file": "tb.v", "simulator": "iverilog" });
+    let run = request(json!({ "tests": [test, test], "max_parallel": 1 }));
+    let (status, record) = post_json(&app, start, run.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{record}");
+    assert_eq!(record["total_tests"], 2);
+    started().await;
+    let (status, reply) = post_json(&app, start, run).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{reply}");
+    assert_eq!(clean().await, StatusCode::CONFLICT);
+    let uri = |id: &str| format!("/api/rtl/regression/{id}/cancel");
+    let (status, _) = post_json(&app, &uri("reg-0"), Value::Null).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let id = record["reg_id"].as_str().unwrap();
+    let (_, record) = post_json(&app, &uri(id), Value::Null).await;
+    assert_eq!(record["completed"], true, "{record}");
+    assert_eq!(record["cancelled"], true);
+    assert_eq!(record["results"][1]["status"], "cancelled");
+    let list = Request::get("/api/rtl/regression?project_id=p1").body(Body::empty());
+    let response = app.clone().oneshot(list.unwrap()).await.unwrap();
+    let bytes = axum::body::to_bytes(response.into_body(), usize::MAX).await;
+    let records: Value = serde_json::from_slice(&bytes.unwrap()).unwrap();
+    assert_eq!(records, json!([record]));
+
+    // --- Tapeout
+    let export = "/api/digital/tapeout-export";
+    let (status, reply) = post_json(&app, export, request(json!({}))).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    write(&format!("{results}/6_final.gds"), "layout");
+    let to = |path: &str| request(json!({ "output_path": path }));
+    let (status, reply) = post_json(&app, export, to("../counter.zip")).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
+    let (status, package) = post_json(&app, export, to("counter.zip")).await;
+    assert_eq!(status, StatusCode::OK, "{package}");
+    assert_eq!(package["zip_path"], "counter.zip");
+    assert_eq!(package["files"][0]["archive_path"], "gds/counter.gds");
+    assert_eq!(clean().await, StatusCode::OK);
+    std::fs::remove_dir_all(root).unwrap();
+}

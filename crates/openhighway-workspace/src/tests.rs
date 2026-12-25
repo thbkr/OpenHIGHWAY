@@ -3,6 +3,7 @@ use openhighway_core::{
     ImportFilesRequest, ImportFilesResponse, LogLine, LogSeverity, ProjectManifest, Result,
     RunMetrics, RunRecord,
 };
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -574,6 +575,51 @@ fn sweeps_are_replaced_while_they_run() {
 }
 
 #[test]
+fn only_the_latest_regressions_stay() {
+    let fixture = Fixture::new();
+    let record = |index: i64| openhighway_core::RegressionRecord {
+        reg_id: format!("reg-{index:02}"),
+        project_id: "p1".into(),
+        collect_coverage: false,
+        total_tests: 1,
+        completed_tests: 0,
+        passed_tests: 0,
+        failed_tests: 0,
+        started_at: chrono::Utc::now() + chrono::TimeDelta::seconds(index),
+        finished_at: None,
+        completed: false,
+        cancelled: false,
+        results: vec![],
+        coverage: None,
+    };
+    let waveform = |index| format!("{}/w.fst", regression_dir("p1", &record(index).reg_id));
+    for index in 1..=21 {
+        fixture.put(&waveform(index), "data");
+        save_regression(&fixture.root, &record(index)).unwrap();
+    }
+    let finished = openhighway_core::RegressionRecord {
+        completed: true,
+        ..record(21)
+    };
+    save_regression(&fixture.root, &finished).unwrap();
+    let saved = load_regressions(&fixture.root, "p1").unwrap();
+    assert_eq!(saved.len(), 20);
+    assert_eq!(saved[0].reg_id, "reg-02");
+    assert!(saved[19].completed);
+    assert!(!fixture.root.join(waveform(1)).exists());
+    assert!(fixture.root.join(waveform(2)).exists());
+    assert_eq!(load_regressions(&fixture.root, "p2").unwrap().len(), 0);
+
+    // Whatever somebody has written there, only directories of regressions are deleted.
+    let outside = openhighway_core::RegressionRecord {
+        reg_id: "../../..".into(),
+        ..record(-1)
+    };
+    save_regression(&fixture.root, &outside).unwrap();
+    assert!(fixture.root.join(waveform(2)).exists());
+}
+
+#[test]
 fn viewers_only_get_files_they_can_show() {
     use ExternalViewerKind::*;
     let fixture = Fixture::new();
@@ -764,6 +810,59 @@ fn imports_do_not_follow_links_inside_directories() {
 }
 
 #[test]
+fn large_files_are_written_in_one_step() {
+    let fixture = Fixture::new();
+    let files = fixture.files();
+    let write = |path: &str, text: &str, fails: bool| {
+        files.write_with(path, true, |file| {
+            file.write_all(text.as_bytes())?;
+            // Nobody sees it before it is complete.
+            let seen = std::fs::read_to_string(fixture.root.join(path)).ok();
+            match fails {
+                true => Err(CoreError::Cancelled),
+                false => Ok(seen),
+            }
+        })
+    };
+    let (written, seen) = write("out/a.zip", "first", false).unwrap();
+    assert_eq!(
+        (written.path.as_str(), written.size_bytes, seen),
+        ("out/a.zip", 5, None)
+    );
+    let (_, seen) = write("out/a.zip", "second", false).unwrap();
+    assert_eq!(seen.as_deref(), Some("first"));
+    assert!(matches!(
+        write("out/a.zip", "third", true),
+        Err(CoreError::Cancelled)
+    ));
+    let mut text = String::new();
+    files
+        .open_file("out/a.zip")
+        .unwrap()
+        .read_to_string(&mut text)
+        .unwrap();
+    assert_eq!(text, "second");
+    assert_eq!(
+        std::fs::read_dir(fixture.root.join("out")).unwrap().count(),
+        1
+    );
+
+    assert!(matches!(
+        write("../a.zip", "", false),
+        Err(CoreError::Config(_))
+    ));
+    assert!(matches!(
+        write("out", "", false),
+        Err(CoreError::Conflict(_))
+    ));
+    assert!(matches!(files.open_file("out"), Err(CoreError::Config(_))));
+    assert!(matches!(
+        files.open_file("out/b.zip"),
+        Err(CoreError::NotFound(_))
+    ));
+}
+
+#[test]
 fn cleaning_keeps_the_history() {
     let fixture = Fixture::new();
     let work = work_dir("p");
@@ -772,6 +871,8 @@ fn cleaning_keeps_the_history() {
     let put_all = || {
         fixture.put(&format!("{work}/runs.json"), "[]");
         fixture.put(&format!("{work}/sweeps.json"), "[ ]");
+        fixture.put(&format!("{work}/regressions.json"), "[]");
+        fixture.put(&format!("{work}/regressions/reg-1/w.fst"), "");
         fixture.put(&format!("{work}/config.mk"), "12345");
         fixture.put(&format!("{work}/results/6_final.gds"), "1234567");
     };
@@ -787,11 +888,11 @@ fn cleaning_keeps_the_history() {
     let cleaned = clean(true);
     assert!(cleaned.cleaned && cleaned.removed_bytes >= 12);
     let left = std::fs::read_dir(fixture.root.join(&work)).unwrap();
-    assert_eq!(left.count(), 2);
+    assert_eq!(left.count(), 3);
     assert!(fixture.base.join("outside/secret.txt").exists());
 
     put_all();
-    assert_eq!(clean(false).removed_bytes, 17);
+    assert_eq!(clean(false).removed_bytes, 19);
     assert!(!fixture.root.join(&work).exists());
     assert!(fixture.root.join(".openhighway-work/p2/config.mk").exists());
 }

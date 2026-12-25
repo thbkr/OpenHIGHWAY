@@ -77,10 +77,27 @@ pub(crate) struct Finished {
 }
 
 impl Finished {
+    /// A script that gave these values.
+    #[cfg(test)]
+    pub(crate) fn of(marked: &[(&str, &str)]) -> Self {
+        let marked = marked.iter();
+        let marked = marked.map(|(name, value)| (name.to_string(), value.to_string()));
+        Self {
+            marked: marked.collect(),
+            ..Self::default()
+        }
+    }
+
     /// The value that the script gave for a name.
     pub(crate) fn value(&self, name: &str) -> Option<&str> {
         let mut marked = self.marked.iter();
         marked.find(|(n, _)| n == name).map(|(_, v)| v.as_str())
+    }
+
+    /// All values that the script gave for a name.
+    pub(crate) fn values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> {
+        let marked = self.marked.iter().filter(move |(n, _)| n == name);
+        marked.map(|(_, value)| value.as_str())
     }
 
     /// The last line that is not empty, which tells most about a failure.

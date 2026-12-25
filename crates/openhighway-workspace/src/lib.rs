@@ -6,6 +6,7 @@
 //! - [`load_runs`], [`append_run`], [`set_lvs_errors`]: the persistent run history of a project.
 //! - [`load_sweeps`], [`save_sweep`]: the same for its parameter sweeps.
 //! - [`load_monte_carlo`], [`save_monte_carlo`]: the same for its Monte Carlo analyses.
+//! - [`load_regressions`], [`save_regression`]: the same for its regressions.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
@@ -28,6 +29,7 @@ mod outputs;
 mod paths;
 mod projects;
 mod recent;
+mod regressions;
 mod reveal;
 mod sweeps;
 mod templates;
@@ -47,6 +49,7 @@ pub use paths::{
     portable as portable_path, work_dir,
 };
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
+pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;

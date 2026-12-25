@@ -3,8 +3,9 @@ use openhighway_backend_librelane::LibreLaneBackend;
 use openhighway_backend_orfs::OrfsBackend;
 use openhighway_backend_spice::SpiceBackend;
 use openhighway_core::{
-    DiagnosticSeverity, PreflightRequest, RtlLintRequest, RtlScanRequest, RtlSimRequest,
-    RtlSimulator, RunLvsRequest, SimBuildProfile, SimMode, SweepAxis, SweepRequest,
+    DiagnosticSeverity, LecRequest, LecTargetStage, PreflightRequest, RegressionRequest,
+    RegressionTestItem, RtlLintRequest, RtlScanRequest, RtlSimRequest, RtlSimulator, RunLvsRequest,
+    SimBuildProfile, SimMode, SweepAxis, SweepRequest, TapeoutExportRequest,
 };
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
@@ -18,6 +19,7 @@ use std::sync::Arc;
 
 mod analog;
 mod run;
+mod signoff;
 mod sim;
 mod sweep;
 mod verify;
@@ -143,6 +145,63 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Prove with EQY or Yosys that a netlist of a project does the same as its RTL
+    Lec {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Which netlist to compare
+        #[arg(long, value_enum, default_value = "post-synth")]
+        stage: Stage,
+        /// Netlist (.v) [default: the one of the latest run]
+        #[arg(long, value_name = "FILE")]
+        netlist: Option<String>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run many testbenches, several at the same time, and measure what they cover of the RTL
+    Regress {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// Testbenches [default: the saved simulation profiles, or all testbenches among the
+        /// simulation files]
+        testbenches: Vec<String>,
+        #[arg(long, value_enum, default_value_t = Simulator::Auto)]
+        simulator: Simulator,
+        /// Measure the coverage of lines and toggles, which needs Verilator
+        #[arg(long)]
+        coverage: bool,
+        /// How many tests run at the same time, from 1 to 16 [default: 2]
+        #[arg(long, value_name = "N")]
+        parallel: Option<u32>,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pack the final layout of a project into a .zip file with netlists, reports, checksums and a
+    /// checklist. Fails if a check has failed, but the file is written all the same
+    Tapeout {
+        /// Project file (.ohw, or .json of earlier versions)
+        project: PathBuf,
+        /// The package (.zip) [default: outputs/<top module>_tapeout_<time>.zip]
+        #[arg(long, value_name = "FILE")]
+        output: Option<String>,
+        /// Leave out the netlists, delays and parasitics
+        #[arg(long)]
+        no_netlists: bool,
+        /// Leave out the reports
+        #[arg(long)]
+        no_reports: bool,
+        /// Add the RTL, the constraints and the settings
+        #[arg(long)]
+        sources: bool,
+        #[command(flatten)]
+        workspace: WorkspaceArgs,
+        #[arg(long)]
+        json: bool,
+    },
     /// Check, extract and package the layouts of analog circuits
     #[command(subcommand)]
     Analog(analog::AnalogCommands),
@@ -202,6 +261,23 @@ enum Simulator {
     Auto,
     Iverilog,
     Verilator,
+}
+
+impl From<Simulator> for RtlSimulator {
+    fn from(simulator: Simulator) -> Self {
+        match simulator {
+            Simulator::Auto => Self::Auto,
+            Simulator::Iverilog => Self::Iverilog,
+            Simulator::Verilator => Self::Verilator,
+        }
+    }
+}
+
+/// After which part of the flow a netlist was written.
+#[derive(Clone, Copy, ValueEnum)]
+enum Stage {
+    PostSynth,
+    PostPnr,
 }
 
 /// What stands in for the design.
@@ -350,11 +426,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                 project: read_project(&project)?,
                 testbench_file: testbench,
                 top_module: top,
-                simulator: match simulator {
-                    Simulator::Auto => RtlSimulator::Auto,
-                    Simulator::Iverilog => RtlSimulator::Iverilog,
-                    Simulator::Verilator => RtlSimulator::Verilator,
-                },
+                simulator: simulator.into(),
                 extra_sources,
                 plusargs,
                 source_files_override: None,
@@ -395,6 +467,69 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
                 netlist_path: netlist,
             };
             return verify::lvs(&run_manager(workspace.root()?), request, json).await;
+        }
+        Commands::Lec {
+            project,
+            stage,
+            netlist,
+            workspace,
+            json,
+        } => {
+            let request = LecRequest {
+                project: read_project(&project)?,
+                target_stage: match stage {
+                    Stage::PostSynth => LecTargetStage::PostSynth,
+                    Stage::PostPnr => LecTargetStage::PostPnr,
+                },
+                netlist_path: netlist,
+            };
+            return signoff::lec(&run_manager(workspace.root()?), request, json).await;
+        }
+        Commands::Regress {
+            project,
+            testbenches,
+            simulator,
+            coverage,
+            parallel,
+            workspace,
+            json,
+        } => {
+            let tests = testbenches
+                .into_iter()
+                .map(|testbench_file| RegressionTestItem {
+                    testbench_file,
+                    top_module: None,
+                    simulator: simulator.into(),
+                    sim_mode: SimMode::Rtl,
+                    plusargs: vec![],
+                    source_files_override: None,
+                    extra_sources: vec![],
+                });
+            let request = RegressionRequest {
+                project: read_project(&project)?,
+                tests: tests.collect(),
+                collect_coverage: coverage,
+                max_parallel: parallel,
+            };
+            return signoff::regress(&run_manager(workspace.root()?), request, json).await;
+        }
+        Commands::Tapeout {
+            project,
+            output,
+            no_netlists,
+            no_reports,
+            sources,
+            workspace,
+            json,
+        } => {
+            let request = TapeoutExportRequest {
+                project: read_project(&project)?,
+                output_path: output,
+                include_netlists: !no_netlists,
+                include_reports: !no_reports,
+                include_sources: sources,
+            };
+            return signoff::tapeout(&run_manager(workspace.root()?), request, json).await;
         }
         Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {

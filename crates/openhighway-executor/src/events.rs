@@ -1,6 +1,7 @@
 use chrono::Utc;
 use openhighway_core::{
-    AppEvent, FlowGraph, LogLine, MonteCarloRecord, NodeStatus, RunMetrics, RunRecord, SweepRecord,
+    AppEvent, FlowGraph, LogLine, MonteCarloRecord, NodeStatus, RegressionRecord, RunMetrics,
+    RunRecord, SweepRecord,
 };
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,6 +19,8 @@ const CHANNEL_CAPACITY: usize = 4096;
 const FINISHED_HISTORY: usize = 64;
 /// The same for Monte Carlo analyses, which can have a thousand trials.
 const FINISHED_MONTE_CARLO: usize = 8;
+/// The same for regressions, which can have many tests.
+const FINISHED_REGRESSIONS: usize = 8;
 
 struct LiveRun {
     graph: FlowGraph,
@@ -33,6 +36,8 @@ struct HubState {
     finished_sweeps: VecDeque<SweepRecord>,
     live_monte_carlo: BTreeMap<String, MonteCarloRecord>,
     finished_monte_carlo: VecDeque<MonteCarloRecord>,
+    live_regressions: BTreeMap<String, RegressionRecord>,
+    finished_regressions: VecDeque<RegressionRecord>,
 }
 
 fn remember<T>(finished: &mut VecDeque<T>, record: T, limit: usize) {
@@ -109,6 +114,16 @@ impl HubState {
                     self.live_monte_carlo.insert(id, run.clone());
                 }
             }
+            AppEvent::RegressionUpdated { run } => {
+                if run.completed {
+                    self.live_regressions.remove(&run.reg_id);
+                    let finished = &mut self.finished_regressions;
+                    remember(finished, run.clone(), FINISHED_REGRESSIONS);
+                } else {
+                    let id = run.reg_id.clone();
+                    self.live_regressions.insert(id, run.clone());
+                }
+            }
             _ => {}
         }
     }
@@ -132,6 +147,8 @@ impl HubState {
         events.extend(sweeps.map(|sweep| AppEvent::SweepUpdated { sweep }));
         let monte_carlo = self.live_monte_carlo.values().cloned();
         events.extend(monte_carlo.map(|run| AppEvent::MonteCarloUpdated { run }));
+        let regressions = self.live_regressions.values().cloned();
+        events.extend(regressions.map(|run| AppEvent::RegressionUpdated { run }));
         events
     }
 }
@@ -190,6 +207,13 @@ impl EventHub {
         finished.find(|run| run.mc_id == mc_id).cloned()
     }
 
+    /// A regression that ended recently.
+    pub(crate) fn finished_regression(&self, reg_id: &str) -> Option<RegressionRecord> {
+        let state = self.lock();
+        let mut finished = state.finished_regressions.iter();
+        finished.find(|run| run.reg_id == reg_id).cloned()
+    }
+
     pub(crate) fn subscribe(self: &Arc<Self>) -> EventStream {
         let state = self.lock();
         EventStream {
@@ -198,6 +222,7 @@ impl EventHub {
             open_runs: HashSet::new(),
             open_sweeps: HashSet::new(),
             open_monte_carlo: HashSet::new(),
+            open_regressions: HashSet::new(),
             hub: Arc::clone(self),
         }
     }
@@ -206,9 +231,10 @@ impl EventHub {
 /// One client's stream of `AppEvent`s.
 ///
 /// It starts with a `RunStarted` (current node statuses included) for every run already in
-/// progress, a `SweepUpdated` for every active sweep, and a `MonteCarloUpdated` for every active
-/// Monte Carlo analysis. A client too slow to keep up loses buffered events, gets an `Error` event
-/// saying so, and is then brought up to date the same way, so it never misses that a run has ended.
+/// progress, a `SweepUpdated` for every active sweep, a `MonteCarloUpdated` for every active Monte
+/// Carlo analysis, and a `RegressionUpdated` for every active regression. A client too slow to keep up
+/// loses buffered events, gets an `Error` event saying so, and is then brought up to date the same
+/// way, so it never misses that a run has ended.
 pub struct EventStream {
     hub: Arc<EventHub>,
     rx: broadcast::Receiver<AppEvent>,
@@ -219,6 +245,8 @@ pub struct EventStream {
     open_sweeps: HashSet<String>,
     /// The same for Monte Carlo analyses.
     open_monte_carlo: HashSet<String>,
+    /// The same for regressions.
+    open_regressions: HashSet<String>,
 }
 
 impl EventStream {
@@ -254,6 +282,12 @@ impl EventStream {
                 }
                 AppEvent::MonteCarloUpdated { run } => {
                     self.open_monte_carlo.insert(run.mc_id.clone());
+                }
+                AppEvent::RegressionUpdated { run } if run.completed => {
+                    self.open_regressions.remove(&run.reg_id);
+                }
+                AppEvent::RegressionUpdated { run } => {
+                    self.open_regressions.insert(run.reg_id.clone());
                 }
                 _ => {}
             }
@@ -308,6 +342,10 @@ impl EventStream {
         let ended = monte_carlo.filter(|run| self.open_monte_carlo.contains(&run.mc_id));
         self.pending
             .extend(ended.map(|run| AppEvent::MonteCarloUpdated { run: run.clone() }));
+        let regressions = state.finished_regressions.iter();
+        let ended = regressions.filter(|run| self.open_regressions.contains(&run.reg_id));
+        self.pending
+            .extend(ended.map(|run| AppEvent::RegressionUpdated { run: run.clone() }));
         self.pending.extend(state.snapshot());
     }
 }

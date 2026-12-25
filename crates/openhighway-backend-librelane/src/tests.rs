@@ -2,6 +2,7 @@ use super::*;
 use chrono::Utc;
 use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY};
 use openhighway_core::{CoreError, ExecutionTargetConfig, NodeStatus, OverlayMarker};
+use openhighway_executor::ExecutableBackend;
 use serde_json::{Value, json};
 
 /// The reports come from LibreLane 3 and the tools in it: a counter for sky130A, the same with
@@ -1005,4 +1006,42 @@ mod flow {
         assert!(!done.record.succeeded);
         assert!(done.has_log("LibreLane not found in '/does/not/exist'"));
     }
+}
+
+/// LEC and simulations must read the RTL as the synthesis does.
+#[test]
+fn tells_how_the_synthesis_reads_the_sources() {
+    let options = |pdk: &str, settings: Value| {
+        let mut project = sample_project();
+        project.pdk = pdk.into();
+        project.source_files = vec!["src/counter.v".into(), "inc/width.vh".into()];
+        project.config.extend(settings.as_object().unwrap().clone());
+        LibreLaneBackend::new().rtl_options(&project).unwrap()
+    };
+    let words = |text: &str| -> Vec<String> { text.split_whitespace().map(Into::into).collect() };
+
+    let rtl = options("sky130A", json!({}));
+    assert_eq!(rtl.files, words("src/counter.v inc/width.vh"));
+    assert_eq!(rtl.include_dirs, words("inc"));
+    assert_eq!(rtl.defines, words("PDK_sky130A __librelane__ __pnr__"));
+    assert_eq!((rtl.parameters, rtl.slang), (vec![], None));
+    assert!(!rtl.drops_initial_values);
+
+    let rtl = options(
+        "ihp-sg13g2",
+        json!({
+            "STD_CELL_LIBRARY": "sg13g2_stdcell", "VERILOG_DEFINES": "FAST W=8", "USE_SLANG": true,
+            "extra_json": {
+                "SYNTH_PARAMETERS": ["WIDTH=8", "NAME=a=b"], "SLANG_ARGUMENTS": "-Wnone --top x",
+            },
+        }),
+    );
+    let defines = "FAST W=8 PDK_ihp_sg13g2 SCL_sg13g2_stdcell __librelane__ __pnr__";
+    assert_eq!(rtl.defines, words(defines));
+    let parameters = [("WIDTH", "8"), ("NAME", "a=b")];
+    assert_eq!(
+        rtl.parameters,
+        parameters.map(|(n, v)| (n.into(), v.into()))
+    );
+    assert_eq!(rtl.slang, Some(words("-Wnone --top x")));
 }

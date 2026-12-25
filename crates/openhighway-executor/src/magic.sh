@@ -1,4 +1,4 @@
-# Functions of all scripts that use Magic.
+# Functions of the scripts for signoff, most of which use Magic.
 
 # Finds the first of the PDKs that is installed. Arguments: the configured directory of PDKs, which may
 # be empty, and their names.

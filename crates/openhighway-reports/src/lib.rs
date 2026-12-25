@@ -8,7 +8,9 @@
 //! - [`sta`]: parsers for the output of OpenSTA.
 //! - [`yosys`]: a parser for the output of the Yosys command `stat`.
 
+mod corners;
 mod devices;
+mod ir_drop;
 mod librelane;
 mod netlist;
 mod orfs;
@@ -66,9 +68,17 @@ struct Found {
     report: DesignReport,
 }
 
+/// A path that a flow reported.
+struct ReportedPath {
+    path: sta::Path,
+    /// Time unit of the report in ns.
+    unit: f64,
+    corner: Option<String>,
+}
+
 /// The most critical paths, setup first. Each kind is ranked on its own, the worst slack first.
-fn critical_paths(mut paths: Vec<(sta::Path, f64)>) -> Vec<TimingPath> {
-    let slack = |(path, unit): &(sta::Path, f64)| path.slack * unit;
+fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<TimingPath> {
+    let slack = |reported: &ReportedPath| reported.path.slack * reported.unit;
     paths.sort_by(|a, b| slack(a).partial_cmp(&slack(b)).unwrap_or(Ordering::Equal));
     let mut critical = Vec::new();
     for (kind, name, limit) in [
@@ -77,10 +87,10 @@ fn critical_paths(mut paths: Vec<(sta::Path, f64)>) -> Vec<TimingPath> {
     ] {
         // The same path may be listed for several corners. The worst one counts.
         let mut seen = HashSet::new();
-        let own = paths.iter().filter(|(path, _)| {
+        let own = paths.iter().filter(|ReportedPath { path, .. }| {
             path.path_type == kind && seen.insert((&path.startpoint, &path.endpoint))
         });
-        for (rank, (path, unit)) in (1..).zip(own.take(limit)) {
+        for (rank, ReportedPath { path, unit, corner }) in (1..).zip(own.take(limit)) {
             let ns = |time: f64| Some(round(time * unit)).filter(|t| t.is_finite());
             critical.push(TimingPath {
                 rank,
@@ -88,7 +98,7 @@ fn critical_paths(mut paths: Vec<(sta::Path, f64)>) -> Vec<TimingPath> {
                 startpoint: path.startpoint.clone(),
                 endpoint: path.endpoint.clone(),
                 clock_group: Some(path.group.clone()).filter(|g| !g.is_empty()),
-                corner: None,
+                corner: corner.clone(),
                 slack_ns: round(path.slack * unit),
                 arrival_ns: ns(path.arrival),
                 required_ns: ns(path.required),

@@ -10,6 +10,7 @@ mod backend;
 mod deep_scan;
 mod doctor;
 mod events;
+mod lec;
 mod lint;
 mod live_log;
 mod lvs;
@@ -18,6 +19,8 @@ mod monte_carlo;
 mod odb;
 mod pareto;
 mod pdk;
+mod regression;
+mod results;
 mod rtl_sim;
 mod run;
 mod schematic;
@@ -25,10 +28,11 @@ mod script;
 pub mod spice;
 mod svg;
 mod sweep;
+mod tapeout;
 
 pub use backend::{
-    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits, ToolCheck, Trial,
-    TrialOutcome,
+    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions, SpecLimits, ToolCheck,
+    Trial, TrialOutcome,
 };
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};
