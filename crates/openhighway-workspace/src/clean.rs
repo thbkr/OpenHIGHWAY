@@ -7,6 +7,7 @@ use std::path::Path;
 
 use crate::files::{Workspace, failed};
 use crate::paths::{WORK_ROOT, project_slug, work_dir};
+use crate::snapshots::SNAPSHOTS_DIR;
 
 /// The run history, the sweeps, the Monte Carlo analyses, the regressions and the runs of the
 /// auto-tuner, including damaged versions that were set aside.
@@ -25,6 +26,9 @@ const HISTORY_FILES: [&str; 10] = [
 
 /// Generated files that projects list among their sources.
 const SOURCE_DIRS: [&str; 1] = ["padring"];
+
+/// The results of LibreLane, which are in the same directory as the layouts of earlier runs.
+const LIBRELANE_RUN: &str = "openhighway";
 
 /// Size of everything at a path, without following links.
 fn size(dir: &Dir, path: &Path) -> io::Result<u64> {
@@ -58,7 +62,8 @@ fn is_trial(name: &str, project_id: &str) -> bool {
     })
 }
 
-/// Deletes the run directory of a project, by default except for its history and its generated sources.
+/// Deletes the run directory of a project, by default except for its history with the layouts of earlier
+/// runs, and its generated sources.
 /// Without the history, nothing refers to the trials of the auto-tuner, so they are deleted as well.
 /// There must be no active run, which `RunManager::clean_project` of the executor makes sure of.
 pub fn clean_work_dir(
@@ -74,9 +79,15 @@ pub fn clean_work_dir(
     };
     let path = work_dir(project_id);
     let kept = HISTORY_FILES.iter().chain(&SOURCE_DIRS);
+    let kept = kept.chain(&[SNAPSHOTS_DIR]);
     let kept: Vec<&str> = kept.filter(|_| keep_history).copied().collect();
     let exists = cleaning.delete(&path, |name| !kept.contains(&name))?;
-    if !keep_history {
+    if keep_history {
+        let snapshots = format!("{path}/{SNAPSHOTS_DIR}");
+        cleaning.delete(&snapshots, |name| name == LIBRELANE_RUN)?;
+        // Only succeeds if there are none.
+        let _ = workspace.delete(&snapshots, false);
+    } else {
         cleaning.delete(WORK_ROOT, |name| is_trial(name, project_id))?;
     }
     if let Some(problem) = cleaning.problem {

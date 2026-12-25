@@ -7,7 +7,8 @@ use openhighway_reports::key_reports;
 use openhighway_rtl::{MacroProblem, place_origins};
 use openhighway_runtime::ExecutionRuntime;
 use openhighway_workspace::{
-    OUTPUTS_DIR, RunLog, Workspace, save_outputs, stage_checkpoints, work_dir,
+    OUTPUTS_DIR, RunLog, Workspace, save_layout_snapshot, save_outputs, sources_fingerprint,
+    stage_checkpoints, work_dir,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -54,7 +55,7 @@ pub(crate) struct Run {
     pub(crate) graph: FlowGraph,
     pub(crate) waves: Vec<Vec<String>>,
     pub(crate) target_node_id: Option<String>,
-    /// Whether results are copied to where people look for them.
+    /// Whether results are copied to where people look for them, and kept with the history.
     pub(crate) saves_outputs: bool,
 }
 
@@ -62,6 +63,9 @@ impl Run {
     /// Runs all planned waves. Returns the record of the run for the caller to publish.
     pub(crate) async fn execute(mut self) -> RunRecord {
         let started_at = Utc::now();
+        // Without the places of macros, which are added next.
+        let config = self.project.config.clone();
+        let fingerprint = self.fingerprint().await;
         let unused_origins = self.place_origins().await;
         let planned: HashSet<&String> = self.waves.iter().flatten().collect();
         for node in &mut self.graph.nodes {
@@ -108,9 +112,10 @@ impl Run {
         }
 
         let finished_at = Utc::now();
-        if run.saves_outputs {
-            run.save_outputs(&log, &statuses).await;
-        }
+        let layout_snapshot = match run.saves_outputs {
+            true => run.save_outputs(&log, &statuses).await,
+            false => None,
+        };
         RunRecord {
             run_id: run.run_id.clone(),
             label: match &run.target_node_id {
@@ -125,11 +130,22 @@ impl Run {
             duration_secs: Some((finished_at - started_at).as_seconds_f64()),
             succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
             metrics,
-            config_snapshot: None,
-            sources_fingerprint: None,
+            config_snapshot: Some(config),
+            sources_fingerprint: fingerprint,
             target_node_id: run.target_node_id.clone(),
-            layout_snapshot_path: None,
+            layout_snapshot_path: layout_snapshot,
         }
+    }
+
+    /// The state of the sources before anyone can change them during the run.
+    async fn fingerprint(&self) -> Option<String> {
+        if !self.saves_outputs {
+            return None;
+        }
+        let (project, root) = (Arc::clone(&self.project), self.workspace_root.clone());
+        // Without a workspace, the run fails anyway.
+        let fingerprint = blocking(move || sources_fingerprint(&root, &project));
+        fingerprint.await.ok()
     }
 
     /// Macros that are not in the floorplan may have a place of their own.
@@ -147,39 +163,63 @@ impl Run {
         problems
     }
 
-    /// Copies the latest layout and the reports of the stages that succeeded.
-    async fn save_outputs(&self, log: &LogFile, statuses: &HashMap<String, NodeStatus>) {
+    /// Copies the latest layout and the reports of the stages that succeeded. Returns the layout that stays
+    /// with the history.
+    async fn save_outputs(
+        &self,
+        log: &LogFile,
+        statuses: &HashMap<String, NodeStatus>,
+    ) -> Option<String> {
         let succeeded = statuses.iter().filter(|(_, status)| is_success(**status));
         let nodes: Vec<String> = succeeded.map(|(id, _)| id.clone()).collect();
         if nodes.is_empty() {
-            return;
+            return None;
         }
         let (root, run_id) = (self.workspace_root.clone(), self.run_id.clone());
         let project = Arc::clone(&self.project);
         let saved = blocking(move || {
-            let files = output_files(&root, &project, &nodes)?;
-            save_outputs(&root, &run_id, &files)
+            let layouts = Layouts::find(&root, &project.id, &nodes)?;
+            let files = output_files(&root, &project, &nodes, &layouts)?;
+            let outputs = save_outputs(&root, &run_id, &files);
+            let snapshot = layouts
+                .primary()
+                .map(|layout| save_layout_snapshot(&root, &project.id, &run_id, layout));
+            Ok((outputs, snapshot.transpose()))
         });
-        let (severity, text) = match saved.await {
-            Ok(Some(dir)) => (
-                LogSeverity::Info,
-                format!("Layout and reports copied to {dir}"),
-            ),
-            Ok(None) => return,
-            // The results themselves are complete.
-            Err(e) => (
-                LogSeverity::Warning,
-                format!("Not all results were copied to {OUTPUTS_DIR}: {e}"),
-            ),
+        // The results themselves are complete, whatever happens here.
+        let not_copied = |e| format!("Not all results were copied to {OUTPUTS_DIR}: {e}");
+        let (outputs, snapshot) = match saved.await {
+            Ok(saved) => saved,
+            Err(e) => (Err(e), Ok(None)),
         };
-        let line = LogLine {
+        let copied = match outputs {
+            Ok(dir) => dir.map(|dir| {
+                let text = format!("Layout and reports copied to {dir}");
+                (LogSeverity::Info, text)
+            }),
+            Err(e) => Some((LogSeverity::Warning, not_copied(e))),
+        };
+        let (snapshot, not_kept) = match snapshot {
+            Ok(snapshot) => (snapshot, None),
+            Err(e) => {
+                let text =
+                    format!("The layout of this run cannot be opened after the next one: {e}");
+                (None, Some((LogSeverity::Warning, text)))
+            }
+        };
+        let lines = copied.into_iter().chain(not_kept);
+        let lines = lines.map(|(severity, text)| LogLine {
             seq: 0,
             timestamp: Utc::now(),
             node_id: None,
             severity,
             text,
-        };
-        log.add(&self.hub, &self.run_id, vec![line]).await;
+        });
+        let lines: Vec<LogLine> = lines.collect();
+        if !lines.is_empty() {
+            log.add(&self.hub, &self.run_id, lines).await;
+        }
+        snapshot
     }
 
     async fn prepare(self: &Arc<Self>, log: &Arc<LogFile>) -> Result<()> {
@@ -438,25 +478,44 @@ async fn pump_logs(
     }
 }
 
+/// The layouts of the last stages that a run has reached, as paths in the workspace.
+struct Layouts {
+    gds: Option<String>,
+    def: Option<String>,
+}
+
+impl Layouts {
+    fn find(workspace_root: &Path, project_id: &str, nodes: &[String]) -> Result<Self> {
+        let mut layouts = Layouts {
+            gds: None,
+            def: None,
+        };
+        for checkpoint in stage_checkpoints(workspace_root, project_id)? {
+            // Others are results of earlier runs.
+            if nodes.contains(&checkpoint.node_id) {
+                layouts.gds = checkpoint.gds_path.or(layouts.gds);
+                layouts.def = checkpoint.def_path.or(layouts.def);
+            }
+        }
+        Ok(layouts)
+    }
+
+    /// The one to look at.
+    fn primary(&self) -> Option<&str> {
+        self.gds.as_deref().or(self.def.as_deref())
+    }
+}
+
 /// What to copy: the path in the workspace, and the name of the copy.
 fn output_files(
     workspace_root: &Path,
     project: &ProjectManifest,
     nodes: &[String],
+    layouts: &Layouts,
 ) -> Result<Vec<(PathBuf, String)>> {
     let mut files: Vec<PathBuf> = Vec::new();
-    let checkpoints = stage_checkpoints(workspace_root, &project.id)?;
-    let reached = checkpoints
-        .iter()
-        .rev()
-        .filter(|checkpoint| nodes.contains(&checkpoint.node_id));
-    let (mut gds, mut def) = (None, None);
-    for checkpoint in reached {
-        gds = gds.or(checkpoint.gds_path.as_ref());
-        def = def.or(checkpoint.def_path.as_ref());
-    }
-    files.extend(gds.map(PathBuf::from));
-    if let Some(def) = def {
+    files.extend(layouts.gds.as_ref().map(PathBuf::from));
+    if let Some(def) = &layouts.def {
         // The viewer needs the sizes of the cells.
         files.extend([def.into(), format!("{def}.cells").into()]);
     }

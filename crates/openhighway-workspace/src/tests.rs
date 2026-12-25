@@ -10,13 +10,13 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use super::*;
 
 /// Workspace in a temporary directory, with another directory next to it.
-struct Fixture {
+pub(crate) struct Fixture {
     base: PathBuf,
-    root: PathBuf,
+    pub(crate) root: PathBuf,
 }
 
 impl Fixture {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         static COUNTER: AtomicU32 = AtomicU32::new(0);
         let count = COUNTER.fetch_add(1, Ordering::Relaxed);
         let base =
@@ -36,13 +36,13 @@ impl Fixture {
         Workspace::open(&self.root).unwrap()
     }
 
-    fn put(&self, path: &str, content: &str) {
+    pub(crate) fn put(&self, path: &str, content: &str) {
         let path = self.root.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
     }
 
-    fn store(&self, scope: ProjectScope) -> ProjectStore {
+    pub(crate) fn store(&self, scope: ProjectScope) -> ProjectStore {
         ProjectStore::new(self.root.clone(), scope, self.base.join("recent.json"))
     }
 }
@@ -53,7 +53,7 @@ impl Drop for Fixture {
     }
 }
 
-fn record(project: &ProjectManifest, run_id: &str) -> RunRecord {
+pub(crate) fn record(project: &ProjectManifest, run_id: &str) -> RunRecord {
     RunRecord {
         run_id: run_id.into(),
         label: project.name.clone(),

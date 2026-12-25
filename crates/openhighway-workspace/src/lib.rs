@@ -11,6 +11,8 @@
 //! - [`ProjectDirs`]: which files belong to a project, among several in a workspace.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
+//! - [`save_layout_snapshot`]: keeps the layout of a run for as long as its history.
+//! - [`sources_fingerprint`]: tells whether the inputs of a run have changed.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
 //! - [`inspect_macro_lef`]: the size and the pins of a hard macro.
@@ -24,6 +26,7 @@ mod checkpoints;
 mod clean;
 mod create;
 mod files;
+mod fingerprint;
 mod history;
 mod import;
 mod lef;
@@ -38,6 +41,7 @@ mod projects;
 mod recent;
 mod regressions;
 mod reveal;
+mod snapshots;
 mod sweeps;
 mod templates;
 mod viewer;
@@ -47,6 +51,7 @@ pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
+pub use fingerprint::sources_fingerprint;
 pub use history::{append_run, load_runs, set_lvs_errors};
 pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents, pin_shapes};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
@@ -61,9 +66,12 @@ pub use project_dirs::ProjectDirs;
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;
+pub use snapshots::save_layout_snapshot;
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::{external_viewers, open_viewer};
 
+#[cfg(test)]
+mod snapshots_tests;
 #[cfg(test)]
 mod tests;

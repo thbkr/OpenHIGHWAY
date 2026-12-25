@@ -1161,6 +1161,53 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn runs_keep_their_settings_and_layouts() {
+        let ws = Workspace::new("snapshots");
+        let read = |path: &str| std::fs::read_to_string(ws.0.join(path)).unwrap();
+        let first = run(&ws, project(), None).await.record;
+        assert!(first.succeeded);
+        assert_eq!(first.config_snapshot, Some(project().config));
+        assert_eq!(first.target_node_id, None);
+        let snapshot = first.layout_snapshot_path.unwrap();
+        let dir = format!(".openhighway-work/proj-1/runs/{}", first.run_id);
+        assert_eq!(snapshot, format!("{dir}/6_final.gds"));
+        assert!(ws.0.join(format!("{snapshot}.markers.json")).is_file());
+        let layout = read(&snapshot);
+
+        // The same inputs again, but only a part of the flow.
+        let partial = run(&ws, project(), Some("place")).await.record;
+        assert_eq!(partial.target_node_id.as_deref(), Some("place"));
+        assert_eq!(partial.sources_fingerprint, first.sources_fingerprint);
+        let placed = partial.layout_snapshot_path.unwrap();
+        assert!(placed.ends_with(&format!("{}/3_place.def", partial.run_id)));
+        assert_eq!(read(&placed), "place database\n");
+        assert_eq!(read(&format!("{placed}.cells")), "MACRO cell\n");
+
+        // Tools may write into the existing files.
+        let results = format!(
+            ".openhighway-work/proj-1/results/{}/{}/base",
+            first.pdk,
+            project().top_module
+        );
+        for file in ["6_final.gds", "3_place.def"] {
+            std::fs::write(ws.0.join(&results).join(file), "of the next run").unwrap();
+        }
+        assert_eq!(read(&snapshot), layout);
+        assert_eq!(read(&placed), "place database\n");
+
+        let mut changed = project();
+        let utilization = changed.config.insert("core_utilization".into(), json!(51));
+        assert_ne!(utilization, Some(json!(51)));
+        // There is no layout after the synthesis.
+        let other = run(&ws, changed.clone(), Some("synth")).await.record;
+        assert!(other.succeeded);
+        assert_ne!(other.sources_fingerprint, first.sources_fingerprint);
+        assert_eq!(other.config_snapshot, Some(changed.config));
+        assert_eq!(other.layout_snapshot_path, None);
+        assert_eq!(read(&snapshot), layout);
+    }
+
+    #[tokio::test]
     async fn changed_settings_discard_previous_results() {
         let ws = Workspace::new("settings");
         for utilization in [45, 45, 50] {
