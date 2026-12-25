@@ -17,13 +17,15 @@ use openhighway_workspace::{
     Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
 };
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::live_log::{LiveLog, Output};
+use crate::manager::lock;
 use crate::pdk;
 use crate::script::{self, IMAGES};
 
@@ -36,7 +38,7 @@ const MAX_FILE_BLOCKS: u32 = 4 * 1024 * 1024;
 /// Pause between two batches of output, which limits the rate of events.
 const LOG_INTERVAL: Duration = Duration::from_millis(50);
 /// Must be changed whenever other things are built from the same sources.
-const CACHE_VERSION: &str = "1";
+const CACHE_VERSION: &str = "2";
 
 const SCRIPT: &str = include_str!("rtl_sim.sh");
 // Its exit codes. Those of the simulation itself are passed on.
@@ -61,6 +63,42 @@ pub(crate) struct Simulation {
     workspace_root: PathBuf,
     /// Everything that is needed, including headers, the testbench last.
     files: Vec<String>,
+    /// Set if it is part of a regression.
+    test: Option<Test>,
+}
+
+/// A simulation that is part of a regression. Others may run at the same time, so it runs in a
+/// directory of its own.
+pub(crate) struct Test {
+    /// From 1.
+    pub(crate) index: u32,
+    /// Where its results are kept, relative to the workspace.
+    pub(crate) dir: String,
+    pub(crate) coverage: bool,
+    pub(crate) max_parallel: usize,
+    pub(crate) builds: Arc<Builds>,
+}
+
+/// Tests that differ only in their plusargs use the same program, which only one of them builds.
+#[derive(Default)]
+pub(crate) struct Builds(Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>);
+
+impl Builds {
+    /// Waits until nobody else builds the same program.
+    async fn claim(&self, key: &str) -> OwnedMutexGuard<()> {
+        let lock = Arc::clone(lock(&self.0).entry(key.into()).or_default());
+        lock.lock_owned().await
+    }
+}
+
+/// How a simulation has ended.
+pub(crate) struct Outcome {
+    pub(crate) result: RtlSimResult,
+    /// The first message of `$error` or `$fatal`. Icarus Verilog goes on after an error, and ends
+    /// without a failure.
+    pub(crate) reported: Option<String>,
+    /// File with the coverage of a test.
+    pub(crate) coverage: Option<String>,
 }
 
 /// What a simulation has printed, apart from its output.
@@ -80,8 +118,13 @@ struct Report {
     /// A cell of the netlist, if there are no models.
     cell: Option<String>,
     waveform: Option<String>,
+    coverage: Option<String>,
     /// The first message of a compiler that is an error.
     error: Option<String>,
+    /// The first message of `$error` or `$fatal`.
+    reported: Option<String>,
+    /// Given back as soon as the program is built.
+    build: Option<OwnedMutexGuard<()>>,
 }
 
 /// Nothing that separates arguments or that a shell replaces.
@@ -155,7 +198,21 @@ impl Simulation {
             files,
             request,
             workspace_root,
+            test: None,
         })
+    }
+
+    /// Makes it a part of a regression.
+    pub(crate) fn as_test(self, test: Test) -> Self {
+        Self {
+            test: Some(test),
+            ..self
+        }
+    }
+
+    /// Only the RTL has lines to cover.
+    fn collects_coverage(&self) -> bool {
+        self.request.sim_mode == SimMode::Rtl && self.test.as_ref().is_some_and(|t| t.coverage)
     }
 
     pub(crate) fn request(&self) -> &RtlSimRequest {
@@ -169,9 +226,9 @@ impl Simulation {
         cancel: &CancellationToken,
         timeout: Duration,
         log: &mut LiveLog,
-    ) -> Result<RtlSimResult> {
+    ) -> Result<Outcome> {
         let start = Instant::now();
-        let mut result = RtlSimResult {
+        let result = RtlSimResult {
             succeeded: false,
             simulator_used: match self.request.simulator {
                 RtlSimulator::Verilator => "verilator",
@@ -186,7 +243,14 @@ impl Simulation {
             cache_hit: false,
             sim_mode_used: self.request.sim_mode,
         };
-        match self.attempt(cancel, timeout, &mut result, log).await {
+        let mut outcome = Outcome {
+            result,
+            reported: None,
+            coverage: None,
+        };
+        let attempt = self.attempt(cancel, timeout, &mut outcome, log).await;
+        let result = &mut outcome.result;
+        match attempt {
             Ok(()) => result.succeeded = true,
             Err(CoreError::Cancelled) => {
                 result.error = Some("the simulation was cancelled".into());
@@ -208,21 +272,21 @@ impl Simulation {
             }
             Some(error) => log.end(LogSeverity::Error, error.clone()).await,
         }
-        Ok(result)
+        Ok(outcome)
     }
 
     async fn attempt(
         &self,
         cancel: &CancellationToken,
         timeout: Duration,
-        result: &mut RtlSimResult,
+        outcome: &mut Outcome,
         log: &mut LiveLog,
     ) -> Result<()> {
         let mut first_problem = None;
         for target in script::targets(&self.request.project.target) {
             let runtime = build_runtime(&target, self.workspace_root.clone(), IMAGES);
             match self
-                .simulate(&*runtime, cancel, timeout, result, log)
+                .simulate(&*runtime, cancel, timeout, outcome, log)
                 .await?
             {
                 Ok(()) => return Ok(()),
@@ -238,7 +302,7 @@ impl Simulation {
         runtime: &dyn ExecutionRuntime,
         cancel: &CancellationToken,
         timeout: Duration,
-        result: &mut RtlSimResult,
+        outcome: &mut Outcome,
         log: &mut LiveLog,
     ) -> Result<Result<()>> {
         let testbench = self.testbench(runtime).await?;
@@ -271,11 +335,17 @@ impl Simulation {
             cancel: stop.clone(),
         };
 
-        let (tx, rx) = mpsc::channel::<LogLine>(4096);
         let mut report = Report::default();
+        if let Some(test) = &self.test {
+            tokio::select! {
+                build = test.builds.claim(&plan.build) => report.build = Some(build),
+                _ = cancel.cancelled() => return Err(CoreError::Cancelled),
+            }
+        }
+        let (tx, rx) = mpsc::channel::<LogLine>(4096);
         let finished = {
             let run = async {
-                let record = record(rx, &mark, &mut report, result, log);
+                let record = record(rx, &mark, &mut report, &mut outcome.result, log);
                 tokio::join!(runtime.exec(request, tx), record).0
             };
             tokio::pin!(run);
@@ -291,10 +361,12 @@ impl Simulation {
                 }
             }
         };
+        report.build = None;
         if let Some(simulator) = report.simulator.take() {
-            result.simulator_used = simulator;
+            outcome.result.simulator_used = simulator;
         }
-        result.cache_hit = report.cached;
+        outcome.result.cache_hit = report.cached;
+        outcome.reported = report.reported.take();
         let code = match finished {
             Some(Ok(output)) => output.exit_code,
             Some(Err(CoreError::Cancelled)) => return Err(CoreError::Cancelled),
@@ -308,12 +380,17 @@ impl Simulation {
             }
         };
 
-        if let Some(path) = report.waveform.take() {
+        let files = [
+            (report.waveform.take(), &mut outcome.result.waveform_path),
+            (report.coverage.take(), &mut outcome.coverage),
+        ];
+        for (path, kept) in files {
+            let Some(path) = path else { continue };
             let path = path.trim_start_matches("./").to_string();
             check_relative_path(&path)?;
             let local = self.workspace_root.join(&path);
             runtime.fetch_artifact_to_local(&path, &local).await?;
-            result.waveform_path = Some(path);
+            *kept = Some(path);
         }
         if !report.stdout_began {
             let before = report.before.map(|line| format!(": {line}"));
@@ -430,6 +507,8 @@ impl Simulation {
         }
 
         let simulators = match request.simulator {
+            // The only one that collects it.
+            RtlSimulator::Auto if self.collects_coverage() => "verilator5 iverilog verilator",
             // The models of some PDKs behave differently in Verilator.
             RtlSimulator::Auto if is_gate_level => "iverilog verilator5",
             // Icarus Verilog knows only a part of SystemVerilog.
@@ -476,6 +555,11 @@ impl Simulation {
                 &top,
                 format,
                 &target,
+                if self.collects_coverage() {
+                    "coverage"
+                } else {
+                    ""
+                },
             ];
             settings
                 .iter()
@@ -493,6 +577,7 @@ impl Simulation {
             files.iter().cloned().partition(|f| is_verilog(f));
         let dump_dirs: Vec<String> = dump_dirs(&code).into_iter().map(String::from).collect();
         let plusargs = request.plusargs.join(" ");
+        let build = key("verilator")?;
         let flag = |value: bool| if value { "1" } else { "0" };
         let env = [
             ("SIM_TOOLS", script::tool_root(&project.target)),
@@ -500,10 +585,13 @@ impl Simulation {
             ("SIM_SIMULATORS", simulators),
             (
                 "SIM_FALLBACK",
-                flag(is_gate_level && request.simulator == RtlSimulator::Auto),
+                flag(
+                    request.simulator == RtlSimulator::Auto
+                        && (is_gate_level || self.collects_coverage()),
+                ),
             ),
             ("SIM_KEY_IVERILOG", &key("iverilog")?),
-            ("SIM_KEY_VERILATOR", &key("verilator")?),
+            ("SIM_KEY_VERILATOR", &build),
             ("SIM_CLEAN", flag(request.clean_build)),
             ("SIM_MODE", mode),
             ("SIM_PROFILE", profile),
@@ -519,8 +607,19 @@ impl Simulation {
             ("SIM_DIRS", &dump_dirs.len().to_string()),
         ];
         let env = env.map(|(name, value)| (name.to_string(), value.to_string()));
+        let mut env = BTreeMap::from(env);
+        if let Some(test) = &self.test {
+            let own = [
+                ("SIM_TEST", test.index.to_string()),
+                ("SIM_RESULTS", test.dir.clone()),
+                ("SIM_COVERAGE", flag(self.collects_coverage()).into()),
+                ("SIM_PARALLEL", test.max_parallel.to_string()),
+            ];
+            env.extend(own.map(|(name, value)| (name.to_string(), value)));
+        }
         Ok(Plan {
-            env: env.into(),
+            env,
+            build,
             files,
             sources,
             dump_dirs,
@@ -571,6 +670,8 @@ impl Simulation {
 /// Input of the script.
 struct Plan {
     env: BTreeMap<String, String>,
+    /// The same for everything that is compiled in the same way.
+    build: String,
     /// All files that are needed.
     files: Vec<String>,
     /// Those to compile.
@@ -595,11 +696,15 @@ impl Report {
             "begin" => self.stderr_began = true,
             "simulator" => self.simulator = Some(value.into()),
             "cached" => self.cached = true,
-            "running" => self.running = true,
+            "running" => {
+                self.running = true;
+                self.build = None;
+            }
             "timeout" => self.timed_out = true,
             "missing" => drop(self.missing.get_or_insert(value.into())),
             "cell" => self.cell = Some(value.into()).filter(|cell: &String| !cell.is_empty()),
             "waveform" => self.waveform = Some(value.into()),
+            "coverage" => self.coverage = Some(value.into()),
             _ => {}
         }
     }
@@ -639,6 +744,9 @@ async fn record(
                 if report.error.is_none() && text.to_ascii_lowercase().contains("error") {
                     report.error = Some(text.trim().into());
                 }
+                if report.running && report.reported.is_none() && is_reported_error(text) {
+                    report.reported = Some(text.trim().into());
+                }
                 lines.push((line.severity, text.to_string()));
             }
             if let Some(marked) = marked {
@@ -658,6 +766,26 @@ async fn record(
         tokio::time::sleep(LOG_INTERVAL).await;
     }
     (result.stdout, result.stderr) = (stdout.text(), stderr.text());
+}
+
+/// Whether a line is what `$error` or `$fatal` prints: `ERROR: <file>:<line>: <message>` in Icarus
+/// Verilog, and `[<time>] %Error: <file>:<line>: <message>` in Verilator.
+fn is_reported_error(line: &str) -> bool {
+    let starts = ["ERROR: ", "FATAL: ", "%Error: ", "%Fatal: "];
+    let start = |start: &&str| match line.split_once(*start) {
+        Some(("", rest)) => Some(rest),
+        Some((time, rest)) if time.starts_with('[') && time.ends_with("] ") => Some(rest),
+        _ => None,
+    };
+    let Some(rest) = starts.iter().find_map(start) else {
+        return false;
+    };
+    let mut parts = rest.splitn(3, ':');
+    let file = parts.next().unwrap_or_default();
+    let is_number = |number: &str| number.parse::<u32>().is_ok();
+    (is_verilog(file) || is_verilog_header(file))
+        && parts.next().is_some_and(is_number)
+        && parts.next().is_some()
 }
 
 /// Whether the file given to `$dumpfile` is an FST file.
@@ -794,6 +922,28 @@ mod tests {
             "initial $display(\"import \\\" package\"); reg imported, property;"
         ));
         assert!(!uses("initial assert (property);"));
+    }
+
+    #[test]
+    fn recognizes_reported_errors() {
+        for error in [
+            "ERROR: tb/tb_a.sv:12: count is wrong",
+            "FATAL: tb/tb_a.sv:12: ",
+            "[6000] %Error: tb/tb_a.v:9: Assertion failed in tb_a: wrong",
+            "%Error: tb/tb_a.v:9: Verilog $stop",
+        ] {
+            assert!(is_reported_error(error), "{error}");
+        }
+        for other in [
+            "ERROR: no reply",
+            "ERROR: tb.v: wrong",
+            "ERROR: tb.v:x: wrong",
+            "WARNING: tb.v:12: odd",
+            "no ERROR: tb.v:12: at all",
+            "%Error: Verilog $stop",
+        ] {
+            assert!(!is_reported_error(other), "{other}");
+        }
     }
 
     #[test]

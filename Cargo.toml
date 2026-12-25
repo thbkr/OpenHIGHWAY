@@ -56,6 +56,8 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wellen = "0.25"
 windows-sys = "0.61"
+# Pure Rust, so that it works without zlib on every platform.
+zip = { version = "9", default-features = false, features = ["chrono", "deflate-flate2-zlib-rs"] }
 
 # Internal workspace crates
 openhighway-core = { path = "crates/openhighway-core" }

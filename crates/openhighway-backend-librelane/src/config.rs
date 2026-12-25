@@ -8,6 +8,7 @@ use openhighway_backend_common::{
     is_systemverilog,
 };
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
+use openhighway_executor::RtlOptions;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
@@ -227,6 +228,37 @@ pub(crate) fn input_files(config: &Value) -> Vec<String> {
     // Others refer to variables or directories of LibreLane.
     let files = files.filter(|file| is_plain_path(file));
     files.map(String::from).collect()
+}
+
+/// How the synthesis reads the sources according to the configuration: `read_verilog_files` in
+/// `ys_common.py` of LibreLane.
+pub(crate) fn rtl_options(config: &Value, pdk: &str, library: Option<&str>) -> RtlOptions {
+    let list = |name: &str| -> Vec<String> {
+        // Lists may also be given as text.
+        let words = match &config[name] {
+            Value::Array(values) => values.iter().filter_map(Value::as_str).collect(),
+            Value::String(text) => text.split_whitespace().collect(),
+            _ => vec![],
+        };
+        words.into_iter().map(String::from).collect()
+    };
+    let mut defines = list("VERILOG_DEFINES");
+    defines.push(format!("PDK_{}", pdk.replace('-', "_")));
+    defines.extend(library.map(|library| format!("SCL_{library}")));
+    defines.extend(["__librelane__", "__pnr__"].map(String::from));
+    let parameters = list("SYNTH_PARAMETERS");
+    let parameters = parameters.iter().filter_map(|p| p.split_once('='));
+    let use_slang = config["USE_SLANG"] == json!(true);
+    RtlOptions {
+        files: list("VERILOG_FILES"),
+        include_dirs: list("VERILOG_INCLUDE_DIRS"),
+        defines,
+        parameters: parameters
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+        slang: use_slang.then(|| list("SLANG_ARGUMENTS")),
+        drops_initial_values: false,
+    }
 }
 
 pub(crate) fn tool_settings(

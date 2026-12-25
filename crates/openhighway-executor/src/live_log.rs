@@ -6,6 +6,7 @@ use openhighway_workspace::RunLog;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::Arc;
+use tokio::sync::Mutex;
 
 use crate::events::EventHub;
 use crate::manager::new_id;
@@ -18,6 +19,7 @@ const MAX_SAVED_BYTES: usize = 64 * 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
 /// The log of a simulation or LVS: sent to clients as that of a run, and written to `logs/`.
+#[derive(Clone)]
 pub(crate) struct LiveLog {
     hub: Arc<EventHub>,
     /// Always the same for a project, so that clients know it in advance.
@@ -26,7 +28,15 @@ pub(crate) struct LiveLog {
     node: &'static str,
     /// It is nice to have, so the work goes on without it.
     file: Option<Arc<RunLog>>,
-    file_name: String,
+    file_name: Arc<str>,
+    /// In front of every line, to tell tests apart that share a log.
+    label: String,
+    written: Arc<Mutex<Written>>,
+}
+
+/// What a log already contains.
+#[derive(Default)]
+struct Written {
     seq: u64,
     saved: usize,
 }
@@ -48,47 +58,58 @@ impl LiveLog {
             run_id: format!("{kind}-{project_id}"),
             node,
             file: file.await.ok().and_then(Result::ok).map(Arc::new),
-            file_name,
-            seq: 0,
-            saved: 0,
+            file_name: file_name.into(),
+            label: String::new(),
+            written: Arc::default(),
         }
     }
 
-    fn line(&mut self, severity: LogSeverity, text: String) -> LogLine {
-        self.seq += 1;
+    /// The same log, for someone whose lines all start with `label`.
+    pub(crate) fn labelled(&self, label: String) -> Self {
+        Self {
+            label,
+            ..self.clone()
+        }
+    }
+
+    fn line(&self, written: &mut Written, severity: LogSeverity, text: String) -> LogLine {
+        written.seq += 1;
         LogLine {
-            seq: self.seq,
+            seq: written.seq,
             timestamp: Utc::now(),
             node_id: Some(self.node.into()),
             severity,
-            text,
+            text: format!("{}{text}", self.label),
         }
     }
 
     pub(crate) async fn add(&mut self, lines: Vec<(LogSeverity, String)>) {
-        let is_shown = self.seq < MAX_SHOWN_LINES;
-        let lines: Vec<LogLine> = lines
-            .into_iter()
-            .map(|(severity, text)| self.line(severity, text))
-            .collect();
         if lines.is_empty() {
             return;
         }
-        if self.saved < MAX_SAVED_BYTES {
-            self.saved += lines.iter().map(|line| line.text.len() + 1).sum::<usize>();
+        // Until all of it is written, so that lines stay in order.
+        let written = Arc::clone(&self.written);
+        let mut written = written.lock().await;
+        let is_shown = written.seq < MAX_SHOWN_LINES;
+        let lines: Vec<LogLine> = lines
+            .into_iter()
+            .map(|(severity, text)| self.line(&mut written, severity, text))
+            .collect();
+        if written.saved < MAX_SAVED_BYTES {
+            written.saved += lines.iter().map(|line| line.text.len() + 1).sum::<usize>();
             let mut saved = lines.clone();
-            if self.saved >= MAX_SAVED_BYTES {
+            if written.saved >= MAX_SAVED_BYTES {
                 let note = "[... further output is not saved ...]";
-                saved.push(self.line(LogSeverity::Info, note.into()));
+                saved.push(self.line(&mut written, LogSeverity::Info, note.into()));
             }
             self.save(saved).await;
         }
         if is_shown {
             let mut shown = lines;
-            if self.seq >= MAX_SHOWN_LINES {
+            if written.seq >= MAX_SHOWN_LINES {
                 let file = format!("logs/{}.log", self.file_name);
                 let note = format!("[... further output is not shown here, see {file} ...]");
-                shown.push(self.line(LogSeverity::Info, note));
+                shown.push(self.line(&mut written, LogSeverity::Info, note));
             }
             self.hub.publish_log(&self.run_id, shown);
         }
@@ -102,7 +123,9 @@ impl LiveLog {
 
     /// How it ended. Clients get it however much there was before.
     pub(crate) async fn end(&mut self, severity: LogSeverity, text: String) {
-        let line = vec![self.line(severity, text)];
+        let written = Arc::clone(&self.written);
+        let mut written = written.lock().await;
+        let line = vec![self.line(&mut written, severity, text)];
         self.hub.publish_log(&self.run_id, line.clone());
         self.save(line).await;
     }

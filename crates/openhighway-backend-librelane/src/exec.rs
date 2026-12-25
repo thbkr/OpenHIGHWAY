@@ -3,15 +3,16 @@
 use async_trait::async_trait;
 use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
-    CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, Result, RunMetrics,
-    StageCheckpoint,
+    CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
+    RunMetrics, StageCheckpoint,
 };
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck};
+use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, RtlOptions, ToolCheck};
 use openhighway_runtime::DockerImageFamily;
+use serde_json::Value;
 use std::collections::BTreeMap;
 
 use crate::LibreLaneBackend;
-use crate::config::{CONFIG_JSON, input_files, tool_settings};
+use crate::config::{self, CONFIG_JSON, input_files, tool_settings};
 use crate::reports::{self, METRICS};
 use crate::stages::{self, Completed, Progress, STAGES, Stage};
 
@@ -125,14 +126,19 @@ for step in "$run_dir"/[0-9]*-*; do
     for file in "$step"/*.def "$step"/*.odb; do
       if [ -s "$file" ]; then echo "openhighway-layout:$file"; fi
     done
-    for file in "$step"/reports/stat.rpt; do
+    for file in "$step"/reports/stat.rpt "$step"/irdrop.rpt; do
       if [ -s "$file" ]; then echo "openhighway-report:$file"; fi
     done
-    case ${step##*/} in *-openroad-sta*) timing=$step ;; esac
+    case ${step##*/} in
+      *-openroad-sta*) timing=$step ;;
+      *-openroad-irdrop*)
+        if [ -s "$step/or_metrics_out.json" ]; then echo "openhighway-report:$step/or_metrics_out.json"; fi ;;
+    esac
   fi
 done
 if [ -n "$timing" ]; then
-  find "$timing" -type f \( -name max.rpt -o -name min.rpt -o -name power.rpt \) -size -32768k |
+  find "$timing" -type f \( -name max.rpt -o -name min.rpt -o -name power.rpt -o -name 'ws.m??.rpt' \
+    -o -name 'tns.m??.rpt' -o -name state_out.json \) -size -32768k |
     sed 's/^/openhighway-report:/'
 fi
 for file in "$run_dir"/final/def/*.def "$run_dir"/final/odb/*.odb "$run_dir"/final/gds/*.gds; do
@@ -158,6 +164,14 @@ echo "No PDK found in PDK_ROOT"; exit 1
 
 #[async_trait]
 impl ExecutableBackend for LibreLaneBackend {
+    fn rtl_options(&self, project: &ProjectManifest) -> Result<RtlOptions> {
+        let files = self.generate_config(project)?.files;
+        let config: Value = serde_json::from_str(&files[CONFIG_JSON])?;
+        let tools = tool_settings(project, &self.config_schema())?;
+        let library = tools.std_cell_library.as_deref();
+        Ok(config::rtl_options(&config, &project.pdk, library))
+    }
+
     /// `openroad/orfs` has neither LibreLane nor Netgen.
     fn docker_images(&self) -> &'static [DockerImageFamily] {
         &[DockerImageFamily::IicOsicTools]

@@ -3,9 +3,12 @@
 use async_trait::async_trait;
 use openhighway_backend_common::{publish_layout, read_if_exists, work_dir};
 use openhighway_core::{
-    CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, Result, RunMetrics,
+    CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
+    RunMetrics,
 };
-use openhighway_executor::{ExecContext, ExecutableBackend, NodeOutcome, ToolCheck, WRITE_DEF_TCL};
+use openhighway_executor::{
+    ExecContext, ExecutableBackend, NodeOutcome, RtlOptions, ToolCheck, WRITE_DEF_TCL,
+};
 use openhighway_reports::{
     MAX_HOLD_PATHS, MAX_SETUP_PATHS, ORFS_TIMING_REPORT, orfs_stage_reports, sta,
 };
@@ -13,7 +16,7 @@ use openhighway_runtime::ExecOutput;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
-use crate::config::{CONFIG_MK, flow_home, input_files};
+use crate::config::{self, CONFIG_MK, flow_home, input_files};
 use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_PLACEMENT_TCL};
 use crate::power::PDN_MACROS_TCL;
 use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT};
@@ -213,6 +216,10 @@ fn tool_checks() -> Vec<ToolCheck> {
 
 #[async_trait]
 impl ExecutableBackend for OrfsBackend {
+    fn rtl_options(&self, project: &ProjectManifest) -> Result<RtlOptions> {
+        config::synthesis_options(project, &self.config_schema())
+    }
+
     fn tool_checks(&self) -> Vec<ToolCheck> {
         tool_checks()
     }

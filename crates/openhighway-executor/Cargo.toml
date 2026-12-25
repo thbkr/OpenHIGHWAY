@@ -18,3 +18,8 @@ serde_json.workspace = true
 sha2.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+zip.workspace = true
+
+[dev-dependencies]
+openhighway-backend-librelane.workspace = true
+openhighway-backend-orfs.workspace = true

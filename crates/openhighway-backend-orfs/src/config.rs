@@ -8,6 +8,7 @@ use openhighway_backend_common::{
     is_plain_path, is_systemverilog, macro_files,
 };
 use openhighway_core::{ConfigSchema, CoreError, GeneratedConfigBundle, ProjectManifest, Result};
+use openhighway_executor::RtlOptions;
 use openhighway_reports::platform_time_unit_ns;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -77,32 +78,27 @@ pub(crate) fn generate(
         _ => 0,
     };
 
-    let use_slang = match settings.text("hdl_frontend")?.as_str() {
-        "auto" => project.source_files.iter().any(|f| is_systemverilog(f)),
-        frontend => frontend == "slang",
-    };
-    let include_dirs = include_dirs(&project.source_files);
+    let rtl = rtl_options(project, schema)?;
+    let include_dirs = &rtl.include_dirs;
     let mut frontend = String::new();
     if !include_dirs.is_empty() {
         frontend += &format!("export VERILOG_INCLUDE_DIRS = {}\n", include_dirs.join(" "));
     }
-    let defines = settings.defines("verilog_defines")?;
+    let defines = &rtl.defines;
     if !defines.is_empty() {
         let defines = defines.iter().map(|define| format!("-D{define}"));
         frontend += &format!("export VERILOG_DEFINES = {}\n", join(defines));
     }
-    let parameters = settings.parameters("verilog_top_params")?;
-    if !parameters.is_empty() {
+    if !rtl.parameters.is_empty() {
         // ORFS reads names and values in turn.
-        let parameters = parameters
-            .iter()
-            .map(|(name, value)| format!("{name} {value}"));
+        let parameters = rtl.parameters.iter();
+        let parameters = parameters.map(|(name, value)| format!("{name} {value}"));
         frontend += &format!("export VERILOG_TOP_PARAMS = {}\n", join(parameters));
     }
     if settings.flag("synth_hierarchical")? {
         frontend += "export SYNTH_HIERARCHICAL = 1\n";
     }
-    if use_slang {
+    if rtl.slang.is_some() {
         frontend += "export SYNTH_HDL_FRONTEND = slang\n";
         if !include_dirs.is_empty() {
             frontend += &format!("export SYNTH_SLANG_ARGS = {SLANG_SINGLE_UNIT}\n");
@@ -183,6 +179,69 @@ pub(crate) fn generate(
 
     files.insert(CONSTRAINT_SDC.into(), constraint_sdc);
     Ok(GeneratedConfigBundle { files })
+}
+
+/// How the synthesis reads the sources according to the settings, except for additional variables.
+fn rtl_options(project: &ProjectManifest, schema: &ConfigSchema) -> Result<RtlOptions> {
+    let settings = Settings::new(project, schema);
+    let use_slang = match settings.text("hdl_frontend")?.as_str() {
+        "auto" => project.source_files.iter().any(|f| is_systemverilog(f)),
+        frontend => frontend == "slang",
+    };
+    let include_dirs = include_dirs(&project.source_files);
+    let mut slang = Vec::new();
+    if !include_dirs.is_empty() {
+        slang.push(SLANG_SINGLE_UNIT.into());
+    }
+    Ok(RtlOptions {
+        files: project.source_files.clone(),
+        include_dirs,
+        defines: settings.defines("verilog_defines")?,
+        parameters: settings.parameters("verilog_top_params")?,
+        slang: use_slang.then_some(slang),
+        drops_initial_values: use_slang,
+    })
+}
+
+/// How the synthesis reads the sources: `read_design_sources` in `synth_preamble.tcl` of ORFS.
+pub(crate) fn synthesis_options(
+    project: &ProjectManifest,
+    schema: &ConfigSchema,
+) -> Result<RtlOptions> {
+    let mut rtl = rtl_options(project, schema)?;
+    let extra = Settings::new(project, schema).key_values("extra_mk_vars")?;
+    let words = |name: &str| -> Option<Vec<String>> {
+        let words = extra.get(name)?.as_str()?.split_whitespace();
+        Some(words.map(String::from).collect())
+    };
+    if let Some(files) = words("VERILOG_FILES") {
+        rtl.files = files;
+    }
+    if let Some(dirs) = words("VERILOG_INCLUDE_DIRS") {
+        rtl.include_dirs = dirs;
+    }
+    if let Some(defines) = words("VERILOG_DEFINES") {
+        let defines = defines.iter().map(|word| word.trim_start_matches("-D"));
+        // `-D NAME` is possible as well.
+        let defines = defines.filter(|define| !define.is_empty());
+        rtl.defines = defines.map(String::from).collect();
+    }
+    if let Some(parameters) = words("VERILOG_TOP_PARAMS") {
+        let pairs = parameters.chunks_exact(2);
+        rtl.parameters = pairs.map(|p| (p[0].clone(), p[1].clone())).collect();
+    }
+    let user_arguments = words("SYNTH_SLANG_ARGS");
+    if let Some(frontend) = words("SYNTH_HDL_FRONTEND") {
+        let is_slang = frontend == ["slang"];
+        rtl.slang = is_slang.then(|| rtl.slang.unwrap_or_default());
+        rtl.drops_initial_values = is_slang;
+    }
+    if let Some(slang) = &mut rtl.slang {
+        let fixed = ["--keep-hierarchy", "--compat=vcs", "--ignore-assertions"];
+        let own = user_arguments.unwrap_or_else(|| slang.clone());
+        *slang = fixed.map(String::from).into_iter().chain(own).collect();
+    }
+    Ok(rtl)
 }
 
 fn join(words: impl Iterator<Item = String>) -> String {

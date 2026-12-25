@@ -1,0 +1,447 @@
+//! Formal equivalence check: proves with EQY or Yosys that a netlist does the same as the RTL.
+
+use openhighway_core::{
+    CoreError, ExecutionTargetConfig, LecMismatch, LecRequest, LecResult, LecTargetStage,
+    LogSeverity, Result,
+};
+use openhighway_rtl::lexer::is_identifier;
+use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
+use openhighway_workspace::{Workspace, is_plain_path, work_dir};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
+
+use crate::RtlOptions;
+use crate::live_log::LiveLog;
+use crate::lvs::{MAGIC, WRITABLE_DIR};
+use crate::odb;
+use crate::pdk;
+use crate::results::{netlists, newest, newest_on_target};
+use crate::run::blocking;
+use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
+
+mod saved;
+
+pub(crate) use saved::{SavedLec, saved_lec};
+
+/// Proofs of large designs take long.
+const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+
+const FIND_TOOLS: &str = include_str!("tools.sh");
+const COMPARE: &str = include_str!("lec.sh");
+const NOT_WRITABLE: i32 = 94;
+const NO_CELLS: i32 = 95;
+const RTL_PROBLEM: i32 = 96;
+const NETLIST_PROBLEM: i32 = 97;
+const PROOF_PROBLEM: i32 = 98;
+
+/// A checked request.
+pub(crate) struct Lec {
+    request: LecRequest,
+    workspace_root: PathBuf,
+    /// The netlist that someone chose.
+    netlist: Option<String>,
+    rtl: RtlOptions,
+    /// Commands of Yosys that read the RTL.
+    read: String,
+}
+
+/// Name of a stage in files and messages.
+fn stage_name(stage: LecTargetStage) -> &'static str {
+    match stage {
+        LecTargetStage::PostSynth => "post_synth",
+        LecTargetStage::PostPnr => "post_pnr",
+    }
+}
+
+fn no_netlist(stage: LecTargetStage, top: &str) -> CoreError {
+    CoreError::Config(match stage {
+        LecTargetStage::PostSynth => {
+            format!("there is no synthesized netlist of '{top}' yet. Run Synthesis first")
+        }
+        LecTargetStage::PostPnr => format!(
+            "there is no netlist of '{top}' after place and route yet. Run the flow to its last step (Finish or Signoff) first"
+        ),
+    })
+}
+
+/// Commands that read the RTL as the synthesis does.
+fn read_commands(rtl: &RtlOptions, top: &str) -> Result<String> {
+    // Would end the command, or begin another one.
+    let is_word = |c: char| !c.is_whitespace() && !c.is_control() && !"\"';#\\".contains(c);
+    // `8'hFF` is a value.
+    let check = |word: &str| match !word.is_empty() && word.replace('\'', "").chars().all(is_word) {
+        true => Ok(()),
+        false => Err(CoreError::Config(format!(
+            "'{word}' cannot be passed to Yosys because of its characters"
+        ))),
+    };
+    let includes = rtl.include_dirs.iter().map(|dir| format!("-I{dir}"));
+    let defines = rtl.defines.iter().map(|define| format!("-D{define}"));
+    let options: Vec<String> = defines.chain(includes).collect();
+    let parameters = rtl.parameters.iter();
+    let words = options.iter().chain(&rtl.files);
+    let words = words.chain(rtl.slang.iter().flatten());
+    let words = words.chain(parameters.clone().flat_map(|(name, value)| [name, value]));
+    words.into_iter().try_for_each(|word| check(word))?;
+    if rtl.files.is_empty() {
+        return Err(CoreError::Config(
+            "at least one Verilog source file is required".into(),
+        ));
+    }
+
+    let options = options.join(" ");
+    let mut commands: Vec<String> = match &rtl.slang {
+        Some(arguments) => {
+            let parameters = parameters.map(|(name, value)| format!("-G {name}={value}"));
+            let arguments = arguments.iter().cloned().chain(parameters);
+            let files = rtl.files.join(" ");
+            vec![format!(
+                "read_slang --top {top} {options} {} {files}",
+                arguments.collect::<Vec<_>>().join(" ")
+            )]
+        }
+        None => {
+            let files = rtl.files.iter();
+            let read = files.map(|file| format!("read_verilog -defer -sv {options} {file}"));
+            let set = parameters.map(|(name, value)| format!("chparam -set {name} {value} {top}"));
+            read.chain(set).collect()
+        }
+    };
+    if rtl.drops_initial_values {
+        commands.push("setattr -unset init".into());
+    }
+    Ok(commands.join("\n"))
+}
+
+/// Where the tools and the cells of the PDK may be, the most likely place first. That is the image of
+/// the flow, whose family is the first of `images` if the project does not name one: only the same
+/// version of Yosys gives the states of all state machines the same codes as the synthesis.
+fn targets(
+    target: &ExecutionTargetConfig,
+    images: &'static [DockerImageFamily],
+) -> Vec<(ExecutionTargetConfig, &'static [DockerImageFamily])> {
+    let mut targets = vec![(target.clone(), images)];
+    if let ExecutionTargetConfig::Docker { image, mounts } = target {
+        let own = match image.trim() {
+            "" | "auto" => images.first().copied(),
+            image => Some(DockerImageFamily::of(image)),
+        };
+        let others = [IMAGES, &[DockerImageFamily::Orfs]].into_iter();
+        targets.extend(others.filter(|i| i.first().copied() != own).map(|images| {
+            let (image, mounts) = ("auto".into(), mounts.clone());
+            (ExecutionTargetConfig::Docker { image, mounts }, images)
+        }));
+    }
+    targets
+}
+
+impl Lec {
+    /// `rtl` is how the backend of the project reads the sources.
+    pub(crate) fn new(
+        request: LecRequest,
+        rtl: RtlOptions,
+        workspace_root: PathBuf,
+    ) -> Result<Self> {
+        let top = request.project.top_module.trim();
+        if !is_identifier(top) {
+            return Err(CoreError::Config(format!("invalid top module '{top}'")));
+        }
+        let read = read_commands(&rtl, top)?;
+        let workspace = Workspace::open(&workspace_root)?;
+        let is_remote = is_remote(&request.project.target);
+        let given = request.netlist_path.as_deref().map(str::trim);
+        let netlist = match given.filter(|path| !path.is_empty()) {
+            Some(path) => {
+                let path = workspace.relative_path(path)?;
+                if !is_plain_path(&path) || !path.to_ascii_lowercase().ends_with(".v") {
+                    return Err(CoreError::Config(format!(
+                        "'{path}' cannot be used: it must end with .v, and have no spaces and special characters"
+                    )));
+                }
+                // It may be on the server only.
+                if !is_remote && !workspace.locate(&path).is_ok_and(|file| file.is_file()) {
+                    return Err(CoreError::Config(format!(
+                        "there is no netlist '{path}' in the workspace"
+                    )));
+                }
+                Some(path)
+            }
+            // The comparison is refused at once, even if no tools are installed.
+            None if !is_remote => {
+                let patterns = netlists(request.target_stage, &work_dir(&request.project.id), top);
+                let found = newest(&workspace_root, &patterns);
+                Some(found.ok_or_else(|| no_netlist(request.target_stage, top))?)
+            }
+            None => None,
+        };
+        Ok(Self {
+            netlist,
+            rtl,
+            read,
+            request,
+            workspace_root,
+        })
+    }
+
+    fn top(&self) -> &str {
+        self.request.project.top_module.trim()
+    }
+
+    /// Path of the report, relative to the workspace.
+    fn report(&self) -> String {
+        saved::file(&self.request.project.id, self.request.target_stage, "rpt")
+    }
+
+    /// Compares them. Mismatches are the result. Fails if the tools cannot do that.
+    pub(crate) async fn run(
+        &self,
+        images: &'static [DockerImageFamily],
+        cancel: &CancellationToken,
+        log: &mut LiveLog,
+    ) -> Result<LecResult> {
+        let mut result = self.attempt(images, cancel, log).await;
+        if cancel.is_cancelled() {
+            result = Err(CoreError::Cancelled);
+        }
+        let (severity, text) = match &result {
+            Ok(result) => {
+                let (severity, outcome) = match result.passed {
+                    true => (LogSeverity::Info, "passed"),
+                    false => (LogSeverity::Error, "failed"),
+                };
+                let seconds = result.duration_ms as f64 / 1e3;
+                let text = format!("LEC {outcome} after {seconds:.1} s: {}", result.detail);
+                (severity, text)
+            }
+            Err(CoreError::Cancelled) => (LogSeverity::Warning, "LEC was cancelled".into()),
+            Err(e) => (LogSeverity::Error, e.to_string()),
+        };
+        log.end(severity, text).await;
+        result
+    }
+
+    async fn attempt(
+        &self,
+        images: &'static [DockerImageFamily],
+        cancel: &CancellationToken,
+        log: &mut LiveLog,
+    ) -> Result<LecResult> {
+        let start = Instant::now();
+        let stage = self.request.target_stage;
+        let project = &self.request.project;
+        let runtime = build_runtime(&project.target, self.workspace_root.clone(), images);
+        let macros = self.macro_libraries();
+        let files = self.rtl.files.iter().chain(&macros).chain(&self.netlist);
+        // What is on the server only does not have to be sent there.
+        let local = files.filter(|path| self.workspace_root.join(path).is_file());
+        runtime
+            .sync_inputs(&local.cloned().collect::<Vec<_>>())
+            .await?;
+        let netlist = match &self.netlist {
+            Some(netlist) => netlist.clone(),
+            None => {
+                let patterns = netlists(stage, &work_dir(&project.id), self.top());
+                let found = newest_on_target(&*runtime, &patterns, cancel).await?;
+                found.ok_or_else(|| no_netlist(stage, self.top()))?
+            }
+        };
+
+        let compared = self.compare(&netlist, &macros, images, cancel, log).await;
+        let (runtime, compared) = compared?;
+        // Not always where it was supposed to go.
+        let report = compared.value("report").map(String::from);
+        let report = report.unwrap_or_else(|| self.report());
+        let local = self.workspace_root.join(&report);
+        runtime.fetch_artifact_to_local(&report, &local).await?;
+
+        let mut result = self.result(&compared, netlist, report);
+        result.duration_ms = start.elapsed().as_millis() as u64;
+        let saved = SavedLec {
+            netlist_sha256: compared.value("sha256").map(String::from),
+            rtl_sha256: rtl_digest(&self.rtl, &self.workspace_root),
+            result: result.clone(),
+        };
+        let (root, id) = (self.workspace_root.clone(), project.id.clone());
+        if let Err(e) = blocking(move || saved::save(&root, &id, &saved)).await {
+            result.detail += &format!(" The result could not be saved: {e}");
+        }
+        Ok(result)
+    }
+
+    /// Liberty files of the macros, which are black boxes.
+    fn macro_libraries(&self) -> Vec<String> {
+        let macros = self.request.project.macros.iter();
+        let files = macros.filter_map(|reference| reference.lib_path.as_deref());
+        let files = files.map(str::trim).filter(|file| is_plain_path(file));
+        let mut files: Vec<String> = files.filter(|f| !f.is_empty()).map(String::from).collect();
+        files.sort();
+        files.dedup();
+        files
+    }
+
+    fn setting(&self, key: &str) -> &str {
+        let value = self.request.project.config.get(key);
+        value.and_then(|v| v.as_str()).unwrap_or_default().trim()
+    }
+
+    /// Runs the tools where they are installed.
+    async fn compare(
+        &self,
+        netlist: &str,
+        macros: &[String],
+        images: &'static [DockerImageFamily],
+        cancel: &CancellationToken,
+        log: &mut LiveLog,
+    ) -> Result<(Box<dyn ExecutionRuntime>, Finished)> {
+        let project = &self.request.project;
+        let mut problem = None;
+        for (target, images) in targets(&project.target, images) {
+            let runtime = build_runtime(&target, self.workspace_root.clone(), images);
+            let script = Script {
+                code: &format!("{WRITABLE_DIR}{MAGIC}{FIND_TOOLS}{COMPARE}"),
+                args: vec![],
+                env: [
+                    ("LEC_TOP", self.top()),
+                    ("LEC_NETLIST", netlist),
+                    ("LEC_READ", &self.read),
+                    ("LEC_LIBS", &macros.join(" ")),
+                    ("LEC_PDKS", &pdk::pdk_names(&project.pdk).join(" ")),
+                    ("LEC_REPORT", &self.report()),
+                    ("LEC_FLOW_HOME", &odb::tool_root(project)),
+                    ("LEC_PDK_ROOT", self.setting("pdk_root")),
+                ]
+                .map(|(name, value)| (name.to_string(), value.to_string()))
+                .into(),
+                timeout: TIMEOUT,
+            };
+            let progress = Progress {
+                log: &mut *log,
+                is_noise: |_| false,
+            };
+            let finished = script
+                .run_with_progress(&*runtime, script::tool_root(&target), cancel, progress)
+                .await;
+            // Another image may have what this one lacks.
+            let lacking = match finished {
+                Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
+                Err(e) => e,
+                Ok(finished) => {
+                    let because = finished.value("problem");
+                    let because = because.unwrap_or_else(|| finished.last_line());
+                    match finished.exit_code {
+                        0 => return Ok((runtime, finished)),
+                        TOOL_MISSING => CoreError::Runtime(
+                            "Yosys was not found on the execution target, or it has no slang plugin for SystemVerilog. Install Yosys and EQY (e.g. with the OSS CAD Suite), or use the Docker image hpretl/iic-osic-tools".into(),
+                        ),
+                        NO_CELLS => CoreError::Runtime(format!(
+                            "the function of these cells in '{netlist}' is not known, because they are in no Liberty file of the PDK {} on the execution target: {}",
+                            project.pdk,
+                            finished.value("cell").unwrap_or_default().trim()
+                        )),
+                        NOT_WRITABLE => {
+                            return Err(CoreError::Runtime(format!(
+                                "the report '{}' cannot be written: {}",
+                                self.report(),
+                                finished.last_line()
+                            )));
+                        }
+                        RTL_PROBLEM => {
+                            return Err(CoreError::Runtime(format!(
+                                "Yosys cannot use the RTL: {because}"
+                            )));
+                        }
+                        NETLIST_PROBLEM => {
+                            return Err(CoreError::Runtime(format!(
+                                "Yosys cannot use the netlist '{netlist}': {because}"
+                            )));
+                        }
+                        PROOF_PROBLEM => {
+                            return Err(CoreError::Runtime(format!(
+                                "Yosys could not compare the designs: {because}"
+                            )));
+                        }
+                        code => {
+                            return Err(CoreError::Runtime(format!(
+                                "Yosys failed with exit code {code}: {}",
+                                finished.last_line()
+                            )));
+                        }
+                    }
+                }
+            };
+            problem.get_or_insert(lacking);
+        }
+        Err(problem.unwrap_or(CoreError::Cancelled))
+    }
+
+    fn result(&self, compared: &Finished, netlist: String, report: String) -> LecResult {
+        let number = |name| compared.value(name).and_then(|v| v.parse::<u64>().ok());
+        let checked_points = number("checked").unwrap_or(0);
+        // Without the number, nothing is proven.
+        let unproven_points = number("unproven").unwrap_or(checked_points.max(1));
+        let mismatches: Vec<LecMismatch> = compared
+            .values("mismatch")
+            .map(|text| {
+                let (signal, reason) = text.split_once('|').unwrap_or((text, ""));
+                LecMismatch {
+                    signal: signal.into(),
+                    reason: reason.into(),
+                }
+            })
+            .collect();
+        let passed = checked_points > 0 && unproven_points == 0 && mismatches.is_empty();
+        let mut detail = if passed {
+            format!(
+                "All {checked_points} registers and outputs do the same in the RTL and the netlist."
+            )
+        } else if checked_points == 0 {
+            "The designs have no registers and outputs to compare.".into()
+        } else {
+            let names = mismatches.iter().take(3).map(|m| m.signal.as_str());
+            let names = names.collect::<Vec<_>>().join(", ");
+            let such_as = match unproven_points {
+                1..=3 => ":",
+                _ => ", such as",
+            };
+            format!(
+                "It is not proven that {unproven_points} of {checked_points} registers and outputs do the same in the RTL and the netlist{such_as} {names}."
+            )
+        };
+        for note in compared.values("note") {
+            detail += &format!(" {}", note.trim());
+        }
+        LecResult {
+            passed,
+            engine: compared.value("engine").unwrap_or("yosys_equiv").into(),
+            target_stage: self.request.target_stage,
+            netlist_path: netlist,
+            checked_points,
+            unproven_points,
+            mismatches,
+            report_path: Some(report),
+            duration_ms: 0,
+            detail,
+        }
+    }
+}
+
+fn is_remote(target: &ExecutionTargetConfig) -> bool {
+    matches!(target, ExecutionTargetConfig::SshRemote { .. })
+}
+
+/// Changes if the RTL or the way to read it does. None if a file is missing.
+pub(crate) fn rtl_digest(rtl: &RtlOptions, workspace_root: &Path) -> Option<String> {
+    let mut hash = Sha256::new();
+    hash.update(format!("{rtl:?}\0"));
+    for file in &rtl.files {
+        let content = std::fs::read(workspace_root.join(file)).ok()?;
+        hash.update(content.len().to_le_bytes());
+        hash.update(content);
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(test)]
+mod tests;

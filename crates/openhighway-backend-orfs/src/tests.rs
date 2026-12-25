@@ -4,6 +4,7 @@ use openhighway_backend_common::{LAYOUT_DOCUMENT_KEY, OVERLAY_MARKERS_KEY, work_
 use openhighway_core::{
     CoreError, DigitalMetrics, ExecutionTargetConfig, OverlayKind, OverlayMarker,
 };
+use openhighway_executor::ExecutableBackend;
 use serde_json::Value;
 
 const METADATA: &str = include_str!("fixtures/metadata.json");
@@ -1010,4 +1011,49 @@ mod flow {
                 .any(|l| l.text.contains("not found in '/does/not/exist'"))
         );
     }
+}
+
+/// LEC and simulations must read the RTL as the synthesis does.
+#[test]
+fn tells_how_the_synthesis_reads_the_sources() {
+    let options = |settings: Value| {
+        let mut project = sample_project();
+        project.source_files = vec!["src/counter.sv".into(), "inc/width.svh".into()];
+        project.config.extend(settings.as_object().unwrap().clone());
+        OrfsBackend::new().rtl_options(&project).unwrap()
+    };
+    let words = |text: &str| -> Vec<String> { text.split_whitespace().map(Into::into).collect() };
+    let slang = "--keep-hierarchy --compat=vcs --ignore-assertions";
+
+    let forms = json!({ "verilog_defines": "FAST W=8", "verilog_top_params": "WIDTH=8" });
+    let rtl = options(forms.clone());
+    assert_eq!(rtl.files, words("src/counter.sv inc/width.svh"));
+    assert_eq!(rtl.include_dirs, words("inc"));
+    assert_eq!(rtl.defines, words("FAST W=8"));
+    assert_eq!(rtl.parameters, [("WIDTH".into(), "8".into())]);
+    assert_eq!(rtl.slang, Some(words(&format!("{slang} --single-unit"))));
+    assert!(rtl.drops_initial_values);
+
+    let rtl = options(json!({ "hdl_frontend": "default" }));
+    assert_eq!((rtl.slang, rtl.drops_initial_values), (None, false));
+
+    // Additional variables replace the ones of the settings.
+    let mut both = forms;
+    both["extra_mk_vars"] = json!({
+        "VERILOG_FILES": "a.v b.v", "VERILOG_INCLUDE_DIRS": "other",
+        "VERILOG_DEFINES": "-DSLOW -D W=4", "VERILOG_TOP_PARAMS": "WIDTH 4 DEPTH 2",
+        "SYNTH_SLANG_ARGS": "-Wnone",
+    });
+    let rtl = options(both.clone());
+    assert_eq!(rtl.files, words("a.v b.v"));
+    assert_eq!(rtl.include_dirs, words("other"));
+    assert_eq!(rtl.defines, words("SLOW W=4"));
+    let parameters = [("WIDTH", "4"), ("DEPTH", "2")];
+    assert_eq!(
+        rtl.parameters,
+        parameters.map(|(n, v)| (n.into(), v.into()))
+    );
+    assert_eq!(rtl.slang, Some(words(&format!("{slang} -Wnone"))));
+    both["extra_mk_vars"] = json!({ "SYNTH_HDL_FRONTEND": "" });
+    assert_eq!(options(both).slang, None);
 }
