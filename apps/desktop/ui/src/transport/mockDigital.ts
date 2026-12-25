@@ -176,13 +176,9 @@ export abstract class MockDigital extends MockAnalysis {
       warning: run.results.some(r => r.simulator_used === "iverilog") ? "Icarus Verilog tests do not contribute coverage." : null };
   }
 
-  async exportTapeoutPackage({ project, output_path, include_netlists, include_sources, include_reports }: TapeoutExportRequest): Promise<TapeoutExportResponse> {
-    const { id, top_module: top } = project;
-    const stamp = now().slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
-    const zip_path = workspacePath(output_path || `outputs/${top}_tapeout_${stamp}.zip`);
-    if (!zip_path.endsWith(".zip")) throw new Error("Output must end in .zip.");
-    const gds = (await this.listCheckpoints(id)).find(c => c.gds_path)?.gds_path;
-    if (!gds) throw new Error("Run signoff to generate final GDSII first.");
+  protected readonly reports = new Map<string, string>();
+
+  protected async signoffChecklist(id: string, gds?: string) {
     const report = await this.getDesignReport(id);
     const metrics = (await this.listRuns(id)).at(-1)?.metrics.digital;
     const lec = this.latest.get(id);
@@ -190,13 +186,24 @@ export abstract class MockDigital extends MockAnalysis {
       name, status: count == null ? "missing" : count ? "fail" : "pass", detail: count == null ? "No report" : String(count) + " violations",
     });
     const checklist: TapeoutChecklistItem[] = [
-      { name: "Final GDSII", status: "pass", detail: gds },
+      { name: "Final GDSII", status: gds ? "pass" : "missing", detail: gds ?? "No layout" },
       violations("DRC Clean", metrics?.drc_violations), violations("LVS Clean", metrics?.lvs_errors),
       violations("Antenna Clean", metrics?.antenna_violations),
       { name: "Timing Signoff (STA)", status: report.sta_corners?.every(c => c.passed) ? "pass" : "fail", detail: "Setup and hold across corners" },
       { name: "IR Drop (PSM <= 5%)", status: report.ir_drop?.every(n => n.passed) ? "pass" : "warn", detail: "Worst drop across supply nets" },
       { name: "Formal LEC", status: !lec ? "missing" : lec.passed ? "pass" : "fail", detail: lec?.detail ?? "No LEC report" },
     ];
+    return { report, checklist, lec };
+  }
+
+  async exportTapeoutPackage({ project, output_path, include_netlists, include_sources, include_reports }: TapeoutExportRequest): Promise<TapeoutExportResponse> {
+    const { id, top_module: top } = project;
+    const stamp = now().slice(0, 19).replace(/[-:]/g, "").replace("T", "_");
+    const zip_path = workspacePath(output_path || `outputs/${top}_tapeout_${stamp}.zip`);
+    if (!zip_path.endsWith(".zip")) throw new Error("Output must end in .zip.");
+    const gds = (await this.listCheckpoints(id)).find(c => c.gds_path)?.gds_path;
+    if (!gds) throw new Error("Run signoff to generate final GDSII first.");
+    const { report, checklist, lec } = await this.signoffChecklist(id, gds);
     const entries: Record<string, string> = { ["gds/" + top + ".gds"]: (await this.readWorkspaceFile(gds)).content };
     if (include_netlists) {
       entries["netlists/" + top + ".v"] = "module " + top + "; endmodule";
@@ -206,6 +213,8 @@ export abstract class MockDigital extends MockAnalysis {
       entries["reports/design_report.json"] = JSON.stringify(report);
       if (lec?.report_path) entries["reports/lec.rpt"] = (await this.readWorkspaceFile(lec.report_path)).content;
     }
+    const trr = this.reports.get(top);
+    if (trr) entries["reports/trr_signoff_report.html"] = (await this.readWorkspaceFile(trr)).content;
     if (include_sources) {
       entries["sources/" + top + ".ohw"] = JSON.stringify(project);
       for (const path of project.source_files) entries["sources/" + path] = (await this.readWorkspaceFile(path)).content;

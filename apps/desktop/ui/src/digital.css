@@ -75,3 +75,40 @@ span.digital-badge { text-transform: capitalize }
   .uncovered { justify-content: start }
   .tapeout .digital-table tbody td:last-child { width: auto }
 }
+
+.audit-panels, .audit { display: grid; gap: 10px; grid-template-columns: minmax(0,1fr); align-content: start }
+.audit-panels { grid-auto-rows: max-content; min-width: 0 }
+.audit { padding: 12px 14px; font-size: 12px; overflow-wrap: anywhere }
+.audit :is(input,select) { padding: 5px 8px }
+.audit .digital-row > h3 { flex-wrap: wrap }
+.audit .digital-badge { text-transform: none }
+.clock-matrix { max-height: 28vh; overflow: auto }
+.clock-matrix table { table-layout: fixed; white-space: normal; overflow-wrap: anywhere }
+.clock-matrix :is(td,th) { padding: 7px; text-align: center }
+.clock-matrix tbody th { position: static }
+.clock-matrix td.red { background: #f0637212 }
+.digital-table tr:has(.probe-link) { cursor: pointer }
+.digital-table .probe-link { display: block; color: #bbaaff; text-align: left; padding: 3px 0; max-width: 100% }
+.digital-table .probe-link:hover { text-decoration: underline }
+@container (width > 780px) {
+  .audit-panels:not(:has(table)) { grid-template-columns: repeat(2,minmax(0,1fr)) }
+}
+
+.signoff-overlay { pointer-events: none }
+.overlay-controls, .cell-inspector { padding: 0 4px 12px; border-bottom: 1px solid var(--line); font-size: 12px }
+.layers :is(.overlay-controls,.cell-inspector) h3 { padding: 12px 0 8px }
+.overlay-controls > div:first-of-type { display: flex; flex-wrap: wrap; gap: 0 12px }
+.layers .overlay-controls label { padding: 4px 0; gap: 6px }
+.layers :is(.overlay-controls,.cell-inspector) select { font-size: 12px; max-width: 100%; padding: 4px 6px }
+.overlay-controls .diagnostics { margin-top: 8px; max-height: 155px; grid-template-columns: minmax(0,1fr) }
+.cell-inspector strong { display: block; color: var(--mint); margin-top: 6px }
+.cell-inspector dl { margin: 6px 0 0 }
+.cell-inspector dl div { display: flex; flex-wrap: wrap; gap: 3px 7px; justify-content: space-between; margin-top: 4px }
+.cell-inspector dt { color: var(--muted) }
+.cell-inspector dd { margin: 0; font: 11px var(--mono) }
+.viewport > .strip:first-child code { width: 6ch; text-align: center }
+
+.zoom-controls { display: flex; gap: inherit; align-items: center }
+.audit .digital-table :is(th,td) { text-align: left }
+.audit .digital-table table[aria-label="CDC / RDC violations"] th:first-child { width: 24% }
+.audit .digital-table table[aria-label="CDC / RDC violations"] th:nth-child(2) { width: 13% }
