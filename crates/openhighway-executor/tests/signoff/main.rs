@@ -20,6 +20,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime};
 
+mod registers;
 mod trr;
 
 const RESULTS: &str = ".openhighway-work/p/results/sky130hd/dut/base";
@@ -539,6 +540,17 @@ async fn lec_needs_a_netlist_and_yosys() {
         let (is_config, text) = error(&request).await;
         assert!(!is_config && text.contains(message), "{text}");
     }
+
+    // Another one can be chosen, so that is a problem of the request.
+    let netlist = format!("{RESULTS}/1_2_yosys.v");
+    let yosys = "case $* in */netlist.ys) echo 'ERROR: syntax error' >&2; exit 1 ;; esac\n";
+    workspace.write_tool("yosys", yosys);
+    let (is_config, text) = error(&request).await;
+    assert!(!is_config && text.contains("syntax error"), "{text}");
+    let mut other = request.clone();
+    other.netlist_path = Some(netlist);
+    let (is_config, text) = error(&other).await;
+    assert!(is_config && text.contains("syntax error"), "{text}");
 }
 
 #[tokio::test]
@@ -652,9 +664,34 @@ async fn real_yosys_tells_right_from_wrong() {
     assert!(!result.passed);
     assert_eq!(result.mismatches.len(), 1, "{result:?}");
     assert_eq!(result.mismatches[0].signal, "y");
-    let package = manager.export_tapeout_package(export).await.unwrap();
+    let package = manager
+        .export_tapeout_package(export.clone())
+        .await
+        .unwrap();
     assert_eq!(status(&package, "Formal LEC"), "fail");
     assert!(!package.ready_for_tapeout);
+
+    // One that someone has chosen says nothing about what the flow has made, whatever comes out.
+    workspace.write("other/right.v", NETLIST);
+    workspace.write("other/wrong.v", &wrong);
+    for (made, chosen, outcome) in [(NETLIST, "wrong.v", "pass"), (&wrong, "right.v", "fail")] {
+        workspace.write(&netlist, made);
+        let result = manager.run_formal_lec(request.clone()).await.unwrap();
+        assert_eq!(result.passed, outcome == "pass");
+        let mut other = request.clone();
+        other.netlist_path = Some(format!("other/{chosen}"));
+        let result = manager.run_formal_lec(other).await.unwrap();
+        assert_eq!(result.passed, chosen == "right.v");
+        assert_eq!(
+            result.report_path.as_deref(),
+            Some(".openhighway-work/p/lec/lec_custom.rpt")
+        );
+        let package = manager.export_tapeout_package(export.clone()).await;
+        let package = package.unwrap();
+        assert_eq!(status(&package, "Formal LEC"), outcome);
+        let files = workspace.unpack(&package);
+        assert!(!files.contains_key("reports/lec/lec_custom.rpt"));
+    }
 
     // Ports that only one of the designs has.
     let compare = async |old: &str, new: &str| {
