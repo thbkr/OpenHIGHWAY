@@ -603,6 +603,10 @@ async fn lagging_subscriber_is_resynchronised() {
             duration_secs: Some(0.0),
             succeeded: true,
             metrics: RunMetrics::default(),
+            config_snapshot: None,
+            sources_fingerprint: None,
+            target_node_id: None,
+            layout_snapshot_path: None,
         },
     });
     hub.publish(graph("live"));

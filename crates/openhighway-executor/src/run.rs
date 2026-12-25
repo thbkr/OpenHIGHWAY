@@ -125,6 +125,10 @@ impl Run {
             duration_secs: Some((finished_at - started_at).as_seconds_f64()),
             succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
             metrics,
+            config_snapshot: None,
+            sources_fingerprint: None,
+            target_node_id: run.target_node_id.clone(),
+            layout_snapshot_path: None,
         }
     }
 

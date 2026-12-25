@@ -138,6 +138,10 @@ impl Fixture {
             duration_secs: None,
             succeeded: true,
             metrics,
+            config_snapshot: None,
+            sources_fingerprint: None,
+            target_node_id: None,
+            layout_snapshot_path: None,
         };
         append_run(&self.root, &run).unwrap();
     }

@@ -72,4 +72,16 @@ pub struct RunRecord {
     pub duration_secs: Option<f64>,
     pub succeeded: bool,
     pub metrics: RunMetrics,
+    /// Snapshot of the project configuration used for this run (for Run Comparison & 1-click Restore).
+    #[serde(default)]
+    pub config_snapshot: Option<crate::ConfigValues>,
+    /// SHA-256 fingerprint of project sources & config at run start (for Outdated detection).
+    #[serde(default)]
+    pub sources_fingerprint: Option<String>,
+    /// Target stage when this was a partial run (e.g. `"place"`), or `None` for a full flow run.
+    #[serde(default)]
+    pub target_node_id: Option<String>,
+    /// Per-run archived/hardlinked layout artifact (`.gds`/`.def`) so historical runs open their own layout.
+    #[serde(default)]
+    pub layout_snapshot_path: Option<String>,
 }

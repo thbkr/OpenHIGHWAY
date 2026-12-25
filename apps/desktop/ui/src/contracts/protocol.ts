@@ -207,6 +207,10 @@ export interface RunRecord {
   duration_secs?: number | null;
   succeeded: boolean;
   metrics: RunMetrics;
+  config_snapshot?: Record<string, unknown> | null;
+  sources_fingerprint?: string | null;
+  target_node_id?: string | null;
+  layout_snapshot_path?: string | null;
 }
 
 // crates/openhighway-viz-core/src/document.rs
