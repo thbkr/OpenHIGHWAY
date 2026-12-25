@@ -159,8 +159,9 @@ const tabs = ["Live Logs", "Warnings", "Errors", "Artifacts", "Diagnostics"] as 
 const tabIcons = [SquareTerminal, TriangleAlert, CircleX, FileBox, Stethoscope];
 type DockProps = Selection & {
   pop?: () => void; maximize: () => void; maximized: boolean;
+  fresh: boolean; openHistory?: () => void;
   archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+export function Dock({ fresh, openHistory, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -255,6 +256,10 @@ export function Dock({ pop, maximize, maximized, archivedId, loading, diagnostic
         </>}
       </div>
       {!collapsed && tab === 4 && diagnostics}
+      {!collapsed && fresh && !tab && !selected && !query && <div className="session-note">
+        No live logs yet in this session.
+        {openHistory && <button className="purple" onClick={openHistory}>View latest run logs</button>}
+      </div>}
       {!collapsed && tab !== 4 && (
         <div className="logs" ref={parent}>
           {tab === 3 ? (
@@ -287,7 +292,7 @@ export function Dock({ pop, maximize, maximized, archivedId, loading, diagnostic
                 );
               })}
             </div>
-          ) : (
+          ) : fresh && !tab && !archivedId && !selected && !query ? null : (
             <p>{selected || query ? "No matching entries." : archivedId && tab === 0 ? "No saved logs for this run." : "No " + tabs[tab].toLowerCase() + "."}</p>
           )}
         </div>

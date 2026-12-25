@@ -40,7 +40,7 @@ export function FormalLec({ lec, progress, locked, command, openReport }: Omit<D
       <div className="digital-row">
         <Badge status={result.passed ? "Pass" : "Fail"} />
         <code className="digital-badge purple">{result.engine}</code>
-        <small title={result.netlist_path}>{stages[result.target_stage]} · {result.duration_ms} ms</small>
+        <small title={result.netlist_path}>{lec.restored && "Saved · "}{stages[result.target_stage]} · {result.duration_ms} ms</small>
         <span>{result.checked_points} checked</span>
         <span className={result.unproven_points ? "red" : "green"}>{result.unproven_points} unproven</span>
         {result.report_path && <button className="purple push" onClick={() => openReport(result.report_path!)}>Open LEC Report</button>}

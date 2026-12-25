@@ -1,5 +1,9 @@
 import type { AutoTuneKnob, AutoTuneRecord, ConfigField } from "./contracts/protocol";
 
+export function trialNumber(run: AutoTuneRecord) {
+  return run.trials.find(t => t.status === "running")?.index ?? Math.min(run.max_trials, run.completed_trials + 1);
+}
+
 export function mergeTunes(previous: AutoTuneRecord[], incoming: AutoTuneRecord[], projectId: string) {
   const runs = new Map(previous.filter(r => r.project_id === projectId).map(r => [r.tune_id, r]));
   for (const run of incoming) {

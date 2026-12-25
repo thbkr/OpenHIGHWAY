@@ -40,6 +40,7 @@ responses = {
     "/api/flow/plan": dict(id="mychip", backend_id="orfs", nodes=[
         dict(id=s[2:], group="Design", label=s, status="pending", produced_artifacts=[]) for s in stages]),
     "/api/sweeps/mychip": [],
+    "/api/autotune": [],
     "/api/diagnostics/analyze": dict(diagnostics=[]),
     "/api/project/mychip/checkpoints": [dict(node_id=s[2:], label=s, odb_path=s + ".odb",
                                           def_path="3_place.def" if s == "3_place" else None) for s in stages],
@@ -206,7 +207,7 @@ def exercise(page, url):
     click("Close")
     page.on("dialog", lambda dialog: dialog.accept())
     page.reload()
-    page.locator(".recents button").click()
+    expect(page.locator("footer")).to_contain_text("mychip.ohw")
     expect(page.locator(".logs")).to_contain_text("Restored r2")
     for text in ["Synth Cell Area", "523.75", "Instances", "302", "Sequential (FFs)", "12"]:
         expect(page.locator(".metrics")).to_contain_text(text)

@@ -172,7 +172,7 @@ def exercise_http(page, url):
     # Use a fresh connection so the initial planning subscription has already settled.
     sockets.clear()
     page.reload()
-    page.locator(".recents button").click()
+    expect(page.locator(".recents button")).to_have_count(0)
     expect(page.locator("footer")).to_contain_text("Ready")
     main_socket = sockets[-1]
     graph = responses["/api/flow/plan"]
