@@ -9,6 +9,7 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::reference::{Reference, save};
+use super::saved::{self, LayoutCheck, Saved};
 use super::{Layout, UNSUPPORTED, cell_name, fetch, is_supported};
 use crate::live_log::LiveLog;
 use crate::run::blocking;
@@ -134,6 +135,8 @@ impl Extraction {
     ) -> Result<AnalogPexResult> {
         let start = Instant::now();
         let project = &self.request.project;
+        let (layout, pdk) = (self.layout.clone(), project.pdk.clone());
+        let about = blocking(move || Ok(LayoutCheck::of(&layout, &pdk))).await?;
         // Without the schematic, only the order of the ports is unknown.
         let (reference, problem) = match Reference::find(&self.layout, project, None, cancel, log)
             .await
@@ -171,7 +174,7 @@ impl Extraction {
             ));
         }
         warnings.extend(netlist.warnings);
-        Ok(AnalogPexResult {
+        let mut result = AnalogPexResult {
             supported: true,
             pdk_mapped: finished.value("pdk").map(String::from),
             cell_name: self.layout.cell.clone(),
@@ -184,7 +187,18 @@ impl Extraction {
             extracted_ports: netlist.extracted_ports,
             warnings,
             duration_ms: start.elapsed().as_millis() as u64,
-        })
+        };
+        let (root, id) = (self.layout.workspace_root.clone(), project.id.clone());
+        let saved = Saved {
+            result: result.clone(),
+            about,
+        };
+        let save = move || saved::update(&root, &id, |signoff| signoff.pex = Some(saved));
+        if let Err(e) = blocking(save).await {
+            let warning = format!("The result could not be saved for reports: {e}");
+            result.warnings.push(warning);
+        }
+        Ok(result)
     }
 
     fn description(&self) -> String {

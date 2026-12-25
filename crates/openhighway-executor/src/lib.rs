@@ -41,6 +41,7 @@ pub use backend::{
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};
 pub use odb::WRITE_DEF_TCL;
+pub use openhighway_runtime::remove_orphaned_containers;
 
 #[cfg(test)]
 mod tests;

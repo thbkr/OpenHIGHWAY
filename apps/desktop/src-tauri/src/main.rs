@@ -267,7 +267,16 @@ fn setup(app: &mut App) -> Result<(), Box<dyn std::error::Error>> {
         workspace,
         recent_projects,
     ));
+    tauri::async_runtime::spawn(remove_orphaned_containers());
     Ok(())
+}
+
+/// Stops what an application that was killed has left running.
+async fn remove_orphaned_containers() {
+    // Fails without Docker, which is optional.
+    if let Ok(count @ 1..) = openhighway_executor::remove_orphaned_containers().await {
+        eprintln!("containers of crashed applications removed: {count}");
+    }
 }
 
 fn main() {

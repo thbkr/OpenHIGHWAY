@@ -254,6 +254,11 @@ async fn cancelled_analyses_keep_their_results() {
     assert!(last.completed && last.cancelled && last.finished_at.is_some());
     assert_eq!((last.completed_trials, last.trials.len()), (2, 2));
     assert_eq!(last.stats[0].sample_count, 2);
+    // Of those that were completed.
+    assert_eq!(last.overall_yield_pct, 100.0);
+    let partial = "Cancelled after 2 of 1000 trials; yield reflects completed trials only.";
+    let warning = last.warning.as_deref().unwrap();
+    assert!(warning.starts_with(partial), "{warning}");
     let event = finish(&mut events).await;
     assert_eq!(event.trials.len(), 2);
 
@@ -263,6 +268,9 @@ async fn cancelled_analyses_keep_their_results() {
     damaged.mc_id = "mc-old".into();
     damaged.started_at -= chrono::Duration::days(1);
     (damaged.completed, damaged.cancelled) = (false, false);
+    damaged.warning = None;
+    // Earlier versions reported a yield without any limit.
+    damaged.stats[0].limit_max = None;
     openhighway_workspace::save_monte_carlo(&directory.0, &damaged).unwrap();
     let second = manager.start_monte_carlo(request).unwrap();
     let runs = manager
@@ -279,6 +287,17 @@ async fn cancelled_analyses_keep_their_results() {
         ]
     );
     assert!(runs[0].cancelled);
+    assert_eq!(runs[0].overall_yield_pct, 0.0);
+    let no_limits = "No specification limits configured; overall yield is not evaluated.";
+    assert_eq!(
+        runs[0].warning.as_ref().unwrap(),
+        &format!("{no_limits} {partial}")
+    );
+    // Results of this version are what they were.
+    assert_eq!(
+        (&runs[1].warning, runs[1].overall_yield_pct),
+        (&last.warning, 100.0)
+    );
     manager.shutdown().await;
     assert!(finish(&mut events).await.cancelled);
     let refused = manager.start_monte_carlo(self::request(&[], 2));

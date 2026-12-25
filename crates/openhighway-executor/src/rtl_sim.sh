@@ -39,32 +39,46 @@ say begin
 say begin >&2
 
 workspace=$PWD
+# For the waveform of testbenches that do not write one, in the directory where the simulation runs.
+waves=openhighway-waves
+results=$SIM_WORK/sim
 if [ -z "$SIM_TEST" ]; then
   cache=$SIM_WORK/sim-cache
-  waves=$SIM_WORK/sim
   kept_builds=8
-  mkdir -p -- "$cache" "$waves" || exit 1
-  : > "$waves/started"
-  rm -f -- "$waves/waves.vcd" "$waves/waves.fst" "$waves/timeout"
+  mkdir -p -- "$cache" "$results" || exit 1
+  : > "$results/started"
 else
   cache=$SIM_WORK/regression-cache
-  # In the directory where the test runs.
-  waves=openhighway-waves
   kept_builds=32
   mkdir -p -- "$cache" "$SIM_RESULTS" || exit 1
 fi
 
-# Tests would overwrite the files of each other, so each one runs in a directory of its own, which has
-# links to everything in the workspace. Waveforms are left out, so that new ones do not end up there.
+# Simulations would overwrite the files of each other, and those of other projects, so each one runs in
+# a directory of its own, which has links to everything in the workspace. Waveforms are left out, so
+# that new ones do not end up there.
 link_all() {
   find "$1" -mindepth 1 -maxdepth 1 ! -name .git ! -name '*.vcd' ! -name '*.fst' \
     -exec sh -c 'to=$1; shift; ln -s -- "$@" "$to/"' sh "$2" {} +
 }
-enter_scratch() {
+# In the work directory, where a waveform can be watched while it grows. Some file systems, such as
+# shared folders of Windows, do not support links.
+use_own_scratch() {
+  scratch=$workspace/$results/run
+  # What is left of a simulation that was killed.
+  rm -rf -- "${scratch:?}"
+  mkdir -- "$scratch" && ln -s -- "$workspace" "$scratch/link" 2>/dev/null && [ -L "$scratch/link" ] &&
+    [ -d "$scratch/link/" ] && rm -f -- "$scratch/link" && return
+  rm -rf -- "${scratch:?}"
+  return 1
+}
+use_new_scratch() {
   scratch_root=${TMPDIR:-/tmp}
   # What is left of tests that were killed. None takes a day.
   find "$scratch_root"/openhighway-sim.* -prune -user "$(id -u)" -mtime +0 -exec rm -rf -- {} + 2>/dev/null
-  scratch=$(mktemp -d "$scratch_root/openhighway-sim.XXXXXX") || exit 1
+  scratch=$(mktemp -d "$scratch_root/openhighway-sim.XXXXXX")
+}
+enter_scratch() {
+  { [ -z "$SIM_TEST" ] && use_own_scratch; } || use_new_scratch || exit 1
   trap 'rm -rf -- "$scratch"' EXIT
   # The trap above is not used if a signal ends the shell.
   trap 'exit 143' HUP INT TERM
@@ -72,7 +86,6 @@ enter_scratch() {
 }
 # A directory for waveforms. It must not be a link either.
 make_dir() {
-  if [ -z "$SIM_TEST" ]; then mkdir -p -- "$1"; return; fi
   rest=$1/ made=
   while [ -n "$rest" ]; do
     made=$made/${rest%%/*} rest=${rest#*/}
@@ -84,7 +97,8 @@ make_dir() {
     fi
   done
 }
-if [ -n "$SIM_TEST" ]; then enter_scratch; make_dir "$waves"; fi
+enter_scratch
+make_dir "$waves"
 while [ "$SIM_DIRS" -gt 0 ]; do make_dir "$1"; shift; SIM_DIRS=$((SIM_DIRS - 1)); done
 
 missing=
@@ -324,10 +338,8 @@ done
 # --- Run
 
 set -- $SIM_PLUSARGS
-if [ -n "$SIM_TEST" ]; then
-  binary=$workspace/$binary
-  cd "$scratch" || exit 1
-fi
+binary=$workspace/$binary
+cd "$scratch" || exit 1
 collects=
 if [ "$simulator" = iverilog ]; then
   if [ -z "$dumps" ] || [ "$SIM_FORMAT" = fst ]; then set -- -fst "$@"; fi
@@ -365,18 +377,37 @@ if [ -f "$waves/timeout" ]; then say timeout:; fi
 latest=
 while read -r file; do
   if [ ! -s "$file" ]; then continue; fi
-  if [ -z "$SIM_TEST" ] && [ "$waves/started" -nt "$file" ]; then continue; fi
   if [ -z "$latest" ] || [ "$file" -nt "$latest" ]; then latest=$file; fi
 done <<END
-$(find . \( -name .git -o -name .openhighway-work -o -name .venv -o -name node_modules -o -name target \) -prune -o -type f \( -name '*.vcd' -o -name '*.fst' \) -print
-find "$waves" -type f \( -name '*.vcd' -o -name '*.fst' \) -print)
+$(find . -type f \( -name '*.vcd' -o -name '*.fst' \) -print)
 END
+
+# --- What stays of a simulation
+
 if [ -z "$SIM_TEST" ]; then
+  results=$workspace/$results
+  # Everything that the testbench has written, with the same path. The rest are links.
+  find . -type f ! -path "./$waves/timeout" -print | while read -r file; do
+    kept=${file#./}; kept=$results/${kept#"$waves/"}
+    mkdir -p -- "$(dirname "$kept")" && [ ! -d "$kept" ] && mv -f -- "$file" "$kept"
+  done
+  cd "$workspace" || exit 1
+  if [ -n "$latest" ]; then
+    latest=${latest#./}
+    say "waveform:$SIM_WORK/sim/${latest#"$waves/"}"
+    exit "$code"
+  fi
+  # In a directory of the workspace whose name is not in the testbench, for example from a plusarg.
+  while read -r file; do
+    if [ ! -s "$file" ] || [ "$results/started" -nt "$file" ]; then continue; fi
+    if [ -z "$latest" ] || [ "$file" -nt "$latest" ]; then latest=$file; fi
+  done <<END
+$(find . \( -name .git -o -name .openhighway-work -o -name .venv -o -name node_modules -o -name target \) -prune -o -type f \( -name '*.vcd' -o -name '*.fst' \) -print
+find "$SIM_WORK/sim" -type f \( -name '*.vcd' -o -name '*.fst' \) -print)
+END
   if [ -n "$latest" ]; then say "waveform:$latest"; fi
   exit "$code"
 fi
-
-# --- What stays of a test
 
 cd "$workspace" || exit 1
 # Arguments: name of the mark, file in the directory of the test, file to keep it in.

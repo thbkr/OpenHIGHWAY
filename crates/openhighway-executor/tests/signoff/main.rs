@@ -281,13 +281,16 @@ async fn packs_the_results_with_their_checksums() {
     ];
     assert_eq!(categories, expected);
 
-    assert!(package.ready_for_tapeout, "{:?}", package.checklist);
+    // Nobody has compared the netlist to the RTL.
+    assert!(!package.ready_for_tapeout);
     let statuses: Vec<&str> = package
         .checklist
         .iter()
         .map(|i| i.status.as_str())
         .collect();
-    let expected = ["pass", "pass", "pass", "pass", "pass", "missing", "missing"];
+    let expected = [
+        "pass", "pass", "pass", "pass", "pass", "missing", "missing", "pass", "pass",
+    ];
     assert_eq!(statuses, expected);
     assert!(
         package.warnings[0].contains("IR Drop (PSM <= 5%), Formal LEC"),
@@ -298,8 +301,8 @@ async fn packs_the_results_with_their_checksums() {
         serde_json::from_str(&files["tapeout_manifest.json"]).unwrap();
     assert_eq!(manifest["project"]["top_module"], "dut");
     assert_eq!(manifest["run"]["run_id"], "run-1");
-    assert_eq!(manifest["ready_for_tapeout"], true);
-    assert_eq!(manifest["checklist"].as_array().unwrap().len(), 7);
+    assert_eq!(manifest["ready_for_tapeout"], false);
+    assert_eq!(manifest["checklist"].as_array().unwrap().len(), 9);
     assert_eq!(manifest["files"].as_array().unwrap().len(), files.len() - 2);
 
     // The old package is replaced, and nothing else is left.
@@ -371,13 +374,37 @@ async fn sources_are_those_of_the_project() {
     let project: ProjectFileEnvelope = serde_json::from_str(&files["sources/dut.ohw"]).unwrap();
     assert_eq!(project.project.top_module, "dut");
     let warnings = package.warnings.join("\n");
-    for expected in [
-        "rtl/missing.v",
-        "macros/rom.lef",
-        "settings of the project are not",
-    ] {
+    for expected in ["rtl/missing.v", "macros/rom.lef"] {
         assert!(warnings.contains(expected), "{expected}: {warnings}");
     }
+    // They are newer than the run that made the layout.
+    assert_eq!(status(&package, "Final GDSII"), "warn");
+    let detail = &package.checklist[0].detail;
+    assert!(detail.contains("Sources were changed") && detail.contains("top.sdc"));
+}
+
+#[tokio::test]
+async fn other_settings_need_another_layout() {
+    let workspace = Workspace::new();
+    let request = workspace.finished();
+    let manager = workspace.manager();
+    let config = OrfsBackend::new()
+        .generate_config(&request.project)
+        .unwrap();
+    let write = |name: &str, content: &str| {
+        workspace.write(&format!(".openhighway-work/p/{name}"), content);
+    };
+    for (name, content) in &config.files {
+        write(name, content);
+    }
+    let package = manager.export_tapeout_package(request.clone()).await;
+    assert_eq!(status(&package.unwrap(), "Final GDSII"), "pass");
+    write("config.mk", "export PLATFORM = other");
+    let package = manager.export_tapeout_package(request).await.unwrap();
+    assert_eq!(status(&package, "Final GDSII"), "warn");
+    let detail = &package.checklist[0].detail;
+    assert!(detail.contains("settings of the project are not"));
+    assert!(!package.ready_for_tapeout);
 }
 
 #[tokio::test]
@@ -495,12 +522,21 @@ async fn lec_needs_a_netlist_and_yosys() {
     assert!(is_config && text.contains("Run Synthesis first"), "{text}");
 
     workspace.synthesized();
-    workspace.write_tool(
-        "yosys",
-        "echo 'ERROR: rtl/dut.v:2: syntax error' >&2; exit 1\n",
-    );
-    let (is_config, text) = error(&request).await;
-    assert!(!is_config && text.contains("syntax error"), "{text}");
+    for (yosys, message) in [
+        (
+            "echo 'ERROR: rtl/dut.v:2: syntax error' >&2; exit 1\n",
+            "syntax error",
+        ),
+        ("exit 1\n", "Yosys ended without an error message"),
+        (
+            "echo; echo Aborted; exit 134\n",
+            "The last line is: Aborted",
+        ),
+    ] {
+        workspace.write_tool("yosys", yosys);
+        let (is_config, text) = error(&request).await;
+        assert!(!is_config && text.contains(message), "{text}");
+    }
 }
 
 #[tokio::test]
@@ -573,6 +609,7 @@ async fn real_yosys_tells_right_from_wrong() {
         "{:?}",
         package.checklist
     );
+    assert!(package.ready_for_tapeout, "{:?}", package.checklist);
     let files = workspace.unpack(&package);
     assert!(files.contains_key("reports/lec/lec_post_synth.rpt"));
 
@@ -641,4 +678,99 @@ async fn real_yosys_tells_right_from_wrong() {
     let result = compare("input clk,", "input clk, input scan, output other,").await;
     assert!(result.passed, "{result:?}");
     assert!(result.detail.contains("scan"), "{result:?}");
+}
+
+/// A memory whose outputs are not all used, and a register that a reset sets to 1, which the cells cannot do.
+const MEMORY: &str = "module dut (input clk, input rst_n, input [1:0] a, output reg q, output y);
+  wire [1:0] d; reg idle;
+  ram u_ram (.clk(clk), .a(a), .m(), .d(d), .e());
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin idle <= 1'b1; q <= 1'b0; end else begin idle <= d[0]; q <= idle; end
+  assign y = d[1];
+endmodule
+";
+const MEMORY_NETLIST: &str = "module dut (clk, rst_n, a, q, y);
+  input clk, rst_n; input [1:0] a; output q, y;
+  wire _0_, _1_, _2_, _3_; wire [1:0] d;
+  ram u_ram (.clk(clk), .a(a), .m(2'b01), .d(d));
+  inv _4_ (.A(d[0]), .Y(_0_));
+  dffr _5_ (.CK(clk), .RN(rst_n), .D(_0_), .Q(_1_));
+  inv _6_ (.A(_1_), .Y(_2_));
+  dffr _7_ (.CK(clk), .RN(rst_n), .D(_2_), .Q(q));
+  inv _8_ (.A(d[1]), .Y(_3_));
+  inv _9_ (.A(_3_), .Y(y));
+endmodule
+";
+const MEMORY_CELLS: &str = r#"library (memory) {
+  type (word) { base_type : array; data_type : bit; bit_width : 2; bit_from : 1; bit_to : 0; downto : true; }
+  cell (ram) {
+    pin (clk) { direction : input; clock : true; }
+    bus (a) { bus_type : word; direction : input; }
+    bus (m) { bus_type : word; direction : input; }
+    bus (d) { bus_type : word; direction : output; }
+    bus (e) { bus_type : word; direction : output; }
+  }
+  cell (dffr) {
+    ff (IQ, IQN) { clocked_on : "CK"; next_state : "D"; clear : "!RN"; }
+    pin (CK) { direction : input; clock : true; }
+    pin (RN) { direction : input; }
+    pin (D) { direction : input; }
+    pin (Q) { direction : output; function : "IQ"; }
+  }
+}
+"#;
+
+#[tokio::test]
+async fn real_yosys_compares_what_macros_and_nameless_registers_get() {
+    if Command::new("yosys").arg("-V").output().is_err() {
+        eprintln!("skipped: Yosys is not installed");
+        return;
+    }
+    let workspace = Workspace::new();
+    let request = workspace.synthesized();
+    workspace.write("rtl/dut.v", MEMORY);
+    workspace.write(
+        "tools/share/pdk/sky130A/libs.ref/memory/lib/memory.lib",
+        MEMORY_CELLS,
+    );
+    let manager = workspace.manager();
+    let compare = async |old: &str, new: &str| {
+        assert!(MEMORY_NETLIST.contains(old), "{old}");
+        let netlist = MEMORY_NETLIST.replace(old, new);
+        workspace.write(&format!("{RESULTS}/1_2_yosys.v"), &netlist);
+        manager.run_formal_lec(request.clone()).await.unwrap()
+    };
+    let result = compare("", "").await;
+    assert!(result.passed, "{result:?}");
+    // idle, q, y, and three inputs of the memory. The RTL leaves the other one open.
+    assert_eq!((result.checked_points, result.unproven_points), (6, 0));
+    assert!(result.detail.ends_with("compared: ram."), "{result:?}");
+
+    const OTHER_VALUE: &str =
+        "The netlist gives another value than the RTL for some values of the inputs and registers.";
+    const NO_PIN: &str = "The netlist does not have this macro, or not this input of it.";
+    for (old, new, reason, signals) in [
+        (
+            ".a(a)",
+            ".a({a[0], a[1]})",
+            OTHER_VALUE,
+            &["u_ram.a[0]", "u_ram.a[1]"][..],
+        ),
+        (".a(a), ", "", OTHER_VALUE, &["u_ram.a[0]", "u_ram.a[1]"]),
+        (
+            "ram u_ram",
+            "ram other",
+            NO_PIN,
+            &["u_ram.a[0]", "u_ram.a[1]", "u_ram.clk"],
+        ),
+        ("(.A(d[0])", "(.A(d[1])", OTHER_VALUE, &["idle"]),
+        (".D(_2_)", ".D(_1_)", OTHER_VALUE, &["q"]),
+    ] {
+        let result = compare(old, new).await;
+        assert!(!result.passed && result.checked_points == 6, "{result:?}");
+        let found = result.mismatches.iter().filter(|m| m.reason == reason);
+        let mut found: Vec<&str> = found.map(|m| m.signal.as_str()).collect();
+        found.sort_unstable();
+        assert_eq!(found, signals, "{new}: {result:?}");
+    }
 }

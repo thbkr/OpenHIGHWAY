@@ -13,6 +13,7 @@ use tokio::process::Command;
 use tokio::sync::{OnceCell, mpsc};
 
 use crate::locate;
+use crate::orphans::{HOST, HOST_LABEL, NAME_PREFIX};
 use crate::process::StreamedProcess;
 use crate::{ExecOutput, ExecRequest, ExecutionRuntime, LocalRuntime, hide_console_window};
 
@@ -175,29 +176,7 @@ impl DockerRuntime {
 
     /// Runs a short `docker` management command and returns its stdout.
     async fn docker(&self, args: &[&str]) -> Result<String> {
-        let mut command = Command::new(&self.docker_bin);
-        hide_console_window(command.as_std_mut());
-        let output = command
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output()
-            .await
-            .map_err(|e| {
-                CoreError::Runtime(format!(
-                    "failed to run '{}': {e} (is Docker installed?)",
-                    self.docker_bin.display()
-                ))
-            })?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
-        } else {
-            Err(CoreError::Runtime(format!(
-                "docker {} failed: {}",
-                args.first().copied().unwrap_or_default(),
-                String::from_utf8_lossy(&output.stderr).trim()
-            )))
-        }
+        docker(&self.docker_bin, args).await
     }
 
     fn run_args(&self, image: &str, container: &str, req: &ExecRequest) -> Vec<String> {
@@ -224,6 +203,7 @@ impl DockerRuntime {
         );
 
         option("--user", container_user());
+        option("--label", format!("{HOST_LABEL}={}", *HOST));
 
         let family = DockerImageFamily::of(image);
         match family {
@@ -350,6 +330,33 @@ impl Drop for ContainerGuard {
     }
 }
 
+/// Runs a short `docker` management command and returns its stdout.
+pub(crate) async fn docker(docker_bin: &Path, args: &[&str]) -> Result<String> {
+    let mut command = Command::new(docker_bin);
+    hide_console_window(command.as_std_mut());
+    let output = command
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output()
+        .await
+        .map_err(|e| {
+            CoreError::Runtime(format!(
+                "failed to run '{}': {e} (is Docker installed?)",
+                docker_bin.display()
+            ))
+        })?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+    } else {
+        Err(CoreError::Runtime(format!(
+            "docker {} failed: {}",
+            args.first().copied().unwrap_or_default(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
 /// The host user, so results are not left behind owned by root.
 #[cfg(unix)]
 fn container_user() -> String {
@@ -367,16 +374,19 @@ fn container_user() -> String {
     "0:0".into()
 }
 
+/// Number of containers that this process has started.
+static CONTAINERS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn has_started_containers() -> bool {
+    CONTAINERS.load(Ordering::Relaxed) > 0
+}
+
 fn unique_container_name() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let number = CONTAINERS.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
-    format!(
-        "openhighway-{}-{nanos:x}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    )
+    format!("{NAME_PREFIX}{}-{nanos:x}-{number}", std::process::id())
 }
 
 /// Filters a `repository:tag` listing down to known EDA images, preferred family first.

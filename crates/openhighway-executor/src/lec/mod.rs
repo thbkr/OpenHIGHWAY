@@ -14,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::RtlOptions;
 use crate::live_log::LiveLog;
-use crate::lvs::{MAGIC, WRITABLE_DIR};
+use crate::lvs::{MAGIC, WRITABLE_DIR, black_boxes};
 use crate::odb;
 use crate::pdk;
 use crate::results::{netlists, newest, newest_on_target};
@@ -331,7 +331,9 @@ impl Lec {
                 Err(CoreError::Cancelled) => return Err(CoreError::Cancelled),
                 Err(e) => e,
                 Ok(finished) => {
-                    let because = finished.value("problem");
+                    // Yosys can end without a word.
+                    let problem = finished.value("problem").map(str::trim);
+                    let because = problem.filter(|problem| !problem.is_empty());
                     let because = because.unwrap_or_else(|| finished.last_line());
                     match finished.exit_code {
                         0 => return Ok((runtime, finished)),
@@ -412,6 +414,7 @@ impl Lec {
                 "It is not proven that {unproven_points} of {checked_points} registers and outputs do the same in the RTL and the netlist{such_as} {names}."
             )
         };
+        detail += &black_boxes(compared);
         for note in compared.values("note") {
             detail += &format!(" {}", note.trim());
         }

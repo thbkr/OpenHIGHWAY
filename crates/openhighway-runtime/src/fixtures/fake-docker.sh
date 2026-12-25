@@ -17,4 +17,6 @@ case "$1" in
     fi
     exit "$(cat "$here/exit" 2>/dev/null || echo 0)" ;;
   stop) touch "$here/stopped" ;;
+  ps) cat "$here/containers" ;;
+  rm) if [ "$4" = "$(cat "$here/vanished" 2>/dev/null)" ]; then exit 1; fi ;;
 esac

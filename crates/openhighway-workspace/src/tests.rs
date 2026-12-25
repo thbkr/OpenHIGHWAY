@@ -1,7 +1,7 @@
 use openhighway_core::{
     CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig, ExternalViewerKind,
-    ImportFilesRequest, ImportFilesResponse, LogLine, LogSeverity, ProjectManifest, Result,
-    RunMetrics, RunRecord,
+    ImportFilesRequest, ImportFilesResponse, LogLine, LogSeverity, ProjectFileEnvelope,
+    ProjectManifest, Result, RunMetrics, RunRecord,
 };
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -876,6 +876,8 @@ fn cleaning_keeps_the_history() {
         fixture.put(&format!("{work}/regressions/reg-1/w.fst"), "");
         fixture.put(&format!("{work}/config.mk"), "12345");
         fixture.put(&format!("{work}/results/6_final.gds"), "1234567");
+        // Sources of the project, which may have been edited.
+        fixture.put(&format!("{work}/padring/chip.v"), "");
     };
     put_all();
     fixture.put(".openhighway-work/p2/config.mk", "");
@@ -889,7 +891,8 @@ fn cleaning_keeps_the_history() {
     let cleaned = clean(true);
     assert!(cleaned.cleaned && cleaned.removed_bytes >= 12);
     let left = std::fs::read_dir(fixture.root.join(&work)).unwrap();
-    assert_eq!(left.count(), 4);
+    assert_eq!(left.count(), 5);
+    assert!(fixture.root.join(&work).join("padring/chip.v").exists());
     assert!(fixture.base.join("outside/secret.txt").exists());
 
     put_all();
@@ -991,6 +994,113 @@ fn logs_and_outputs_stay_when_results_are_deleted() {
     assert!(fixture.root.join(&work).join("sweeps.json").is_file());
     assert_eq!(load_run_log(&fixture.root, "run-1").unwrap().len(), 1);
     assert!(fixture.root.join("outputs/run-1/a.gds").is_file());
+}
+
+/// Two projects in directories of their own, one inside of another one, and two that share a directory.
+#[test]
+fn projects_know_their_directories() {
+    let fixture = Fixture::new();
+    let mut template: ProjectManifest = serde_json::from_value(serde_json::json!({
+        "id": "", "name": "p", "domain": "digital", "pdk": "sky130hd", "backend_id": "orfs",
+        "top_module": "top", "source_files": [], "target": { "kind": "local" }, "config": {},
+        "macros": [], "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+    }))
+    .unwrap();
+    let mut put = |path: &str, id: &str, sources: &[&str]| {
+        template.id = id.into();
+        template.source_files = sources.iter().map(|s| s.to_string()).collect();
+        let text = match path.ends_with(".ohw") {
+            true => serde_json::to_string(&ProjectFileEnvelope::new(template.clone())),
+            false => serde_json::to_string(&template),
+        };
+        fixture.put(path, &text.unwrap());
+    };
+    put("a/a.ohw", "a", &["a/rtl/top.v"]);
+    put("b/old.json", "b", &["b/rtl/top.v"]);
+    put("b/variant/v.ohw", "v", &[]);
+    put("shared/one.ohw", "one", &[]);
+    put("shared/two.ohw", "two", &["shared/two.sdc"]);
+    // Neither a copy of results nor another file is a project.
+    put("outputs/run-1/a.ohw", "a", &[]);
+    fixture.put("b/package.json", "{\"name\": \"x\"}");
+    fixture.put("b/broken.ohw", "{\"backend_id\"");
+
+    let files = fixture.files();
+    let find = |id: &str, listed: &[&str]| {
+        let listed: Vec<String> = listed.iter().map(|s| s.to_string()).collect();
+        ProjectDirs::find(&files, id, &listed).unwrap()
+    };
+    let paths = |dirs: &ProjectDirs| {
+        let sdc = dirs.generated_file("constraints", "top.sdc");
+        (dirs.dir().to_string(), sdc, dirs.generated_dir("padring"))
+    };
+    let own = |dir: &str| {
+        let sdc = format!("{dir}/constraints/top.sdc");
+        (dir.to_string(), sdc, format!("{dir}/padring"))
+    };
+    let shared = |id: &str, dir: &str, sdc: &str| {
+        let padring = format!(".openhighway-work/{id}/padring");
+        (dir.to_string(), sdc.to_string(), padring)
+    };
+    let a = find("a", &["a/rtl/top.v"]);
+    assert_eq!(paths(&a), own("a"));
+    assert!(a.is_exclusive() && a.has("a/tb/tb.v") && a.has("a"));
+    assert!(!a.has("ab/tb.v") && !a.has("b/tb.v") && !a.has("tb.v"));
+    assert!(a.is_foreign("b/tb.v") && !a.is_foreign("lib/x.v"));
+
+    let b = find("b", &[]);
+    assert_eq!(paths(&b), own("b"));
+    assert!(b.has("b/tb.v") && !b.has("b/variant/tb.v"));
+    let v = find("v", &[]);
+    assert_eq!(paths(&v), own("b/variant"));
+    assert!(v.has("b/variant/tb.v") && !v.has("b/tb.v") && !v.is_foreign("b/tb.v"));
+
+    let one = find("one", &[]);
+    let sdc = "shared/constraints/one_top.sdc";
+    assert_eq!(paths(&one), shared("one", "shared", sdc));
+    assert!(!one.is_exclusive());
+    assert!(one.is_listed_elsewhere("shared/two.sdc") && !one.is_listed_elsewhere("shared/x"));
+
+    // Projects without a file are where their sources are.
+    for (listed, dir) in [
+        (
+            &["designs/fifo/rtl/a.v", "designs/fifo/sim/tb.v"][..],
+            "designs/fifo",
+        ),
+        (&["designs/fifo/fifo.v"], "designs/fifo"),
+        (&["fifo/src/verilog/a.v"], "fifo"),
+        (&["rtl/a.v", "tb/a_tb.v"], ""),
+        (&["x/a.v", "y/b.v"], ""),
+        (&["/pdk/cells.v"], ""),
+        (&[], ""),
+    ] {
+        let new = find("new", listed);
+        assert!(
+            new.dir() == dir && !new.is_exclusive(),
+            "{listed:?}: {new:?}"
+        );
+        let sdc = new.generated_file("constraints", "top.sdc");
+        assert!(sdc.ends_with("constraints/new_top.sdc"), "{sdc}");
+    }
+
+    // The workspace itself is for everyone.
+    put("root.ohw", "id with spaces", &["a/rtl/top.v"]);
+    let root = find("id with spaces", &[]);
+    assert!(root.is_exclusive() && root.has("tb.v") && !root.has("a/tb.v"));
+    let sdc = root.generated_file("constraints", "top.sdc");
+    assert!(
+        is_plain_path(&sdc) && sdc.starts_with("constraints/id_with_spaces-"),
+        "{sdc}"
+    );
+    assert!(
+        root.generated_dir("padring")
+            .starts_with(".openhighway-work/id_with_spaces-")
+    );
+
+    // The copy that has the files is meant.
+    put("copy/a.ohw", "a", &["copy/rtl/top.v"]);
+    assert_eq!(find("a", &["a/rtl/top.v"]).dir(), "a");
+    assert_eq!(find("a", &["copy/rtl/top.v"]).dir(), "copy");
 }
 
 fn new_project(destination: &Path, imports: &[&str]) -> CreateProjectRequest {

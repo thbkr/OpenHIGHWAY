@@ -102,8 +102,8 @@ mod tests {
         let is_unknown = |issue: &Value| issue["code"] == "missing_macro_ref";
         assert!(issues.iter().any(is_unknown), "{checked}");
         let sdc = ok("generate_starter_sdc", args.clone());
-        assert_eq!(sdc["path"], "constraints/top.sdc");
-        assert!(root.join("constraints/top.sdc").is_file());
+        assert_eq!(sdc["path"], "constraints/p1_top.sdc");
+        assert!(root.join("constraints/p1_top.sdc").is_file());
         let scan = ok("deep_scan_rtl", args);
         assert_eq!(scan["report"]["estimated_io_pins"], 6, "{scan}");
         let viewers = ok("check_external_viewers", json!({}));

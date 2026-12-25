@@ -686,7 +686,7 @@ mod devices {
             (table.supply_v, table.temperature_c),
             (Some(1.8), Some(25.0))
         );
-        near(table.total_power_mw, 0.04);
+        near(table.total_power_mw, 0.05);
         assert_eq!(table.devices.len(), 6);
         assert_eq!(
             table.devices[0].instance,
@@ -802,6 +802,29 @@ mod devices {
         assert_eq!(table.total_power_mw, None);
         let empty = parse_device_table("");
         assert!(empty.devices.is_empty() && empty.supply_v.is_none());
+    }
+
+    #[test]
+    fn supplies_deliver_the_power() {
+        let source =
+            |name: &str, watts: f64| format!("{name}:\n    p                  = {watts}\n");
+        let power = |sources: &[(&str, f64)]| {
+            let sources = sources.iter().map(|(name, watts)| source(name, *watts));
+            parse_device_table(&sources.collect::<String>()).total_power_mw
+        };
+        // An amplifier whose bias current comes from an ideal source at the supply: the supply also
+        // delivers what goes through that one.
+        let amplifier = [("vdd", -71.46e-6), ("ib", 32.1e-6), ("vin", 0.0)];
+        near(power(&amplifier), 0.07146);
+        // One that drives current into the circuit, and a source that absorbs some.
+        near(power(&[("vdd", -1e-3), ("ib", -2e-3)]), 1.0);
+        near(
+            power(&[("v.x1.vdd", -1e-3), ("vio", -2e-3), ("vref", 5e-4)]),
+            3.0,
+        );
+        assert_eq!(power(&[("vdd", 0.0)]), Some(0.0));
+        assert_eq!(power(&[("vdd", 1e-3)]), Some(0.0));
+        assert_eq!(power(&[("ib", -1e-3)]), None);
     }
 
     #[test]

@@ -1,23 +1,15 @@
-//! Tells from the results of the tools whether a layout can be handed over.
+//! What the results of the tools say about the final layout of a digital design.
 
 use openhighway_core::{
     DesignReport, IrDropNetSummary, LecTargetStage, RunRecord, StaCornerSummary,
-    TapeoutChecklistItem,
 };
 use serde_json::Value;
 
+use super::readiness::{Check, Status};
 use crate::lec::SavedLec;
 
 /// More than this is not a matter of rounding or of a better power grid any more.
 const MAX_IR_DROP_PCT: f64 = 10.0;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Status {
-    Pass,
-    Warn,
-    Fail,
-    Missing,
-}
 
 /// A proof that a netlist does the same as the RTL.
 pub(crate) struct Proof {
@@ -31,8 +23,10 @@ pub(crate) struct Proof {
 pub(crate) struct Evidence {
     /// Path and size of the layout, if there is one.
     pub(crate) layout: Option<(String, u64)>,
-    /// Why the layout is not that of the project as it is now.
+    /// Why it cannot be the layout of this project.
     pub(crate) outdated: Option<String>,
+    /// What is not as it was when the layout was made.
+    pub(crate) changed: Option<String>,
     /// The run that made the layout.
     pub(crate) run: Option<RunRecord>,
     /// None if the reports are about an earlier stage.
@@ -41,76 +35,28 @@ pub(crate) struct Evidence {
     pub(crate) proofs: Vec<Proof>,
 }
 
-/// Whether the package counts as ready.
-pub(crate) fn is_ready(checklist: &[TapeoutChecklistItem]) -> bool {
-    let has = |status| checklist.iter().any(|item| item.status == name_of(status));
-    let layout = checklist.first();
-    layout.is_some_and(|item| item.status == name_of(Status::Pass)) && !has(Status::Fail)
-}
-
-/// Checks that nobody has made.
-pub(crate) fn missing(checklist: &[TapeoutChecklistItem]) -> Vec<&str> {
-    let missing = checklist.iter();
-    let missing = missing.filter(|item| item.status == name_of(Status::Missing));
-    missing.map(|item| item.name.as_str()).collect()
-}
-
-pub(crate) fn name_of(status: Status) -> &'static str {
-    match status {
-        Status::Pass => "pass",
-        Status::Warn => "warn",
-        Status::Fail => "fail",
-        Status::Missing => "missing",
-    }
-}
-
 impl Evidence {
     /// All checks, in the order of the contract.
-    pub(crate) fn checklist(&self) -> Vec<TapeoutChecklistItem> {
+    pub(crate) fn checks(&self) -> Vec<Check> {
         let digital = self
             .run
             .as_ref()
             .and_then(|run| run.metrics.digital.as_ref());
         let report = self.report.as_ref();
-        let checks = [
-            ("Final GDSII", self.layout()),
-            (
-                "DRC Clean",
-                self.count(
-                    digital.and_then(|d| d.drc_violations),
-                    "DRC",
-                    self.drc_tools(),
-                ),
-            ),
-            (
-                "LVS Clean",
-                self.count(digital.and_then(|d| d.lvs_errors), "LVS", None),
-            ),
-            (
-                "Antenna Clean",
-                self.count(
-                    digital.and_then(|d| d.antenna_violations),
-                    "antenna check",
-                    None,
-                ),
-            ),
-            (
-                "Timing Signoff (STA)",
-                timing(report.map_or(&[], |r| &r.sta_corners)),
-            ),
-            (
-                "IR Drop (PSM <= 5%)",
-                ir_drop(report.map_or(&[], |r| &r.ir_drop)),
-            ),
-            ("Formal LEC", self.equivalence()),
-        ];
-        let checks = checks.into_iter();
-        let items = checks.map(|(name, (status, detail))| TapeoutChecklistItem {
-            name: name.into(),
-            status: name_of(status).into(),
-            detail,
-        });
-        items.collect()
+        let violations = digital.and_then(|d| d.drc_violations);
+        let mismatches = digital.and_then(|d| d.lvs_errors);
+        let antennas = digital.and_then(|d| d.antenna_violations);
+        let corners = report.map_or(&[][..], |r| &r.sta_corners);
+        let supplies = report.map_or(&[][..], |r| &r.ir_drop);
+        vec![
+            Check::required("Final GDSII", self.layout()),
+            Check::required("DRC Clean", count(violations, "DRC", self.drc_tools())),
+            Check::required("LVS Clean", count(mismatches, "LVS", None)),
+            Check::required("Antenna Clean", count(antennas, "antenna check", None)),
+            Check::required("Timing Signoff (STA)", timing(corners)),
+            Check::optional("IR Drop (PSM <= 5%)", ir_drop(supplies)),
+            Check::required("Formal LEC", self.equivalence()),
+        ]
     }
 
     fn layout(&self) -> (Status, String) {
@@ -121,26 +67,15 @@ impl Evidence {
             ),
             (Some(outdated), _) => (Status::Fail, outdated.clone()),
             (None, Some((path, size))) => {
-                let size = *size as f64 / 1e6;
-                (Status::Pass, format!("{path} ({size:.1} MB)"))
+                let layout = format!("{path} ({:.1} MB)", *size as f64 / 1e6);
+                match &self.changed {
+                    Some(changed) => (
+                        Status::Outdated,
+                        format!("{layout}. {changed} Run the flow again."),
+                    ),
+                    None => (Status::Pass, layout),
+                }
             }
-        }
-    }
-
-    /// A check that ends with a number of errors.
-    fn count(&self, count: Option<u64>, what: &str, by: Option<String>) -> (Status, String) {
-        let by = by.map(|by| format!(" ({by})")).unwrap_or_default();
-        match count {
-            None => (
-                Status::Missing,
-                format!("There is no result of the {what} for this layout."),
-            ),
-            Some(0) => (Status::Pass, format!("The {what} found no errors{by}.")),
-            Some(1) => (Status::Fail, format!("The {what} found 1 error{by}.")),
-            Some(count) => (
-                Status::Fail,
-                format!("The {what} found {count} errors{by}."),
-            ),
         }
     }
 
@@ -194,7 +129,7 @@ impl Evidence {
         };
         if !proof.is_current {
             return (
-                Status::Warn,
+                Status::Outdated,
                 format!(
                     "The netlist {stage} was compared, but since then the netlist or the RTL has changed. Run LEC again."
                 ),
@@ -211,6 +146,23 @@ impl Evidence {
     pub(crate) fn proof(&self) -> Option<&Proof> {
         let current = self.proofs.iter().find(|proof| proof.is_current);
         current.or(self.proofs.first())
+    }
+}
+
+/// A check that ends with a number of errors.
+fn count(count: Option<u64>, what: &str, by: Option<String>) -> (Status, String) {
+    let by = by.map(|by| format!(" ({by})")).unwrap_or_default();
+    match count {
+        None => (
+            Status::Missing,
+            format!("There is no result of the {what} for this layout."),
+        ),
+        Some(0) => (Status::Pass, format!("The {what} found no errors{by}.")),
+        Some(1) => (Status::Fail, format!("The {what} found 1 error{by}.")),
+        Some(count) => (
+            Status::Fail,
+            format!("The {what} found {count} errors{by}."),
+        ),
     }
 }
 
@@ -283,6 +235,7 @@ fn ir_drop(nets: &[IrDropNetSummary]) -> (Status, String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tapeout::readiness::Checklist;
     use openhighway_core::{DigitalMetrics, LecResult};
     use serde_json::json;
 
@@ -360,13 +313,17 @@ mod tests {
                 ..DesignReport::default()
             }),
             proofs: vec![proof(LecTargetStage::PostPnr, true, true)],
-            outdated: None,
+            ..Evidence::default()
         }
     }
 
-    fn statuses(evidence: &Evidence) -> Vec<String> {
-        let checklist = evidence.checklist();
-        checklist.into_iter().map(|item| item.status).collect()
+    fn list(evidence: &Evidence) -> Checklist {
+        Checklist::new(std::path::Path::new("/none"), "sky130A", evidence.checks())
+    }
+
+    fn statuses(evidence: &Evidence) -> Vec<Status> {
+        let checks = evidence.checks().into_iter();
+        checks.map(|check| check.status).collect()
     }
 
     fn digital(evidence: &mut Evidence) -> &mut DigitalMetrics {
@@ -377,38 +334,64 @@ mod tests {
     #[test]
     fn a_clean_layout_is_ready() {
         let evidence = clean();
-        assert_eq!(statuses(&evidence), ["pass"; 7]);
-        let checklist = evidence.checklist();
-        assert!(is_ready(&checklist));
-        assert!(missing(&checklist).is_empty());
-        assert_eq!(checklist[0].detail, "top.gds (2.5 MB)");
+        assert_eq!(statuses(&evidence), [Status::Pass; 7]);
+        let checks = evidence.checks();
+        assert!(list(&evidence).is_ready());
+        assert!(list(&evidence).missing().is_empty());
+        assert_eq!(checks[0].detail, "top.gds (2.5 MB)");
         assert_eq!(
-            checklist[1].detail,
+            checks[1].detail,
             "The DRC found no errors (Magic: 0, router: 0)."
         );
         assert_eq!(
-            checklist[4].detail,
+            checks[4].detail,
             "Worst setup slack: 0.500 ns (ss). Worst hold slack: 0.000 ns (ff). Corners: 2."
         );
         assert!(!evidence.has_no_foundry_drc());
     }
 
     #[test]
-    fn without_results_checks_are_missing() {
-        assert_eq!(statuses(&Evidence::default()), ["missing"; 7]);
-        assert!(!is_ready(&Evidence::default().checklist()));
+    fn without_results_nothing_is_ready() {
+        assert_eq!(statuses(&Evidence::default()), [Status::Missing; 7]);
+        assert!(!list(&Evidence::default()).is_ready());
         let evidence = Evidence {
             layout: clean().layout,
             ..Evidence::default()
         };
-        let expected = [
-            "pass", "missing", "missing", "missing", "missing", "missing", "missing",
+        assert_eq!(statuses(&evidence)[0], Status::Pass);
+        assert_eq!(statuses(&evidence)[1..], [Status::Missing; 6]);
+        assert!(!list(&evidence).is_ready());
+        assert_eq!(list(&evidence).missing().len(), 6);
+    }
+
+    #[test]
+    fn all_checks_but_the_ir_drop_are_required() {
+        fn metrics(evidence: &mut Evidence) -> &mut DigitalMetrics {
+            digital(evidence)
+        }
+        type Spoil = fn(&mut Evidence);
+        let cases: [(&str, bool, Spoil); 7] = [
+            ("Final GDSII", false, |e| e.layout = None),
+            ("DRC Clean", false, |e| metrics(e).drc_violations = None),
+            ("LVS Clean", false, |e| metrics(e).lvs_errors = None),
+            ("Antenna Clean", false, |e| {
+                metrics(e).antenna_violations = None;
+            }),
+            ("Timing Signoff (STA)", false, |e| {
+                e.report.as_mut().unwrap().sta_corners.clear();
+            }),
+            ("IR Drop (PSM <= 5%)", true, |e| {
+                e.report.as_mut().unwrap().ir_drop.clear();
+            }),
+            ("Formal LEC", false, |e| e.proofs.clear()),
         ];
-        assert_eq!(statuses(&evidence), expected);
-        let checklist = evidence.checklist();
-        // Nobody has found a mistake. The package has a warning about it.
-        assert!(is_ready(&checklist));
-        assert_eq!(missing(&checklist).len(), 6);
+        for (name, is_ready, spoil) in cases {
+            let mut evidence = clean();
+            spoil(&mut evidence);
+            let list = list(&evidence);
+            assert_eq!(list.missing(), [name]);
+            assert_eq!(list.is_ready(), is_ready, "{name}");
+        }
     }
 
     #[test]
@@ -417,8 +400,14 @@ mod tests {
             outdated: Some("Old.".into()),
             ..clean()
         };
-        assert_eq!(evidence.checklist()[0].status, "fail");
-        assert!(!is_ready(&evidence.checklist()));
+        assert_eq!(statuses(&evidence)[0], Status::Fail);
+        assert!(!list(&evidence).is_ready());
+        let evidence = Evidence {
+            changed: Some("Sources were changed.".into()),
+            ..clean()
+        };
+        assert_eq!(list(&evidence).items()[0].status, "warn");
+        assert!(!list(&evidence).is_ready());
     }
 
     #[test]
@@ -433,9 +422,8 @@ mod tests {
         ] {
             let mut evidence = clean();
             spoil(digital(&mut evidence));
-            let checklist = evidence.checklist();
-            assert_eq!(checklist[index].status, "fail");
-            assert!(!is_ready(&checklist));
+            assert_eq!(statuses(&evidence)[index], Status::Fail);
+            assert!(!list(&evidence).is_ready());
         }
     }
 
@@ -443,7 +431,7 @@ mod tests {
     fn a_drc_of_the_router_alone_is_told() {
         let mut evidence = clean();
         evidence.run.as_mut().unwrap().metrics.extra.clear();
-        assert_eq!(evidence.checklist()[1].status, "pass");
+        assert_eq!(statuses(&evidence)[1], Status::Pass);
         assert!(evidence.has_no_foundry_drc());
         digital(&mut evidence).drc_violations = None;
         assert!(!evidence.has_no_foundry_drc());
@@ -491,21 +479,22 @@ mod tests {
     fn the_proof_of_the_current_netlist_counts() {
         use LecTargetStage::{PostPnr, PostSynth};
         for (proofs, expected) in [
-            (vec![proof(PostPnr, false, true)], "fail"),
-            (vec![proof(PostPnr, true, false)], "warn"),
+            (vec![proof(PostPnr, false, true)], Status::Fail),
+            (vec![proof(PostPnr, true, false)], Status::Outdated),
             // It may have been fixed since then.
-            (vec![proof(PostPnr, false, false)], "warn"),
+            (vec![proof(PostPnr, false, false)], Status::Outdated),
             (
                 vec![proof(PostPnr, false, false), proof(PostSynth, true, true)],
-                "pass",
+                Status::Pass,
             ),
             (
                 vec![proof(PostPnr, true, true), proof(PostSynth, false, true)],
-                "pass",
+                Status::Pass,
             ),
         ] {
             let evidence = Evidence { proofs, ..clean() };
-            assert_eq!(evidence.checklist()[6].status, expected);
+            assert_eq!(statuses(&evidence)[6], expected);
+            assert_eq!(list(&evidence).is_ready(), expected == Status::Pass);
         }
     }
 }

@@ -22,19 +22,22 @@ use crate::run::blocking;
 use crate::script::Script;
 use crate::trr::latest_report;
 
+mod analog;
 mod archive;
+mod audits;
 mod checklist;
 mod files;
+mod readiness;
 mod subject;
 
+pub(crate) use analog::{AnalogEvidence, shown};
 use archive::{Archive, Category};
-pub(crate) use checklist::{Evidence, Status, is_ready, name_of};
+pub(crate) use checklist::Evidence;
 use files::Chosen;
+pub(crate) use readiness::{Checklist, Status, name_of};
 pub(crate) use subject::{Layout, Subject, modified};
 
 const EXTENSION: &str = ".zip";
-/// Settings with constraints that someone wrote.
-const SDC_SETTINGS: [&str; 3] = ["custom_sdc_file", "PNR_SDC_FILE", "SIGNOFF_SDC_FILE"];
 
 /// Lists the results on a server.
 const LIST: &str = r#"
@@ -177,10 +180,12 @@ impl Tapeout {
     fn pack(&self, layout: Layout, cancel: &CancellationToken) -> Result<TapeoutExportResponse> {
         let workspace = Workspace::open(&self.subject.workspace_root)?;
         let mut warnings = vec![];
-        let evidence = self.subject.evidence(Some(&layout), &mut warnings);
-        let checklist = evidence.checklist();
-        let ready_for_tapeout = is_ready(&checklist);
-        self.subject.warn(&evidence, &checklist, &mut warnings);
+        let assessed = self
+            .subject
+            .assess(&workspace, Some(&layout), &mut warnings);
+        let evidence = assessed.evidence;
+        let ready_for_tapeout = assessed.checklist.is_ready();
+        let checklist = assessed.checklist.items();
         let files = self.files(&layout, &evidence, &mut warnings);
 
         let write = |file: &mut File| {
@@ -291,7 +296,7 @@ impl Tapeout {
             }
         }
         if request.include_reports
-            && let Some(review) = latest_report(root, self.top())
+            && let Some(review) = latest_report(root, project)
         {
             if modified(&root.join(&review)) < modified(&root.join(&layout.path)) {
                 warnings.push(format!(
@@ -304,13 +309,11 @@ impl Tapeout {
         if request.include_sources {
             // Without them, the sources are of no use.
             let headers = self.subject.rtl.as_ref().map(|rtl| rtl.headers(root));
-            let constraints = SDC_SETTINGS
-                .iter()
-                .filter_map(|key| project.config.get(*key));
-            let constraints = constraints.filter_map(Value::as_str).map(str::trim);
             let headers = headers.iter().flatten();
             let sources = project.source_files.iter().chain(headers);
-            let sources = sources.map(String::as_str).chain(constraints);
+            let sources = sources
+                .map(String::as_str)
+                .chain(self.subject.constraints());
             for file in sources.filter(|file| !file.is_empty()) {
                 // The path must not lead out of the directory where the package is unpacked.
                 let workspace = Workspace::open(root);
@@ -410,3 +413,6 @@ fn state(file: &File) -> Result<(u64, SystemTime)> {
     let metadata = file.metadata()?;
     Ok((metadata.len(), metadata.modified()?))
 }
+
+#[cfg(test)]
+mod tests;

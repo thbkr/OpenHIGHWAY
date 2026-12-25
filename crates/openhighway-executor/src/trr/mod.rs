@@ -3,16 +3,16 @@
 
 use chrono::Local;
 use openhighway_core::{
-    CdcAuditRequest, CdcAuditResponse, CoreError, DesignDomain, DesignReport, DiagnosticSeverity,
-    LayoutSignoffOverlays, MonteCarloRecord, RegressionRecord, Result, RunRecord, SdcAuditRequest,
-    SdcAuditResponse, TapeoutChecklistItem, TrrReportRequest, TrrReportResponse,
+    CdcAuditResponse, CoreError, DesignReport, LayoutSignoffOverlays, MonteCarloRecord,
+    ProjectManifest, RegressionRecord, Result, RunRecord, SdcAuditResponse, TapeoutChecklistItem,
+    TrrReportRequest, TrrReportResponse,
 };
-use openhighway_reports::{design_report, layout_overlays, sdc_audit};
-use openhighway_rtl::cdc_audit;
+use openhighway_reports::{design_report, layout_overlays};
 use openhighway_rtl::lexer::is_identifier;
 use openhighway_viz_core::LayoutStore;
 use openhighway_workspace::{
-    OUTPUTS_DIR, Workspace, load_monte_carlo, load_regressions, load_runs, stage_checkpoints,
+    OUTPUTS_DIR, Workspace, load_monte_carlo, load_regressions, load_runs, project_slug,
+    stage_checkpoints,
 };
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -21,8 +21,8 @@ use std::sync::Arc;
 
 use crate::RtlOptions;
 use crate::results::matches;
-use crate::tapeout::{Evidence, Layout, Status, Subject, is_ready, modified, name_of};
-use page::{Head, Page};
+use crate::tapeout::{AnalogEvidence, Checklist, Evidence, Layout, Subject, modified};
+use page::{Head, Page, escape};
 use snapshot::Snapshot;
 
 mod page;
@@ -30,10 +30,10 @@ mod sections;
 mod snapshot;
 
 const EXTENSION: &str = ".html";
-/// Name of the element that tells which design a report is about.
+/// Name of the element that tells which project a report is about.
 const MARKER: &str = "openhighway-trr";
 /// The marker is in front of the styles.
-const MARKER_BYTES: u64 = 2048;
+const MARKER_BYTES: u64 = 16 * 1024;
 
 /// A checked request.
 pub(crate) struct Trr {
@@ -49,6 +49,8 @@ struct Review<'a> {
     subject: &'a Subject,
     layout: Option<&'a Layout>,
     evidence: &'a Evidence,
+    /// None for digital designs.
+    analog: Option<&'a AnalogEvidence>,
     /// Of the last stage that has run, which may not be the final one.
     report: DesignReport,
     /// The run that made the layout, or else the last one.
@@ -60,6 +62,16 @@ struct Review<'a> {
     sdc: Option<SdcAuditResponse>,
     regression: Option<RegressionRecord>,
     monte_carlo: Option<MonteCarloRecord>,
+}
+
+/// What there is to say about a design, digital or analog.
+struct Judged {
+    checklist: Checklist,
+    evidence: Evidence,
+    analog: Option<AnalogEvidence>,
+    /// None if they are not to be shown, or were not possible.
+    cdc: Option<CdcAuditResponse>,
+    sdc: Option<SdcAuditResponse>,
 }
 
 impl Trr {
@@ -89,7 +101,8 @@ impl Trr {
             }
             None => {
                 let time = Local::now().format("%Y%m%d_%H%M%S");
-                format!("{OUTPUTS_DIR}/{top}_trr_{time}{EXTENSION}")
+                let project = project_slug(&request.project.id);
+                format!("{OUTPUTS_DIR}/{project}/{top}_trr_{time}{EXTENSION}")
             }
         };
         let project = request.project.clone();
@@ -107,41 +120,21 @@ impl Trr {
         let workspace = Workspace::open(root)?;
         let mut warnings = vec![];
         let layout = self.subject.find();
-        let evidence = self.subject.evidence(layout.as_ref(), &mut warnings);
-        let mut checklist = evidence.checklist();
+        let judged = match self.subject.is_analog() {
+            true => self.judge_analog(&mut warnings),
+            false => self.judge_digital(&workspace, layout.as_ref(), &mut warnings),
+        };
+        let checklist = judged.checklist.items();
+        let ready_for_tapeout = judged.checklist.is_ready();
+        let (evidence, analog) = (&judged.evidence, judged.analog.as_ref());
 
-        // Circuits have neither clock domains nor timing constraints.
-        let is_analog = project.domain == DesignDomain::Analog;
-        if is_analog && (self.request.include_cdc_audit || self.request.include_sdc_audit) {
-            let note = "The audits of clock domains and constraints are for digital designs only.";
-            warnings.push(note.into());
-        }
-        let cdc = (self.request.include_cdc_audit && !is_analog).then(|| {
-            let project = project.clone();
-            cdc_audit(&workspace, &CdcAuditRequest { project })
-        });
-        let cdc = cdc.and_then(|audit| {
-            add_row(&mut checklist, "CDC/RDC Audit", audit, |audit| {
-                judge_crossings(audit)
-            })
-        });
-        let sdc = (self.request.include_sdc_audit && !is_analog).then(|| {
-            let project = project.clone();
-            sdc_audit(&workspace, &SdcAuditRequest { project })
-        });
-        let sdc = sdc.and_then(|audit| {
-            add_row(&mut checklist, "SDC Audit", audit, |audit| {
-                (
-                    judge(audit.issues.iter().map(|i| i.severity)),
-                    audit.summary.clone(),
-                )
-            })
-        });
-        let ready_for_tapeout = is_ready(&checklist);
-        self.subject.warn(&evidence, &checklist, &mut warnings);
-
+        let analog_layout = analog.and_then(AnalogEvidence::layout);
+        let final_layout = match (&layout, analog_layout) {
+            (Some(layout), _) => Some(&layout.path),
+            (None, checked) => checked.map(|checked| &checked.layout_path),
+        };
         let snapshot = match self.request.include_layout_snapshot {
-            true => self.snapshot(layout.as_ref(), &mut warnings),
+            true => self.snapshot(final_layout, &mut warnings),
             false => None,
         };
         let mut unreadable = |what: &str, e: CoreError| {
@@ -159,30 +152,36 @@ impl Trr {
             unreadable("The Monte Carlo analyses", e);
             vec![]
         });
+        let judged_run = analog.map_or(&evidence.run, |analog| &analog.run);
         let review = Review {
             subject: &self.subject,
             layout: layout.as_ref(),
-            evidence: &evidence,
+            evidence,
+            analog,
             report: design_report(root, &project.id).unwrap_or_default(),
-            run: evidence.run.clone().or_else(|| runs.last().cloned()),
+            run: judged_run.clone().or_else(|| runs.last().cloned()),
             checklist: &checklist,
             overlays: overlays.ok(),
             snapshot,
-            cdc,
-            sdc,
+            cdc: judged.cdc,
+            sdc: judged.sdc,
             regression: regressions
                 .into_iter()
                 .rfind(|r| r.completed && !r.cancelled),
-            monte_carlo: monte_carlo
-                .into_iter()
-                .rfind(|r| r.completed && !r.cancelled),
+            monte_carlo: match analog {
+                Some(analog) => analog.monte_carlo.clone(),
+                None => monte_carlo
+                    .into_iter()
+                    .rfind(|r| r.completed && !r.cancelled),
+            },
         };
         let mut page = Page::default();
         review.write(&mut page, &warnings);
         let html = page.finish(&Head {
             top: self.subject.top(),
+            marker: marker(project),
             is_ready: ready_for_tapeout,
-            verdict: verdict(&checklist),
+            verdict: judged.checklist.verdict(),
             footer: format!(
                 "Generated by OpenHIGHWAY {} on {}.",
                 env!("CARGO_PKG_VERSION"),
@@ -200,13 +199,47 @@ impl Trr {
         })
     }
 
+    fn judge_digital(
+        &self,
+        workspace: &Workspace,
+        layout: Option<&Layout>,
+        warnings: &mut Vec<String>,
+    ) -> Judged {
+        let assessed = self.subject.assess(workspace, layout, warnings);
+        // They count in any case, so that a report never contradicts a package.
+        let (cdc, sdc) = (assessed.audits.cdc.ok(), assessed.audits.sdc.ok());
+        Judged {
+            checklist: assessed.checklist,
+            evidence: assessed.evidence,
+            analog: None,
+            cdc: cdc.filter(|_| self.request.include_cdc_audit),
+            sdc: sdc.filter(|_| self.request.include_sdc_audit),
+        }
+    }
+
+    fn judge_analog(&self, warnings: &mut Vec<String>) -> Judged {
+        let (evidence, checklist) = self.subject.assess_analog(warnings);
+        // Circuits have neither clock domains nor timing constraints.
+        if self.request.include_cdc_audit || self.request.include_sdc_audit {
+            let note = "The audits of clock domains and constraints are for digital designs only.";
+            warnings.push(note.into());
+        }
+        Judged {
+            checklist,
+            evidence: Evidence::default(),
+            analog: Some(evidence),
+            cdc: None,
+            sdc: None,
+        }
+    }
+
     /// A picture of the final layout, or else of the last stage that has one.
-    fn snapshot(&self, layout: Option<&Layout>, warnings: &mut Vec<String>) -> Option<Snapshot> {
+    fn snapshot(&self, layout: Option<&String>, warnings: &mut Vec<String>) -> Option<Snapshot> {
         let root = &self.subject.workspace_root;
         let stages = stage_checkpoints(root, &self.request.project.id).unwrap_or_default();
         let stages = stages.into_iter().rev();
         let others = stages.flat_map(|stage| [stage.gds_path, stage.def_path]);
-        let candidates = layout.map(|layout| layout.path.clone()).into_iter();
+        let candidates = layout.cloned().into_iter();
         for candidate in candidates.chain(others.flatten()) {
             match snapshot::draw(&self.layouts, &candidate) {
                 Ok(snapshot) => return Some(snapshot),
@@ -217,148 +250,39 @@ impl Trr {
     }
 }
 
-/// Adds the result of an audit to the checklist. An audit that is not possible is a missing check.
-fn add_row<T>(
-    checklist: &mut Vec<TapeoutChecklistItem>,
-    name: &str,
-    audit: Result<T>,
-    judge: impl Fn(&T) -> (Status, String),
-) -> Option<T> {
-    let (status, detail) = match &audit {
-        Ok(audit) => judge(audit),
-        Err(e) => (Status::Missing, format!("The audit was not possible: {e}")),
-    };
-    checklist.push(TapeoutChecklistItem {
-        name: name.into(),
-        status: name_of(status).into(),
-        detail,
-    });
-    audit.ok()
+/// The element that tells which project a report is about.
+fn marker(project: &ProjectManifest) -> String {
+    let ProjectManifest {
+        id,
+        backend_id,
+        pdk,
+        top_module,
+        ..
+    } = project;
+    format!(
+        "<meta name=\"{MARKER}\" content=\"{}\" data-project=\"{}\" data-backend=\"{}\" data-pdk=\"{}\">",
+        escape(top_module.trim()),
+        escape(id),
+        escape(backend_id),
+        escape(pdk.trim())
+    )
 }
 
-fn judge(severities: impl Iterator<Item = DiagnosticSeverity>) -> Status {
-    let severities: Vec<DiagnosticSeverity> = severities.collect();
-    if severities.contains(&DiagnosticSeverity::Error) {
-        Status::Fail
-    } else if severities.contains(&DiagnosticSeverity::Warning) {
-        Status::Warn
-    } else {
-        Status::Pass
-    }
-}
-
-fn judge_crossings(audit: &CdcAuditResponse) -> (Status, String) {
-    let status = judge(audit.violations.iter().map(|v| v.severity));
-    let is_error = |severity| severity == DiagnosticSeverity::Error;
-    let errors = audit
-        .violations
-        .iter()
-        .filter(|v| is_error(v.severity))
-        .count();
-    let crossings: u64 = audit
-        .matrix
-        .iter()
-        .map(|c| u64::from(c.crossing_count))
-        .sum();
-    let detail = format!(
-        "Clocks: {}. Signals between them: {crossings}. Errors: {errors}. Warnings: {}.",
-        audit.clocks.len(),
-        audit.violations.len() - errors
-    );
-    (status, detail)
-}
-
-/// What the checklist comes to, in one sentence.
-fn verdict(checklist: &[TapeoutChecklistItem]) -> String {
-    let with = |status: Status| {
-        let items = checklist
-            .iter()
-            .filter(|item| item.status == name_of(status));
-        items.map(|item| item.name.as_str()).collect::<Vec<_>>()
-    };
-    let (failed, missing) = (with(Status::Fail), with(Status::Missing));
-    match (&failed[..], &missing[..]) {
-        ([], []) => "Ready for tapeout: every check has passed or has only warnings.".into(),
-        ([], _) if !is_ready(checklist) => {
-            "Not ready for tapeout: there is no final layout.".into()
-        }
-        ([], missing) => format!(
-            "Ready for tapeout as far as it was checked. Not checked: {}.",
-            missing.join(", ")
-        ),
-        (failed, _) => format!("Not ready for tapeout. Failed: {}.", failed.join(", ")),
-    }
-}
-
-/// The latest report about a design in the outputs of a workspace.
-pub(crate) fn latest_report(root: &Path, top: &str) -> Option<String> {
-    let files = matches(root, &format!("{OUTPUTS_DIR}/*{EXTENSION}"));
-    let files = files.into_iter().filter(|file| {
-        let name = file.rsplit('/').next().unwrap_or_default();
-        is_default_name(name, top) || is_about(&root.join(file), top)
-    });
+/// The latest report about a project in the outputs of a workspace. Projects may have top modules
+/// with the same name, so the name of a file says nothing.
+pub(crate) fn latest_report(root: &Path, project: &ProjectManifest) -> Option<String> {
+    let own = format!("{OUTPUTS_DIR}/{}/*{EXTENSION}", project_slug(&project.id));
+    let files = [own, format!("{OUTPUTS_DIR}/*{EXTENSION}")];
+    let files = files.iter().flat_map(|pattern| matches(root, pattern));
+    let marker = marker(project);
+    let files = files.filter(|file| has_marker(&root.join(file), &marker));
     let files = files.filter_map(|file| Some((modified(&root.join(&file))?, file)));
     Some(files.max()?.1)
 }
 
-/// `<top>_trr_20261224_183000.html`
-fn is_default_name(name: &str, top: &str) -> bool {
-    let time = name
-        .strip_prefix(top)
-        .and_then(|name| name.strip_prefix("_trr_"));
-    let time = time.and_then(|name| name.strip_suffix(EXTENSION));
-    time.and_then(|time| time.split_once('_'))
-        .is_some_and(|(day, time)| {
-            let is_number = |text: &str| text.bytes().all(|b| b.is_ascii_digit());
-            (day.len(), time.len()) == (8, 6) && is_number(day) && is_number(time)
-        })
-}
-
-/// Whether a page is a report about a design, whatever its name.
-fn is_about(path: &Path, top: &str) -> bool {
+fn has_marker(path: &Path, marker: &str) -> bool {
     let mut start = Vec::new();
     let file = std::fs::File::open(path);
     let read = file.and_then(|file| file.take(MARKER_BYTES).read_to_end(&mut start));
-    let marker = format!("<meta name=\"{MARKER}\" content=\"{}\">", page::escape(top));
-    read.is_ok() && String::from_utf8_lossy(&start).contains(&marker)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reports_are_known_by_their_name() {
-        assert!(is_default_name("top_trr_20261224_183000.html", "top"));
-        for other in [
-            "top_trr_20261224_1830.html",
-            "top_trr_x_trr_20261224_183000.html",
-            "top_2_trr_20261224_183000.html",
-            "top_trr_20261224_183000.zip",
-        ] {
-            assert!(!is_default_name(other, "top"), "{other}");
-        }
-    }
-
-    #[test]
-    fn the_verdict_names_what_is_open() {
-        let list = |statuses: [&str; 3]| -> Vec<TapeoutChecklistItem> {
-            let names = ["Final GDSII", "DRC Clean", "LVS Clean"];
-            let items = names.iter().zip(statuses);
-            let items = items.map(|(name, status)| TapeoutChecklistItem {
-                name: name.to_string(),
-                status: status.into(),
-                detail: String::new(),
-            });
-            items.collect()
-        };
-        let clean = verdict(&list(["pass", "warn", "pass"]));
-        assert!(clean.starts_with("Ready for tapeout: "));
-        let partly = verdict(&list(["pass", "missing", "pass"]));
-        assert!(partly.ends_with("Not checked: DRC Clean."));
-        let failed = verdict(&list(["pass", "fail", "missing"]));
-        assert_eq!(failed, "Not ready for tapeout. Failed: DRC Clean.");
-        let early = verdict(&list(["missing"; 3]));
-        assert_eq!(early, "Not ready for tapeout: there is no final layout.");
-    }
+    read.is_ok() && String::from_utf8_lossy(&start).contains(marker)
 }

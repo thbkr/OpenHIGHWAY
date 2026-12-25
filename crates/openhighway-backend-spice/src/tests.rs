@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::Limit;
-use crate::netlist::{Contents, adapt_export, testbench};
+use crate::netlist::{Contents, adapt_export, has_supply, testbench, uses_supply};
 use crate::results::{Outputs, corner_metrics, parse_log};
 use crate::setup::Setup;
 use chrono::Utc;
@@ -101,6 +101,88 @@ fn corner_names_define_the_operating_condition() {
         "tt_25c_1v8_x",
     ] {
         assert!(Corner::parse(name, 1.8, 10.0).is_err(), "accepted: {name}");
+    }
+}
+
+#[test]
+fn the_usual_supply_depends_on_the_pdk() {
+    let supplies = |pdk: &str, settings: &[(&str, serde_json::Value)]| {
+        let mut project = with(settings);
+        project.pdk = pdk.into();
+        if !settings.iter().any(|(key, _)| *key == "vdd_v") {
+            project.config.remove("vdd_v");
+        }
+        let sweep = Sweep::of(&project, &SpiceBackend::new().config_schema()).unwrap();
+        let supplies = sweep.corners.iter().map(|corner| corner.voltage_v);
+        supplies.collect::<Vec<_>>()
+    };
+    // In the order tt, ss, ff.
+    assert_eq!(supplies("gf180mcuD", &[]), [3.3, 3.0, 3.6]);
+    assert_eq!(supplies("gf180mcuC", &[]), [3.3, 3.0, 3.6]);
+    assert_eq!(supplies("sky130A", &[]), [1.8, 1.62, 1.98]);
+    assert_eq!(
+        supplies("gf180mcuD", &[("vdd_v", json!(""))]),
+        [3.3, 3.0, 3.6]
+    );
+    assert_eq!(
+        supplies("gf180mcuD", &[("vdd_v", json!(3.3))]),
+        [3.3, 3.0, 3.6]
+    );
+    // What the project tells comes first.
+    let settings = [("vdd_v", json!(5)), ("supply_tolerance_pct", json!("4"))];
+    assert_eq!(supplies("gf180mcuD", &settings), [5.0, 4.8, 5.2]);
+    assert_eq!(supplies("gf180mcuD", &settings[..1]), [5.0, 4.5, 5.5]);
+    assert_eq!(supplies("gf180mcuD", &settings[1..]), [3.3, 3.168, 3.432]);
+}
+
+#[test]
+fn netlists_tell_where_their_supply_comes_from() {
+    for netlist in [
+        "Vdd vdd 0 {VDD}",
+        "Vdd vdd 0 dc 'VDD'",
+        "Vsup vdd 0 dc=vdd",
+        "Vdd vdd 0 pwl(0 0 1u {VDD*0.9})",
+        "V1 vdd 0\n+ VDD",
+        ".param half = VDD / 2\nVcm cm 0 {half}",
+        ".param half='vdd/2'",
+        "X1 a b regulator vin=vdd",
+        "X1 a b regulator vin=2*vdd",
+        "B1 out 0 V={v(in) > VDD/2 ? VDD : 0}",
+        ".if (vdd == 3)\n.param x={vdd}\n.endif",
+    ] {
+        assert!(uses_supply(netlist), "{netlist}");
+    }
+    for netlist in [
+        "Vdd VDD 0 1.8",
+        ".param VDD=1.8\nVsup avdd 0 1.8",
+        ".param vdd = 1.8",
+        "* the supply is {VDD}\nVsup avdd 0 1.8",
+        ".subckt amp in out vdd vss w=1u\nM1 out in vdd vdd pmos w='w'\n.ends",
+        "X1 in out VDD 0 amp vdd=1.8",
+        "B1 out 0 V={v(vdd)/2 + v(out,vdd)}",
+        "Vsup avdd 0 {AVDD}",
+        "Vsup avdd 0 {vdd_core}",
+        ".include \"vdd.spice\"",
+        ".meas tran delay trig v(out) val='VDD/2' rise=1",
+        ".control\nlet x = {vdd}\n.endc",
+    ] {
+        assert!(!uses_supply(netlist), "{netlist}");
+    }
+    for netlist in [
+        "Vdd vdd 0 1.8",
+        "vsup a 0 dc=3.3 ac 1",
+        "V1 a 0 pwl(0 0 1u 1)",
+    ] {
+        assert!(has_supply(netlist), "{netlist}");
+    }
+    for netlist in [
+        "Vin in 0 dc 0 ac 1",
+        "Vin in 0 ac 1",
+        "Vsense a b 0v",
+        "Vin in 0 sin(0 1 1k)",
+        "R1 a 0 1k",
+    ] {
+        assert!(!has_supply(netlist), "{netlist}");
     }
 }
 
@@ -551,6 +633,45 @@ mod flow {
         assert_eq!(summary["failed_corners"], json!(["ss_125c"]));
         assert_eq!(summary["ranges"]["dc_gain_db"]["min_corner"], "ss_125c");
         assert!(ws.0.join(".openhighway-work/amp-1/summary.json").is_file());
+    }
+
+    /// A testbench with a supply of its own.
+    pub(super) const FIXED_SUPPLY: &str = "Vsup vdd 0 1.8\nRload vdd 0 1k\n.op\n";
+
+    #[tokio::test]
+    async fn corners_warn_about_a_supply_that_stays_the_same() {
+        let warning = "The corners have different supplies (1.62 V, 1.8 V, 1.98 V), but the netlist does not use the parameter VDD";
+        let ws = Workspace::new("supply", FIXED_SUPPLY);
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        for node in ["netlist", "sim_tt_25c", "sim_ss_125c", "sim_ff_m40c"] {
+            let warned = NodeStatus::SucceededWithWarnings;
+            assert_eq!(done.statuses[node], warned, "{node}");
+            let mut logs = done
+                .logs
+                .iter()
+                .filter(|l| l.node_id.as_deref() == Some(node));
+            assert!(logs.any(|l| l.text.starts_with(warning)), "{node}");
+        }
+        let extra = &done.record.metrics.extra[SUPPLY_WARNING_KEY];
+        assert!(extra.as_str().unwrap().starts_with(warning));
+
+        // The same supply in all corners is what the project asks for.
+        let project = ws.project(&[("supply_tolerance_pct", json!(0))]);
+        let done = run(&ws, project).await;
+        assert_eq!(done.statuses["sim_ss_125c"], NodeStatus::Succeeded);
+        assert!(!done.record.metrics.extra.contains_key(SUPPLY_WARNING_KEY));
+
+        // The file with the supply is not among the sources.
+        let varied = FIXED_SUPPLY.replace("1.8", "{VDD}");
+        std::fs::write(ws.0.join("spice/supply.inc"), varied).unwrap();
+        std::fs::write(
+            ws.0.join("spice/opamp_top.spice"),
+            "Vref ref 0 1.2\n.include supply.inc\n",
+        )
+        .unwrap();
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(!done.has_log("different supplies"), "{:#?}", done.logs);
     }
 
     #[tokio::test]

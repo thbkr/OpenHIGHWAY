@@ -3,7 +3,7 @@
 use openhighway_core::{CoreError, LogSeverity, LvsMismatch, LvsResult, Result, RunLvsRequest};
 use openhighway_rtl::lexer::is_identifier;
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
-use openhighway_workspace::{Workspace, is_plain_path, save_outputs, work_dir};
+use openhighway_workspace::{Workspace, is_plain_path, project_slug, save_outputs, work_dir};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
@@ -18,8 +18,6 @@ use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
 const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 /// Mismatches that are returned. All of them are in the report.
 const MAX_MISMATCHES: usize = 200;
-/// Directory in `outputs/`.
-const OUTPUT: &str = "lvs";
 
 /// Shell function that prints the given directory, which it creates, or one next to it if another
 /// user has created that one, such as `root` in a container.
@@ -89,6 +87,17 @@ const NO_PDK: i32 = 94;
 const NO_CELLS: i32 = 95;
 const NOTHING_EXTRACTED: i32 = 96;
 const NOT_COMPARED: i32 = 97;
+
+/// Tells that nobody has looked inside of the macros, if there are any.
+pub(crate) fn black_boxes(finished: &Finished) -> String {
+    let names = finished.value("macros").unwrap_or_default().trim();
+    match names.replace(' ', ", ") {
+        names if names.is_empty() => names,
+        names => format!(
+            " Macros are black boxes, so only what is connected to them has been compared: {names}."
+        ),
+    }
+}
 
 /// Lines of Magic and Netgen that say nothing about the progress. There are thousands of them.
 pub(crate) fn is_noise(line: &str) -> bool {
@@ -227,9 +236,11 @@ impl Lvs {
             .flatten()
             .cloned()
             .collect();
+        let macros = self.macro_descriptions();
         // What is on the server only does not have to be sent there.
         let local = given
             .into_iter()
+            .chain(macros.iter().cloned())
             .filter(|path| self.workspace_root.join(path).is_file());
         runtime.sync_inputs(&local.collect::<Vec<_>>()).await?;
         let prepared = Script {
@@ -283,22 +294,26 @@ impl Lvs {
         let (gds, netlist) = (file("gds"), file("netlist"));
         let name = format!("{top}_lvs.rpt");
         let report = format!("{}/{name}", self.dir);
-        let (runtime, compared) = self.compare(&gds, &netlist, &report, cancel, log).await?;
+        let compared = self.compare(&gds, &netlist, &macros, &report, cancel, log);
+        let (runtime, compared) = compared.await?;
         // Not always where it was supposed to go.
         let report = compared.value("report").unwrap_or(&report).to_string();
         let local = self.workspace_root.join(&report);
         runtime.fetch_artifact_to_local(&report, &local).await?;
         let (root, copy) = (self.workspace_root.clone(), name.clone());
         let from = PathBuf::from(&report);
+        // Other projects may have a design of the same name.
+        let output = project_slug(&self.request.project.id);
         let read = move || -> Result<(String, Option<String>)> {
             let text = String::from_utf8_lossy(&std::fs::read(root.join(&from))?).into_owned();
-            Ok((text, save_outputs(&root, OUTPUT, &[(from, copy)])?))
+            Ok((text, save_outputs(&root, &output, &[(from, copy)])?))
         };
         let (text, saved) = blocking(read).await?;
 
         let mut result = parse_report(&text);
         result.pdk_mapped = Some(self.pdk.into());
         result.report_path = Some(saved.map_or(report, |dir| format!("{dir}/{name}")));
+        result.detail += &black_boxes(&compared);
         if !result.passed {
             if compared.value("pins") == Some("0") {
                 result.detail += &format!(
@@ -316,11 +331,20 @@ impl Lvs {
         Ok(result)
     }
 
+    /// LEF files of the macros, which are black boxes.
+    fn macro_descriptions(&self) -> Vec<String> {
+        let macros = self.request.project.macros.iter();
+        let files = macros.map(|reference| reference.lef_path.trim());
+        let files = files.filter(|file| !file.is_empty() && is_plain_path(file));
+        files.map(String::from).collect()
+    }
+
     /// Runs Magic and Netgen, where they are installed.
     async fn compare(
         &self,
         gds: &str,
         netlist: &str,
+        macros: &[String],
         report: &str,
         cancel: &CancellationToken,
         log: &mut LiveLog,
@@ -336,6 +360,7 @@ impl Lvs {
                     ("LVS_GDS", gds),
                     ("LVS_NETLIST", netlist),
                     ("LVS_PDK", self.pdk),
+                    ("LVS_LEFS", &macros.join(" ")),
                     ("LVS_REPORT", report),
                 ]
                 .map(|(name, value)| (name.to_string(), value.to_string()))

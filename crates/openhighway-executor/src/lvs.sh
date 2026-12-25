@@ -3,6 +3,8 @@
 # LVS_TOP      Name of the design in both files.
 # LVS_GDS, LVS_NETLIST  The files to compare.
 # LVS_PDK      Name of the PDK in open_pdks.
+# LVS_LEFS     LEF files of the macros. Those and the memories of the PDK are black boxes: only what is
+#              connected to their pins is compared.
 # LVS_REPORT   Where the report goes. It is the only file that is written to the workspace.
 
 netgen=
@@ -22,15 +24,42 @@ export LVS_GDS LVS_NETLIST
 
 enter_scratch
 
-# Transistors of the cells in the netlist. Prints each file that defines one that no other did.
+# The macros in the netlist, as their LEF files describe them. The first description counts.
+for lef in $LVS_LEFS "$PDKPATH"/libs.ref/*sram*/lef/*.lef; do
+  case $lef in /*) ;; *) lef=$root/$lef ;; esac
+  if [ -f "$lef" ]; then echo "$lef"; fi
+done > lefs
 awk '
   FILENAME == ARGV[1] { if (NF > 1) used[$1]; next }
+  $1 == "MACRO" && ($2 in used) { macro = $2; delete used[macro]; print macro > "macros" }
+  macro != "" { print }
+  $1 == "END" && $2 == macro { macro = "" }' "$LVS_NETLIST" $(cat lefs) /dev/null > macros.lef
+touch macros
+if [ -s macros ]; then say "macros:$(head -n 5 macros | tr '\n' ' ')"; fi
+# The same for Netgen, which takes the first bit of a bus in the netlist for the first one here. Magic
+# leaves out the exclamation mark of global nets.
+awk '
+  $1 == "MACRO" { macro = $2 }
+  $1 == "PIN" { pin = $2; sub(/!$/, "", pin); at = match(pin, /\[[0-9]+\]$/)
+    print macro, at ? substr(pin, 1, at - 1) : pin, at ? substr(pin, at + 1, RLENGTH - 2) : "-" }' macros.lef |
+  sort -k 1,1 -k 2,2 -k 3,3nr |
+  awk '
+    $1 != macro { if (macro != "") print ".ends"; macro = $1; print ".subckt " macro }
+    { print "+ " $2 ($3 == "-" ? "" : "[" $3 "]") }
+    BEGIN { print "* Macros" }
+    END { if (macro != "") print ".ends" }' > macros.spice
+sed 's/[.]\\\([^ ]*\)! *(/.\1 (/g' "$LVS_NETLIST" > global.v
+
+# Transistors of the other cells. Prints each file that defines one that no other did.
+awk '
+  FILENAME == ARGV[1] { is_macro[$1]; next }
+  FILENAME == ARGV[2] { if (NF > 1 && !($1 in is_macro)) used[$1]; next }
   FNR == 1 { is_printed = 0 }
   tolower($1) == ".subckt" && ($2 in used) {
     delete used[$2]
     if (!is_printed) { print FILENAME; is_printed = 1 }
-  }' "$LVS_NETLIST" "$PDKPATH"/libs.ref/*/spice/*.spice > libraries
-if [ ! -s libraries ]; then
+  }' macros "$LVS_NETLIST" "$PDKPATH"/libs.ref/*/spice/*.spice > libraries
+if [ ! -s libraries ] && [ ! -s macros ]; then
   say "cell:$(awk '/^[ \t]*[A-Za-z_][A-Za-z0-9_$]*[ \t]+[^ \t]+[ \t]*\([ \t]*(\.|$)/ && $1 != "module" { print $1; exit }' "$LVS_NETLIST")"
   exit 95
 fi
@@ -41,7 +70,7 @@ awk '
   tolower($1) == ".subckt" { cell = $2 }
   tolower($1) == ".subckt" || $1 == "+" {
     for (i = 2; i <= NF; i++) if ($i == "VNW" || $i == "VPW") print cell
-  }' $(cat libraries) | sort -u > cells_with_wells
+  }' $(cat libraries) /dev/null | sort -u > cells_with_wells
 awk '
   FILENAME == ARGV[1] { wells[$1]; next }
   function net(pin,   at) {
@@ -52,12 +81,14 @@ awk '
       high = net("VDD"); low = net("VSS")
       if (high != "" && low != "") sub(/[(]/, "(.VNW(" high "), .VPW(" low "), ")
     }
-    printf "%s%s", sep, $0; sep = ";" }' cells_with_wells RS=';' "$LVS_NETLIST" > netlist.v
+    printf "%s%s", sep, $0; sep = ";" }' cells_with_wells RS=';' global.v > netlist.v
 
 cat > extract.tcl <<'END'
 drc off
 gds rescale false
 gds readonly true
+# The layout of the macros is not read if there are cells of their names.
+if {[file size macros.lef]} { lef read macros.lef; gds noduplicates true }
 gds read $::env(LVS_GDS)
 load $::env(LVS_TOP)
 select top cell
@@ -82,10 +113,8 @@ say "pins:$(awk -v top="$LVS_TOP" '
 cat > compare.tcl <<'END'
 set layout [readnet spice layout.spice]
 set libraries [open libraries]
-set source -1
-foreach library [split [string trim [read $libraries]] "\n"] {
-  if {$source < 0} { set source [readnet spice $library] } else { readnet spice $library $source }
-}
+set source [readnet spice macros.spice]
+foreach library [split [string trim [read $libraries]] "\n"] { readnet spice $library $source }
 readnet verilog netlist.v $source
 set pdk $::env(PDK)
 lvs "$layout $::env(LVS_TOP)" "$source $::env(LVS_TOP)" $::env(PDKPATH)/libs.tech/netgen/${pdk}_setup.tcl report

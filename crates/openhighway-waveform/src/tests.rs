@@ -581,9 +581,56 @@ fn links_out_of_the_workspace_are_refused() {
     }
 }
 
+fn write_project(ws: &TestWorkspace, path: &str, id: &str) {
+    let project = serde_json::json!({
+        "id": id, "name": id, "domain": "digital", "pdk": "sky130hd", "backend_id": "orfs",
+        "top_module": "top", "source_files": [], "target": { "kind": "local" }, "config": {},
+        "macros": [], "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z"
+    });
+    ws.write(path, project.to_string());
+}
+
+/// All testbenches write `dump.vcd`.
+#[test]
+fn waveforms_of_other_projects_are_left_out() {
+    let ws = TestWorkspace::new("projects");
+    for dir in [
+        "a".into(),
+        "a/sub".into(),
+        "b".into(),
+        "outputs/a".into(),
+        "outputs/run-1".into(),
+        "outputs/run-2".into(),
+        format!("{}/sim", work_dir("a")),
+        format!("{}/sim", work_dir("b")),
+    ] {
+        ws.write(&format!("{dir}/dump.vcd"), "$end");
+    }
+    let paths = |id: &str| {
+        let mut found = ws.store().list(id).unwrap();
+        found.sort_by(|a, b| a.path.cmp(&b.path));
+        found.into_iter().map(|w| w.path).collect::<Vec<_>>()
+    };
+    let own = ".openhighway-work/a/sim/dump.vcd";
+    // Nobody knows whose the others are.
+    assert_eq!(paths("a"), [own, "outputs/a/dump.vcd"]);
+    write_project(&ws, "a/a.json", "a");
+    let of_a = [own, "a/dump.vcd", "a/sub/dump.vcd", "outputs/a/dump.vcd"];
+    assert_eq!(paths("a"), of_a);
+    let of_b = ".openhighway-work/b/sim/dump.vcd";
+    assert_eq!(paths("b"), [of_b]);
+    write_project(&ws, "b/b.json", "b");
+    assert_eq!(paths("b"), [of_b, "b/dump.vcd"]);
+    write_project(&ws, "a/sub/c.json", "c");
+    assert_eq!(paths("a"), [own, "a/dump.vcd", "outputs/a/dump.vcd"]);
+    write_project(&ws, "a/d.json", "d");
+    assert_eq!(paths("a"), [own, "outputs/a/dump.vcd"]);
+}
+
 #[test]
 fn discovers_waveforms_of_the_project_and_the_workspace() {
     let ws = TestWorkspace::new("discover");
+    write_project(&ws, "p1.json", "p1");
     let work = work_dir("p1");
     ws.write(
         &format!("{work}/sim_tt/tran.raw"),

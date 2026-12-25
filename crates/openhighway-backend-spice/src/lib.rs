@@ -30,6 +30,9 @@ pub(crate) const SUMMARIZE_NODE: &str = "summarize";
 pub const SUMMARY_KEY: &str = "corner_summary";
 /// `RunMetrics::extra` key telling what was simulated: the schematic, or the extracted layout.
 pub const SIM_VIEW_KEY: &str = "sim_view";
+/// `RunMetrics::extra` key with a warning, if the corners should have different supplies, but the
+/// circuit has the same one in all of them.
+pub const SUPPLY_WARNING_KEY: &str = "supply_warning";
 
 pub struct SpiceBackend;
 
@@ -90,14 +93,15 @@ impl FlowBackend for SpiceBackend {
                     ConfigField {
                         key: "vdd_v".into(),
                         label: "Nominal Supply (VDD)".into(),
-                        description: "Nominal supply voltage. Netlists refer to the supply of the corner as {VDD}".into(),
+                        description: "Nominal supply voltage, by default 3.3 V for gf180mcuD and 1.8 V for other PDKs. Netlists refer to the supply of the corner as {VDD}".into(),
                         field_type: ConfigFieldType::Float {
                             min: Some(0.5),
                             max: Some(5.0),
                             step: Some(0.1),
                         },
-                        required: true,
-                        default_value: Some(json!(1.8)),
+                        required: false,
+                        // It depends on the PDK, which is not known here.
+                        default_value: None,
                         unit: Some("V".into()),
                         advanced: false,
                     },
@@ -125,13 +129,13 @@ impl FlowBackend for SpiceBackend {
                     field(
                         "supply_tolerance_pct",
                         "Supply Tolerance",
-                        "How far ss corners are below and ff corners above the nominal supply",
+                        "How far ss corners are below and ff corners above the nominal supply. By default 10 %, or 3.0 V to 3.6 V for gf180mcuD",
                         ConfigFieldType::Float {
                             min: Some(0.0),
                             max: Some(50.0),
                             step: Some(1.0),
                         },
-                        Some(json!(10.0)),
+                        None,
                         Some("%"),
                     ),
                 ],

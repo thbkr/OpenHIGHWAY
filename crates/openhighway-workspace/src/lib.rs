@@ -8,6 +8,7 @@
 //! - [`load_monte_carlo`], [`save_monte_carlo`]: the same for its Monte Carlo analyses.
 //! - [`load_regressions`], [`save_regression`]: the same for its regressions.
 //! - [`load_auto_tunes`], [`save_auto_tune`]: the same for its auto-tuner.
+//! - [`ProjectDirs`]: which files belong to a project, among several in a workspace.
 //! - [`RunLog`], [`load_run_log`]: the logs of runs, which stay when the results are deleted.
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
@@ -29,6 +30,7 @@ mod maps;
 mod monte_carlo;
 mod outputs;
 mod paths;
+mod project_dirs;
 mod projects;
 mod recent;
 mod regressions;
@@ -49,8 +51,9 @@ pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
     is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
-    portable as portable_path, work_dir,
+    portable as portable_path, project_slug, work_dir,
 };
+pub use project_dirs::ProjectDirs;
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;

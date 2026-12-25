@@ -19,16 +19,23 @@ use std::collections::BTreeMap;
 use crate::config::{
     self, Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
 };
-use crate::netlist::{Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench};
+use crate::netlist::{
+    Contents, EXPORTED, adapt_export, has_supply, is_netlist, path_from, testbench, uses_supply,
+};
 use crate::post_layout::{self, Source, extracted_netlist};
 use crate::results::{
     self, NON_SATURATED, Outputs, corner_metrics, field_of, parse_log, quantities,
 };
-use crate::{NETLIST_NODE, SIM_VIEW_KEY, SUMMARIZE_NODE, SUMMARY_KEY, SpiceBackend};
+use crate::{
+    NETLIST_NODE, SIM_VIEW_KEY, SUMMARIZE_NODE, SUMMARY_KEY, SUPPLY_WARNING_KEY, SpiceBackend,
+};
 
 pub(crate) const LOG: &str = "ngspice.log";
 pub(crate) const AC_RAW: &str = "ac.raw";
 const SUMMARY_JSON: &str = "summary.json";
+
+/// Starts the line of a testbench that tells why its corners have the same supply.
+const SUPPLY_COMMENT: &str = "* supply: ";
 
 /// Links the PDK into the run directory. Arguments: link, PDK, configured PDK root (may be
 /// empty), and whether the PDK is required.
@@ -219,7 +226,8 @@ impl ExecutableBackend for SpiceBackend {
         let sweep = self.sweep(&ctx.project)?;
         match node.id.as_str() {
             NETLIST_NODE => {
-                let warning = write_testbench(ctx, &sweep, &work_dir(&ctx.project)).await?;
+                let warning =
+                    write_testbench(ctx, &sweep, &sweep.corners, &work_dir(&ctx.project)).await?;
                 Ok(NodeOutcome {
                     warnings: warning.is_some(),
                     metrics: None,
@@ -287,13 +295,15 @@ impl ExecutableBackend for SpiceBackend {
     async fn prepare_monte_carlo(
         &self,
         ctx: &ExecContext,
-        _request: &MonteCarloRequest,
+        request: &MonteCarloRequest,
         dir: &str,
     ) -> Result<Option<String>> {
         let sweep = self.sweep(&ctx.project)?;
         let inputs = inputs(&ctx.project, &sweep);
         ctx.runtime.sync_inputs(&inputs).await?;
-        write_testbench(ctx, &sweep, dir).await
+        // All trials have the same supply, which should be that of the corner.
+        let corners = [sweep.nominal()?, sweep.corner(&request.corner)?];
+        write_testbench(ctx, &sweep, &corners, dir).await
     }
 
     async fn run_trial(
@@ -343,7 +353,12 @@ fn sim_view(sweep: &Sweep) -> (String, serde_json::Value) {
 /// What the `netlist` node does: exports the schematic if there is one, and adds what is missing to
 /// run it. The testbench goes to `dir`, for all simulations in directories below it. Returns a
 /// warning that was also logged.
-async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<Option<String>> {
+async fn write_testbench(
+    ctx: &ExecContext,
+    sweep: &Sweep,
+    corners: &[Corner],
+    dir: &str,
+) -> Result<Option<String>> {
     let project = &ctx.project;
     let link = format!("{dir}/{PDK_LINK}");
     let root = sweep.pdk_root.as_deref().unwrap_or_default();
@@ -393,6 +408,7 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<
         });
     }
 
+    let has_fixed_supply = has_fixed_supply(ctx, &files).await?;
     let top = &project.top_module;
     let files = match &sweep.extracted {
         Some(extracted) => {
@@ -403,14 +419,30 @@ async fn write_testbench(ctx: &ExecContext, sweep: &Sweep, dir: &str) -> Result<
             .map(|file| path_from(dir, &file.path))
             .collect(),
     };
-    let (text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
+    let (mut text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
+    let mut warnings: Vec<String> = warning.into_iter().collect();
+    if has_fixed_supply
+        && !uses_supply(&text)
+        && let Some(warning) = Sweep::fixed_supply(corners)
+    {
+        // For the simulations.
+        text = format!("{SUPPLY_COMMENT}{warning}\n{text}");
+        warnings.push(warning);
+    }
     let path = format!("{dir}/{TESTBENCH}");
     ctx.runtime.write_text_file(&path, &text).await?;
     ctx.log(LogSeverity::Info, format!("Wrote {path}")).await;
-    if let Some(warning) = &warning {
+    for warning in &warnings {
         ctx.log(LogSeverity::Warning, warning).await;
     }
-    Ok(warning)
+    Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
+}
+
+/// Whether the netlists have a supply that is not the one of the corner.
+async fn has_fixed_supply(ctx: &ExecContext, files: &[Source]) -> Result<bool> {
+    let files = post_layout::with_included(ctx, files).await?;
+    let has = |what: fn(&str) -> bool| files.iter().any(|file| what(&file.text));
+    Ok(has(has_supply) && !has(uses_supply))
 }
 
 /// The schematic to export. Others are cells used by it, which Xschem finds itself.
@@ -476,12 +508,21 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
         ctx.log(LogSeverity::Warning, text).await;
     }
     show_results(ctx, &dir).await?;
+    let mut extra = BTreeMap::from([sim_view(sweep)]);
+    let testbench = format!("{}/{TESTBENCH}", work_dir(&ctx.project));
+    let testbench = read_if_exists(ctx, &testbench).await?.unwrap_or_default();
+    let mut lines = testbench.lines();
+    let supply_warning = lines.find_map(|line| line.strip_prefix(SUPPLY_COMMENT));
+    if let Some(warning) = supply_warning {
+        ctx.log(LogSeverity::Warning, warning).await;
+        extra.insert(SUPPLY_WARNING_KEY.into(), json!(warning));
+    }
     Ok(NodeOutcome {
-        warnings: !metrics.passed,
+        warnings: !metrics.passed || supply_warning.is_some(),
         metrics: Some(RunMetrics {
             digital: None,
             analog_corners: vec![metrics],
-            extra: BTreeMap::from([sim_view(sweep)]),
+            extra,
         }),
     })
 }

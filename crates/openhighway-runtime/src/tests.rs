@@ -210,6 +210,38 @@ async fn docker_cancel_stops_the_container() {
     assert!(calls.contains(&format!("stop -t 5 {name}")), "{calls}");
 }
 
+#[tokio::test]
+async fn containers_of_dead_applications_are_removed() {
+    let dir = TempDir::new();
+    let docker = fake_docker(&dir.0);
+    let mut child = std::process::Command::new("true").spawn().unwrap();
+    let dead = child.id();
+    child.wait().unwrap();
+    let mut sleeper = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let (alive, host) = (sleeper.id(), &*orphans::HOST);
+    let containers = format!(
+        "openhighway-{dead}-1a-0\t{host}\nopenhighway-{dead}-1a-1\t\nopenhighway-{dead}-1a-2\t{host}\n\
+         openhighway-{dead}-1a-3\tanother computer\nopenhighway-{alive}-1a-0\t{host}\nopenhighway-ui\t\n"
+    );
+    std::fs::write(dir.0.join("containers"), containers).unwrap();
+    std::fs::write(dir.0.join("vanished"), format!("openhighway-{dead}-1a-2\n")).unwrap();
+    let removed = orphans::remove_orphans(&docker).await;
+    sleeper.kill().unwrap();
+    sleeper.wait().unwrap();
+    assert_eq!(removed.unwrap(), 2);
+    let calls = std::fs::read_to_string(dir.0.join("calls")).unwrap();
+    let removals: Vec<&str> = calls.lines().filter(|l| l.starts_with("rm ")).collect();
+    let expected = [0, 1, 2].map(|n| format!("rm -f -v openhighway-{dead}-1a-{n}"));
+    assert_eq!(removals, expected);
+
+    // Without Docker, there is nothing to remove.
+    let missing = orphans::remove_orphans(&dir.0.join("none")).await;
+    assert!(missing.is_err());
+}
+
 /// Needs a Docker daemon and `docker pull busybox`.
 #[tokio::test]
 #[ignore = "requires a running Docker daemon with busybox:latest"]

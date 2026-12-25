@@ -152,6 +152,14 @@ pub(crate) async fn cancel_job(jobs: &ActiveJobs, project_id: &str) -> bool {
     job.is_some()
 }
 
+/// Waits for the end of the job of a project if it is being stopped already.
+async fn wait_for_cancelled(jobs: &ActiveJobs, project_id: &str) {
+    let job = lock(jobs).get(project_id).cloned();
+    if let Some(job) = job.filter(|job| job.cancel.is_cancelled()) {
+        let _ = tokio::time::timeout(CANCEL_WAIT, job.ended.cancelled()).await;
+    }
+}
+
 /// Releases a project when its extraction or cleanup ends, even if nobody waits for it any more.
 struct Claim {
     projects: Projects,
@@ -637,7 +645,8 @@ impl RunManager {
         let simulation = Simulation::new(request, root.clone())?;
         let project_id = simulation.request().project.id.clone();
         let cancel = self.stopping.child_token();
-        let _simulating = {
+        wait_for_cancelled(&self.simulating, &project_id).await;
+        let simulating = {
             let mut simulating = lock(&self.simulating);
             self.require_not_cleaning(&project_id)?;
             // Simulations of one project share a directory.
@@ -649,10 +658,17 @@ impl RunManager {
             JobClaim::new(&self.simulating, &mut simulating, &project_id, &cancel)
         };
         let hub = Arc::clone(&self.hub);
-        let mut log = LiveLog::create("sim", hub, &project_id, root).await;
-        let outcome = simulation
-            .run(&cancel, rtl_sim::timeout(), &mut log)
-            .await?;
+        // If nobody waits for it any more, it is stopped in an orderly way, so that no container and
+        // no incomplete waveform is left.
+        let _stop = cancel.clone().drop_guard();
+        let task = tokio::spawn(async move {
+            let _simulating = simulating;
+            let mut log = LiveLog::create("sim", hub, &project_id, root).await;
+            simulation.run(&cancel, rtl_sim::timeout(), &mut log).await
+        });
+        let outcome = task
+            .await
+            .map_err(|e| CoreError::Runtime(format!("internal error: {e}")))??;
         if self.stopping.is_cancelled() {
             return Err(CoreError::Cancelled);
         }

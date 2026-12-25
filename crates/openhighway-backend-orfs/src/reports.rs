@@ -138,12 +138,29 @@ fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> Digi
         wns_ns: slack("timing__setup__ws"),
         tns_ns: slack("timing__setup__tns"),
         hold_wns_ns: slack("timing__hold__ws"),
-        fmax_mhz: latest("timing__fmax").map(|hz| hz / 1e6),
+        fmax_mhz: fmax_hz(metadata, stages).map(|hz| hz / 1e6),
         total_power_mw: latest("power__total").map(|w| w * 1e3),
         drc_violations: count("route__drc_errors"),
         lvs_errors: None,
         antenna_violations: count("antenna__violating__nets"),
     }
+}
+
+/// The clock frequency that the design can run at, as the latest stage tells it. With several clocks,
+/// ORFS reports the fastest one as that of the design, but the slowest one is what limits it.
+fn fmax_hz(metadata: &Value, stages: &[(&str, &str)]) -> Option<f64> {
+    let is_valid = |hz: &f64| hz.is_finite() && *hz > 0.0;
+    stages.iter().rev().find_map(|(_, stage)| {
+        let all = format!("{stage}__timing__fmax");
+        // The name of the clock follows after `__`, or `:` in some versions.
+        let of_clock = format!("{all}__clock");
+        let metrics = metadata.as_object()?.iter();
+        let clocks = metrics.filter(|(name, _)| name.starts_with(&of_clock));
+        let slowest = clocks
+            .filter_map(|(_, hz)| hz.as_f64().filter(is_valid))
+            .min_by(f64::total_cmp);
+        slowest.or_else(|| metadata.get(all)?.as_f64())
+    })
 }
 
 /// Reads placed component origins from DEF text, keyed by unescaped instance name.

@@ -23,6 +23,9 @@ const HISTORY_FILES: [&str; 10] = [
     "autotune.damaged.json",
 ];
 
+/// Generated files that projects list among their sources.
+const SOURCE_DIRS: [&str; 1] = ["padring"];
+
 /// Size of everything at a path, without following links.
 fn size(dir: &Dir, path: &Path) -> io::Result<u64> {
     let metadata = dir.symlink_metadata(path)?;
@@ -36,7 +39,8 @@ fn size(dir: &Dir, path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-/// Deletes the run directory of a project, by default except for its history. There must be no
+/// Deletes the run directory of a project, by default except for its history and its generated sources.
+/// There must be no
 /// active run, which `RunManager::clean_project` of the executor makes sure of.
 pub fn clean_work_dir(
     root: &Path,
@@ -58,7 +62,8 @@ pub fn clean_work_dir(
     let mut problem = None;
     for entry in listing {
         let name = entry.map_err(failed(&path))?.file_name();
-        if keep_history && HISTORY_FILES.iter().any(|file| name == *file) {
+        let mut kept = HISTORY_FILES.iter().chain(&SOURCE_DIRS);
+        if keep_history && kept.any(|file| name == *file) {
             continue;
         }
         let entry = Path::new(&path).join(name);
