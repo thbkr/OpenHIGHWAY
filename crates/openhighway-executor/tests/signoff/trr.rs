@@ -52,6 +52,9 @@ impl Workspace {
         self.finished();
         std::fs::write(self.0.join(format!("{RESULTS}/6_final.gds")), gds()).unwrap();
         self.write("rtl/dut.sdc", SDC);
+        // As if they were older than the run.
+        self.set_age("rtl/dut.sdc", 60);
+        self.set_age("rtl/dut.v", 60);
         let mut project = self.project();
         let sdc = "rtl/dut.sdc".into();
         project.config.insert("custom_sdc_file".into(), sdc);
@@ -102,7 +105,9 @@ async fn a_report_tells_everything_about_a_design() {
     let request = workspace.reviewed();
     let (report, html) = workspace.report(&request).await;
     assert_eq!(report.html_path, "out/review.html");
-    assert!(report.ready_for_tapeout, "{:?}", report.checklist);
+    // Nobody has compared the netlist to the RTL.
+    assert!(!report.ready_for_tapeout);
+    assert!(html.contains("Not ready for tapeout. Missing: Formal LEC."));
     assert_eq!(report.checklist.len(), 9);
     assert_eq!(row(&report, "Final GDSII").status, "pass");
     assert_eq!(row(&report, "Formal LEC").status, "missing");
@@ -156,13 +161,13 @@ async fn failed_audits_are_not_ready() {
     assert!(html.contains("cdc_unsync_single_bit") && html.contains("rtl/dut.v:4"));
     assert!(html.contains("Not ready for tapeout. Failed: "));
 
-    // Only what was asked for.
+    // The sections are only what was asked for. The checks are those of the package.
     request.include_cdc_audit = false;
     request.include_sdc_audit = false;
     request.include_layout_snapshot = false;
     let (report, html) = workspace.report(&request).await;
-    assert_eq!(report.checklist.len(), 7);
-    assert!(!html.contains("data:image/png") && !html.contains("CDC/RDC"));
+    assert_eq!(report.checklist.len(), 9);
+    assert!(!html.contains("data:image/png") && !html.contains("cdc_unsync_single_bit"));
 
     // An audit that is not possible does not stop the report.
     request.include_sdc_audit = true;
@@ -182,7 +187,7 @@ async fn a_design_without_results_has_a_report_too() {
     assert!(!report.ready_for_tapeout);
     assert_eq!(row(&report, "Final GDSII").status, "missing");
     assert_eq!(row(&report, "CDC/RDC Audit").status, "pass");
-    assert!(html.contains("there is no final layout"));
+    assert!(html.contains("Not ready for tapeout. Missing: Final GDSII, DRC Clean,"));
     assert!(!report.sections_included.contains(&"Layout Snapshot".into()));
 }
 
@@ -260,7 +265,7 @@ async fn reports_stay_in_the_workspace() {
     }
     request.output_path = None;
     let (report, _) = workspace.report(&request).await;
-    let name = report.html_path.strip_prefix("outputs/dut_trr_").unwrap();
+    let name = report.html_path.strip_prefix("outputs/p/dut_trr_").unwrap();
     let time = name.strip_suffix(".html").unwrap();
     assert!(chrono::NaiveDateTime::parse_from_str(time, "%Y%m%d_%H%M%S").is_ok());
 }
@@ -280,6 +285,7 @@ async fn packages_have_the_latest_report() {
     };
     // Pages about other designs, or about nothing.
     workspace.write("outputs/other_trr_20260101_120000.html", "other");
+    workspace.write("outputs/p/dut_trr_20260101_120000.html", "unknown");
     workspace.write("outputs/notes.html", "notes");
     // `unpack` reads text.
     workspace.write(&format!("{RESULTS}/6_final.gds"), "layout");
@@ -289,13 +295,14 @@ async fn packages_have_the_latest_report() {
         .unwrap();
     assert!(!workspace.unpack(&package).contains_key(PACKED));
 
-    workspace.write("outputs/dut_trr_20260101_120000.html", "old");
-    workspace.set_age("outputs/dut_trr_20260101_120000.html", 3600);
+    request.output_path = None;
+    let (old, html) = workspace.report(&request).await;
+    workspace.set_age(&old.html_path, 3600);
     let package = manager
         .export_tapeout_package(export.clone())
         .await
         .unwrap();
-    assert_eq!(workspace.unpack(&package)[PACKED], "old");
+    assert_eq!(workspace.unpack(&package)[PACKED], html);
     let mut warnings = package.warnings.iter();
     assert!(warnings.any(|w| w.contains("older than the layout")));
 

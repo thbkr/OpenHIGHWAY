@@ -11,7 +11,8 @@ use super::Review;
 use super::page::{
     Cell, Page, code, count, margin, number, severity, shown, status, text, verdict,
 };
-use crate::tapeout::{Status, name_of};
+use crate::analog::{AnalogSignoff, LayoutCheck};
+use crate::tapeout::{AnalogEvidence, Status, name_of, shown as shown_time};
 
 /// Violations of the layout, and differences of LEC. The files of the tools have all of them.
 const MAX_EXAMPLES: usize = 25;
@@ -49,6 +50,9 @@ impl Review<'_> {
         if let Some(audit) = &self.sdc {
             constraints(page, audit);
         }
+        if let Some(analog) = self.analog {
+            analog_layout(page, analog);
+        }
         self.analog_corners(page);
         self.monte_carlo(page);
     }
@@ -60,6 +64,8 @@ impl Review<'_> {
         let run = run.map(|run| {
             let note = match (&self.evidence.run, &self.evidence.layout) {
                 (Some(_), _) => "",
+                // Its simulations are not about any layout.
+                _ if self.analog.is_some() => "",
                 (None, Some(_)) => ", which did not make the final layout",
                 (None, None) => ", without a final layout",
             };
@@ -76,20 +82,16 @@ impl Review<'_> {
         let tools = tools
             .iter()
             .map(|(tool, version)| format!("{tool} {version}"));
+        let layout = self.evidence.layout.as_ref().map(|(path, _)| path);
+        let checked = self.analog.and_then(AnalogEvidence::layout);
+        let layout = layout.or(checked.map(|checked| &checked.layout_path));
         page.facts(&[
             ("Project", project.name.clone()),
             ("Top module", self.subject.top().into()),
             ("PDK", project.pdk.clone()),
             ("Flow", project.backend_id.clone()),
             ("Run", run.unwrap_or_default()),
-            (
-                "Layout",
-                self.evidence
-                    .layout
-                    .as_ref()
-                    .map(|l| l.0.clone())
-                    .unwrap_or_default(),
-            ),
+            ("Layout", layout.cloned().unwrap_or_default()),
             ("Tools", tools.collect::<Vec<_>>().join(", ")),
         ]);
         let failed = self.checklist.iter();
@@ -557,6 +559,58 @@ impl Review<'_> {
             "#Yield (%)",
         ];
         page.table(&titles, rows.collect());
+    }
+}
+
+/// DRC, LVS and the extraction of an analog layout.
+fn analog_layout(page: &mut Page, analog: &AnalogEvidence) {
+    let AnalogSignoff { drc, lvs, pex } = &analog.signoff;
+    let mut rows = Vec::new();
+    let mut add = |name: &str, about: &LayoutCheck, result: Cell, detail: &str| {
+        rows.push(vec![
+            text(name),
+            code(&*about.layout_path),
+            code(&*about.cell_name),
+            text(shown_time(about.started_at)),
+            result,
+            text(detail),
+        ]);
+    };
+    if let Some(saved) = drc {
+        let result = &saved.result;
+        add("DRC", &saved.about, verdict(result.passed), &result.detail);
+    }
+    if let Some(saved) = lvs {
+        let result = &saved.result;
+        add("LVS", &saved.about, verdict(result.passed), &result.detail);
+    }
+    if let Some(saved) = pex {
+        let result = &saved.result;
+        let detail = format!(
+            "{}: {} capacitors, {} resistors",
+            result.pex_netlist_path, result.parasitic_caps, result.parasitic_resistors
+        );
+        let status = status(if result.port_order_matched {
+            "pass"
+        } else {
+            "warn"
+        });
+        add("Parasitics", &saved.about, status, &detail);
+    }
+    if rows.is_empty() {
+        return;
+    }
+    page.section("Analog Physical Verification");
+    let titles = ["Check", "Layout", "Cell", "Time", "Result", "Detail"];
+    page.table(&titles, rows);
+    let rules = drc.iter().flat_map(|saved| &saved.result.rules);
+    let rows = rules.take(MAX_EXAMPLES);
+    let rows: Vec<_> = rows
+        .map(|rule| vec![text(&*rule.rule), count(Some(rule.count))])
+        .collect();
+    if !rows.is_empty() {
+        page.heading("Violated design rules");
+        page.table(&["Rule", "#Violations"], rows);
     }
 }
 

@@ -255,12 +255,12 @@ impl Page {
             "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
              <meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; img-src data:\">\n\
              <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-             <meta name=\"{marker}\" content=\"{top}\">\n\
+             {marker}\n\
              <title>{top} tapeout readiness review</title>\n<style>\n{STYLE}</style>\n</head>\n<body>\n<main>\n\
              <header>\n<p class=\"kind\">Tapeout Readiness Review</p>\n<h1>{top}</h1>\n\
              <p class=\"verdict {class}\">{verdict}</p>\n<nav>{links}</nav>\n</header>\n\
              {body}<footer>{footer}</footer>\n</main>\n</body>\n</html>\n",
-            marker = super::MARKER,
+            marker = head.marker,
             top = escape(head.top),
             verdict = escape(&head.verdict),
             links = links.collect::<String>(),
@@ -273,6 +273,8 @@ impl Page {
 /// What is above and below the sections.
 pub(super) struct Head<'a> {
     pub(super) top: &'a str,
+    /// An element that programs can find.
+    pub(super) marker: String,
     pub(super) is_ready: bool,
     pub(super) verdict: String,
     pub(super) footer: String,
@@ -301,6 +303,7 @@ mod tests {
         page.picture("", bad, bad);
         let html = page.finish(&Head {
             top: bad,
+            marker: String::new(),
             is_ready: false,
             verdict: bad.into(),
             footer: bad.into(),

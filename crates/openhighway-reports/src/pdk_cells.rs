@@ -22,6 +22,34 @@ struct Descriptor {
     aliases: Vec<String>,
     #[serde(default)]
     cell_categories: CellCategories,
+    #[serde(default)]
+    manufacturable: Option<bool>,
+}
+
+impl Descriptor {
+    /// That of a PDK, if anybody declared one. A descriptor in the workspace goes first.
+    fn load(workspace_root: &Path, pdk: &str) -> Result<Option<Self>> {
+        let is_pdk = |descriptor: &Self| {
+            let mut names = std::iter::once(&descriptor.id).chain(&descriptor.aliases);
+            names.any(|name| name.eq_ignore_ascii_case(pdk))
+        };
+        for (path, text) in files_of_workspace(workspace_root) {
+            let descriptor = parse(&text)
+                .map_err(|e| CoreError::Config(format!("'{path}' is not a PDK descriptor: {e}")))?;
+            if is_pdk(&descriptor) {
+                return Ok(Some(descriptor));
+            }
+        }
+        let included = INCLUDED.iter().filter_map(|text| parse(text).ok());
+        Ok(included.into_iter().find(is_pdk))
+    }
+}
+
+/// Whether a foundry can manufacture designs for a PDK, if its descriptor says so.
+pub fn is_manufacturable(workspace_root: &Path, pdk: &str) -> Option<bool> {
+    Descriptor::load(workspace_root, pdk.trim())
+        .ok()??
+        .manufacturable
 }
 
 /// Patterns for the names of cells. A cell that matches several has the first of the categories.
@@ -38,20 +66,8 @@ pub(crate) struct CellCategories {
 impl CellCategories {
     /// Those of a PDK. Empty if nobody declared any. A descriptor in the workspace goes first.
     pub(crate) fn load(workspace_root: &Path, pdk: &str) -> Result<Self> {
-        let is_pdk = |descriptor: &Descriptor| {
-            let mut names = std::iter::once(&descriptor.id).chain(&descriptor.aliases);
-            names.any(|name| name.eq_ignore_ascii_case(pdk))
-        };
-        for (path, text) in files_of_workspace(workspace_root) {
-            let descriptor = parse(&text)
-                .map_err(|e| CoreError::Config(format!("'{path}' is not a PDK descriptor: {e}")))?;
-            if is_pdk(&descriptor) {
-                return Ok(descriptor.cell_categories);
-            }
-        }
-        let included = INCLUDED.iter().filter_map(|text| parse(text).ok());
-        let found = included.into_iter().find(is_pdk);
-        Ok(found.unwrap_or_default().cell_categories)
+        let descriptor = Descriptor::load(workspace_root, pdk)?;
+        Ok(descriptor.unwrap_or_default().cell_categories)
     }
 
     pub(crate) fn of(&self, cell: &str) -> Option<&'static str> {
@@ -149,6 +165,20 @@ mod tests {
             if let Some(category) = category {
                 assert_eq!(crate::yosys::category(cell), category, "{cell}");
             }
+        }
+    }
+
+    #[test]
+    fn descriptors_tell_what_can_be_manufactured() {
+        let none = Path::new("/none");
+        for (pdk, expected) in [
+            ("sky130hd", Some(true)),
+            ("sky130A", Some(true)),
+            ("ihp-sg13g2", Some(true)),
+            ("asap7", Some(false)),
+            ("nangate45", None),
+        ] {
+            assert_eq!(is_manufacturable(none, pdk), expected, "{pdk}");
         }
     }
 

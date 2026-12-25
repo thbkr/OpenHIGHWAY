@@ -1,22 +1,29 @@
 //! What is known about the final layout of a project, for packages and for reports.
 
-use openhighway_core::{DesignReport, LecTargetStage, ProjectManifest, TapeoutChecklistItem};
+use chrono::{DateTime, Utc};
+use openhighway_core::{DesignDomain, DesignReport, LecTargetStage, ProjectManifest, RunRecord};
 use openhighway_reports::design_report;
-use openhighway_workspace::{load_runs, work_dir};
+use openhighway_workspace::{Workspace, load_runs, work_dir};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use super::checklist::{Evidence, Proof, missing};
+use super::audits::Audits;
+use super::checklist::{Evidence, Proof};
 use super::files::{Flow, RESOLVED};
+use super::readiness::Checklist;
 use crate::RtlOptions;
 use crate::lec::{rtl_digest, saved_lec};
 use crate::results::{netlists, newest};
 
+/// The backend of analog circuits.
+const SPICE: &str = "spice";
+/// Settings with constraints that someone wrote.
+const SDC_SETTINGS: [&str; 3] = ["custom_sdc_file", "PNR_SDC_FILE", "SIGNOFF_SDC_FILE"];
 /// Tools print their version soon after they start.
 const MAX_HEADER_BYTES: u64 = 256 * 1024;
 
@@ -40,6 +47,13 @@ pub(crate) struct Layout {
     pub(crate) newer: Option<String>,
 }
 
+/// What there is to say about the final layout of a digital design.
+pub(crate) struct Assessment {
+    pub(crate) evidence: Evidence,
+    pub(crate) audits: Audits,
+    pub(crate) checklist: Checklist,
+}
+
 impl Subject {
     pub(crate) fn new(
         project: ProjectManifest,
@@ -54,6 +68,11 @@ impl Subject {
             config,
             workspace_root,
         }
+    }
+
+    /// Whether the checks of analog circuits apply, instead of those of digital designs.
+    pub(crate) fn is_analog(&self) -> bool {
+        self.project.domain == DesignDomain::Analog || self.project.backend_id == SPICE
     }
 
     pub(crate) fn top(&self) -> &str {
@@ -72,8 +91,28 @@ impl Subject {
         Some(Layout { flow, path, newer })
     }
 
+    /// Judges the final layout, for packages as well as for reports.
+    pub(crate) fn assess(
+        &self,
+        workspace: &Workspace,
+        layout: Option<&Layout>,
+        warnings: &mut Vec<String>,
+    ) -> Assessment {
+        let evidence = self.evidence(layout, warnings);
+        let audits = Audits::run(workspace, &self.project);
+        let mut checks = evidence.checks();
+        checks.extend(audits.checks());
+        let checklist = Checklist::new(&self.workspace_root, &self.project.pdk, checks);
+        self.warn(&evidence, &checklist, warnings);
+        Assessment {
+            evidence,
+            audits,
+            checklist,
+        }
+    }
+
     /// What is known about the layout.
-    pub(crate) fn evidence(&self, layout: Option<&Layout>, warnings: &mut Vec<String>) -> Evidence {
+    fn evidence(&self, layout: Option<&Layout>, warnings: &mut Vec<String>) -> Evidence {
         let (root, project) = (&self.workspace_root, &self.project);
         let runs = load_runs(root, &project.id).unwrap_or_else(|e| {
             warnings.push(format!("The run history cannot be read: {e}"));
@@ -110,6 +149,7 @@ impl Subject {
         Evidence {
             layout,
             outdated,
+            changed: run.as_ref().and_then(|run| self.changes_since(run)),
             run,
             report: Some(report).filter(is_final),
             proofs: self.proofs(),
@@ -136,14 +176,70 @@ impl Subject {
         proofs.collect()
     }
 
+    /// Files with constraints of the project.
+    pub(crate) fn constraints(&self) -> impl Iterator<Item = &str> {
+        let files = SDC_SETTINGS.iter();
+        let files = files.filter_map(|key| self.project.config.get(*key)?.as_str());
+        files.map(str::trim).filter(|file| !file.is_empty())
+    }
+
+    /// Everything that the layout is made from, as far as it is in the workspace.
+    fn inputs(&self) -> Vec<String> {
+        let project = &self.project;
+        let headers = self
+            .rtl
+            .as_ref()
+            .map(|rtl| rtl.headers(&self.workspace_root));
+        let macros = project.macros.iter().flat_map(|reference| {
+            let library = reference.lib_path.as_ref();
+            [&reference.lef_path, &reference.gds_path]
+                .into_iter()
+                .chain(library)
+        });
+        let sources = project.source_files.iter();
+        let files = sources.chain(headers.iter().flatten()).chain(macros);
+        let files = files.map(String::as_str).chain(self.constraints());
+        let mut seen = BTreeSet::new();
+        files
+            .filter(|file| !file.trim().is_empty() && seen.insert(*file))
+            .map(String::from)
+            .collect()
+    }
+
+    /// Inputs that somebody has changed since then.
+    pub(super) fn changed_since(&self, time: DateTime<Utc>) -> Vec<String> {
+        let mut files = self.inputs();
+        let is_newer =
+            |file: &String| modified(&self.workspace_root.join(file)) > Some(time.into());
+        files.retain(is_newer);
+        files
+    }
+
+    /// What is not as it was when a run started.
+    pub(super) fn changes_since(&self, run: &RunRecord) -> Option<String> {
+        let changed = self.changed_since(run.started_at);
+        if !changed.is_empty() {
+            return Some(format!(
+                "Sources were changed after the run that made it: {}.",
+                changed.join(", ")
+            ));
+        }
+        let work = self.workspace_root.join(work_dir(&self.project.id));
+        // The testbench of a circuit also depends on what its netlists have.
+        let is_known = |name: &str| !self.is_analog() || name.contains('/');
+        let is_other = |(name, now): (&String, &String)| {
+            let made = std::fs::read_to_string(work.join(name));
+            is_known(name) && made.is_ok_and(|text| text != *now)
+        };
+        self.config
+            .iter()
+            .any(is_other)
+            .then(|| "The settings of the project are not those of the run that made it.".into())
+    }
+
     /// What does not fail a check, but should be known to whoever hands over the package.
-    pub(crate) fn warn(
-        &self,
-        evidence: &Evidence,
-        checklist: &[TapeoutChecklistItem],
-        warnings: &mut Vec<String>,
-    ) {
-        let missing = missing(checklist);
+    fn warn(&self, evidence: &Evidence, checklist: &Checklist, warnings: &mut Vec<String>) {
+        let missing = checklist.missing();
         if !missing.is_empty() {
             warnings.push(format!("Not checked: {}.", missing.join(", ")));
         }
@@ -160,37 +256,8 @@ impl Subject {
                     .into(),
             );
         }
-        if evidence.layout.is_none() {
-            return;
-        }
-        let Some(run) = &evidence.run else {
+        if evidence.layout.is_some() && evidence.run.is_none() {
             warnings.push("The run that made the layout is not in the history of the project, so the results of its checks are not known.".into());
-            return;
-        };
-        let started = SystemTime::from(run.started_at);
-        let is_newer = |file: &&String| {
-            modified(&self.workspace_root.join(file)).is_some_and(|time| time > started)
-        };
-        let sources = &self.project.source_files;
-        let changed: Vec<&str> = sources
-            .iter()
-            .filter(is_newer)
-            .map(|f| f.as_str())
-            .collect();
-        if !changed.is_empty() {
-            warnings.push(format!(
-                "Sources were changed after the run that made the layout: {}.",
-                changed.join(", ")
-            ));
-        }
-        let work = self.workspace_root.join(work_dir(&self.project.id));
-        let is_other = |(name, now): (&String, &String)| {
-            std::fs::read_to_string(work.join(name)).is_ok_and(|text| text != *now)
-        };
-        if self.config.iter().any(is_other) {
-            warnings.push(
-                "The settings of the project are not those of the run that made the layout.".into(),
-            );
         }
     }
 

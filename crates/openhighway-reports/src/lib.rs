@@ -48,6 +48,7 @@ pub use orfs::{
     VOLTAGES as ORFS_VOLTAGES, layout_reports as orfs_layout_reports,
     stage_reports as orfs_stage_reports,
 };
+pub use pdk_cells::is_manufacturable;
 pub use setup::{sdc_audit, setup_checks};
 pub use units::time_unit_ns;
 

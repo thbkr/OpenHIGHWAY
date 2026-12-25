@@ -18,10 +18,14 @@ mod package;
 mod pex;
 mod pins;
 mod reference;
+mod saved;
 mod verify;
 mod views;
 
 pub(crate) use jobs::AnalogJobs;
+#[cfg(test)]
+pub(crate) use saved::Saved;
+pub(crate) use saved::{AnalogSignoff, LayoutCheck, analog_signoff};
 
 /// Extraction of large layouts takes long.
 const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);

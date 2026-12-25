@@ -9,6 +9,7 @@ use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use super::reference::{Reference, save};
+use super::saved::{self, LayoutCheck, Saved};
 use super::{Layout, UNSUPPORTED, cell_name, fetch, is_supported};
 use crate::live_log::LiveLog;
 use crate::lvs;
@@ -68,6 +69,8 @@ impl Verification {
         log: &mut LiveLog,
     ) -> Result<AnalogVerifyResult> {
         let start = Instant::now();
+        let (layout, pdk) = (self.layout.clone(), self.request.project.pdk.clone());
+        let about = blocking(move || Ok(LayoutCheck::of(&layout, &pdk))).await?;
         // Before the rules are checked, which may take long.
         let reference = match self.request.run_lvs {
             true => {
@@ -102,6 +105,26 @@ impl Verification {
             }
             None => None,
         };
+        // What was not asked for stays as it was.
+        let results = (drc.clone(), lvs.clone());
+        let (root, id) = (
+            self.layout.workspace_root.clone(),
+            self.request.project.id.clone(),
+        );
+        let save = move || {
+            saved::update(&root, &id, |signoff| {
+                if let Some(result) = results.0 {
+                    let about = about.clone();
+                    signoff.drc = Some(Saved { result, about });
+                }
+                if let Some(result) = results.1 {
+                    signoff.lvs = Some(Saved { result, about });
+                }
+            })
+        };
+        if let Err(e) = blocking(save).await {
+            detail.push(format!("The result could not be saved for reports: {e}"));
+        }
         Ok(AnalogVerifyResult {
             supported: true,
             pdk_mapped: pdk,
