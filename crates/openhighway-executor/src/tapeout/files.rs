@@ -43,6 +43,11 @@ const ORFS: &[Wanted] = &[
         Report,
         "reports/sta/{name}",
     ),
+    (
+        "reports/{run}/6_openhighway_check_setup.rpt",
+        Report,
+        "reports/sta/{name}",
+    ),
     ("logs/{run}/6_report.log", Report, "reports/ir_drop/{name}"),
     ("reports/{run}/synth_stat.txt", Report, "reports/{name}"),
     ("reports/{run}/metadata.json", Report, "reports/{name}"),
@@ -152,7 +157,7 @@ pub(super) struct Chosen {
 
 /// Where a flow keeps the results of a project.
 #[derive(Debug, Clone)]
-pub(super) struct Flow {
+pub(crate) struct Flow {
     is_orfs: bool,
     work: String,
     top: String,

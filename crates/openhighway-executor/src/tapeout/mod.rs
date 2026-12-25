@@ -2,43 +2,39 @@
 
 use chrono::{DateTime, Local, Utc};
 use openhighway_core::{
-    CoreError, DesignReport, ExecutionTargetConfig, LecTargetStage, ProjectFileEnvelope,
-    ProjectManifest, Result, RunRecord, TapeoutChecklistItem, TapeoutExportRequest,
-    TapeoutExportResponse,
+    CoreError, ExecutionTargetConfig, LecTargetStage, ProjectFileEnvelope, ProjectManifest, Result,
+    RunRecord, TapeoutExportRequest, TapeoutExportResponse,
 };
-use openhighway_reports::design_report;
 use openhighway_rtl::lexer::is_identifier;
 use openhighway_runtime::{DockerImageFamily, build_runtime};
-use openhighway_workspace::{OUTPUTS_DIR, Workspace, load_runs, work_dir};
+use openhighway_workspace::{OUTPUTS_DIR, Workspace};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 use tokio_util::sync::CancellationToken;
 
 use crate::RtlOptions;
-use crate::lec::{rtl_digest, saved_lec};
 use crate::manager::JobClaim;
-use crate::results::{netlists, newest, newest_on_target};
+use crate::results::{netlists, newest_on_target};
 use crate::run::blocking;
 use crate::script::Script;
+use crate::trr::latest_report;
 
 mod archive;
 mod checklist;
 mod files;
+mod subject;
 
 use archive::{Archive, Category};
-use checklist::{Evidence, Proof, is_ready, missing};
-use files::{Chosen, Flow, RESOLVED};
+pub(crate) use checklist::{Evidence, Status, is_ready, name_of};
+use files::Chosen;
+pub(crate) use subject::{Layout, Subject, modified};
 
 const EXTENSION: &str = ".zip";
 /// Settings with constraints that someone wrote.
 const SDC_SETTINGS: [&str; 3] = ["custom_sdc_file", "PNR_SDC_FILE", "SIGNOFF_SDC_FILE"];
-/// Tools print their version soon after they start.
-const MAX_HEADER_BYTES: u64 = 256 * 1024;
 
 /// Lists the results on a server.
 const LIST: &str = r#"
@@ -53,23 +49,9 @@ done
 /// A checked request.
 pub(crate) struct Tapeout {
     request: TapeoutExportRequest,
-    flow: Option<Flow>,
-    /// None if the settings are wrong, so that it is unknown how the sources are read.
-    rtl: Option<RtlOptions>,
-    /// Files that the backend would generate now.
-    config: BTreeMap<String, String>,
-    workspace_root: PathBuf,
+    subject: Subject,
     /// Relative to the workspace.
     output: String,
-}
-
-/// The final layout of a project.
-struct Layout {
-    flow: Flow,
-    /// Relative to the workspace.
-    path: String,
-    /// A result of an earlier stage that is newer.
-    newer: Option<String>,
 }
 
 /// Files of a package by their path in it.
@@ -106,17 +88,14 @@ impl Tapeout {
             }
         };
         Ok(Self {
-            flow: Flow::of(project, work_dir(&project.id)),
-            rtl,
-            config,
-            workspace_root,
+            subject: Subject::new(project.clone(), rtl, config, workspace_root),
             output,
             request,
         })
     }
 
     fn top(&self) -> &str {
-        self.request.project.top_module.trim()
+        self.subject.top()
     }
 
     /// Writes the package. Dropping the future stops that soon, and `claim` is released then.
@@ -133,22 +112,11 @@ impl Tapeout {
         };
         blocking(move || {
             let _claim = claim;
-            let layout = layout.or_else(|| self.find());
+            let layout = layout.or_else(|| self.subject.find());
             let layout = layout.ok_or_else(|| no_layout(self.top()))?;
             self.pack(layout, &cancel)
         })
         .await
-    }
-
-    fn find(&self) -> Option<Layout> {
-        let root = &self.workspace_root;
-        let flow = self.flow.clone()?;
-        let path = newest(root, &[flow.layout()])?;
-        let flow = flow.with_layout(&path);
-        let time = modified(&root.join(&path))?;
-        let mut earlier = flow.earlier().into_iter();
-        let newer = earlier.find(|file| modified(&root.join(file)).is_some_and(|t| t > time));
-        Some(Layout { flow, path, newer })
     }
 
     /// Gets the results from the server. None if there is no final layout.
@@ -158,10 +126,10 @@ impl Tapeout {
         cancel: &CancellationToken,
     ) -> Result<Option<Layout>> {
         let project = &self.request.project;
-        let Some(flow) = self.flow.clone() else {
+        let Some(flow) = self.subject.flow.clone() else {
             return Ok(None);
         };
-        let runtime = build_runtime(&project.target, self.workspace_root.clone(), images);
+        let runtime = build_runtime(&project.target, self.subject.workspace_root.clone(), images);
         let Some(path) = newest_on_target(&*runtime, &[flow.layout()], cancel).await? else {
             return Ok(None);
         };
@@ -171,7 +139,8 @@ impl Tapeout {
             patterns.extend(netlists(stage, flow.work(), self.top()));
         }
         patterns.extend(
-            self.config
+            self.subject
+                .config
                 .keys()
                 .map(|name| format!("{}/{name}", flow.work())),
         );
@@ -197,7 +166,7 @@ impl Tapeout {
             if cancel.is_cancelled() {
                 return Err(CoreError::Cancelled);
             }
-            let local = self.workspace_root.join(file);
+            let local = self.subject.workspace_root.join(file);
             runtime.fetch_artifact_to_local(file, &local).await?;
         }
         let newer = listed.value("newer").map(String::from);
@@ -206,12 +175,12 @@ impl Tapeout {
 
     /// Looks at the results, and writes the package.
     fn pack(&self, layout: Layout, cancel: &CancellationToken) -> Result<TapeoutExportResponse> {
-        let workspace = Workspace::open(&self.workspace_root)?;
+        let workspace = Workspace::open(&self.subject.workspace_root)?;
         let mut warnings = vec![];
-        let evidence = self.evidence(&layout, &mut warnings);
+        let evidence = self.subject.evidence(Some(&layout), &mut warnings);
         let checklist = evidence.checklist();
         let ready_for_tapeout = is_ready(&checklist);
-        self.warn(&evidence, &checklist, &mut warnings);
+        self.subject.warn(&evidence, &checklist, &mut warnings);
         let files = self.files(&layout, &evidence, &mut warnings);
 
         let write = |file: &mut File| {
@@ -247,7 +216,7 @@ impl Tapeout {
                 "generator": format!("OpenHIGHWAY {}", env!("CARGO_PKG_VERSION")),
                 "project": self.describe_project(),
                 "run": evidence.run.as_ref().map(describe_run),
-                "tool_versions": self.tool_versions(&layout.flow),
+                "tool_versions": self.subject.tool_versions(&layout.flow),
                 "ready_for_tapeout": ready_for_tapeout,
                 "checklist": &checklist,
                 "warnings": &warnings,
@@ -280,125 +249,13 @@ impl Tapeout {
         })
     }
 
-    /// What is known about the layout.
-    fn evidence(&self, layout: &Layout, warnings: &mut Vec<String>) -> Evidence {
-        let (root, project) = (&self.workspace_root, &self.request.project);
-        let runs = load_runs(root, &project.id).unwrap_or_else(|e| {
-            warnings.push(format!("The run history cannot be read: {e}"));
-            vec![]
-        });
-        let run = runs.into_iter().rfind(|run| {
-            let document = run.metrics.extra.get("layout_document");
-            document.and_then(Value::as_str) == Some(&layout.path)
-        });
-        let outdated = match (&layout.newer, &run) {
-            (Some(newer), _) => Some(format!(
-                "The layout is older than '{newer}' of an earlier stage. Run the flow to its last step again."
-            )),
-            (None, Some(run)) if run.pdk != project.pdk => Some(format!(
-                "The layout was made for the PDK '{}' instead of '{}'. Run the flow again.",
-                run.pdk, project.pdk
-            )),
-            _ => None,
-        };
-        // It is about the last stage that has run.
-        let is_final = |report: &DesignReport| {
-            let stage = report.stage.as_deref();
-            report.backend_id == project.backend_id
-                && stage.is_some_and(|stage| ["finish", "signoff"].contains(&stage))
-        };
-        let report = design_report(root, &project.id).unwrap_or_else(|e| {
-            warnings.push(format!("The reports cannot be read: {e}"));
-            DesignReport::default()
-        });
-        let size = root.join(&layout.path).metadata().map_or(0, |m| m.len());
-        Evidence {
-            layout: (layout.path.clone(), size),
-            outdated,
-            run,
-            report: Some(report).filter(is_final),
-            proofs: self.proofs(),
-        }
-    }
-
-    /// Results of LEC, and whether they are about the netlists and the RTL as they are now.
-    fn proofs(&self) -> Vec<Proof> {
-        let (root, id) = (&self.workspace_root, &self.request.project.id);
-        let rtl = self.rtl.as_ref().and_then(|rtl| rtl_digest(rtl, root));
-        let stages = [LecTargetStage::PostPnr, LecTargetStage::PostSynth];
-        let proofs = stages.into_iter().filter_map(|stage| {
-            let saved = saved_lec(root, id, stage)?;
-            let netlist = newest(root, &netlists(stage, &work_dir(id), self.top()));
-            let is_current = netlist.is_some_and(|netlist| {
-                netlist == saved.result.netlist_path
-                    && saved.netlist_sha256.is_some()
-                    && saved.netlist_sha256 == sha256(&root.join(netlist))
-                    && saved.rtl_sha256.is_some()
-                    && saved.rtl_sha256 == rtl
-            });
-            Some(Proof { saved, is_current })
-        });
-        proofs.collect()
-    }
-
-    /// What does not fail a check, but should be known to whoever hands over the package.
-    fn warn(
-        &self,
-        evidence: &Evidence,
-        checklist: &[TapeoutChecklistItem],
-        warnings: &mut Vec<String>,
-    ) {
-        let missing = missing(checklist);
-        if !missing.is_empty() {
-            warnings.push(format!("Not checked: {}.", missing.join(", ")));
-        }
-        if evidence.has_no_foundry_drc() {
-            warnings.push(
-                "Only the router has checked the layout for DRC errors. Check it with the rules of the foundry as well, e.g. with Magic or KLayout."
-                    .into(),
-            );
-        }
-        let proof = evidence.proof().filter(|proof| proof.is_current);
-        if proof.is_some_and(|p| p.saved.result.target_stage == LecTargetStage::PostSynth) {
-            warnings.push(
-                "LEC has only compared the netlist after synthesis. Compare the final one as well."
-                    .into(),
-            );
-        }
-        let Some(run) = &evidence.run else {
-            warnings.push("The run that made the layout is not in the history of the project, so the results of its checks are not known.".into());
-            return;
-        };
-        let started = SystemTime::from(run.started_at);
-        let is_newer = |file: &&String| {
-            modified(&self.workspace_root.join(file)).is_some_and(|time| time > started)
-        };
-        let sources = &self.request.project.source_files;
-        let changed: Vec<&str> = sources
-            .iter()
-            .filter(is_newer)
-            .map(|f| f.as_str())
-            .collect();
-        if !changed.is_empty() {
-            warnings.push(format!(
-                "Sources were changed after the run that made the layout: {}.",
-                changed.join(", ")
-            ));
-        }
-        let work = self.workspace_root.join(work_dir(&self.request.project.id));
-        let is_other = |(name, now): (&String, &String)| {
-            std::fs::read_to_string(work.join(name)).is_ok_and(|text| text != *now)
-        };
-        if self.config.iter().any(is_other) {
-            warnings.push(
-                "The settings of the project are not those of the run that made the layout.".into(),
-            );
-        }
-    }
-
     /// Everything that is copied into the package.
     fn files(&self, layout: &Layout, evidence: &Evidence, warnings: &mut Vec<String>) -> Files {
-        let (root, project, request) = (&self.workspace_root, &self.request.project, &self.request);
+        let (root, project, request) = (
+            &self.subject.workspace_root,
+            &self.request.project,
+            &self.request,
+        );
         let mut files = layout.flow.files(root);
         if request.include_netlists && !files.values().any(|f| f.category == Category::Netlist) {
             warnings.push("There is no final netlist.".into());
@@ -433,9 +290,20 @@ impl Tapeout {
                 }
             }
         }
+        if request.include_reports
+            && let Some(review) = latest_report(root, self.top())
+        {
+            if modified(&root.join(&review)) < modified(&root.join(&layout.path)) {
+                warnings.push(format!(
+                    "The review report '{review}' is older than the layout. Generate it again."
+                ));
+            }
+            let path = "reports/trr_signoff_report.html".into();
+            self.choose(&mut files, Category::Report, path, &review, warnings);
+        }
         if request.include_sources {
             // Without them, the sources are of no use.
-            let headers = self.rtl.as_ref().map(|rtl| rtl.headers(root));
+            let headers = self.subject.rtl.as_ref().map(|rtl| rtl.headers(root));
             let constraints = SDC_SETTINGS
                 .iter()
                 .filter_map(|key| project.config.get(*key));
@@ -455,7 +323,7 @@ impl Tapeout {
                 };
                 self.choose(&mut files, Category::Source, path, file, warnings);
             }
-            for name in self.config.keys() {
+            for name in self.subject.config.keys() {
                 let file = format!("{}/{name}", layout.flow.work());
                 if root.join(&file).is_file() {
                     let path = format!("sources/config/{name}");
@@ -475,7 +343,7 @@ impl Tapeout {
         source: &str,
         warnings: &mut Vec<String>,
     ) {
-        let workspace = Workspace::open(&self.workspace_root);
+        let workspace = Workspace::open(&self.subject.workspace_root);
         match workspace.and_then(|workspace| workspace.open_file(source)) {
             Ok(_) => {
                 let source = source.into();
@@ -519,29 +387,6 @@ impl Tapeout {
             "updated_at": updated_at,
         })
     }
-
-    /// Versions of the tools that say so in their logs.
-    fn tool_versions(&self, flow: &Flow) -> BTreeMap<String, String> {
-        let root = &self.workspace_root;
-        let mut versions = BTreeMap::new();
-        for (pattern, tool) in flow.versions() {
-            let logs = flow.find(root, pattern);
-            let version = logs.iter().find_map(|log| {
-                let start = File::open(root.join(log)).ok()?.take(MAX_HEADER_BYTES);
-                version_in(BufReader::new(start), tool)
-            });
-            versions.extend(version.map(|version| (tool.to_string(), version)));
-        }
-        let resolved = std::fs::read(root.join(flow.path(RESOLVED)));
-        let resolved = resolved
-            .ok()
-            .and_then(|text| serde_json::from_slice::<Value>(&text).ok());
-        let librelane = resolved.as_ref().map(|r| &r["meta"]["librelane_version"]);
-        if let Some(version) = librelane.and_then(Value::as_str) {
-            versions.insert("LibreLane".into(), version.into());
-        }
-        versions
-    }
 }
 
 fn no_layout(top: &str) -> CoreError {
@@ -560,42 +405,8 @@ fn describe_run(run: &RunRecord) -> Value {
     })
 }
 
-/// The version in a line such as `Yosys 0.71 (git sha1 ...)` or `Magic 8.3 revision 715`.
-fn version_in(log: impl BufRead, tool: &str) -> Option<String> {
-    log.split(b'\n')
-        .map_while(|line| line.ok())
-        .find_map(|line| {
-            let line = String::from_utf8_lossy(&line).into_owned();
-            let mut words = line
-                .split_whitespace()
-                .skip_while(|word| *word != tool)
-                .skip(1);
-            let version = words.next()?;
-            if !version.starts_with(|c: char| c.is_ascii_digit()) {
-                return None;
-            }
-            Some(match (words.next(), words.next()) {
-                (Some("revision"), Some(revision)) => format!("{version}.{revision}"),
-                _ => version.into(),
-            })
-        })
-}
-
-fn modified(path: &Path) -> Option<SystemTime> {
-    path.metadata().and_then(|m| m.modified()).ok()
-}
-
 /// Changes when somebody writes to the file.
 fn state(file: &File) -> Result<(u64, SystemTime)> {
     let metadata = file.metadata()?;
     Ok((metadata.len(), metadata.modified()?))
 }
-
-fn sha256(path: &Path) -> Option<String> {
-    let mut hash = Sha256::new();
-    std::io::copy(&mut File::open(path).ok()?, &mut hash).ok()?;
-    Some(format!("{:x}", hash.finalize()))
-}
-
-#[cfg(test)]
-mod tests;

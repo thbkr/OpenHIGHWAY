@@ -13,6 +13,7 @@ gpu = ["dep:wgpu", "dep:bytemuck", "dep:tracing"]
 bytemuck = { workspace = true, optional = true }
 openhighway-core.workspace = true
 openhighway-viz-core.workspace = true
+png = "0.18"
 rayon.workspace = true
 tracing = { workspace = true, optional = true }
 wgpu = { version = "24", optional = true }

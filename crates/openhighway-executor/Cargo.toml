@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 async-trait.workspace = true
+base64 = "0.22"
 chrono.workspace = true
 openhighway-core.workspace = true
+openhighway-renderer.workspace = true
 openhighway-reports.workspace = true
 openhighway-rtl.workspace = true
 openhighway-runtime.workspace = true
@@ -23,3 +25,4 @@ zip.workspace = true
 [dev-dependencies]
 openhighway-backend-librelane.workspace = true
 openhighway-backend-orfs.workspace = true
+png = "0.18"

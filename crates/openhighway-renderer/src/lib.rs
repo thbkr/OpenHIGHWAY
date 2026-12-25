@@ -12,6 +12,7 @@ mod cpu;
 mod fallback;
 #[cfg(feature = "gpu")]
 mod gpu;
+mod picture;
 
 pub use cpu::CpuTileBackend;
 #[cfg(feature = "gpu")]
