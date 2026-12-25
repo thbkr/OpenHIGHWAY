@@ -14,6 +14,7 @@ use crate::macro_checks::{
     MacroProblem, behavioral_models, design as design_of, instance_problems, missing_modules,
     missing_stubs, power_problems, unplaced_problems,
 };
+use crate::macro_origins::place_origins;
 use crate::macro_pins::{given_parameters, listed};
 use crate::selection::defines_module;
 use crate::top::{self, Top};
@@ -86,6 +87,7 @@ impl Checks {
                 "unknown_macro_instance" => "Placed macro is not in the RTL",
                 "unplaced_macro" => "Macro has no place in the floorplan",
                 "macro_pins_along_straps" => "Macro may get no power",
+                "macro_origin_ignored" => "Origin of a macro is not used",
                 _ => "Problem with a macro",
             };
             let detail = format!("{}.", problem.message);
@@ -140,7 +142,10 @@ fn locate(workspace: &Workspace, project: &ProjectManifest, path: &str) -> Resul
 /// starts no tools.
 pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<PreflightResponse> {
     use DiagnosticSeverity::{Error, Info, Warning};
-    let project = &request.project;
+    // As a run places its macros.
+    let mut project = request.project.clone();
+    let unused_origins = place_origins(workspace, &mut project);
+    let project = &project;
     // Digital blocks of mixed-signal projects go through the same flows.
     let is_digital = match project.domain {
         DesignDomain::Digital => true,
@@ -253,6 +258,7 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     };
     check_padring(workspace, project, &mut checks)?;
     check_models(project, &files, &mut checks);
+    checks.add_macro_problems(unused_origins);
     checks.add_macro_problems(power_problems(workspace, project));
     if is_complete {
         let sources = paths.iter().map(|path| path.to_string()).zip(texts.clone());

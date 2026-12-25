@@ -26,6 +26,7 @@ mod filelist;
 mod inspect;
 pub mod lexer;
 mod macro_checks;
+mod macro_origins;
 pub mod macro_pins;
 mod preflight;
 mod preprocess;
@@ -43,6 +44,7 @@ pub use create::create_project;
 pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
 pub use macro_checks::{MacroProblem, has_own_connections, placement_problems};
+pub use macro_origins::place_origins;
 pub use preflight::{padring_problem, preflight};
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
@@ -60,3 +62,5 @@ mod v040_tests;
 mod v051_tests;
 #[cfg(test)]
 mod v082_tests;
+#[cfg(test)]
+mod v083_tests;

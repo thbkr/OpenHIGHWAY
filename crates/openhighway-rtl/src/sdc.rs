@@ -11,7 +11,7 @@ use crate::scan::read;
 use crate::top;
 
 /// If neither the request nor the project has a period.
-const DEFAULT_PERIOD_NS: f64 = 10.0;
+pub(crate) const DEFAULT_PERIOD_NS: f64 = 10.0;
 
 /// SDC files have no unit of their own. ASAP7 libraries use picoseconds, those of the other platforms
 /// nanoseconds.
@@ -117,7 +117,7 @@ fn find_clocks(workspace: &Workspace, project: &ProjectManifest) -> Result<Vec<S
     Ok(found.map_or(vec![], |top| top::clock_ports(top, &files)))
 }
 
-fn configured_period(project: &ProjectManifest) -> Option<f64> {
+pub(crate) fn configured_period(project: &ProjectManifest) -> Option<f64> {
     let key = match project.backend_id.as_str() {
         "librelane" => "CLOCK_PERIOD",
         _ => "clock_period_ns",

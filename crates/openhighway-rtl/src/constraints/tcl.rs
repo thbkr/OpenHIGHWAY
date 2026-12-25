@@ -26,6 +26,10 @@ pub(super) trait Commands {
     /// Runs a command, and returns its result. None if there is no such command.
     fn call(&mut self, line: u32, name: &str, arguments: &[String]) -> Option<String>;
 
+    /// Tells that a command has a `#` among its arguments, which only begins a comment in front of a
+    /// command. `arguments` are those before it. The command is run with them next.
+    fn commented(&mut self, _line: u32, _name: &str, _arguments: &[String]) {}
+
     /// Text of a file that a script includes.
     fn read(&mut self, path: &str) -> Option<String>;
 
@@ -210,7 +214,7 @@ impl<'c, C: Commands> Interpreter<'c, C> {
                 break;
             }
             let line = cursor.line;
-            let words = self.words(cursor, is_nested);
+            let (words, comment) = self.words(cursor, is_nested);
             if self.stop.is_some() {
                 // The rest still has to be read.
                 if !is_nested {
@@ -219,21 +223,26 @@ impl<'c, C: Commands> Interpreter<'c, C> {
                 continue;
             }
             if let Some((name, arguments)) = words.split_first() {
-                result = self.call(line, name, arguments, is_nested);
+                result = self.call(line, name, (arguments, comment), is_nested);
             }
         }
         self.depth -= 1;
         result
     }
 
-    /// The words of one command, after everything in them was replaced.
-    fn words(&mut self, cursor: &mut Cursor, is_nested: bool) -> Vec<String> {
+    /// The words of one command, after everything in them was replaced. The number is that of the arguments
+    /// in front of what looks like a comment.
+    fn words(&mut self, cursor: &mut Cursor, is_nested: bool) -> (Vec<String>, Option<usize>) {
         let mut words = Vec::new();
+        let mut comment = None;
         loop {
             cursor.skip_blanks();
             let is_end = |c| matches!(c, '\n' | ';') || (is_nested && c == ']');
             if cursor.peek().is_none_or(is_end) {
-                return words;
+                return (words, comment);
+            }
+            if cursor.peek() == Some('#') && comment.is_none() {
+                comment = words.len().checked_sub(1);
             }
             let is_list = cursor.text.starts_with("{*}")
                 && cursor.text[3..].starts_with(|c: char| !c.is_whitespace());
@@ -308,7 +317,13 @@ impl<'c, C: Commands> Interpreter<'c, C> {
         self.get(&name).cloned().unwrap_or_else(|| UNKNOWN.into())
     }
 
-    fn call(&mut self, line: u32, name: &str, arguments: &[String], is_nested: bool) -> String {
+    fn call(
+        &mut self,
+        line: u32,
+        name: &str,
+        (arguments, comment): (&[String], Option<usize>),
+        is_nested: bool,
+    ) -> String {
         let name = name.strip_prefix("::").unwrap_or(name);
         if let Some(result) = self.built_in(line, name, arguments) {
             return result;
@@ -320,6 +335,11 @@ impl<'c, C: Commands> Interpreter<'c, C> {
         let is_index = |c: char| c.is_ascii_digit() || "*?:".contains(c);
         if is_nested && arguments.is_empty() && name.chars().all(is_index) {
             return format!("[{name}]");
+        }
+        // Tcl has no comments there, but takes `#` for one more argument.
+        let arguments = &arguments[..comment.unwrap_or(arguments.len())];
+        if comment.is_some() {
+            self.commands.commented(line, name, arguments);
         }
         let result = self.commands.call(line, name, arguments);
         result.unwrap_or_else(|| UNKNOWN.into())

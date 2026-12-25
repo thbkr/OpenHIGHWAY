@@ -10,8 +10,8 @@ mod tests;
 mod wrapper;
 
 use openhighway_core::{
-    CoreError, DiagnosticSeverity, PadRole, PadringGenerateRequest, PadringGenerateResponse,
-    ProjectManifest, Result,
+    CoreError, DiagnosticSeverity, PadPlacement, PadRole, PadringGenerateRequest,
+    PadringGenerateResponse, PadringPlan, ProjectManifest, Result,
 };
 use openhighway_rtl::module_ports;
 use openhighway_workspace::{ProjectDirs, Workspace, is_plain_path, is_verilog, is_verilog_header};
@@ -101,6 +101,7 @@ pub fn generate_padring(
         core_bounds_um: core_bounds.map(|um| if um.is_finite() { um } else { 0.0 }),
     };
 
+    check_bondpads(library, project, plan, &mut issues);
     if ring::check_size(plan, &mut issues) {
         let ring = ring::arrange(library, plan, &mut issues);
         let core = Core {
@@ -132,6 +133,32 @@ pub fn generate_padring(
         }
     }
     Ok(response)
+}
+
+/// Bond pads that are cells of their own need a LEF file, which a PDK may not have. OpenROAD can only place
+/// the ring without them then.
+fn check_bondpads(
+    library: &Library,
+    project: &ProjectManifest,
+    plan: &PadringPlan,
+    issues: &mut Issues,
+) {
+    let Some(bondpad) = &library.bondpad else {
+        return;
+    };
+    let is_bonded =
+        |pad: &PadPlacement| pad.bondpad && !matches!(pad.role, PadRole::Corner | PadRole::Spacer);
+    let has_cell = bondpad.backends.contains(&project.backend_id.as_str())
+        || project.macros.iter().any(|m| m.name == bondpad.cell);
+    if has_cell || !plan.pads.iter().any(is_bonded) {
+        return;
+    }
+    let cell = bondpad.cell;
+    let message = format!(
+        "The LEF files of PDK '{}' do not have the cell '{cell}', so OpenROAD places no bond pads. Add a macro called '{cell}' with its LEF and GDS files to the project, or turn off the bond pads",
+        project.pdk
+    );
+    issues.warning("missing_bondpad_cell", None, message);
 }
 
 fn has_errors(issues: &Issues) -> bool {

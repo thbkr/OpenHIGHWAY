@@ -70,6 +70,8 @@ pub(super) struct Site {
 /// A separate cell outside of the I/O cells.
 pub(super) struct Bondpad {
     pub(super) cell: &'static str,
+    /// Backends with a LEF file for it, unlike the PDK.
+    pub(super) backends: &'static [&'static str],
     /// Relative to the lower left corner of an I/O cell at the lower edge.
     pub(super) offset: [f64; 2],
 }
@@ -579,6 +581,7 @@ static SG13G2: Library = Library {
     offset: 140.0,
     bondpad: Some(Bondpad {
         cell: "bondpad_70x70",
+        backends: &["orfs"],
         offset: [5.0, -70.0],
     }),
     bridges: &[],
