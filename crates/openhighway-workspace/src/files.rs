@@ -11,7 +11,8 @@ use openhighway_core::{
     CoreError, Result, WorkspaceEntry, WorkspaceFileContent, WriteFileResponse,
 };
 use std::collections::VecDeque;
-use std::io::{self, ErrorKind, Read};
+use std::fs::File;
+use std::io::{self, ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 use crate::atomic;
@@ -193,16 +194,26 @@ impl Workspace {
 
     /// The first bytes of a file that is too large to be read as a whole.
     pub fn read_start(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>> {
-        let relative = self.entry_path(path)?;
-        let metadata = self.dir.metadata(&relative).map_err(failed(path))?;
-        if !metadata.is_file() {
-            return Err(CoreError::Config(format!("'{path}' is not a file")));
-        }
-        let file = self.dir.open(&relative).map_err(failed(path))?;
+        let file = self.open_file(path)?;
         let mut bytes = Vec::new();
         let read = file.take(max_bytes).read_to_end(&mut bytes);
         read.map_err(failed(path))?;
         Ok(bytes)
+    }
+
+    /// Opens a file for reading.
+    pub fn open_file(&self, path: &str) -> Result<File> {
+        let relative = self.entry_path(path)?;
+        // Opening a pipe could block forever.
+        if !self
+            .dir
+            .metadata(&relative)
+            .map_err(failed(path))?
+            .is_file()
+        {
+            return Err(CoreError::Config(format!("'{path}' is not a file")));
+        }
+        Ok(self.dir.open(&relative).map_err(failed(path))?.into_std())
     }
 
     fn read_bytes(&self, relative: &Path, path: &str) -> Result<(Vec<u8>, Metadata)> {
@@ -233,6 +244,18 @@ impl Workspace {
         content: &[u8],
         create_dirs: bool,
     ) -> Result<WriteFileResponse> {
+        let fill = |file: &mut File| Ok(file.write_all(content)?);
+        Ok(self.write_with(path, create_dirs, fill)?.0)
+    }
+
+    /// Like [`Self::write`], for files that are too large for the memory. `fill` can read what it has
+    /// written. Whoever opens the file sees the old content until `fill` is done.
+    pub fn write_with<T>(
+        &self,
+        path: &str,
+        create_dirs: bool,
+        fill: impl FnOnce(&mut File) -> Result<T>,
+    ) -> Result<(WriteFileResponse, T)> {
         let relative = self.entry_path(path)?;
         let is_link = |m: Metadata| m.file_type().is_symlink();
         // Write to the target of a link instead of replacing the link. Fails if it leads outside.
@@ -255,13 +278,17 @@ impl Workspace {
             dir = self.dir.open_dir(parent);
         }
         let dir = dir.map_err(failed(path))?;
-        atomic::write(&dir, name, content).map_err(failed(path))?;
+        let filled = atomic::write_with(&dir, name, fill).map_err(|e| match e {
+            CoreError::Io(e) => failed(path)(e),
+            e => e,
+        })?;
         let metadata = dir.metadata(name).map_err(failed(path))?;
-        Ok(WriteFileResponse {
+        let written = WriteFileResponse {
             path: portable(&relative),
             size_bytes: metadata.len(),
             modified_at: modified(&metadata),
-        })
+        };
+        Ok((written, filled))
     }
 
     /// Creates a directory, and the ones above it if necessary.
