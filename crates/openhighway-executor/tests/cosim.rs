@@ -236,6 +236,96 @@ async fn both_simulators_run_together() {
     assert!(lines.contains(&"Simulating with ngspice-47...".into()));
 }
 
+/// An exported cell, like those of Xschem.
+const XSCHEM: &str = r#"
+for argument; do
+  if [ -n "$takes" ]; then eval "$takes=\$argument"; takes=; fi
+  case $argument in --netlist_path) takes=dir ;; --netlist_filename) takes=name ;; esac
+done
+cell=$(basename "$argument" .sch)
+printf '**.subckt %s a y\nRschematic a y 1k\n**.ends\n.end\n' "$cell" > "$dir/$name"
+"#;
+
+#[tokio::test]
+async fn circuits_of_other_files_are_found() {
+    let workspace = Workspace::new();
+    workspace.write_tool("xschem", XSCHEM);
+    let circuit = CIRCUIT.replace(".end\n", "Xa out a1 rc\nXb a1 a2 load\n.end\n");
+    workspace.write("ana/tb.spice", &circuit);
+    // Uses another cell, and has a testbench of its own.
+    let cells = "* cells\n.include parts/r.inc\n.subckt rc a y\nR1 a y 1k\nX1 y 0 load\n.ends\n\
+                 .param VDD=9\nV1 a 0 1\n.control\nop\n.endc\n";
+    workspace.write("lib/cells.spice", cells);
+    workspace.write("lib/parts/r.inc", ".param r=1\n");
+    workspace.write("lib/load.sch", "v {xschem version=3.4.4}\n");
+    let mut request = workspace.request();
+    let sources = ["lib/load.sch", "lib/cells.spice"].map(String::from);
+    request.project.source_files.extend(sources);
+    let run = |request| async {
+        let result = workspace.manager().run_mixed_signal_cosim(request).await;
+        result.unwrap()
+    };
+    let result = run(request.clone()).await;
+    assert!(result.succeeded, "{result:?}");
+    let deck = || workspace.read(&format!("{COSIM}/cosim_wrapper.spice"));
+    let includes = "\n.include \"library_1.spice\"\n.include \"library_2.spice\"\n\
+                    .include \"../../../ana/tb.spice\"\n.param VDD=1.8\n";
+    assert!(deck().contains(includes), "{}", deck());
+    let library = workspace.read(&format!("{COSIM}/library_1.spice"));
+    for line in [
+        ".include \"../../../lib/parts/r.inc\"",
+        ".subckt rc a y",
+        "* V1 a 0 1",
+        "* .control",
+    ] {
+        assert!(library.lines().any(|l| l == line), "{line}: {library}");
+    }
+    let library = workspace.read(&format!("{COSIM}/library_2.spice"));
+    assert!(library.contains("\n.subckt load a y\nRschematic a y 1k\n.ends\n"));
+
+    // The layout of one of them takes its place.
+    workspace.write(
+        "pex/load.spice",
+        ".subckt load y a\nRlayout a y 1k\nC1 a y 1f\n.ends\n",
+    );
+    let setup = AnalogSetupConfig {
+        sim_view: AnalogSimView::PostLayoutPex,
+        pex_netlist_path: Some("pex/load.spice".into()),
+        ..Default::default()
+    };
+    request.project.analog_setup = Some(setup);
+    let result = run(request.clone()).await;
+    assert!(result.succeeded, "{result:?}");
+    // The first one of several definitions counts.
+    let first = "* The circuit\n.include \"post_layout.spice\"\n.include \"library_1.spice\"\n";
+    assert!(deck().contains(first), "{}", deck());
+    let layout = workspace.read(&format!("{COSIM}/post_layout.spice"));
+    // With the ports in the order of the schematic.
+    assert!(
+        layout.contains(".subckt load a y\nRlayout a y 1k\n"),
+        "{layout}"
+    );
+    assert_eq!(result.warnings.len(), 1, "{:?}", result.warnings);
+
+    // The circuit does not use it.
+    workspace.write("ana/tb.spice", CIRCUIT);
+    let result = run(request.clone()).await;
+    assert!(result.succeeded && !deck().contains("post_layout.spice"));
+    let warning = "does not use its subcircuit 'load'";
+    assert!(result.warnings.iter().any(|w| w.contains(warning)));
+
+    // It has not been extracted.
+    std::fs::remove_file(workspace.0.join("pex/load.spice")).unwrap();
+    let error = workspace.manager().run_mixed_signal_cosim(request).await;
+    let error = error.unwrap_err();
+    assert!(matches!(error, CoreError::Config(_)), "{error}");
+    assert!(
+        error
+            .to_string()
+            .contains("'pex/load.spice' is not in the workspace")
+    );
+}
+
 #[tokio::test]
 async fn delays_of_the_rtl_need_an_option() {
     let workspace = Workspace::new();

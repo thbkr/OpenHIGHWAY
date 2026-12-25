@@ -192,7 +192,7 @@ fn decks_differ_in_models_supply_and_temperature() {
     let files = decks(&sample_project());
     assert_eq!(files.len(), 3);
     let deck = &files["sim_ss_125c/deck.spice"];
-    assert!(deck.contains(".lib \"../pdk/libs.tech/ngspice/sky130.lib.spice\" ss\n"));
+    assert!(deck.contains(".lib \"../pdk-models/sky130.lib.spice\" ss\n"));
     assert!(deck.contains(".param VDD=1.62\n"));
     assert!(deck.contains(".temp 125\n"));
     // Settings of the netlist must not win over those of the corner.
@@ -223,6 +223,15 @@ fn rejects_invalid_or_unsafe_settings() {
             p.source_files = vec!["a.spice\n.control".into()]
         }),
         ("top cell", |p| p.top_module = "a b".into()),
+        ("no top cell", |p| p.top_module = "".into()),
+        ("top cell like an option", |p| p.top_module = "-n".into()),
+        ("second card in the top cell", |p| {
+            p.top_module = "ota\n.control".into()
+        }),
+        ("command in the top cell", |p| {
+            p.top_module = "ota;id".into()
+        }),
+        ("quoted top cell", |p| p.top_module = "ota\"".into()),
         ("pdk traversal", |p| p.pdk = "../x".into()),
         ("unknown models", |p| p.pdk = "asap7".into()),
         ("corner", |p| {
@@ -256,6 +265,17 @@ fn rejects_invalid_or_unsafe_settings() {
             "accepted: {name}"
         );
     }
+}
+
+#[test]
+fn cells_may_have_a_hyphen_in_their_name() {
+    let mut project = sample_project();
+    project.top_module = "ota-5t".into();
+    assert!(decks(&project)["sim_tt_25c/deck.spice"].starts_with("* ota-5t, corner tt_25c\n"));
+    let netlist = ".subckt ota-5t vdd out inn inp vss\n.ends\n";
+    let files = ["ota-5t.spice".to_string()];
+    let (text, _) = testbench(&files, &scan(netlist), "ota-5t", 1.0, &Setup::default()).unwrap();
+    assert!(text.contains("Xtb_dut tb_vdd tb_out tb_inn tb_inp 0 ota-5t\n"));
 }
 
 #[test]
@@ -334,6 +354,33 @@ fn adapts_xschem_netlists_to_corners() {
         scan(&adapt_export(cell, |_| false, false)).libraries.len(),
         1
     );
+}
+
+/// The names of variables are those of the settings of Xschem that come with the PDKs.
+#[test]
+fn exported_netlists_do_not_need_the_variables_of_xschem() {
+    let export = "**.subckt tb_inv\nx1 in out inv\n\
+                  .lib $::SKYWATER_MODELS/sky130.lib.spice.tt.red tt\n\
+                  .param mc_mm_switch=0\n.param mc_pr_switch=0\n.param width=2\n\
+                  .include $::SKYWATER_STDCELLS/sky130_fd_sc_hd.spice\n\
+                  .tran 1n 1u\n**.ends\n";
+    let is_model = |file: &str| config::is_model_file("sky130A", file);
+    let adapted = adapt_export(export, is_model, false);
+    assert!(scan(&adapted).libraries.is_empty(), "{adapted}");
+    let lines: Vec<&str> = adapted.lines().collect();
+    // They would switch the variation of a Monte Carlo analysis off.
+    assert!(!lines.iter().any(|line| line.starts_with(".param mc_")));
+    assert!(lines.contains(&".param width=2"));
+    let cells = "pdk/libs.ref/sky130_fd_sc_hd/spice/sky130_fd_sc_hd.spice";
+    assert!(lines.contains(&&format!(".include \"{cells}\"")[..]));
+
+    // If the netlist brings its own models, it means the full library. There is no reduced one.
+    let adapted = adapt_export(export, |_| false, false);
+    let library = ".lib \"pdk-models/sky130.lib.spice\" tt";
+    assert!(adapted.contains(&format!("{library}\n.param mc_mm_switch=0\n")));
+    // Nobody knows what other variables mean.
+    let other = ".include $::MY_MODELS/a.spice\n";
+    assert_eq!(adapt_export(other, is_model, false), other);
 }
 
 #[test]
@@ -676,6 +723,57 @@ mod flow {
     }
 
     #[tokio::test]
+    async fn waveforms_are_enough_of_a_result() {
+        let ws = Workspace::new(
+            "waveforms",
+            &format!("{AMPLIFIER}* waveforms with 12 points\n"),
+        );
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        assert!(done.has_log("the waveforms are the only result"));
+        let corners = &done.record.metrics.analog_corners;
+        assert_eq!(corners.len(), 3);
+        assert!(
+            corners
+                .iter()
+                .all(|c| c.passed && c.custom_specs.is_empty())
+        );
+
+        // A specification that nothing measures is not met.
+        let done = run(&ws, ws.project(&[("specs", json!("dc_gain_db >= 55"))])).await;
+        assert!(done.record.succeeded);
+        assert!(!done.record.metrics.analog_corners[0].passed);
+        let warned = NodeStatus::SucceededWithWarnings;
+        assert_eq!(done.statuses["sim_tt_25c"], warned);
+    }
+
+    #[tokio::test]
+    async fn rtl_of_mixed_signal_projects_is_left_alone() {
+        let ws = Workspace::new("mixed", AMPLIFIER);
+        let mut project = ws.project(&[]);
+        let digital = ["rtl/ctl.v", "rtl/ctl.sv", "rtl/ctl.vh"].map(String::from);
+        project.source_files.extend(digital);
+        let done = run(&ws, project).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert!(!ws.read("testbench.spice").contains("rtl/"));
+    }
+
+    #[tokio::test]
+    async fn the_faster_models_of_sky130_are_preferred() {
+        let ws = Workspace::new("combined", AMPLIFIER);
+        let pdk = ws.root().join("pdks/sky130A/libs.tech");
+        let models = || std::fs::read_link(ws.path().join("pdk-models")).unwrap();
+        run(&ws, ws.project(&[])).await;
+        assert!(models().ends_with("sky130A/libs.tech/ngspice"));
+        std::fs::create_dir_all(pdk.join("combined")).unwrap();
+        std::fs::write(pdk.join("combined/sky130.lib.spice"), "").unwrap();
+        let done = run(&ws, ws.project(&[])).await;
+        assert!(models().ends_with("sky130A/libs.tech/combined"));
+        assert!(done.has_log("with the models of libs.tech/combined"));
+    }
+
+    #[tokio::test]
     async fn aborted_simulations_fail_despite_their_exit_code() {
         let ws = Workspace::new("abort", &format!("{AMPLIFIER}* abort ff_m40c\n"));
         let done = run(&ws, ws.project(&[])).await;
@@ -714,9 +812,11 @@ mod flow {
     async fn problems_are_explained() {
         let fixed = format!("{AMPLIFIER}.lib \"/pdk/sky130.lib.spice\" tt\n");
         let silent = format!("{AMPLIFIER}* silent\n");
+        let empty = format!("{AMPLIFIER}* waveforms with 0 points\n");
         let cases = [
             ("fixed", &fixed[..], None, "models of a fixed corner"),
             ("silent", &silent, None, "measured nothing"),
+            ("empty", &empty, None, "wrote no waveforms"),
             (
                 "ngspice",
                 AMPLIFIER,

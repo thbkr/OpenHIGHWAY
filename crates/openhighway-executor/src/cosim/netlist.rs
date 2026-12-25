@@ -4,10 +4,8 @@ use openhighway_core::{CoreError, Result};
 use openhighway_workspace::Workspace;
 use std::collections::{BTreeSet, VecDeque};
 
-use crate::spice::{Statement, resolve_include, statements};
-
-/// Larger files are models or extracted netlists, of which the start is enough.
-const MAX_BYTES: u64 = 64 << 20;
+use super::{MAX_CIRCUIT_BYTES, PDK_LINK};
+use crate::spice::{Statement, is_model_file, pdk_file, resolve_include, statements};
 
 /// What matters about a netlist and the files that it includes.
 #[derive(Debug, Default, PartialEq)]
@@ -18,8 +16,10 @@ pub(super) struct Contents {
     pub(super) is_partial: bool,
     /// Words of the devices outside of subcircuits in lower case, among them all nodes.
     pub(super) names: BTreeSet<String>,
-    /// Cells and models of devices that are used but not defined, in lower case.
-    pub(super) undefined: BTreeSet<String>,
+    /// Cells and models of devices that are used, in lower case.
+    pub(super) used: BTreeSet<String>,
+    /// Those that are defined.
+    pub(super) defined: BTreeSet<String>,
     /// It loads the models of the PDK itself.
     pub(super) loads_models: bool,
     /// It sets the parameter `VDD`.
@@ -50,11 +50,6 @@ fn loaded_file(statement: &str) -> Option<(&str, Option<&str>)> {
         _ => None,
     };
     loaded.filter(|(file, _)| !file.is_empty())
-}
-
-fn is_named_like(path: &str, files: &[String]) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    files.iter().any(|file| file.eq_ignore_ascii_case(name))
 }
 
 /// Finds a file that another one of the workspace includes: next to it, or else in the workspace.
@@ -89,38 +84,54 @@ impl Contents {
     /// models of the PDK.
     pub(super) fn read(workspace: &Workspace, path: &str, text: &str, models: &[String]) -> Self {
         let mut found = Self::default();
-        let (mut used, mut defined) = (BTreeSet::new(), BTreeSet::new());
-        let mut waiting = VecDeque::from([(path.to_string(), Some(text.to_string()))]);
-        while let Some((path, text)) = waiting.pop_front() {
-            if found.files.contains(&path) {
-                continue;
-            }
-            let text = text.or_else(|| {
-                let bytes = workspace.read_start(&path, MAX_BYTES).ok()?;
-                Some(String::from_utf8_lossy(&bytes).into_owned())
-            });
-            for file in found.scan(&text.unwrap_or_default(), &mut used, &mut defined) {
-                if is_named_like(&file, models) {
-                    found.loads_models = true;
-                } else if let Some(file) = find(workspace, &path, &file) {
-                    waiting.push_back((file, None));
-                } else {
-                    found.is_partial = true;
-                }
-            }
-            found.files.push(path);
-        }
-        found.undefined = used.difference(&defined).cloned().collect();
+        found.follow(workspace, path, text, models);
         found
     }
 
-    /// Adds what one file contains. Returns the files that it includes.
-    fn scan(
+    /// Adds the definitions of another netlist, which has nothing else.
+    pub(super) fn add_library(
         &mut self,
+        workspace: &Workspace,
+        path: &str,
         text: &str,
-        used: &mut BTreeSet<String>,
-        defined: &mut BTreeSet<String>,
-    ) -> Vec<String> {
+        models: &[String],
+    ) {
+        let (loads_models, sets_vdd) = (self.loads_models, self.sets_vdd);
+        self.follow(workspace, path, text, models);
+        // The circuit and the co-simulation decide about them.
+        (self.loads_models, self.sets_vdd) = (loads_models, sets_vdd);
+    }
+
+    fn follow(&mut self, workspace: &Workspace, path: &str, text: &str, models: &[String]) {
+        let mut waiting = VecDeque::from([(path.to_string(), Some(text.to_string()))]);
+        while let Some((path, text)) = waiting.pop_front() {
+            if self.files.contains(&path) {
+                continue;
+            }
+            let text = text.or_else(|| {
+                let bytes = workspace.read_start(&path, MAX_CIRCUIT_BYTES).ok()?;
+                Some(String::from_utf8_lossy(&bytes).into_owned())
+            });
+            for file in self.scan(&text.unwrap_or_default()) {
+                if is_model_file(&file, models) {
+                    self.loads_models = true;
+                } else if let Some(file) = find(workspace, &path, &file) {
+                    waiting.push_back((file, None));
+                } else {
+                    self.is_partial = true;
+                }
+            }
+            self.files.push(path);
+        }
+    }
+
+    /// Cells and models of devices that are used but not defined, in lower case.
+    pub(super) fn undefined(&self) -> BTreeSet<String> {
+        self.used.difference(&self.defined).cloned().collect()
+    }
+
+    /// Adds what one file contains. Returns the files that it includes.
+    fn scan(&mut self, text: &str) -> Vec<String> {
         let mut included = Vec::new();
         let (mut depth, mut in_control) = (0u32, false);
         for statement in statements(text) {
@@ -132,10 +143,13 @@ impl Contents {
                 _ if in_control => {}
                 ".subckt" => {
                     depth += 1;
-                    defined.extend(words.next().map(str::to_ascii_lowercase));
+                    self.defined
+                        .extend(words.next().map(str::to_ascii_lowercase));
                 }
                 ".ends" => depth = depth.saturating_sub(1),
-                ".model" => defined.extend(words.next().map(str::to_ascii_lowercase)),
+                ".model" => self
+                    .defined
+                    .extend(words.next().map(str::to_ascii_lowercase)),
                 ".save" => self.has_save = true,
                 ".param" if depth == 0 => {
                     self.sets_vdd |= words.any(|word| word.eq_ignore_ascii_case("vdd"));
@@ -144,7 +158,7 @@ impl Contents {
                     included.extend(loaded_file(&statement.text).map(|(file, _)| file.into()));
                 }
                 _ if card.starts_with(|c: char| c.is_ascii_alphabetic()) => {
-                    used.extend(cell_of(&statement));
+                    self.used.extend(cell_of(&statement));
                     if depth == 0 {
                         self.names.extend(words.map(str::to_ascii_lowercase));
                     }
@@ -194,38 +208,7 @@ impl Changes<'_> {
         path: &str,
         text: &str,
     ) -> Option<(String, Vec<String>)> {
-        let (mut has_control, mut has_models) = (false, false);
-        let mut in_control = false;
-        let mut changed = format!("* Generated by OpenHIGHWAY from {path}\n");
-        for line in text.lines() {
-            let word = line.split_whitespace().next().unwrap_or_default();
-            if word.eq_ignore_ascii_case(".control") {
-                (has_control, in_control) = (true, true);
-            }
-            changed += &if in_control {
-                format!("* {line}")
-            } else {
-                match loaded_file(line.trim_start()) {
-                    Some((file, _)) if is_named_like(file, self.replaced) => {
-                        has_models = true;
-                        format!("* loaded by the co-simulation: {line}")
-                    }
-                    // It is included from another directory now.
-                    Some((file, section)) => match (find(workspace, path, file), section) {
-                        (Some(file), None) => {
-                            format!(".include \"{}\"", path_from(self.dir, &file))
-                        }
-                        (Some(file), Some(section)) => {
-                            format!(".lib \"{}\" {section}", path_from(self.dir, &file))
-                        }
-                        (None, _) => line.into(),
-                    },
-                    None => line.into(),
-                }
-            };
-            changed.push('\n');
-            in_control &= !word.eq_ignore_ascii_case(".endc");
-        }
+        let (changed, has_control, has_models) = self.rewrite(workspace, path, text);
         let mut notes = Vec::new();
         if has_control {
             notes.push(format!(
@@ -238,6 +221,56 @@ impl Changes<'_> {
             ));
         }
         (has_control || has_models).then_some((changed, notes))
+    }
+
+    /// The netlist for the other directory, and whether a `.control` section and models were taken out.
+    pub(super) fn rewrite(
+        &self,
+        workspace: &Workspace,
+        path: &str,
+        text: &str,
+    ) -> (String, bool, bool) {
+        let (mut has_control, mut has_models) = (false, false);
+        let mut in_control = false;
+        let mut changed = format!("* Generated by OpenHIGHWAY from {path}\n");
+        for line in text.lines() {
+            let word = line.split_whitespace().next().unwrap_or_default();
+            if word.eq_ignore_ascii_case(".control") {
+                (has_control, in_control) = (true, true);
+            }
+            changed += &if in_control {
+                format!("* {line}")
+            } else {
+                match loaded_file(line.trim_start()) {
+                    Some((file, _)) if is_model_file(file, self.replaced) => {
+                        has_models = true;
+                        format!("* loaded by the co-simulation: {line}")
+                    }
+                    // It is included from another directory now.
+                    Some((file, section)) => match (find(workspace, path, file), section) {
+                        (Some(file), None) => {
+                            format!(".include \"{}\"", path_from(self.dir, &file))
+                        }
+                        (Some(file), Some(section)) => {
+                            format!(".lib \"{}\" {section}", path_from(self.dir, &file))
+                        }
+                        // Exported schematics can have variables. The PDK is only linked for its models.
+                        (None, section) if !self.replaced.is_empty() => {
+                            match (pdk_file(file, PDK_LINK), section) {
+                                (Some(file), None) => format!(".include \"{file}\""),
+                                (Some(file), Some(section)) => format!(".lib \"{file}\" {section}"),
+                                (None, _) => line.into(),
+                            }
+                        }
+                        (None, _) => line.into(),
+                    },
+                    None => line.into(),
+                }
+            };
+            changed.push('\n');
+            in_control &= !word.eq_ignore_ascii_case(".endc");
+        }
+        (changed, has_control, has_models)
     }
 }
 
@@ -297,8 +330,10 @@ Rnot not_a_node 0 1k
         let found = Contents::read(&workspace, "ana/top.spice", NETLIST, &models);
         assert_eq!(found.files, ["ana/top.spice", "ana/parts/dac.inc"]);
         assert!(found.loads_models && found.sets_vdd && found.has_save && !found.is_partial);
-        let undefined: Vec<&str> = found.undefined.iter().map(String::as_str).collect();
-        assert_eq!(undefined, ["nch", "npn_model", "other"]);
+        assert_eq!(
+            Vec::from_iter(found.undefined()),
+            ["nch", "npn_model", "other"]
+        );
         assert!(found.may_have("VDAC") && found.may_have("xdac.n1"));
         assert!(!found.may_have("not_a_node") && !found.may_have("a"));
         assert_eq!(found.nodes("dac", 2), ["dac[0]", "dac[1]"]);

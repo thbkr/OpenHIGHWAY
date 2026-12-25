@@ -22,6 +22,7 @@ mod monte_carlo;
 mod odb;
 mod pareto;
 mod pdk;
+pub mod post_layout;
 mod probe;
 mod regression;
 mod results;

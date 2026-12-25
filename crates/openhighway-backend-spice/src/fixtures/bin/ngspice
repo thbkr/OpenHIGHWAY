@@ -26,6 +26,12 @@ if has "abort $corner"; then
   exit 0
 fi
 if has silent; then exit 0; fi
+if has "waveforms with"; then
+  # Only the waveforms of a transient analysis.
+  points=$(cat ../../../spice/*.spice ../../../../spice/*.spice 2>/dev/null | sed -n 's/^\* waveforms with \([0-9]*\) points/\1/p')
+  printf 'Title: t\nPlotname: Transient Analysis\nNo. Variables: 1\nNo. Points: %s       \nVariables:\n' "$points" > tran.raw
+  exit 0
+fi
 if has devices; then
   cat > .devices.txt <<'EOF'
  BSIM4v5: Berkeley Short Channel IGFET Model-4

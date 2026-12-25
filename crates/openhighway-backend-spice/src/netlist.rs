@@ -1,9 +1,11 @@
 //! Looks into the netlists of a project and turns them into a testbench that ngspice can run.
 
 use openhighway_core::{CoreError, Result};
-use openhighway_executor::spice::statements;
+use openhighway_executor::spice::{pdk_file, statements};
+use openhighway_workspace::{is_verilog, is_verilog_header};
 use std::collections::BTreeMap;
 
+use crate::config::PDK_LINK;
 use crate::setup::{RawFiles, STOP_ON_ERROR, Setup, dump_devices};
 
 /// Starts the lines of a testbench that tell the type of a model.
@@ -13,9 +15,12 @@ pub(crate) const MODEL_COMMENT: &str = "* device model ";
 pub(crate) const EXPORTED: &str = "schematic.spice";
 
 /// Whether a source file is read by ngspice. Symbols are only listed so that they are uploaded to a
-/// server.
+/// server. Mixed-signal projects have the RTL of their digital blocks among the sources as well.
 pub(crate) fn is_netlist(path: &str) -> bool {
-    !path.ends_with(".sch") && !path.ends_with(".sym")
+    !path.ends_with(".sch")
+        && !path.ends_with(".sym")
+        && !is_verilog(path)
+        && !is_verilog_header(path)
 }
 
 /// Path of a source file for a netlist in a directory. Both are relative to the workspace.
@@ -173,7 +178,9 @@ pub(crate) fn unquoted(word: &str) -> &str {
 /// Adapts a netlist exported by Xschem.
 ///
 /// - Schematics usually load the models of one corner. These lines are dropped if the decks load
-///   the models of the corner being simulated, which is what `is_replaced` tells about a file.
+///   the models of the corner being simulated, which is what `is_replaced` tells about a file. So are
+///   those that switch the random variation of these models off.
+/// - Other files of the PDK get a path that ngspice can read.
 /// - Xschem comments out the `.subckt` line of the exported cell. It is needed if the cell is not
 ///   a testbench. With `has_setup`, a testbench does not need analyses, because those of the project
 ///   are used.
@@ -191,14 +198,28 @@ pub(crate) fn adapt_export(
     };
     let is_testbench =
         contents.is_testbench() || (has_setup && (contents.has_sources || !has_ports()));
+    let loads = |card: &str| {
+        let mut cards = [".lib", ".include", ".inc"].iter();
+        cards.any(|c| card.eq_ignore_ascii_case(c))
+    };
+    let lines = || {
+        netlist
+            .lines()
+            .map(|line| (line, line.split_whitespace().collect()))
+    };
+    let replaces = |words: &Vec<&str>| matches!(words[..], [card, file, ..] if loads(card) && is_replaced(unquoted(file)));
+    let has_models = lines().any(|(_, words)| replaces(&words));
     let mut adapted = String::with_capacity(netlist.len());
-    for line in netlist.lines() {
-        let words: Vec<&str> = line.split_whitespace().collect();
-        let loads = [".lib", ".include", ".inc"];
-        let replaced = matches!(words[..], [card, file, ..]
-            if loads.iter().any(|c| card.eq_ignore_ascii_case(c)) && is_replaced(unquoted(file)));
-        if replaced {
+    for (line, words) in lines() {
+        if replaces(&words) || (has_models && is_variation_switch(line)) {
             adapted.push_str("* replaced by the models of each corner: ");
+        } else if let [card, file, section @ ..] = &words[..]
+            && loads(card)
+            && let Some(file) = pdk_file(unquoted(file), PDK_LINK)
+        {
+            let section = section.first().map(|s| format!(" {s}")).unwrap_or_default();
+            adapted += &format!("{card} \"{file}\"{section}\n");
+            continue;
         }
         let line = match line.strip_prefix("**") {
             Some(card)
@@ -212,6 +233,15 @@ pub(crate) fn adapt_export(
         adapted.push('\n');
     }
     adapted
+}
+
+/// `.param mc_mm_switch=0`: usual next to the models of sky130, which set it themselves.
+fn is_variation_switch(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    let mut sides = line.split('=');
+    let names = sides.next().unwrap_or_default().split_whitespace();
+    let names: Vec<&str> = names.collect();
+    matches!(names[..], [".param", "mc_mm_switch" | "mc_pr_switch"]) && sides.count() == 1
 }
 
 /// Builds the file that every corner includes. `files` are paths relative to it.

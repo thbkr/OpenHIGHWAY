@@ -6,18 +6,21 @@ use openhighway_backend_common::{
 use openhighway_core::{
     ConfigSchema, CoreError, GeneratedConfigBundle, MonteCarloMode, ProjectManifest, Result,
 };
-use openhighway_executor::DeviceModels;
+use openhighway_executor::post_layout::extracted_netlist;
+use openhighway_executor::{DeviceModels, spice};
 use std::collections::BTreeMap;
 
 use crate::netlist::{Contents, EXPORTED, is_netlist, path_from, testbench};
-use crate::post_layout::{EXTRACTED, extracted_netlist};
+use crate::post_layout::EXTRACTED;
 use crate::setup::Setup;
 
 pub(crate) const DECK: &str = "deck.spice";
 /// Written by the netlist node: the design and its testbench, shared by all corners.
 pub(crate) const TESTBENCH: &str = "testbench.spice";
-/// Link to the PDK in the run directory. The PDK is somewhere else on every machine.
+/// Link to the PDK in the run directory. The PDK is somewhere else on every machine. `pdk-models` next to
+/// it leads to the models of sky130.
 pub(crate) const PDK_LINK: &str = "pdk";
+const SKY130_MODELS: &str = "sky130.lib.spice";
 
 /// One operating condition, e.g. `ss_125c`: slow devices, low supply, 125 °C.
 #[derive(Debug, Clone, PartialEq)]
@@ -73,6 +76,12 @@ impl Corner {
             temperature_c,
         })
     }
+}
+
+/// Names of cells may have a hyphen, such as `ota-5t`, but nothing that means something else to a shell or
+/// to ngspice.
+fn is_cell_name(name: &str) -> bool {
+    !name.starts_with('-') && name.chars().all(is_name_char)
 }
 
 /// Digits and a decimal point only. `f64::from_str` also accepts signs, exponents and `inf`.
@@ -146,7 +155,7 @@ impl Sweep {
     pub(crate) fn of(project: &ProjectManifest, schema: &ConfigSchema) -> Result<Self> {
         let settings = Settings::new(project, schema);
         check(&project.pdk, "PDK", |s| s.chars().all(is_name_char))?;
-        check(&project.top_module, "top cell", is_identifier)?;
+        check(&project.top_module, "top cell", is_cell_name)?;
         if project.source_files.is_empty() {
             return Err(CoreError::Config(
                 "at least one SPICE netlist or Xschem schematic is required".into(),
@@ -299,7 +308,7 @@ fn model_cards(
     };
     let (process_varies, devices_vary) = varies(variation);
     if pdk.starts_with("sky130") {
-        const FILE: &str = "sky130.lib.spice";
+        const FILE: &str = SKY130_MODELS;
         Some(match (process_varies, devices_vary) {
             (false, false) => vec![Section(FILE, process.into())],
             (false, true) => vec![Section(FILE, format!("{process}_mm"))],
@@ -383,9 +392,12 @@ fn model_cards(
 }
 
 impl ModelCard {
-    /// The line of a netlist. `pdk` is the directory of the PDK, seen from there.
+    /// The line of a netlist. `pdk` is the link to the PDK, seen from there.
     fn line(&self, pdk: &str) -> String {
-        let path = |file: &str| format!("{pdk}/libs.tech/ngspice/{file}");
+        let path = |file: &str| match file {
+            SKY130_MODELS => format!("{pdk}-models/{file}"),
+            _ => format!("{pdk}/libs.tech/ngspice/{file}"),
+        };
         match self {
             Self::Section(file, section) => format!(".lib \"{}\" {section}", path(file)),
             Self::File(file) => format!(".include \"{}\"", path(file)),
@@ -404,10 +416,9 @@ impl ModelCard {
 
 /// Whether a file is one of those that the decks load for the PDK.
 pub(crate) fn is_model_file(pdk: &str, path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
     let cards = model_cards(pdk, "tt", None).into_iter().flatten();
-    let mut files = cards.filter_map(|card| card.file());
-    files.any(|file| file.eq_ignore_ascii_case(name))
+    let files: Vec<&str> = cards.filter_map(|card| card.file()).collect();
+    spice::is_model_file(path, &files)
 }
 
 /// The models of a PDK for netlists that are not generated here.

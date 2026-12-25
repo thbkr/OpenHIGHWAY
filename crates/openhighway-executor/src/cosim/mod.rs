@@ -19,17 +19,21 @@ use tokio_util::sync::CancellationToken;
 use crate::live_log::LiveLog;
 use crate::lvs::{MAGIC, WRITABLE_DIR};
 use crate::pdk::{foundry_name, pdk_names};
+use crate::post_layout::{self, extracted_netlist};
 use crate::run::blocking;
 use crate::schematic::{FIND_XSCHEMRC, drawings, missing_symbols};
 use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
+use crate::spice::subcircuits;
 use crate::{DeviceModels, ExecutableBackend, RtlOptions};
 
 mod bridge;
+mod library;
 mod netlist;
 #[cfg(test)]
 mod tests;
 
 use bridge::{Bridge, Levels, Pin};
+use library::{Definition, Library, exported_cell, find_definition, without_cells};
 use netlist::{Changes, Contents, check_node, path_from};
 
 /// Name of the log.
@@ -41,6 +45,8 @@ const RAW: &str = "cosim.raw";
 const LOG: &str = "ngspice.log";
 /// The circuit, if it is exported from a schematic or has to be changed.
 const ANALOG: &str = "analog.spice";
+/// The extracted netlist of a layout, in the form that the circuit needs.
+const EXTRACTED: &str = "post_layout.spice";
 /// Link to the PDK next to the netlist.
 const PDK_LINK: &str = "pdk";
 
@@ -51,6 +57,8 @@ const DEFAULT_EDGE_NS: f64 = 0.1;
 /// More samples would not fit into memory.
 const MAX_STEPS: f64 = 1e7;
 const MAX_WIDTH: u32 = 1024;
+/// Larger files are models or extracted netlists, of which the start is enough.
+const MAX_CIRCUIT_BYTES: u64 = 64 << 20;
 const MAX_VOLTS: f64 = 1e3;
 
 const SIMULATE: &str = include_str!("cosim.sh");
@@ -100,6 +108,8 @@ pub(crate) struct Cosim {
     ports: Vec<NetlistPortInfo>,
     /// The netlist or schematic of the circuit.
     analog: String,
+    /// The extracted netlist that takes the place of a schematic.
+    extracted: Option<String>,
     load: Load,
     models: DeviceModels,
 }
@@ -237,6 +247,10 @@ impl Cosim {
                 "'{analog}' is neither a SPICE netlist (.spice, .sp, .cir) nor a schematic of Xschem (.sch)"
             )));
         }
+        let extracted = extracted_netlist(project)?;
+        if let Some(path) = &extracted {
+            post_layout::check_file(&workspace, path)?;
+        }
 
         let volts = f64::MIN_POSITIVE..=MAX_VOLTS;
         check(request.vdd_v, volts.clone(), "the supply (vdd_v)", "V")?;
@@ -297,6 +311,7 @@ impl Cosim {
             parameters,
             ports,
             analog,
+            extracted,
             load,
             models,
         };
@@ -480,7 +495,13 @@ impl Cosim {
     }
 
     /// The netlist that is simulated.
-    fn deck(&self, bridge: &Bridge, contents: &Contents, analog: &str, has_models: bool) -> String {
+    fn deck(
+        &self,
+        bridge: &Bridge,
+        contents: &Contents,
+        circuits: &[String],
+        has_models: bool,
+    ) -> String {
         let (top, dir) = (&self.request.digital_top, &self.dir);
         let mut deck = format!(
             "* Mixed-signal co-simulation of '{top}' and {}\n\
@@ -492,7 +513,10 @@ impl Cosim {
                 deck += &format!("{card}\n");
             }
         }
-        deck += &format!("* The circuit\n.include \"{}\"\n", path_from(dir, analog));
+        deck += "* The circuit\n";
+        for path in circuits {
+            deck += &format!(".include \"{}\"\n", path_from(dir, path));
+        }
         if !contents.sets_vdd {
             deck += &format!(".param VDD={}\n", self.supply());
         }
@@ -574,12 +598,17 @@ impl Cosim {
         let is_schematic = has_extension(&self.analog, &["sch"]);
         let circuit = match is_schematic {
             true => {
-                self.export(result, cancel, log).await?;
+                self.export(&self.analog, ANALOG, result, cancel, log)
+                    .await?;
                 own.clone()
             }
             false => self.analog.clone(),
         };
-        let prepared = self.prepare(circuit, own).await?;
+        let libraries = self.libraries(&circuit, result, cancel, log).await?;
+        let prepared = self.prepare(circuit, own, libraries).await?;
+        for note in &prepared.notes {
+            log.add(vec![(LogSeverity::Info, note.clone())]).await;
+        }
         result.warnings.extend(prepared.warnings);
         result.bridge_spice_path = Some(format!("{}/{DECK}", self.dir));
         let warnings = result.warnings.iter().cloned();
@@ -626,34 +655,32 @@ impl Cosim {
         value.trim().into()
     }
 
-    /// Exports the schematic as [`ANALOG`].
+    /// Exports a schematic as a netlist with this name.
     async fn export(
         &self,
+        schematic: &str,
+        name: &str,
         result: &mut MixedSignalCosimResult,
         cancel: &CancellationToken,
         log: &mut LiveLog,
     ) -> Result<()> {
-        let schematic = self.analog.clone();
-        let (root, project, dir) = (
-            self.workspace_root.clone(),
-            self.request.project.clone(),
-            self.dir.clone(),
-        );
-        let path = schematic.clone();
+        let (root, project) = (self.workspace_root.clone(), self.request.project.clone());
+        let netlist = format!("{}/{name}", self.dir);
+        let path = schematic.to_string();
         let files = blocking(move || {
             let workspace = Workspace::open(&root)?;
             // So that the target has the directory, too.
-            workspace.write(&format!("{dir}/{ANALOG}"), "* Exported by Xschem\n", true)?;
+            workspace.write(&netlist, "* Exported by Xschem\n", true)?;
             let text = workspace.read_lossy(&path)?;
             let drawings = drawings(&workspace, &root, &project, &path, text)?;
             let files = drawings.into_keys();
-            Ok(files.chain([format!("{dir}/{ANALOG}")]).collect::<Vec<_>>())
+            Ok(files.chain([netlist]).collect::<Vec<_>>())
         })
         .await?;
         let step = format!("Exporting the netlist of {schematic} with Xschem...");
         log.add(vec![(LogSeverity::Info, step)]).await;
         let code = format!("{FIND_XSCHEMRC}{EXPORT}");
-        let mut args = vec![self.dir.clone(), ANALOG.into(), schematic.clone()];
+        let mut args = vec![self.dir.clone(), name.into(), schematic.into()];
         args.push(self.setting("pdk_root"));
         args.extend(pdk_names(&self.request.project.pdk));
         let exported = self.on_target(&code, args, &[], &files, cancel, log);
@@ -672,46 +699,89 @@ impl Cosim {
                 missing.join(", ")
             ));
         }
-        self.fetch(&*runtime, ANALOG).await
+        self.fetch(&*runtime, name).await
+    }
+
+    /// The circuits of the project that define what a netlist uses, but does not define.
+    async fn libraries(
+        &self,
+        circuit: &str,
+        result: &mut MixedSignalCosimResult,
+        cancel: &CancellationToken,
+        log: &mut LiveLog,
+    ) -> Result<Vec<Library>> {
+        let mut libraries: Vec<Library> = Vec::new();
+        let mut known = vec![self.analog.clone()];
+        // Simulated on request only.
+        let setup = self.request.project.analog_setup.as_ref();
+        known.extend(setup.and_then(|setup| setup.pex_netlist_path.clone()));
+        loop {
+            let (root, circuit) = (self.workspace_root.clone(), circuit.to_string());
+            let sources = self.request.project.source_files.clone();
+            let models = self.models.files.clone();
+            let mut found = std::mem::take(&mut libraries);
+            let mut all_known = known.clone();
+            let schematic;
+            (libraries, schematic) = blocking(move || {
+                let workspace = Workspace::open(&root)?;
+                let text = workspace.read_lossy(&circuit)?;
+                let mut contents = Contents::read(&workspace, &circuit, &text, &models);
+                for library in &found {
+                    contents.add_library(&workspace, &library.path, &library.text, &models);
+                }
+                all_known.extend(found.iter().map(|library| library.path.clone()));
+                loop {
+                    let names = contents.undefined();
+                    all_known.extend(contents.files.iter().cloned());
+                    match find_definition(&workspace, &sources, &names, &all_known) {
+                        None => return Ok((found, None)),
+                        Some(Definition::Netlist(library)) => {
+                            contents.add_library(&workspace, &library.path, &library.text, &models);
+                            found.push(library);
+                        }
+                        Some(Definition::Schematic { path, cell }) => {
+                            return Ok((found, Some((path, cell, names))));
+                        }
+                    }
+                }
+            })
+            .await?;
+            let Some((path, cell, names)) = schematic else {
+                return Ok(libraries);
+            };
+            let name = format!("cell_{}.spice", libraries.len() + 1);
+            self.export(&path, &name, result, cancel, log).await?;
+            let (root, netlist) = (self.workspace_root.clone(), format!("{}/{name}", self.dir));
+            let text = blocking(move || Workspace::open(&root)?.read_lossy(&netlist)).await?;
+            match Library::of(path.clone(), &exported_cell(&text), &names) {
+                Some(library) => libraries.push(library),
+                None => result.warnings.push(format!(
+                    "The schematic '{path}' has no ports, so that it cannot be used as the subcircuit '{cell}'."
+                )),
+            }
+            known.push(path);
+        }
     }
 
     /// Writes all generated files. `circuit` is a netlist, and `own` where a changed one goes.
-    async fn prepare(&self, circuit: String, own: String) -> Result<Prepared> {
-        let root = self.workspace_root.clone();
-        let (dir, files) = (self.dir.clone(), self.models.files.clone());
-        let load = self.load;
-        let has_cards = !self.models.cards.is_empty();
-        let analog = self.analog.clone();
-        let looked = blocking(move || {
-            let workspace = Workspace::open(&root)?;
-            let text = workspace.read_lossy(&circuit)?;
-            let contents = Contents::read(&workspace, &circuit, &text, &files);
-            let is_own = circuit == own;
-            let has_models = has_cards
-                && match load {
-                    Load::Always => true,
-                    // Schematics usually load those of one corner.
-                    Load::IfNeeded if contents.loads_models => is_own,
-                    Load::IfNeeded => !contents.undefined.is_empty(),
-                    Load::Never => false,
-                };
-            let changes = Changes {
-                dir: &dir,
-                replaced: if has_models { &files } else { &[] },
-            };
-            let (path, warnings) = match changes.apply(&workspace, &circuit, &text) {
-                Some((changed, warnings)) => {
-                    workspace.write(&own, &changed, true)?;
-                    // Users know the schematic, but not its netlist.
-                    let named = warnings.iter().map(|text| text.replace(&own, &analog));
-                    let warnings = named.collect();
-                    (own, warnings)
-                }
-                None => (circuit, vec![]),
-            };
-            Ok((contents, path, has_models, warnings))
-        });
-        let (contents, analog, has_models, mut warnings) = looked.await?;
+    async fn prepare(
+        &self,
+        circuit: String,
+        own: String,
+        libraries: Vec<Library>,
+    ) -> Result<Prepared> {
+        let circuits = CircuitFiles {
+            root: self.workspace_root.clone(),
+            dir: self.dir.clone(),
+            models: self.models.clone(),
+            load: self.load,
+            top: self.request.project.top_module.clone(),
+            analog: self.analog.clone(),
+            extracted: self.extracted.clone(),
+        };
+        let written = blocking(move || circuits.write(circuit, own, libraries)).await?;
+        let (contents, has_models) = (written.contents, written.has_models);
+        let mut warnings = written.warnings;
         if contents.names.is_empty() && !contents.is_partial {
             return Err(invalid(format!(
                 "'{}' has no devices outside of subcircuits. Choose a testbench that uses the circuit, with its supplies and signal sources",
@@ -724,7 +794,7 @@ impl Cosim {
         let library = self.library();
         let sources = self.sources.iter().map(|path| in_scratch(path));
         let list: Vec<String> = self.options.iter().cloned().chain(sources).collect();
-        let deck = self.deck(&bridge, &contents, &analog, has_models);
+        let deck = self.deck(&bridge, &contents, &written.paths, has_models);
         let generated = [
             (format!("{library}.v"), bridge.verilog()),
             (format!("{library}.f"), list.join("\n") + "\n"),
@@ -733,7 +803,7 @@ impl Cosim {
         let generated = generated.map(|(name, text)| (format!("{}/{name}", self.dir), text));
         let mut inputs = self.inputs.clone();
         inputs.extend(contents.files.iter().cloned());
-        inputs.push(analog);
+        inputs.extend(written.paths);
         inputs.extend(generated.iter().map(|(path, _)| path.clone()));
         inputs.sort();
         inputs.dedup();
@@ -750,6 +820,7 @@ impl Cosim {
             inputs,
             has_models,
             warnings,
+            notes: written.notes,
             traces: bridge.traces().signals().collect(),
         })
     }
@@ -867,8 +938,120 @@ struct Prepared {
     inputs: Vec<String>,
     has_models: bool,
     warnings: Vec<String>,
+    /// For the log.
+    notes: Vec<String>,
     /// Names of the digital waveforms.
     traces: Vec<String>,
+}
+
+/// What is needed to write the netlists that the co-simulation includes.
+struct CircuitFiles {
+    root: PathBuf,
+    /// Where they go, relative to the workspace.
+    dir: String,
+    models: DeviceModels,
+    load: Load,
+    /// The top cell of the project.
+    top: String,
+    /// The circuit as the user knows it.
+    analog: String,
+    extracted: Option<String>,
+}
+
+/// The netlists that the co-simulation includes.
+struct Circuits {
+    /// Relative to the workspace, in the order in which they have to be included. Of several definitions
+    /// of a subcircuit, ngspice takes the first one, but of a parameter the last one.
+    paths: Vec<String>,
+    contents: Contents,
+    has_models: bool,
+    warnings: Vec<String>,
+    notes: Vec<String>,
+}
+
+impl CircuitFiles {
+    fn write(self, circuit: String, own: String, mut libraries: Vec<Library>) -> Result<Circuits> {
+        let workspace = Workspace::open(&self.root)?;
+        let files = &self.models.files;
+        let text = workspace.read_lossy(&circuit)?;
+        let mut contents = Contents::read(&workspace, &circuit, &text, files);
+        let (mut paths, mut notes, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+        for library in &mut libraries {
+            library.text = without_cells(&library.text, &contents.defined);
+            contents.add_library(&workspace, &library.path, &library.text, files);
+            notes.push(format!(
+                "Using '{}' of {}",
+                library.cells.join("', '"),
+                library.path
+            ));
+        }
+        // It is there already if the circuit includes it.
+        let extracted = self.extracted.as_ref();
+        if let Some(path) = extracted.filter(|path| !contents.files.contains(path)) {
+            let netlist = workspace.read_lossy(path)?;
+            let layout = post_layout::Circuit::of(&netlist, path, &self.top)?;
+            let name = &layout.cell.name;
+            if contents.used.contains(&name.to_ascii_lowercase()) {
+                let others = contents.files.iter().filter(|file| **file != circuit);
+                let others = others.filter_map(|file| workspace.read_lossy(file).ok());
+                let netlists: Vec<String> = [text.clone()].into_iter().chain(others).collect();
+                let mut cells = libraries.iter().map(|library| &library.text);
+                let mut cells = netlists
+                    .iter()
+                    .chain(&mut cells)
+                    .flat_map(|t| subcircuits(t));
+                let schematic = cells.find(|cell| cell.name.eq_ignore_ascii_case(name));
+                let text = layout.netlist(schematic.as_ref(), path)?;
+                let written = format!("{}/{EXTRACTED}", self.dir);
+                workspace.write(&written, &text, true)?;
+                contents.add_library(&workspace, &written, &text, files);
+                notes.push(format!(
+                    "Simulating '{name}' with the parasitics of its layout from {path}"
+                ));
+                paths.push(written);
+            } else {
+                warnings.push(format!(
+                    "The project simulates the layout '{path}' in place of its schematic, but this circuit does not use its subcircuit '{name}'. So the schematics were simulated."
+                ));
+            }
+        }
+
+        let is_own = circuit == own;
+        let has_models = !self.models.cards.is_empty()
+            && match self.load {
+                Load::Always => true,
+                // Schematics usually load those of one corner.
+                Load::IfNeeded if contents.loads_models => is_own,
+                Load::IfNeeded => !contents.undefined().is_empty(),
+                Load::Never => false,
+            };
+        let changes = Changes {
+            dir: &self.dir,
+            replaced: if has_models { files } else { &[] },
+        };
+        for (index, library) in libraries.iter().enumerate() {
+            let (text, ..) = changes.rewrite(&workspace, &library.path, &library.text);
+            let path = format!("{}/library_{}.spice", self.dir, index + 1);
+            workspace.write(&path, &text, true)?;
+            paths.push(path);
+        }
+        paths.push(match changes.apply(&workspace, &circuit, &text) {
+            Some((changed, changes)) => {
+                workspace.write(&own, &changed, true)?;
+                // Users know the schematic, but not its netlist.
+                warnings.extend(changes.iter().map(|text| text.replace(&own, &self.analog)));
+                own
+            }
+            None => circuit,
+        });
+        Ok(Circuits {
+            paths,
+            contents,
+            has_models,
+            warnings,
+            notes,
+        })
+    }
 }
 
 /// Path of a file or directory of the workspace from where the RTL is compiled.

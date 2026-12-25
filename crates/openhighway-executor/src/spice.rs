@@ -165,6 +165,39 @@ pub fn resolve_include(from: &str, file: &str) -> String {
     parts.join("/")
 }
 
+/// Whether a file is one of those with the models of a PDK, or a copy of one that was reduced to a single
+/// corner, such as `sky130.lib.spice.tt.red`. PDKs do not come with these copies.
+pub fn is_model_file<S: AsRef<str>>(path: &str, models: &[S]) -> bool {
+    let name = full_library(path.rsplit('/').next().unwrap_or(path));
+    models
+        .iter()
+        .any(|model| model.as_ref().eq_ignore_ascii_case(name))
+}
+
+/// The library that a reduced copy was made from: `sky130.lib.spice` for `sky130.lib.spice.tt.red`
+fn full_library(file: &str) -> &str {
+    let library = file.strip_suffix(".red").and_then(|f| f.rsplit_once('.'));
+    library.map_or(file, |(library, _)| library)
+}
+
+/// Variables that the settings of Xschem define for PDKs, and what they stand for behind the name of a
+/// link to the PDK. Next to it, there is another link `<link>-models` to the models of sky130, which are
+/// not in the same directory in all versions of the PDK.
+const PDK_VARIABLES: [(&str, &str); 4] = [
+    ("SKYWATER_MODELS", "-models"),
+    ("SKYWATER_STDCELLS", "/libs.ref/sky130_fd_sc_hd/spice"),
+    ("180MCU_MODELS", "/libs.tech/ngspice"),
+    ("SG13G2_MODELS", "/libs.tech/ngspice/models"),
+];
+
+/// Path of a file that an exported netlist names with a variable of Xschem, which ngspice does not know:
+/// `$::SKYWATER_MODELS/sky130.lib.spice`. `link` is the path of the link to the PDK.
+pub fn pdk_file(file: &str, link: &str) -> Option<String> {
+    let (variable, rest) = file.strip_prefix("$::")?.split_once('/')?;
+    let (_, place) = PDK_VARIABLES.iter().find(|(name, _)| *name == variable)?;
+    Some(format!("{link}{place}/{}", full_library(rest)))
+}
+
 /// A `.subckt` statement in lines of a reasonable length.
 pub fn subcircuit_header(name: &str, ports: &[String], parameters: &[String]) -> String {
     let mut text = String::from(".subckt");
@@ -246,6 +279,44 @@ Xa A B V S stage w=1u
 .endc
 V1 a 0 1
 ";
+
+    #[test]
+    fn models_are_known_by_their_name() {
+        let models = ["sky130.lib.spice"];
+        for path in [
+            "/pdk/combined/sky130.lib.spice",
+            "$::SKYWATER_MODELS/sky130.lib.spice.tt.red",
+            "SKY130.lib.spice",
+        ] {
+            assert!(is_model_file(path, &models), "{path}");
+        }
+        for path in [
+            "my_sky130.lib.spice",
+            "sky130.lib.spice.tt",
+            "a.red",
+            ".red",
+            "",
+        ] {
+            assert!(!is_model_file(path, &models), "{path}");
+        }
+        let file = |path| pdk_file(path, "pdk");
+        assert_eq!(
+            file("$::180MCU_MODELS/sm141064.ngspice").unwrap(),
+            "pdk/libs.tech/ngspice/sm141064.ngspice"
+        );
+        assert_eq!(
+            file("$::SKYWATER_MODELS/sky130.lib.spice.ss.red").unwrap(),
+            "pdk-models/sky130.lib.spice"
+        );
+        for path in [
+            "$::OTHER/a.spice",
+            "$::SKYWATER_MODELS",
+            "a.spice",
+            "/a/b.spice",
+        ] {
+            assert_eq!(file(path), None, "{path}");
+        }
+    }
 
     fn words(text: &str) -> Vec<String> {
         text.split_whitespace().map(String::from).collect()
