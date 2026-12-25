@@ -429,6 +429,7 @@ async fn orfs_flow_on_a_real_server() {
         macros: vec![],
         floorplan: None,
         analog_setup: None,
+        cosim_setup: None,
         created_at: chrono::Utc::now(),
         updated_at: chrono::Utc::now(),
     };

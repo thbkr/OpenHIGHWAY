@@ -58,6 +58,9 @@ pub struct ProjectManifest {
     /// Optional ADE-style multi-analysis, measurement, and Monte Carlo setup persisted in `.ohw`.
     #[serde(default)]
     pub analog_setup: Option<crate::AnalogSetupConfig>,
+    /// Optional Mixed-Signal Co-Simulation bridge and transient setup persisted in `.ohw`.
+    #[serde(default)]
+    pub cosim_setup: Option<crate::MixedSignalCosimSetup>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
 }

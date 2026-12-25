@@ -156,6 +156,7 @@ fn request(simulator: RtlSimulator) -> RtlSimRequest {
             macros: vec![],
             floorplan: None,
             analog_setup: None,
+            cosim_setup: None,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         },

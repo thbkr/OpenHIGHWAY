@@ -110,5 +110,7 @@ fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlSc
             .unwrap_or_default(),
         estimated_io_pins: found.map(|top| top::io_pins(top, &design, &HashMap::new())),
         detected_modules,
+        top_ports: Vec::new(),
+        macro_instances: Vec::new(),
     }
 }

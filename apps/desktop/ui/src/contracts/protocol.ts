@@ -117,6 +117,7 @@ export interface ProjectManifest {
   macros: MacroReference[];
   floorplan?: FloorplanPlan | null;
   analog_setup?: AnalogSetupConfig | null;
+  cosim_setup?: MixedSignalCosimSetup | null;
   created_at: string;
   updated_at: string;
 }
@@ -633,6 +634,17 @@ export interface RtlScanRequest {
   paths?: string[];
 }
 
+export interface RtlPortInfo {
+  name: string;
+  direction: string;
+  width?: number;
+}
+
+export interface RtlMacroInstance {
+  instance_name: string;
+  module_name: string;
+}
+
 export interface RtlScanReport {
   rtl_files: string[];
   package_files: string[];
@@ -644,6 +656,8 @@ export interface RtlScanReport {
   top_parameters: RtlParameterInfo[];
   estimated_io_pins?: number | null;
   detected_modules: string[];
+  top_ports?: RtlPortInfo[];
+  macro_instances?: RtlMacroInstance[];
 }
 
 export interface ImportFilelistRequest {
@@ -1640,6 +1654,21 @@ export interface MixedSignalBridgePin {
   direction: BridgePinDirection;
   bit_width?: number;
   vdd_v?: number | null;
+}
+
+export interface MixedSignalCosimSetup {
+  digital_top?: string | null;
+  digital_sources?: string[];
+  analog_netlist?: string | null;
+  bridges?: MixedSignalBridgePin[];
+  vdd_v?: number | null;
+  v_il_v?: number | null;
+  v_ih_v?: number | null;
+  t_rise_ns?: number | null;
+  t_fall_ns?: number | null;
+  tran_step_ns?: number | null;
+  tran_stop_ns?: number | null;
+  corner?: string | null;
 }
 
 export interface MixedSignalCosimRequest {

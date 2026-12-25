@@ -537,6 +537,7 @@ impl ProjectStore {
             macros: vec![],
             floorplan: None,
             analog_setup: None,
+            cosim_setup: None,
             created_at: now,
             updated_at: now,
         };

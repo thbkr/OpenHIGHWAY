@@ -39,6 +39,35 @@ pub struct MixedSignalBridgePin {
     pub vdd_v: Option<f64>,
 }
 
+/// Persisted Mixed-Signal Co-Simulation configuration stored in `.ohw` under `project.cosim_setup`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct MixedSignalCosimSetup {
+    #[serde(default)]
+    pub digital_top: Option<String>,
+    #[serde(default)]
+    pub digital_sources: Vec<String>,
+    #[serde(default)]
+    pub analog_netlist: Option<String>,
+    #[serde(default)]
+    pub bridges: Vec<MixedSignalBridgePin>,
+    #[serde(default)]
+    pub vdd_v: Option<f64>,
+    #[serde(default)]
+    pub v_il_v: Option<f64>,
+    #[serde(default)]
+    pub v_ih_v: Option<f64>,
+    #[serde(default)]
+    pub t_rise_ns: Option<f64>,
+    #[serde(default)]
+    pub t_fall_ns: Option<f64>,
+    #[serde(default)]
+    pub tran_step_ns: Option<f64>,
+    #[serde(default)]
+    pub tran_stop_ns: Option<f64>,
+    #[serde(default)]
+    pub corner: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MixedSignalCosimRequest {
     pub project: ProjectManifest,

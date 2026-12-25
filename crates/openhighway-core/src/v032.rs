@@ -82,6 +82,27 @@ pub struct RtlScanRequest {
     pub paths: Vec<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtlPortInfo {
+    pub name: String,
+    /// `"input"`, `"output"`, or `"inout"`.
+    pub direction: String,
+    #[serde(default = "default_one_u32")]
+    pub width: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtlMacroInstance {
+    /// Hierarchical or top-level instance name inside the top module (e.g. `"u_ram"`, `"u_ota"`).
+    pub instance_name: String,
+    /// Instantiated module/cell name (e.g. `"sky130_sram_1kbyte_1rw1r_32x256_8"`).
+    pub module_name: String,
+}
+
+fn default_one_u32() -> u32 {
+    1
+}
+
 /// Result of statically scanning RTL `.v` / `.sv` / `.svh` files in the workspace.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RtlScanReport {
@@ -105,6 +126,12 @@ pub struct RtlScanReport {
     pub estimated_io_pins: Option<u32>,
     /// All non-testbench module names discovered across scanned RTL files.
     pub detected_modules: Vec<String>,
+    /// Top-level ports declared on `suggested_top_module` (for Padring "Import RTL Ports").
+    #[serde(default)]
+    pub top_ports: Vec<RtlPortInfo>,
+    /// Submodule/macro instances instantiated inside `suggested_top_module` (for Floorplan macro placement).
+    #[serde(default)]
+    pub macro_instances: Vec<RtlMacroInstance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
