@@ -37,10 +37,20 @@ stop_after() {
     kill "$2"
   ) > /dev/null 2>&1 &
 }
-# The errors that ended runs of Yosys. Arguments: the names of their logs.
+# What ended runs of Yosys: its errors, or the last thing that it said if it has crashed. Arguments: the
+# names of their logs.
 problem() {
-  for log; do grep -h 'ERROR: \|: error: ' "$scratch/$log.out" "$scratch/$log.log" 2>/dev/null; done | head -n 5
+  for log; do grep -h 'ERROR: \|: error: ' "$scratch/$log.out" "$scratch/$log.log" 2>/dev/null; done | head -n 5 > "$scratch/problem"
+  if [ ! -s "$scratch/problem" ]; then
+    for log; do
+      echo "Yosys ended without an error message. The last line is: $(cat "$scratch/$log.log" "$scratch/$log.out" 2>/dev/null | grep . | tail -n 1)"
+    done | tail -n 1 > "$scratch/problem"
+  fi
+  cat "$scratch/problem"
 }
+# Newer versions only write files that other programs can read if they are asked to.
+write=write_rtlil
+if "$yosys" -p 'help write_rtlil' 2>&1 | grep -q -e -readable; then write='write_rtlil -readable'; fi
 
 # The clock is an enable: it is high in steps with an active edge. So the proofs notice if a register
 # has another clock, or the other edge. Asynchronous resets do not wait for an edge, and latches pass
@@ -67,6 +77,14 @@ dfflegalize -cell \$_DFF_P_ 01 -cell \$_DFF_PP?_ 01 -cell \$_DFFSR_PPP_ 01 -cell
 steps="techmap -map $scratch/registers.v
 simplemap
 opt_clean"
+# Lists the registers of a design in NAME.flops, and in NAME.flops.0 and NAME.flops.1 those that an
+# asynchronous reset sets to that value.
+list_registers() {
+  echo "select -write $scratch/$1.flops $1/t:\$_DFF* $1/t:\$_DLATCH* %u %co1:+[Q] w:* %i"
+  for value in 0 1; do
+    echo "select -write $scratch/$1.flops.$value $1/t:\$_DFF_PP${value}_ $1/t:\$_DLATCH_PP${value}_ %u %co1:+[Q] w:* %i"
+  done
+}
 # Turns the RTL into gates. Undefined values must stay as they are, since any value is right for them.
 # But registers go away if they are constant or the same as others, as in the synthesis.
 again='opt_dff
@@ -101,10 +119,12 @@ liberty_files() {
   done
 }
 # Copies the cells that are listed in the file `wanted` to one library, and removes them from the list.
-# Cells that gate a clock have no function there, so they become modules in gating.v.
+# Cells that gate a clock have no function there, so they become modules in gating.v. Memories and other
+# cells with buses have none that Yosys can read, so each gets a library of black boxes, box.*.lib.
 copy_cells() {
   : > "$scratch/cells"
   : > "$scratch/gating.v"
+  rm -f "$scratch"/box.*.lib
   if grep -q -x OPENROAD_CLKGATE "$scratch/wanted"; then
     # ORFS gives this module a cell of the platform, but only if the macro is defined.
     case $LEC_READ in *-DOPENROAD_CLKGATE*) enable=lec_latch ;; *) enable="1'b1" ;; esac
@@ -125,7 +145,7 @@ copy_cells() {
   done > "$scratch/ordered"
   while [ -s "$scratch/wanted" ] && read -r library; do
     case $library in *.gz) gzip -dc "$library" ;; *) cat "$library" ;; esac 2>/dev/null |
-      awk -v wanted="$scratch/wanted" -v cells="$scratch/cells" -v gating="$scratch/gating.v" '
+      awk -v wanted="$scratch/wanted" -v cells="$scratch/cells" -v gating="$scratch/gating.v" -v box="$scratch/box" '
         BEGIN { while ((getline line < wanted) > 0) missing[line]; close(wanted) }
         function argument(text) { sub(/^[^(]*\([ \t"]*/, "", text); sub(/[ \t"]*\).*/, "", text); return text }
         function gate(   i, ports, enable, test, clock, style) {
@@ -140,13 +160,23 @@ copy_cells() {
           if (test != "" && style ~ /postcontrol/) enable = "(lec_latch | " test ")"
           print "  assign " role["out"] " = " clock (style ~ /negedge/ ? " | !" : " & ") enable ";\nendmodule" >> gating
         }
+        # The buses of cells have a type.
+        !in_cell && !in_type && /^[ \t]*type[ \t]*\(/ { in_type = 1; depth = begun = 0 }
+        in_type {
+          types = types $0 "\n"
+          line = $0; opened = gsub(/\{/, "", line); depth += opened - gsub(/\}/, "", line)
+          if (opened) begun = 1
+          if (begun && depth <= 0) in_type = begun = 0
+          next
+        }
         !in_cell && /^[ \t]*cell[ \t]*\(/ {
           name = argument($0)
-          if (name in missing) { in_cell = 1; depth = 0; text = ""; kind = ""; pins = 0; split("", role); split("", is_output) }
+          if (name in missing) { in_cell = 1; depth = has_bus = 0; text = ""; kind = ""; pins = 0; split("", role); split("", is_output) }
         }
         in_cell {
           text = text $0 "\n"
           if ($0 ~ /clock_gating_integrated_cell/) { kind = $0; sub(/^[^:]*:[ \t"]*/, "", kind); sub(/[" \t;].*/, "", kind) }
+          if ($0 ~ /^[ \t]*(bus|bundle|memory)[ \t]*\(/) has_bus = 1
           if ($0 ~ /^[ \t]*pin[ \t]*\(/) pin[++pins] = argument($0)
           if ($0 ~ /^[ \t]*direction[ \t]*:/) {
             if ($0 ~ /output/) is_output[pins] = 1
@@ -157,12 +187,22 @@ copy_cells() {
           if (opened) begun = 1
           if (begun && depth <= 0) {
             in_cell = begun = 0; delete missing[name]
-            if (kind != "" && role["clock"] != "" && role["out"] != "") gate(); else printf "%s", text >> cells
+            if (kind != "" && role["clock"] != "" && role["out"] != "") gate()
+            else if (has_bus) { file = box "." name ".lib"; printf "library (box) {\n%s%s}\n", types, text > file; close(file) }
+            else printf "%s", text >> cells
           }
         }
         END { close(cells); close(gating); printf "" > wanted; for (name in missing) print name > wanted }'
   done < "$scratch/ordered"
   { echo 'library (openhighway) {'; cat "$scratch/cells"; echo '}'; } > "$scratch/cells.lib"
+}
+
+# Commands that read what copy_cells has found. Argument: options for the cells that have a function.
+read_cells() {
+  echo "read_liberty $1 -ignore_miss_func $scratch/cells.lib"
+  for lib in "$scratch"/box.*.lib; do
+    if [ -f "$lib" ]; then echo "read_liberty -lib -ignore_miss_dir -ignore_miss_func -overwrite $lib"; fi
+  done
 }
 
 say "step:Reading the RTL of $LEC_TOP..."
@@ -183,10 +223,10 @@ $macros
 hierarchy -top $LEC_TOP
 tee -o $scratch/rtl.json stat -json
 tee -o $scratch/rtl.modules select -list-mod =*
-select =A:blackbox
-write_rtlil -selected $scratch/boxes.il
-select -clear
-write_rtlil $scratch/rtl.il
+tee -o $scratch/boxes.names select -list-mod =A:blackbox
+$write $scratch/rtl.il
+delete =A:blackbox %n
+$write $scratch/boxes.il
 END
 }
 # Slang refuses cells that it does not know. They get their function later.
@@ -196,7 +236,7 @@ read_rtl_with_cells() {
   remove=$(sed 's/^/delete =/' "$scratch/wanted")
   copy_cells
   if [ -s "$scratch/wanted" ]; then return 1; fi
-  read_rtl "read_liberty -lib -ignore_miss_func $scratch/cells.lib
+  read_rtl "$(read_cells -lib)
 read_verilog -lib $scratch/gating.v" "$remove"
 }
 if ! read_rtl && ! read_rtl_with_cells; then
@@ -215,7 +255,7 @@ read_verilog $LEC_NETLIST
 select -assert-any =$LEC_TOP
 tee -o $scratch/netlist.json stat -json
 tee -o $scratch/netlist.modules select -list-mod =*
-write_rtlil $scratch/netlist.il
+$write $scratch/netlist.il
 END
 then
   if ! grep -q "^ *module  *\\\\*$LEC_TOP\\([^A-Za-z0-9_\$]\\|\$\\)" "$LEC_NETLIST"; then
@@ -247,7 +287,7 @@ awk -v cells="$scratch/netlist.cells" '
   type in wanted && /[.(][ \t\r\n]*[A-Za-z_\\][^()]*[(]/ && /\([ \t\r\n]*\./ { connected[type] }
   END { for (type in wanted) if (!(type in connected)) print type }' "$LEC_NETLIST" > "$scratch/physical"
 # Macros are black boxes in both designs.
-sed -n 's/^module \\//p' "$scratch/boxes.il" > "$scratch/boxes"
+grep -v '^\$' "$scratch/boxes.names" > "$scratch/boxes"
 awk 'FILENAME != ARGV[3] { is_other[$1]; next } !($1 in is_other)' "$scratch/physical" "$scratch/boxes" "$scratch/netlist.cells" |
   cat - "$scratch/rtl.cells" | sort -u > "$scratch/wanted"
 
@@ -255,9 +295,11 @@ copy_cells
 # What the RTL lacks is reported when its hierarchy is checked.
 unknown=$(awk 'FILENAME == ARGV[1] { rtl[$1]; next } !($1 in rtl)' "$scratch/rtl.cells" "$scratch/wanted" | head -n 3 | tr '\n' ' ')
 if [ -n "$unknown" ]; then say "cell:$unknown"; exit 95; fi
-models="read_liberty -ignore_miss_func $scratch/cells.lib
+models="$(read_cells)
 read_verilog $scratch/gating.v"
 
+# Both designs are cut at the pins of their macros: what drives an input is compared like an output, and
+# outputs may have any value, like inputs. The macros themselves are not compared.
 say "step:Preparing both designs..."
 if ! yosys_run gold <<END
 read_rtlil $scratch/rtl.il
@@ -272,10 +314,30 @@ opt_expr
 opt_clean
 opt -nodffe -nosdff
 rename -top gold
-write_rtlil $scratch/proc.il
+select -write $scratch/gold.tops gold/x:*
+select -set macros =A:blackbox %C
+tee -o $scratch/macros select -list-mod @macros %M
+$write $scratch/whole.il
+expose -evert @macros
+delete =A:blackbox
+$write $scratch/proc.il
 fsm -encfile $scratch/states
 END
 then say "problem:$(problem gold | head -n 1)"; problem gold; exit 96; fi
+# Inputs of macros that the RTL leaves open can get any value in the netlist.
+awk '
+  { name = $NF; sub(/^\\/, "", name) }
+  $1 == "module" { module = name }
+  $1 == "wire" && / input [0-9]/ && module != "gold" { inputs[module] = inputs[module] " " name }
+  $1 == "cell" { cell = module == "gold" ? name : ""; type = $2; sub(/^\\/, "", type); types[cell] = type }
+  $1 == "end" { cell = "" }
+  cell != "" && $1 == "connect" { sub(/^\\/, "", $2); if ($3 !~ /^[0-9]+\047[xz]+$/ && $4 != "}") driven[cell, $2] }
+  END {
+    for (cell in types) if (cell != "") {
+      n = split(inputs[types[cell]], names)
+      for (i = 1; i <= n; i++) if (!((cell, names[i]) in driven)) print cell "." names[i]
+    }
+  }' "$scratch/whole.il" > "$scratch/open"
 if ! yosys_run gate <<END
 read_rtlil $scratch/netlist.il
 $(sed 's/^/delete t:/' "$scratch/physical")
@@ -286,6 +348,10 @@ hierarchy -check -top $LEC_TOP
 setattr -mod -unset keep_hierarchy *
 proc
 flatten
+select -write $scratch/gate.tops $LEC_TOP/x:*
+$(sed 's/^/expose -evert t:/' "$scratch/macros")
+delete =A:blackbox %C
+delete =A:blackbox
 tribuf -logic
 simplemap
 opt_expr
@@ -294,7 +360,7 @@ rename -top gate
 $registers
 opt_merge
 opt_clean
-write_rtlil $scratch/gate.il
+$write $scratch/gate.il
 select -write $scratch/gate.wires gate/w:*
 select -write $scratch/gate.ports gate/x:*
 select -write $scratch/gate.outputs gate/o:*
@@ -302,6 +368,7 @@ select -set zeros t:\$_DFF_??0_ t:\$_DFFE_??0?_ %u %co1:+[Q] w:* %i %a
 select -set ones t:\$_DFF_??1_ t:\$_DFFE_??1?_ %u %co1:+[Q] w:* %i %a
 select -write $scratch/gate.zeros @zeros @ones %co1:+[A] t:\$_NOT_ %i %co1:+[Y] w:* %i %a %u
 select -write $scratch/gate.ones @ones @zeros %co1:+[A] t:\$_NOT_ %i %co1:+[Y] w:* %i %a %u
+$(list_registers gate)
 END
 then say "problem:$(problem gate | head -n 1)"; problem gate; exit 97; fi
 
@@ -365,7 +432,8 @@ module \$equiv (A, B, Y);
 endmodule
 END
 # Compares the modules gold and gate of two files. Arguments: a name for the results, the files, options
-# of equiv_make. Results: all comparisons in NAME.all and NAME.cells, those that are not proven in NAME.left.
+# of equiv_make. Results: all comparisons in NAME.cells, those that are not proven in NAME.left, and lines
+# with the cell, the signal and its two drivers in NAME.signals.
 compare() {
   yosys_run "$1" <<END || return 1
 read_rtlil $scratch/$2.il
@@ -375,17 +443,21 @@ hierarchy -top equiv
 setattr -unset keep t:\$_BUF_
 techmap
 opt_clean
-tee -o $scratch/$1.all equiv_status
 select -write $scratch/$1.cells t:\$equiv
-write_rtlil $scratch/$1.il
+$write $scratch/$1.il
 techmap -max_iter 1 -map $scratch/follow.v t:\$equiv
 abc -g AND -script +strash;&get,-n;&fraig,-x,-C,1000;&sweep,-C,10000;&put;map
 opt_merge
 opt_clean
 tee -o $scratch/$1.status equiv_status
-write_rtlil $scratch/$1.next.il
+$write $scratch/$1.next.il
 END
   cells_left "$1.status" > "$scratch/$1.left"
+  awk '
+    $1 == "cell" { cell = $2 == "$equiv" ? "equiv/" $3 : "" }
+    cell != "" && $1 == "connect" { net[$2] = $3 }
+    cell != "" && $1 == "end" { name = net["\\Y"]; sub(/^\\/, "", name); print cell, name, net["\\A"], net["\\B"]; cell = "" }
+    ' "$scratch/$1.il" > "$scratch/$1.signals"
 }
 # Tries what is left with a SAT solver, which can take very long. Arguments: the name, the seconds that it
 # may take, and `undefined` if undefined values of the RTL must be taken into account, which is slower.
@@ -502,20 +574,20 @@ $(sed 's/^/setattr -set fsm_encoding "none" w:/' "$scratch/unchanged")
 design -save original
 fsm
 $(wrap_states new "")
-write_rtlil $scratch/recoded.il
+$write $scratch/recoded.il
 $(keep_states)
 $gates
 $only_registers
 $steps
 rename gold gate
-write_rtlil $scratch/codes_new.il
+$write $scratch/codes_new.il
 design -load original
 $(wrap_states old "")
 $(keep_states)
 $gates
 $only_registers
 $steps
-write_rtlil $scratch/codes_old.il
+$write $scratch/codes_old.il
 END
   if [ $? != 0 ]; then
     echo "note:The states of $(cut -d ' ' -f 2 "$scratch/recoded" | head -n 3 | tr '\n' ' ')could not be matched, so their registers are compared as they are." > "$scratch/states.note"
@@ -571,13 +643,21 @@ adapt_ports() {
 # gold_ready and gate_ready for EQY, gold_valid and gate_valid for Yosys.
 prepare() {
   if ! { cat; cat <<END
-write_rtlil $scratch/gold.il
+$write $scratch/gold.il
 select -write $scratch/gold.wires gold/w:*
 select -write $scratch/gold.ports gold/x:*
 select -write $scratch/gold.outputs gold/o:*
 select -write $scratch/gold.all_registers gold/t:\$_DFF* gold/t:\$_DLATCH* %u %co1:+[Q] w:* %i
 END
   } | yosys_run ports; then say "problem:$(problem ports | head -n 1)"; problem ports; exit 96; fi
+  for list in ports outputs; do
+    awk '
+      FILENAME == ARGV[1] { open[$0]; next }
+      { name = $0; sub(/^gold\//, "", name); word = name; sub(/\[[0-9]*\]$/, "", word) }
+      name in open || word in open { print "delete -port w:" name > (ARGV[2] ".open"); next }
+      { print }' "$scratch/open" "$scratch/gold.$list" > "$scratch/filtered"
+    mv "$scratch/filtered" "$scratch/gold.$list"
+  done
   sed 's/^gold.//' "$scratch/gold.ports" | sort > "$scratch/gold.names"
   awk 'FILENAME == ARGV[1] { sub(/^gate/, "gold"); ports[$0]; next } $0 in ports' \
     "$scratch/gate.ports" "$scratch/gold.outputs" > "$scratch/shared.outputs"
@@ -605,6 +685,7 @@ END
   if ! yosys_run names <<END
 read_rtlil $scratch/gold.il
 cd gold
+$(cat "$scratch/gold.outputs.open" 2>/dev/null)
 $(adapt_ports gold gate)
 $(cat "$scratch/gold.missing")
 cd ..
@@ -617,10 +698,11 @@ opt_dff -nodffe -nosdff -sat t:\$_DFF* w:\$* %ci1:+[Q] %i
 opt -nodffe -nosdff -keepdc -purge
 select -set registers t:\$_DFF* t:\$_DLATCH* %u %co1:+[Q] w:* %i
 select -write $scratch/gold.registers @registers
+$(list_registers gold)
 rename -hide w:* @registers a:lec_valid %u %d
 select -write $scratch/gold.wires gold/w:*
 $steps
-write_rtlil $scratch/gold_ready.il
+$write $scratch/gold_ready.il
 END
   then say "problem:$(problem names | head -n 1)"; problem names; exit 98; fi
   not_shared "$scratch/gate.wires" "$scratch/gold.wires" > "$scratch/gate.hidden"
@@ -628,13 +710,34 @@ END
   awk 'FILENAME == ARGV[1] { registers[$0]; next } !($0 in registers) { sub(/^gold./, ""); print }' \
     "$scratch/gold.registers" "$scratch/shared.outputs" > "$scratch/logic.outputs"
   cat "$scratch/gold.registers" "$scratch/shared.outputs" | sort -u > "$scratch/points.names"
-  # Some libraries only have registers with an inverted output. Those get inverted, so that they have the
-  # value of the RTL. The initial value of 1, which no other register has, only serves to do that.
   if ! yosys_run ready <<END
+$(prepare_gate)
+$(buffer_outputs gate)
+$write $scratch/gate_ready.il
+$(awk '{
+  state = $1 $2; valid = $1 ".valid" $2
+  printf "cd gate\nrename %s %s\nadd -wire %s 1\nconnect -nomap -nounset -set %s %s\ncd ..\n", state, valid, state, state, valid }' "$scratch/state.names")
+insbuf
+$write $scratch/gate_valid.il
+design -reset
+read_rtlil $scratch/gold_ready.il
+$(buffer_outputs gold)
+$write $scratch/gold_valid.il
+rename -hide a:lec_valid
+$write $scratch/gold_ready.il
+END
+  then say "problem:$(problem ready | head -n 1)"; problem ready; exit 98; fi
+}
+# Commands that turn the netlist into gates. Some libraries only have registers with an inverted output.
+# Those get inverted, so that they have the value of the RTL. The initial value of 1, which no other
+# register has, only serves to do that. Argument: commands that add names.
+prepare_gate() {
+  cat <<END
 read_rtlil $scratch/gate.il
 cd gate
 $(adapt_ports gate gold)
 $(cat "$scratch/bits" "$scratch/state.bits")
+$1
 cd ..
 select -read $scratch/gate.hidden
 rename -hide
@@ -650,21 +753,167 @@ setundef -anyseq
 $steps
 abc -g AND -script +strash;map
 opt_clean -purge
-$(buffer_outputs gate)
-write_rtlil $scratch/gate_ready.il
-$(awk '{
-  state = $1 $2; valid = $1 ".valid" $2
-  printf "cd gate\nrename %s %s\nadd -wire %s 1\nconnect -nomap -nounset -set %s %s\ncd ..\n", state, valid, state, state, valid }' "$scratch/state.names")
-insbuf
-write_rtlil $scratch/gate_valid.il
-design -reset
-read_rtlil $scratch/gold_ready.il
-$(buffer_outputs gold)
-write_rtlil $scratch/gold_valid.il
-rename -hide a:lec_valid
-write_rtlil $scratch/gold_ready.il
 END
-  then say "problem:$(problem ready | head -n 1)"; problem ready; exit 98; fi
+}
+
+# Some libraries have no registers that a reset sets to 1, so the synthesis stores the inverted value. Unless
+# the flow names its registers after their signals, the netlist does not tell anymore which one it is. This
+# looks for registers without a name that get the same value as one that the netlist seems to lack, while
+# those that are not known yet have the same value in both designs. Each one that is found tells more about
+# the others. All of this is only a guess, which the comparison proves or not. Fails if it finds nothing.
+match_registers() {
+  # Lines with a letter for the design, a number, the value after a reset, and the name.
+  for design in gold gate; do
+    awk -v letter="$(if [ $design = gold ]; then echo m; else echo u; fi)" '
+      { sub(/^[^\/]*\//, "") }
+      FILENAME ~ /\.[01]$/ { value[$0] = substr(FILENAME, length(FILENAME)); next }
+      letter == "u" || /^\$missing\./ { print letter, ++n, $0 in value ? value[$0] : "x", $0 }
+      ' "$scratch/$design.flops.0" "$scratch/$design.flops.1" "$scratch/$design.flops" > "$scratch/$design.unknown"
+    if [ ! -s "$scratch/$design.unknown" ]; then return 1; fi
+  done
+  say "step:Looking for $(count_lines gold.unknown) registers that have no name in the netlist..."
+  echo 'module \$_FF_ (input D, output Q); assign Q = D; endmodule' > "$scratch/cut.v"
+  # Only what the unknown registers get is left, and all registers are inputs.
+  yosys_run cut <<END || return 1
+read_rtlil $scratch/gold_ready.il
+setattr -unset keep t:\$_BUF_
+cd gold
+$(awk '{ print "rename " $4 " lec_m" $2 }' "$scratch/gold.unknown")
+select -set registers t:\$_FF_ %co1:+[Q] w:* %i
+setattr -set keep 1 @registers
+delete -port o:*
+techmap -map $scratch/cut.v
+opt_clean -purge
+expose -cut @registers
+delete -port o:* w:lec_m* %d
+setattr -unset keep w:*
+opt_clean -purge
+select -write $scratch/cut.gold i:*
+cd ..
+rename gold lec_gold
+design -save gold
+design -reset
+$(prepare_gate "$(awk '{ printf "add -wire lec_u%s 1\nconnect -nomap -nounset -set lec_u%s %s\nsetattr -set keep 1 w:lec_u%s\n", $2, $2, $4, $2 }' "$scratch/gate.unknown")")
+cd gate
+select -set registers t:\$_FF_ %co1:+[Q] w:* %i
+select -set unnamed @registers @named %a %d %a w:lec_u* %i
+select -write $scratch/cut.unnamed @unnamed
+delete -port o:*
+techmap -map $scratch/cut.v
+opt_clean -purge
+expose -cut @named @unnamed
+delete -port o:* @unnamed %d
+setattr -unset keep w:*
+opt_clean -purge
+select -write $scratch/cut.gate i:*
+cd ..
+rename gate lec_gate
+design -copy-from gold lec_gold
+$write $scratch/cut.il
+END
+  # Lines with the letter, the number, 1 if the value is inverted, and a class. All of a class have the
+  # same value.
+  awk '
+    { sub(/^.*lec_u/, "") }
+    FILENAME == ARGV[1] { unnamed[$0]; next }
+    $1 == "m" { print $1, $2, 0, $3 }
+    $1 == "u" && ($2 in unnamed) { print $1, $2, $3 != "x", $3 == "x" ? $3 : 1 - $3 }
+    ' "$scratch/cut.unnamed" "$scratch/gold.unknown" "$scratch/gate.unknown" > "$scratch/classes"
+  : > "$scratch/guessed"
+  rounds=0
+  while [ "$rounds" -lt 100 ]; do
+    rounds=$((rounds + 1))
+    awk '
+      FILENAME != ARGV[1] {
+        name = $0; sub(/^[^\/]*\//, "", name); design = FILENAME; sub(/.*\./, "", design)
+        if (name ~ /^lec_[mu][0-9]+\.i$/) next
+        inputs[name]; ports[design] = ports[design] sprintf(",\n    .\\%s (\\%s )", name, name); next
+      }
+      {
+        if (!($4 in classes)) classes[$4] = ++n
+        design = $1 == "m" ? "gold" : "gate"; name = $1 $2; value = ($3 ? "~" : "") "c" classes[$4]
+        ports[design] = ports[design] sprintf(",\n    .\\lec_%s.i (%s)", name, value)
+        if ($4 ~ /^=/) next
+        ports[design] = ports[design] sprintf(",\n    .lec_%s(%s_)", name, name)
+        wires = wires sprintf("  wire %s_;\n  assign %s = %s%s_;\n", name, name, $3 ? "~" : "", name)
+        head = head ", output " name
+      }
+      END {
+        for (name in inputs) head = head sprintf(", input \\%s ", name)
+        for (i = 1; i <= n; i++) head = head ", input c" i
+        printf "module match(%s);\n%s", substr(head, 2), wires
+        for (design in ports) printf "  lec_%s %s(%s);\n", design, design, substr(ports[design], 2)
+        print "endmodule"
+      }' "$scratch/classes" "$scratch/cut.gold" "$scratch/cut.gate" > "$scratch/match.v"
+    yosys_run match 60 <<END || break
+read_rtlil $scratch/cut.il
+read_verilog $scratch/match.v
+hierarchy -top match
+flatten
+simplemap
+opt_clean -purge
+abc -g AND -script +strash;&get,-n;&fraig,-x,-C,1000;&put;map
+opt_merge
+opt_clean -purge
+write_blif $scratch/match.blif
+END
+    # Those of a class that also get the same value are the next class. If nothing else tells them apart,
+    # they are probably the same, so any two of them are a pair.
+    awk -v guessed="$scratch/guessed" '
+      FILENAME == ARGV[1] {
+        if ($1 == ".names" && NF == 3) { from = $2; to = $3; next }
+        if (to != "" && $0 == "1 1") source[to] = from
+        to = ""; next
+      }
+      { line[++n] = $0; kind[n] = $1; class[n] = $4 }
+      function root(net) { while (net in source) net = source[net]; return net }
+      function field_of(text, i,   field) { split(text, field); return field[i] }
+      END {
+        for (i = 1; i <= n; i++) if (class[i] !~ /^=/) {
+          split(line[i], field); key[i] = class[i] SUBSEP root(kind[i] field[2])
+          count[key[i], kind[i]]++
+          if (kind[i] == "m" && !(key[i] in pair)) pair[key[i]] = "=" field[2]
+        }
+        for (i = 1; i <= n; i++) if (i in key) {
+          if (!count[key[i], "m"] || !count[key[i], "u"]) { rest[class[i]]; continue }
+          if (!(key[i] in name)) { name[key[i]] = class[i] "." ++parts[class[i]]; is_pair[key[i]] = count[key[i], "m"] == 1 && count[key[i], "u"] == 1 }
+        }
+        for (k in name) { split(k, field, SUBSEP); if (is_pair[k] || parts[field[1]] > 1 || field[1] in rest) is_new = 1 }
+        for (i = 1; i <= n; i++) {
+          if ((i in key) && (key[i] in name)) {
+            k = key[i]; is_first = !((k, kind[i]) in seen); seen[k, kind[i]]
+            if (is_pair[k] || (!is_new && is_first)) class[i] = pair[k]; else if (is_new) class[i] = name[k]
+            if (!is_new && is_first && kind[i] == "m") print field_of(line[i], 2) >> guessed
+          }
+          split(line[i], field); print field[1], field[2], field[3], class[i]
+        }
+      }' "$scratch/match.blif" "$scratch/classes" > "$scratch/classes.new"
+    if cmp -s "$scratch/classes" "$scratch/classes.new"; then break; fi
+    mv "$scratch/classes.new" "$scratch/classes"
+    if ! grep -v ' =[^ ]*$' "$scratch/classes" | grep -q '^m'; then break; fi
+  done
+  # The registers get another name. What is left may be the ones that are wrong: these are pairs as well if
+  # there is only one way to put them together.
+  awk -v module="$scratch/gate.il" -v more="$scratch/gate.wires" '
+    FILENAME == ARGV[1] { if ($4 ~ /^=/) { pair[$1, $4] = $2 } else { left[$4, $1]++; pair[$1, "=" $4] = $2 } inverted[$1, $2] = $3; class[$4]; next }
+    { register[$1, $2] = $4 }
+    END {
+      for (c in class) {
+        if (c !~ /^=/) { if (left[c, "m"] != 1 || left[c, "u"] != 1) continue; c = "=" c }
+        name = register["m", pair["m", c]]; sub(/^\$missing\./, "", name); from = register["u", pair["u", c]]
+        added = added "  wire \\" name "\n"
+        if (inverted["u", pair["u", c]]) added = added "  cell $_NOT_ $lec_match$" ++n "\n    connect \\A \\" from "\n    connect \\Y \\" name "\n  end\n"
+        else added = added "  connect \\" name " \\" from "\n"
+        print "gate/" name >> more
+      }
+      if (added == "") exit 1
+      while ((getline line < module) > 0) {
+        if (line ~ /^module /) is_gate = line == "module \\gate"
+        if (is_gate && line == "end") printf "%s", added > (module ".new")
+        print line > (module ".new")
+      }
+    }' "$scratch/classes" "$scratch/gold.unknown" "$scratch/gate.unknown" || return 1
+  mv "$scratch/gate.il.new" "$scratch/gate.il"
 }
 
 # Turns the RTL into gates in the way of the synthesis, also where the RTL leaves a value open. Then most
@@ -712,6 +961,7 @@ arithmetic() {
 }
 choose_arithmetic() {
   like_synthesis | prepare || exit
+  if match_registers; then like_synthesis | prepare || exit; fi
   if ! grep -q 'cell \$\(mul\|add\|sub\) ' "$scratch/proc.il"; then return; fi
   if ! compare plain gold_valid gate_valid || [ ! -s "$scratch/plain.left" ]; then return; fi
   say "step:Looking for the kind of arithmetic that the netlist has..."
@@ -741,13 +991,13 @@ prove_with_yosys() {
   awk 'FILENAME == ARGV[1] { left[$1]; next }
     FILENAME == ARGV[2] { compared[$0]; next }
     FILENAME == ARGV[3] { sub(/^gold./, ""); if (!($0 in compared)) print; next }
-    $1 == "Unproven" { cell = "equiv/" $3; sub(/:$/, "", cell); if (cell in left) { sub(/^\\/, "", $4); sub(/_gold$/, "", $4); print $4 } }
-    ' "$scratch/$1.left" "$scratch/$1.compared" "$scratch/points.names" "$scratch/$1.all" |
+    $1 in left { print $2 }
+    ' "$scratch/$1.left" "$scratch/$1.compared" "$scratch/points.names" "$scratch/$1.signals" |
     sed 's/\.valid\(\[[0-9]*\]\)$/\1/' | sort -u > "$scratch/$1.names"
   # The attempt that proves the most counts.
   if [ "$engine" != yosys_equiv ] || [ "$(count_lines "$1.names")" -lt "$(count_lines unproven.names)" ]; then
     engine=yosys_equiv; attempt=$1
-    checked=$(count_lines "$1.cells")
+    cp "$scratch/points.names" "$scratch/checked.names"
     cp "$scratch/$1.names" "$scratch/unproven.names"
   fi
   [ ! -s "$scratch/$1.names" ]
@@ -818,11 +1068,11 @@ $steps
 splitnets -ports
 write_rtlil -selected $scratch/small.il
 delete gate
-write_rtlil $scratch/small_gold.il
+$write $scratch/small_gold.il
 design -reset
 read_rtlil $scratch/small.il
 delete gold
-write_rtlil $scratch/small_gate.il
+$write $scratch/small_gate.il
 END
   run_eqy small small_gold small_gate "" || return 1
   [ "$(sed 's/ .*//' "$scratch/small.points" | sort | uniq -c | tr -d ' \n')" = 2PASS1UNKNOWN ] || return 1
@@ -841,17 +1091,17 @@ prove_with_eqy() {
   sed 's/^PASS *//' "$scratch/eqy.points" | tr ' ' '\n' | sed 's/\[0\]$//' | sort -u > "$scratch/eqy.compared"
   if sed 's/^gold.//' "$scratch/points.names" | grep -v -x -q -F -f "$scratch/eqy.compared"; then return 1; fi
   engine=eqy; attempt=eqy
-  checked=$(count_lines eqy.compared)
+  cp "$scratch/points.names" "$scratch/checked.names"
   : > "$scratch/unproven.names"
 }
 
 choose_arithmetic
-engine=; checked=0; attempt=
-: > "$scratch/unproven.names"
-# EQY does not know macros, and takes too long for thousands of points.
+engine=; attempt=
+: > "$scratch/unproven.names"; : > "$scratch/checked.names"
+# EQY takes too long for thousands of points.
 eqy=
 points=$(count_lines points.names)
-if [ ! -s "$scratch/boxes" ] && [ "$points" -le 2500 ]; then eqy=$(find_eqy); fi
+if [ "$points" -le 2500 ]; then eqy=$(find_eqy); fi
 
 prove() {
   if [ -n "$eqy" ]; then
@@ -878,8 +1128,9 @@ setattr -set keep 1 w:*_gold w:*_gate
 techmap -max_iter 1 -map $scratch/follow.v t:\$equiv
 delete t:\$equiv
 cd equiv
-$(awk -v prefix="$scratch/difference." '{
-  print "tee -o " prefix NR " sat -timeout 5 -tempinduct -tempinduct-inductonly -maxsteps 1 -prove " $0 "_gold " $0 "_gate" }' "$scratch/suspects")
+$(awk -v prefix="$scratch/difference." '
+  FILENAME == ARGV[1] { drivers[$2] = $3 " " $4; next }
+  $0 in drivers { print "tee -o " prefix FNR " sat -timeout 5 -tempinduct -tempinduct-inductonly -maxsteps 1 -prove " drivers[$0] }' "$scratch/equiv.signals" "$scratch/suspects")
 END
   number=0
   while read -r name; do
@@ -888,21 +1139,30 @@ END
   done < "$scratch/suspects"
 fi
 
-# Ports of only one of the designs have not been compared.
-awk 'FILENAME == ARGV[1] { other[$0]; next } !($0 in other)' "$scratch/gate.names" "$scratch/gold.names" > "$scratch/no.port"
-extra=$(awk 'FILENAME == ARGV[1] { other[$0]; next } !($0 in other)' "$scratch/gold.names" "$scratch/gate.names" | head -n 5 | tr '\n' ' ')
+# Ports of only one of the designs have not been compared. Neither have inputs of macros that the netlist does
+# not connect. But it does not have to use all of their outputs.
+of_macros() {
+  awk -v is_wanted="$1" '
+    FILENAME == ARGV[1] { sub(/^[^\/]*\//, ""); is_top[$0]; next }
+    { word = $0; sub(/\[[0-9]*\]$/, "", word); if (($0 in is_top || word in is_top) != is_wanted) print }' "$scratch/$2.tops" -
+}
+sed 's/^gold.//' "$scratch/gold.outputs" | sort > "$scratch/gold.driven"
+not_shared "$scratch/gold.names" "$scratch/gate.names" | of_macros 0 gold > "$scratch/no.port"
+not_shared "$scratch/gold.driven" "$scratch/gate.names" | of_macros 1 gold > "$scratch/no.pin"
+extra=$(not_shared "$scratch/gate.names" "$scratch/gold.names" | of_macros 0 gate | head -n 5 | tr '\n' ' ')
 if [ -n "$extra" ]; then say "note:Only the netlist has these ports: $extra"; fi
 
 awk '
   FILENAME == ARGV[1] { missing[$0]; print $0 "|The netlist has no such port."; next }
-  FILENAME == ARGV[2] { different[$0]; next }
+  FILENAME == ARGV[2] { missing[$0]; print $0 "|The netlist does not have this macro, or not this input of it."; next }
+  FILENAME == ARGV[3] { different[$0]; next }
   { is_register = sub(/^\$missing\./, "") }
   $0 in missing { next }
   is_register { print $0 "|The netlist has no register of this name."; next }
   $0 in different { print $0 "|The netlist gives another value than the RTL for some values of the inputs and registers."; next }
   { print $0 "|It could not be proven that the netlist does the same as the RTL here." }
-  ' "$scratch/no.port" "$scratch/different" "$scratch/unproven.names" > "$scratch/mismatches"
-checked=$((checked + $(count_lines no.port)))
+  ' "$scratch/no.port" "$scratch/no.pin" "$scratch/different" "$scratch/unproven.names" > "$scratch/mismatches"
+checked=$(sed 's/^gold.//' "$scratch/checked.names" | cat - "$scratch/no.port" "$scratch/no.pin" | sort -u | grep -c .)
 
 report=$(writable_dir "$(dirname "$LEC_REPORT")") || exit 94
 report=$report/$(basename "$LEC_REPORT")
@@ -912,7 +1172,8 @@ report=$report/$(basename "$LEC_REPORT")
   echo "Netlist:     $LEC_NETLIST"
   echo "Tool:        $("$yosys" -V 2>/dev/null | head -n 1)"
   echo "Engine:      $engine"
-  echo "Compared:    $checked signals (bits of registers and outputs)"
+  echo "Compared:    $checked signals (bits of registers, outputs and inputs of macros)"
+  if [ -s "$scratch/macros" ]; then echo "Black boxes: $(tr '\n' ' ' < "$scratch/macros")"; fi
   echo "Not proven:  $(count_lines mismatches)"
   echo "Result:      $(if [ -s "$scratch/mismatches" ] || [ "$checked" = 0 ]; then echo FAIL; else echo PASS; fi)"
   if [ -s "$scratch/mismatches" ]; then echo; sed 's/|/: /; s/^/  /' "$scratch/mismatches"; fi
@@ -922,7 +1183,14 @@ report=$report/$(basename "$LEC_REPORT")
 } > "$report" || exit 94
 
 head -n 200 "$scratch/mismatches" | while read -r line; do say "mismatch:$line"; done
-if [ -s "$scratch/mismatches" ] && [ -s "$scratch/states.note" ]; then say "$(cat "$scratch/states.note")"; fi
+if [ -s "$scratch/mismatches" ]; then
+  if [ -s "$scratch/states.note" ]; then say "$(cat "$scratch/states.note")"; fi
+  if [ -s "$scratch/guessed" ]; then
+    names=$(awk 'FILENAME == ARGV[1] { guessed[$1]; next } $2 in guessed { sub(/^\$missing\./, "", $4); print $4 }' "$scratch/guessed" "$scratch/gold.unknown" | head -n 5 | tr '\n' ' ')
+    say "note:Nothing tells these registers from others that get the same values, and the netlist does not name them, so they may have been mixed up: $names"
+  fi
+fi
+if [ -s "$scratch/macros" ]; then say "macros:$(head -n 5 "$scratch/macros" | tr '\n' ' ')"; fi
 say "engine:$engine"
 say "checked:$checked"
 say "unproven:$(count_lines mismatches)"

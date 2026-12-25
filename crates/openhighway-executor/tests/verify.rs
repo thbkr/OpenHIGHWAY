@@ -140,7 +140,7 @@ async fn lvs_compares_the_latest_results() {
     assert!(result.supported && result.passed, "{result:?}");
     assert_eq!(result.pdk_mapped.as_deref(), Some("sky130A"));
     let report = result.report_path.unwrap();
-    assert_eq!(report, "outputs/lvs/dut_lvs.rpt");
+    assert_eq!(report, "outputs/p/dut_lvs.rpt");
     assert_eq!(workspace.read(&report), REPORT);
     // Wells are connected where a cell has pins for them.
     let netlist = workspace.read("netlist.v");
@@ -175,6 +175,80 @@ async fn lvs_compares_the_latest_results() {
     );
     assert!(manager.run_lvs(other).await.unwrap().passed);
     assert_ne!(saved(1), Some(0));
+}
+
+/// The transistors of memories are not compared, only what is connected to their pins.
+#[tokio::test]
+async fn lvs_takes_macros_as_black_boxes() {
+    let workspace = Workspace::new();
+    let mut request = workspace.lvs(REPORT);
+    let manager = workspace.manager();
+    let extract = "printf '.subckt dut a\\nX0 a cell_inv\\n.ends\\n' > layout.spice\n";
+    workspace.write_tool("magic", &format!("cp macros.lef \"$root\"\n{extract}"));
+    workspace.write_tool(
+        "netgen",
+        "cp netlist.v libraries macros.spice \"$root\"\ncp \"$root/report\" report\n",
+    );
+    workspace.write(
+        "top.v",
+        "module dut (a);\n cell_inv u1 (.A(a),\n    .VDD(PWR),\n    .VSS(GND));\n\
+         ram u2 (.\\VSS! (GND),\n    .\\VDD! (PWR),\n    .A({n1,\n    n0}));\n rom u3 (.D(a));\nendmodule\n",
+    );
+    request.netlist_path = Some("top.v".into());
+    let pin = |name: &str| format!("  PIN {name}\n    DIRECTION INOUT ;\n  END {name}\n");
+    let lef = |name: &str, pins: &[&str]| {
+        let pins: String = pins.iter().map(|name| pin(name)).collect();
+        format!("MACRO {name}\n  CLASS BLOCK ;\n{pins}END {name}\n")
+    };
+    let ram = lef("ram", &["A[0]", "A[10]", "A[1]", "VSS!", "VDD!"]);
+    let unused = lef("cell_inv2", &["A"]);
+    workspace.write(
+        "ip/ram.lef",
+        &format!("VERSION 5.7 ;\n{unused}{ram}END LIBRARY\n"),
+    );
+    request.project.macros = vec![MacroReference {
+        name: "ram".into(),
+        lef_path: "ip/ram.lef".into(),
+        gds_path: "ip/ram.gds".into(),
+        lib_path: None,
+        origin_um: None,
+        orientation: None,
+        power: None,
+    }];
+    // The PDK knows the transistors of this one, which nobody has registered.
+    let pdk = "tools/share/pdk/sky130A/libs.ref/sky130_sram_macros";
+    workspace.write(
+        &format!("{pdk}/spice/rom.spice"),
+        ".subckt rom D\nX0 D D D D nfet\n.ends\n.subckt ram A\n.ends\n",
+    );
+    let rom = lef("rom", &["D"]);
+    let other = lef("ram", &["B"]);
+    workspace.write(&format!("{pdk}/lef/rom.lef"), &format!("{other}{rom}"));
+
+    let result = manager.run_lvs(request.clone()).await.unwrap();
+    assert!(result.passed, "{result:?}");
+    assert_eq!(workspace.read("macros.lef"), format!("{ram}{rom}"));
+    // The bits of a bus are in the order of the netlist.
+    assert_eq!(
+        workspace.read("macros.spice"),
+        "* Macros\n.subckt ram\n+ A[10]\n+ A[1]\n+ A[0]\n+ VDD\n+ VSS\n.ends\n.subckt rom\n+ D\n.ends\n"
+    );
+    let netlist = workspace.read("netlist.v");
+    assert!(
+        netlist.contains("ram u2 (.VSS (GND),\n    .VDD (PWR),"),
+        "{netlist}"
+    );
+    let libraries = workspace.read("libraries");
+    assert_eq!(libraries.lines().count(), 1, "{libraries}");
+
+    // Only the cells are left if there are no macros.
+    workspace.write(
+        "top.v",
+        "module dut (a);\n cell_inv u1 (.A(a));\nendmodule\n",
+    );
+    assert!(manager.run_lvs(request).await.unwrap().passed);
+    assert_eq!(workspace.read("macros.lef"), "");
+    assert_eq!(workspace.read("macros.spice"), "* Macros\n");
 }
 
 #[tokio::test]
@@ -223,11 +297,8 @@ async fn lvs_does_not_need_its_old_directory() {
     let check = async || {
         let result = manager.run_lvs(request.clone()).await.unwrap();
         assert!(result.passed, "{result:?}");
-        assert_eq!(
-            result.report_path.as_deref(),
-            Some("outputs/lvs/dut_lvs.rpt")
-        );
-        assert_eq!(workspace.read("outputs/lvs/dut_lvs.rpt"), REPORT);
+        assert_eq!(result.report_path.as_deref(), Some("outputs/p/dut_lvs.rpt"));
+        assert_eq!(workspace.read("outputs/p/dut_lvs.rpt"), REPORT);
         std::fs::remove_dir_all(workspace.0.join("outputs")).unwrap();
         // The layout is extracted somewhere else, and nothing of that is left.
         let scratch = PathBuf::from(workspace.read("scratch").trim());

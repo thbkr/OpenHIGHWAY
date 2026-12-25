@@ -91,6 +91,24 @@ fn everything_must_be_proven() {
 }
 
 #[test]
+fn macros_are_named() {
+    let marked = [
+        ("macros", "ram_1k rom "),
+        ("checked", "9"),
+        ("unproven", "0"),
+    ];
+    let result = result(&marked);
+    assert!(result.passed);
+    assert!(
+        result.detail.ends_with(
+            " netlist. Macros are black boxes, so only what is connected to them has been compared: ram_1k, rom."
+        ),
+        "{}",
+        result.detail
+    );
+}
+
+#[test]
 fn without_numbers_nothing_is_proven() {
     for marked in [
         &[][..],
