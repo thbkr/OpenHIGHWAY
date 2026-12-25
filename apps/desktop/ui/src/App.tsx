@@ -1,8 +1,7 @@
-import { trialNumber } from "./autoTuneModel";
 import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Activity, ExternalLink, PanelLeftOpen, Columns2,
   ChartNoAxesCombined,
@@ -31,20 +30,24 @@ import type {
   StageCheckpoint,
   SimProfile,
 } from "./contracts/protocol";
-import { createClient } from "./transport/client";
+import { createClient, saveFailure } from "./transport/client";
 import { topModuleError } from "./hdl";
 import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
-import type { SourceLocation } from "./Sources";
+import type { SourceLocation, SourcesHandle } from "./Sources";
 import { hasFinalGds, useVerification } from "./Verification";
 import { Dashboard } from "./Dashboard";
-import { Dock, Navigator } from "./FlowPanels";
+import { Dock, Navigator, RunBanner } from "./FlowPanels";
+import { Pane } from "./Pane";
+import { projectReferences, remapProject } from "./projectRefs";
+import { RunGuard, SaveGuard, type Guard, type Unsaved } from "./SaveGuard";
+import { saveShortcut } from "./Modal";
 import { Layout, layoutDocument } from "./Layout";
 import { Slurm } from "./Slurm";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
-import { parseProject } from "./projectFile";
+import { isProjectFile, parseProject, saveDestination, suggestedSavePath } from "./projectFile";
 import { useLec } from "./useLec";
 import { useSignoff } from "./useSignoff";
 import { useFlow } from "./useFlow";
@@ -251,10 +254,15 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     detached === "sources" && route?.doc ? { path: route.doc } : undefined);
   const [sourceDoc, setSourceDoc] = useState<string>();
   const [scan, setScan] = useState<RtlScanReport>();
-  const [preflight, check] = useState<{ target?: string; auto: boolean }>();
+  // Unsaved means the user already chose to run without saving.
+  const [preflight, check] = useState<{ target?: string; auto: boolean; unsaved?: boolean }>();
+  const [waiting, ask] = useState<{ label: string; run: (unsaved: boolean) => void; scope: "all" | "sources" }>();
+  const [notice, notify] = useState<{ text: string }>();
+  const [dismissed, dismissRun] = useState<string>();
+  const [dockTab, openDockTab] = useState<number>();
+  const sources = useRef<SourcesHandle>(null);
   const [cleanRevision, bumpCleanRevision] = useState(0);
   const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
-  const [showSources, setShowSources] = useState(false);
   const [openedTarget, setOpenedTarget] = useState(first);
   const [allCheckpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
@@ -291,8 +299,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [navHidden, hideNav] = useState(false);
   const [maximized, maximize] = useState(false);
   const visible = (name: string) => tab === name || right === name;
-  const pane = (name: string) => ({ className: "workspace", hidden: !visible(name),
-    "data-pane": name, style: { gridColumn: tab === name ? 1 : 3 } });
+  // Tabs stay mounted after the first visit.
+  const visited = useRef(new Set<string>());
+  [tab, right].forEach(name => { if (name) visited.current.add(name); });
+  const pane = (name: string) => ({ name, visible: visible(name), column: tab === name ? 1 as const : 3 as const });
   function setTab(name: string) {
     if (detached) {
       if (name !== tab) link.send({ type: "show", name });
@@ -316,9 +326,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   // Simulation edits must not invalidate a flow plan or reconnect its event stream.
   const [simEdits, setSimEdits] = useState<Pick<ProjectManifest, "sim_profiles" | "cosim_setup" | "updated_at">>();
   const [simBusy, setSimBusy] = useState(false);
-  const [showWaves, setShowWaves] = useState(false);
   const manifest = useMemo(() => simEdits ? { ...project, ...simEdits } : project, [project, simEdits]);
   const dirty = JSON.stringify(snapshot) !== JSON.stringify(manifest);
+  // Saves can follow one another before the next render. Always start from the latest state.
+  const live = useRef({ project, manifest, snapshot, projectPath });
+  useLayoutEffect(() => { live.current = { project, manifest, snapshot, projectPath }; }, [project, manifest, snapshot, projectPath]);
   const backend = backends.find((b) => b.id === project.backend_id)!;
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
@@ -355,6 +367,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     flow.latest?.run_id, flow.recordLvs, jump, () => setTab("Sources"), beginVerification);
   const locked = !!lecState.active || !!signoff.active || remote?.active || remote?.lvsBusy || flow.running || projectBusy || sourceBusy || simBusy || verification.busy;
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
+  // Sweeps, tuning and regressions share the tools and licenses of a flow run.
+  const jobsActive = flow.jobs.length > 0;
+  const runDisabled = disabled || jobsActive;
   const metrics = remote?.active ? remote.metrics : flow.metrics;
   const checkpoints = useMemo(() => checkpointsFor(allCheckpoints, flow.projectRuns, project, openedTarget),
     [allCheckpoints, flow.projectRuns, openedTarget, project.backend_id, project.pdk]);
@@ -396,28 +411,183 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     lvsNotice: verification.lvs?.notice, lvsCancelling: verification.lvs?.cancelling,
   }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
     nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.notice, verification.lvs?.cancelling]);
-  const link = usePanelLink(!!detached, context, dockLogs, verificationMode, receive, dispatch);
+  const link = usePanelLink(!!detached, context, dockLogs, verificationMode, flow.logsCleared, receive, dispatch,
+    sourceDirty ? sourceDoc ?? "a source file" : undefined, {
+      fileSaved(path, content) {
+        client.mirrorWorkspaceFile?.(path, content);
+        sources.current?.fileSaved(path, content);
+      },
+      saveDraft: () => new Promise((resolve, reject) => {
+        const conflict = () => reject(new Error((sourceDoc ?? "A file") + " changed on disk. Resolve it in its window, then run again."));
+        if (!sources.current) resolve();
+        else sources.current.save(conflict).then(saved => saved ? resolve() : conflict(), reject);
+      }),
+    });
   const displayLogs = link.remote?.lines ?? dockLogs;
   const liveVerification = link.remote?.verification ?? verificationMode;
   const lvs = remote && verification.lvs ? {
     ...verification.lvs, busy: remote.lvsBusy, result: remote.lvs, notice: remote.lvsNotice ?? {},
     cancelling: !!remote.lvsCancelling,
-    run: async () => link.send({ type: "runLvs" }), cancel: async () => link.send({ type: "cancelLvs" }),
-  } : verification.lvs;
+    run: async () => guard("LVS", () => link.send({ type: "runLvs" })), cancel: async () => link.send({ type: "cancelLvs" }),
+  } : verification.lvs && { ...verification.lvs, run: async () => guard("LVS", () => void verification.lvs!.run()) };
+  // Lint sends the project along, so only source files need to be on disk.
+  const lint = verification.lint && {
+    ...verification.lint, run: async () => guard("RTL lint", () => void verification.lint!.run(), "sources"),
+  };
+
+  const unsavedSource = () => sources.current?.draft();
+  function unsavedWork(scope: "all" | "sources"): Unsaved[] {
+    const source = unsavedSource();
+    return [
+      ...(dirty && scope === "all" ? [{ kind: "project" as const, name: projectPath || project.name }] : []),
+      ...(source ? [{ kind: "source" as const, name: source }] : []),
+      ...link.drafts.map(name => ({ kind: "source" as const, name, elsewhere: true })),
+    ];
+  }
+  const guard: Guard = (label, run, scope = "all") => {
+    if (!unsavedWork(scope).length) run(false);
+    else ask(prev => prev ?? { label, run, scope });
+  };
+  // Panels deep in the tree start jobs too. Give them one stable function.
+  const latestGuard = useRef(guard);
+  useLayoutEffect(() => { latestGuard.current = guard; });
+  const guardRun = useCallback<Guard>((label, run, scope) => latestGuard.current(label, run, scope), []);
+
+  // Keep the project object itself. Replacing it would plan the flow again and reconnect the events.
+  function commit(saved: ProjectManifest, path: string) {
+    live.current = { ...live.current, snapshot: saved, projectPath: path };
+    setSnapshot(saved);
+    setSimEdits(prev => ({ ...prev, updated_at: saved.updated_at }));
+    remember(saved, path);
+  }
+
+  async function persist({ path = live.current.projectPath, value = live.current.manifest, as = false } = {}) {
+    let response;
+    try { response = await (as ? client.saveProjectAs(path, value) : client.saveProject(path, value)); }
+    catch (e) { throw new Error(saveFailure(e)); }
+    const saved = { ...value, updated_at: response.updated_at };
+    commit(saved, response.path);
+    if (detached && remote) link.send({ type: "saved", project: saved, path: response.path });
+  }
+
+  // Resolves to false when the user cancels a conflict or the file picker.
+  async function saveForRun(path?: string) {
+    if (unsavedSource() && !(await sources.current!.save())) return false;
+    await link.saveDrafts();
+    if (!dirty || waiting?.scope === "sources") return true;
+    setProjectBusy(true);
+    try {
+      if (isProjectFile(projectPath)) await persist();
+      else {
+        const picked = client.pickSaveProjectPath
+          ? await client.pickSaveProjectPath(suggestedSavePath(projectPath, project)) : path ?? "";
+        if (picked === null || (client.pickSaveProjectPath && !picked)) return false;
+        await persist({ path: saveDestination(picked, client.mode === "tauri"), as: true });
+      }
+      return true;
+    } finally {
+      setProjectBusy(false);
+    }
+  }
+
+  // Ctrl+S saves the open source and the project together. False asks for Save As.
+  async function save() {
+    if (locked) {
+      notify({ text: "Saving is locked while a job is running." });
+      return true;
+    }
+    const bound = isProjectFile(projectPath);
+    const onSources = visible("Sources");
+    const draft = unsavedSource();
+    const source = onSources && draft;
+    if (!bound && !source && (dirty || !onSources)) {
+      if (!detached) return false;
+      notify({ text: "Save this project from the main window first." });
+      return true;
+    }
+    const fileName = (path: string) => path.split(/[\\/]/).pop()!;
+    const saved: string[] = [];
+    try {
+      if (source) {
+        if (!(await sources.current!.save())) return true;
+        saved.push(fileName(draft));
+      }
+      if (dirty && bound) {
+        setProjectBusy(true);
+        try { await persist(); }
+        finally { setProjectBusy(false); }
+        saved.push(fileName(projectPath));
+      }
+      setProjectError("");
+      notify({ text: [
+        saved.length ? "Saved " + saved.join(" and ") : "All changes are already saved",
+        dirty && !bound ? "The project has no file yet. Use Save As" : "",
+        draft && !source ? fileName(draft) + " still has unsaved edits" : "",
+      ].filter(Boolean).join(". ") + "." });
+    } catch (e) {
+      setProjectError(e instanceof Error ? e.message : String(e));
+    }
+    return true;
+  }
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => notify(undefined), 3500);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  // The main window handles the shortcut next to its File menu, which also offers Save As.
+  const shortcut = useEffectEvent((e: KeyboardEvent) => {
+    if (!saveShortcut(e) || e.shiftKey) return;
+    e.preventDefault();
+    if (!e.repeat && !document.querySelector("dialog[open]")) void save();
+  });
+  useEffect(() => {
+    if (!detached) return;
+    const listener = (e: KeyboardEvent) => shortcut(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  // A renamed or deleted file must not leave a stale path in the saved project.
+  // Write only that change, and keep other unsaved edits in memory.
+  async function relink(old: string, to: string | undefined, path: string) {
+    const { manifest, snapshot } = live.current;
+    const next = remapProject(manifest, old, to);
+    const saved = remapProject(snapshot, old, to);
+    if (next !== manifest) {
+      setSimEdits(undefined);
+      change(next, false);
+      if (detached && remote) link.send({ type: "edit", project: next });
+    }
+    if (saved === snapshot || !isProjectFile(path)) return;
+    try { await persist({ path, value: saved }); }
+    catch (e) {
+      setProjectError((to ? "Renamed" : "Deleted") + " on disk, but the project file still lists the old path. " +
+        (e instanceof Error ? e.message : String(e)));
+    }
+  }
   useEffect(() => {
     if (liveVerification) { setStage(undefined); collapse(false); }
   }, [liveVerification]);
 
+  // Simulation settings and the save time do not affect the plan.
+  function adopt(next: ProjectManifest) {
+    const unplanned = ["sim_profiles", "cosim_setup", "updated_at"];
+    const planned = (value: ProjectManifest) => JSON.stringify(Object.entries(value).filter(([key]) => !unplanned.includes(key)));
+    if (planned(next) === planned(project) && unplanned.every(key => key in next || !(key in project))) {
+      // Keep the sender's key order. The unsaved check compares serialized projects.
+      setSimEdits(Object.fromEntries(Object.entries(next).filter(([key]) => unplanned.includes(key))) as typeof simEdits);
+    } else {
+      setSimEdits(undefined);
+      setProject(next);
+    }
+  }
   function receive(value: Context) {
     if (value.project.id !== project.id) {
       if (sourceDirty && !confirmSwitch()) return;
       loadProject(value);
     } else {
       if (value.path !== projectPath) bind(value.path);
-      if (JSON.stringify(value.project) !== JSON.stringify(manifest)) {
-        setProject(value.project);
-        setSimEdits(undefined);
-      }
+      if (JSON.stringify(value.project) !== JSON.stringify(manifest)) adopt(value.project);
       if (JSON.stringify(value.runs) !== JSON.stringify(flow.runs)) flow.setHistory(value.runs);
     }
     setSnapshot(value.saved);
@@ -449,24 +619,26 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         if (!locked) {
           setSimEdits(undefined);
           change(action.project);
-          if (action.saved) setSnapshot(action.saved);
         }
         break;
+      case "saved": commit(action.project, action.path); break;
       case "review": selectRun(action.id); break;
       case "lec": runLec(action.stage); break;
       case "physical": if (!locked || action.command.kind === "cancel") void physical.run(action.command); break;
       case "runLvs": if (!locked) void verification.lvs?.run(); break;
       case "cancelLvs": void verification.lvs?.cancel(); break;
       case "clear": clearLogs(); break;
+      case "unclear": restoreLogs(); break;
       case "unfilter": select(undefined); break;
     }
   }
   function clearLogs() {
     if (link.remote) link.send({ type: "clear" });
-    else {
-      flow.setVerificationLogs(undefined);
-      flow.clear();
-    }
+    else flow.clear();
+  }
+  function restoreLogs() {
+    if (link.remote) link.send({ type: "unclear" });
+    else flow.unclear();
   }
   function selectRun(id?: string) {
     if (detached) link.send({ type: "review", id });
@@ -490,13 +662,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (client.mode === "tauri") close();
     else window.setTimeout(close, 50);
   }
-  const title = windowTitle(project.name, dirty || sourceDirty, detached);
+  const title = windowTitle(project.name, dirty || sourceDirty, detached, flow.result?.text);
   useEffect(() => { void client.setWindowTitle(title).catch(e => setProjectError(String(e))); }, [client, title]);
-
-  useEffect(() => {
-    if (visible("Waveforms")) setShowWaves(true);
-    if (visible("Sources")) setShowSources(true);
-  }, [tab, right]);
 
   useEffect(() => {
     if (!visible("Flow Config") || project.domain === "analog") return;
@@ -551,16 +718,12 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }
 
   async function saveProfiles(sim_profiles: SimProfile[]) {
+    const { manifest, snapshot, projectPath } = live.current;
     setSimEdits(prev => ({ ...prev, sim_profiles, updated_at: manifest.updated_at }));
     if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles } });
-    if (!/\.ohw$/i.test(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
+    if (!isProjectFile(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
     // Autosave just this profile change, leaving unsaved project edits in memory.
-    const saved = { ...snapshot, sim_profiles };
-    const { updated_at } = await client.saveProject(projectPath, saved);
-    setSimEdits(prev => ({ ...prev, sim_profiles, updated_at }));
-    setSnapshot({ ...saved, updated_at });
-    if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles, updated_at }, saved: { ...saved, updated_at } });
-    remember({ ...saved, updated_at }, projectPath);
+    await persist({ value: { ...snapshot, sim_profiles } });
   }
 
   function loadProject({ project: next, path, runs }: OpenedProject) {
@@ -573,8 +736,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setSnapshot(next);
     goTo(undefined);
     setSourceDoc(undefined);
-    setShowSources(false);
-    setShowWaves(false);
+    visited.current.clear();
+    ask(undefined);
+    dismissRun(undefined);
     setSimEdits(undefined);
     if (!detached) setTab("PPA & Timing");
     setWaveform(undefined);
@@ -639,6 +803,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (project.source_files !== next.source_files) setScan(undefined);
     setProject(next);
     if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
+  }
+  // A request that a hidden tab sent earlier can end after the project was edited elsewhere.
+  function applyEdit(next: ProjectManifest) {
+    if (live.current.project === project) change(next);
   }
 
   async function generate() {
@@ -706,15 +874,24 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setStage(id);
     if (id) collapse(false);
   }
+  const runName = project.backend_id === "spice" ? "Run PVT" : "Run to GDSII";
   function run(id?: string) {
-    check({ target: id, auto: true });
+    guard(id ? "Run to " + id : runName, unsaved => check({ target: id, auto: true, unsaved }));
   }
   function launch(id?: string) {
+    const unsaved = preflight?.unsaved;
     check(undefined);
-    select(id);
-    collapse(false);
-    setLayoutTarget({});
-    if (current) flow.start(project, id);
+    function start() {
+      select(id);
+      collapse(false);
+      setLayoutTarget({});
+      if (current) flow.start(project, id);
+    }
+    if (unsaved) start();
+    else guard(id ? "Run to " + id : runName, start);
+  }
+  function cancelFlow() {
+    if (window.confirm("Cancel the running flow? Work in the current stage is lost.")) void flow.cancel();
   }
   function fix(action: QuickFixAction, rerun = false) {
     if (action.kind === "open_file") {
@@ -735,34 +912,50 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   useEffect(() => {
     if (!rerun) return;
     if (rerun.manifest !== project || error || flow.error) queueRun(undefined);
+    else if (jobsActive) {
+      // Never start a flow by surprise after a long job.
+      queueRun(undefined);
+      setProjectError("Settings applied. Run again when this job finishes: " + flow.jobs[0]);
+    }
     else if (!disabled) {
       queueRun(undefined);
       run(rerun.node);
     }
-  }, [rerun, project, error, flow.error, disabled]);
+  }, [rerun, project, error, flow.error, disabled, jobsActive]);
 
   function status() {
     if (topError) return "Invalid Top Module";
     if (error) return "Plan error";
     if (!current) return "Planning…";
+    if (flow.disconnected) return "Server disconnected";
     if (!flow.connected) return "Connecting to events…";
     if (flow.cancelling) return "Cancelling…";
     if (flow.running) return client.mode === "mock" ? "Simulating" : "Running";
-    const tune = flow.tunes.find(run => !run.completed && !run.cancelled);
-    if (tune) return "Auto-Tuning · Trial " + trialNumber(tune) + " / " + tune.max_trials;
-    return "Ready";
+    if (lvsBusy) return "LVS running";
+    if (lecState.active) return "Equivalence check running";
+    if (signoff.active) return signoff.active === "pex" ? "Extracting parasitics" : "Physical verification running";
+    if (simBusy) return "Simulation running";
+    if (jobsActive) return;
+    return flow.result?.text ?? "Ready";
   }
+  const activity = [status(), ...flow.jobs].filter(Boolean);
   const selection = { nodes, selected, select };
   const comparing = tab === "Layout" && right === "Layout";
   const overlayPdk = useMemo(() => artifactTarget(allCheckpoints.flatMap(checkpointPaths), flow.projectRuns)?.pdk,
     [allCheckpoints, flow.projectRuns]);
   const layoutProps = {
-    client, project, update: change, locked, documentId: layoutResult, checkpoints: allCheckpoints, checkpointError,
+    client, project, update: applyEdit, locked, documentId: layoutResult, checkpoints: allCheckpoints, checkpointError,
     metrics: layoutResult === documentId ? metrics : existing?.run.metrics,
     refresh: () => reloadCheckpoints(n => n + 1),
     runs: flow.runs,
   };
+  const disconnected = flow.disconnected && <div className="error disconnected" role="alert">
+    Server disconnected — reconnecting…
+    <small>Running jobs continue on the server. Unsaved changes stay in this window.</small>
+  </div>;
+  const result = flow.result;
   return (
+    <RunGuard value={guardRun}>
     <div className={detached ? "detached" : "workbench"} data-nav-hidden={navHidden} data-dock={collapsed ? "collapsed" : maximized ? "maximized" : "normal"}>
       {detached ? <PanelBar panel={detached} name={project.name} path={projectPath}
         connected={flow.connected} close={dockBack} /> : <>
@@ -780,12 +973,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             setLayoutRevision(n => n + 1);
           }}
           setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
-          saved={({ path, updated_at }) => {
-            const next = { ...manifest, updated_at };
-            setSimEdits(undefined);
-            remember(next, path);
-            setSnapshot(next);
-            setProject(next);
+          save={save}
+          saveAs={async path => {
+            await persist({ path, as: true });
             setProjectError("");
           }}
           importFile={importProject} reportError={setProjectError}
@@ -845,14 +1035,15 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         <div className="actions">
           <button
             className="primary"
-            title={client.mode === "mock" ? "Simulate locally" : "Run using workspace source files"}
-            disabled={disabled}
+            title={jobsActive ? "Available when this job finishes: " + flow.jobs.join(", ")
+              : client.mode === "mock" ? "Simulate locally" : "Run using workspace source files"}
+            disabled={runDisabled}
             onClick={() => run()}
           >
             <Play fill="currentColor" />
-            {project.backend_id === "spice" ? "Run PVT" : "Run to GDSII"}
+            {runName}
           </button>
-          <button className="cancel" disabled={!flow.active || flow.cancelling} onClick={flow.cancel}>
+          <button className="cancel" disabled={!flow.active || flow.cancelling} onClick={cancelFlow}>
             <Square />
             {flow.cancelling ? "Cancelling…" : "Cancel"}
           </button>
@@ -862,7 +1053,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           {hardware[hw.device_class]}
         </div>
       </header>
-      {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={disabled}
+      {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={runDisabled}
         close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} />}
       {editing && !flow.running && (
         <TargetSettings
@@ -878,14 +1069,16 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         <button className="restore-nav" title="Expand Flow Navigator" onClick={() => hideNav(false)}><PanelLeftOpen /></button>
         : <>
           <Navigator run={navigatorRun} pdk={project.pdk} live={flow.running}
-            action={project.backend_id === "spice" ? "Run PVT" : "Run to GDSII"} cancelled={outcome?.stopped}
-            collapse={() => hideNav(true)} lint={verification.lint} locked={locked}
-            {...selection} start={run} disabled={disabled} checkpoints={checkpoints} open={viewArtifact} />
+            action={runName} cancelled={outcome?.stopped}
+            collapse={() => hideNav(true)} lint={lint} locked={locked}
+            {...selection} start={run} disabled={runDisabled} checkpoints={checkpoints} open={viewArtifact} />
           <Splitter pane="navigator" />
         </>}
       {!collapsed && !maximized && <Splitter pane="dock" />}
       </>}
+      {detached === "logs" && disconnected}
       {detached !== "logs" && <main>
+        {disconnected}
         {!detached && <nav>
           {tabs.map(([name, Icon]) => (
             <div className="tab-pair" key={name}>
@@ -933,19 +1126,33 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             <button onClick={flow.dismiss}>Dismiss</button>
           </div>
         )}
+        {!detached && result && (result.level === "error" || result.level === "warning") && dismissed !== result.run.run_id &&
+          <RunBanner key={result.run.run_id} result={result} locked={locked} disabled={runDisabled}
+            items={flow.selected?.run_id === result.run.run_id ? diagnostics.items : []}
+            apply={fix} again={() => run(result.run.target_node_id ?? undefined)}
+            diagnostics={() => { collapse(false); openDockTab(4); }}
+            dismiss={() => dismissRun(result.run.run_id)} />}
         <div className="panes" data-split={!!right}>
           {right && <Splitter pane="split" />}
-          {visible("PPA & Timing") && <div {...pane("PPA & Timing")}>
+          {visited.current.has("PPA & Timing") && <Pane {...pane("PPA & Timing")}>
             <Dashboard
               project={manifest} locked={locked} lec={lecState}
-              command={stage => detached && remote ? link.send({ type: "lec", stage }) : runLec(stage)}
+              command={stage => {
+                const start = () => detached && remote ? link.send({ type: "lec", stage }) : runLec(stage);
+                if (stage === "cancel") start();
+                else guard("The equivalence check", start);
+              }}
               progress={liveVerification ? displayLogs.at(-1)?.text : undefined}
               probe={probe} jump={jump} generate={generate}
               openReport={path => jump({ path, generated: true })}
               physical={project.backend_id === "spice" && <Suspense fallback="Loading signoff…">
-                <AnalogSignoff client={client} project={project} update={change} locked={locked}
+                <AnalogSignoff client={client} project={project} update={applyEdit} locked={locked}
                   runs={remote?.runs ?? flow.runs} state={signoff} open={path => jump({ path, generated: true })}
-                  run={command => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command)} />
+                  run={command => {
+                    const start = () => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command);
+                    if (command.kind === "cancel") start();
+                    else guard(command.kind === "pex" ? "Parasitic extraction" : "Physical verification", start);
+                  }} />
               </Suspense>}
               lvs={lvs} lvsProgress={liveVerification ? displayLogs.at(-1)?.text : undefined}
               lvsEnabled={!locked && hasFinalGds(checkpoints, layoutDocument(flow.latest?.metrics))}
@@ -961,9 +1168,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               open={viewArtifact}
               analog={project.backend_id === "spice"}
             />
-          </div>}
-          {(visible("Waveforms") || showWaves) && (
-            <div {...pane("Waveforms")}>
+          </Pane>}
+          {visited.current.has("Waveforms") && (
+            <Pane {...pane("Waveforms")} live>
               <Suspense fallback="Opening waveforms…">
                 <Waveforms cosimLogs={flow.cosimLogs} clearCosim={flow.clearCosim} regressions={flow.regressions} merge={flow.mergeRegressionRuns} connected={flow.connected}
                   sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
@@ -971,29 +1178,29 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                     setWaveform(doc);
                     if (detached) link.send({ type: "waveforms", doc });
                   }}
-                  project={manifest} client={client} locked={locked} stream={flow.simStream}
+                  project={manifest} client={client} locked={locked} jobsActive={jobsActive} stream={flow.simStream}
                   updateCosim={cosim_setup => {
                     setSimEdits(prev => ({ ...prev, cosim_setup, updated_at: manifest.updated_at }));
                     if (detached && remote) link.send({ type: "edit", project: { ...manifest, cosim_setup } });
                   }}
                   jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
               </Suspense>
-            </div>
+            </Pane>
           )}
-          {visible("Sweep") && schema?.backend_id === project.backend_id && <div {...pane("Sweep")}>
+          {visited.current.has("Sweep") && schema?.backend_id === project.backend_id && <Pane {...pane("Sweep")}>
             <Suspense fallback="Loading sweep…"><Sweep key={opened + project.backend_id + project.pdk} {...{ client, schema, project }}
               tune={{ tunes: flow.tunes, mergeTunes: flow.mergeAutoTunes, connected: flow.connected }}
               monteCarlo={project.backend_id === "spice" && <Suspense fallback="Loading Monte Carlo…">
                 <MonteCarlo {...{ client, schema, project }}
-                  locked={disabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />
+                  locked={runDisabled} records={flow.mcRuns} listError={flow.mcError} merge={flow.mergeRuns} />
               </Suspense>}
-              records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled}
+              records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled} jobsActive={jobsActive}
               apply={overrides => {
                 change({ ...project, config: { ...project.config, ...overrides } });
                 setTab("Flow Config");
               }} /></Suspense>
-          </div>}
-          {visible("Layout") && <div {...pane("Layout")}>
+          </Pane>}
+          {visited.current.has("Layout") && <Pane {...pane("Layout")}>
             <Layout {...layoutProps}
               view={{ projectId: project.id, overlayPdk, focus, synced, setSynced }}
               onDocument={doc => {
@@ -1003,20 +1210,21 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               key={`${project.id}:${project.backend_id}:${project.pdk}:${flow.selected?.run_id ?? flow.runId}:${layoutResult}:${layoutRevision}`}
               artifact={artifact}
             />
-          </div>}
+          </Pane>}
           {comparing && <div className="workspace" data-pane="Layout comparison" style={{ gridColumn: 3 }}>
             <Layout {...layoutProps} key={opened + ":" + cleanRevision + ":" + project.pdk}
               view={{ projectId: project.id, overlayPdk, synced: compareSync, setSynced: setCompareSync }}
               artifact={artifact} onDocument={() => {}} />
           </div>}
-          {(visible("Sources") || showSources) && (
-            <div {...pane("Sources")}>
+          {visited.current.has("Sources") && (
+            <Pane {...pane("Sources")} live>
               <Suspense fallback="Loading editor…">
-                <Sources
+                <Sources ref={sources} onSaved={link.fileSaved} relink={relink}
+                  references={path => projectReferences(manifest, path)}
                   key={opened} onDocument={setSourceDoc} location={location} client={client} active={visible("Sources")} project={project}
                   cleanRevision={cleanRevision}
                   apply={applyRtl} generate={generate} clocks={clocks}
-                  lint={verification.lint} projectPath={projectPath}
+                  lint={lint} projectPath={projectPath}
                   locked={flow.running || projectBusy || simBusy || verification.busy}
                   dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
                   update={(source_files) => change({ ...project, source_files })}
@@ -1026,9 +1234,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   }}
                 />
               </Suspense>
-            </div>
+            </Pane>
           )}
-          {visible("Flow Config") && schema?.backend_id === project.backend_id && <div {...pane("Flow Config")}>
+          {visited.current.has("Flow Config") && schema?.backend_id === project.backend_id && <Pane {...pane("Flow Config")}>
             <Config
               key={project.id + backend.id}
               schema={schema}
@@ -1055,7 +1263,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               update={(config) => change({ ...project, config })}
               disabled={locked}
             />
-          </div>}
+          </Pane>}
         </div>
       </main>}
       {(!detached || detached === "logs") && <Dock key={opened + ":" + flow.logRevision + ":" + liveVerification + ":" + !!lvs?.busy + ":" + !!lecState.active}
@@ -1065,7 +1273,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
         fresh={!liveVerification && !remote?.active && flow.fresh}
-        openHistory={flow.latest ? () => selectRun(flow.latest?.run_id) : undefined}
+        cleared={link.remote ? link.remote.cleared : flow.logsCleared} restore={restoreLogs}
+        request={dockTab} handled={() => openDockTab(undefined)}
         archivedId={liveVerification ? undefined : flow.archivedId}
         loading={!liveVerification && !link.remote && flow.loadingLogs}
         logs={displayLogs}
@@ -1082,10 +1291,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               ? "Server · HTTP / WS"
               : "Tauri IPC"}
         </span>
-        <span>
-          <Activity />
-          {status()}
-        </span>
+        {activity.map((text, i) => <span className={"activity " + (!i && result && text === result.text ? result.level : "")} key={i}>
+          {!i && <Activity />}
+          <span title={text}>{text}</span>
+        </span>)}
         {projectPath && <code title={projectPath}>{projectPath}</code>}
         {sourceDirty && <span className="amber">● Unsaved source</span>}
         <span className="push">
@@ -1096,6 +1305,16 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           {client.mode !== "mock" && destination && <code title={destination}>{destination}</code>}
         </span>
       </footer>}
+      {notice && <div className="save-notice" role="status">{notice.text}</div>}
+      {waiting && <SaveGuard label={waiting.label} items={unsavedWork(waiting.scope)}
+        suggested={dirty && waiting.scope === "all" && !isProjectFile(projectPath) && !client.pickSaveProjectPath
+          ? suggestedSavePath(projectPath, project) : undefined}
+        save={saveForRun} close={() => ask(undefined)}
+        run={unsaved => {
+          ask(undefined);
+          waiting.run(unsaved);
+        }} />}
     </div>
+    </RunGuard>
   );
 }

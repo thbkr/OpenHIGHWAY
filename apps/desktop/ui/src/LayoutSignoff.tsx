@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import type {
   LayoutInspectHit, LayoutInspectRequest, LayoutSignoffOverlays, OverlayKind, SignoffOverlayMarker,
 } from "./contracts/protocol";
 import { pathPdk } from "./flowHistory";
+import { PaneVisible } from "./Pane";
 import type { OpenHighwayClient } from "./transport/client";
 
 export type Camera = { x: number; y: number; zoom: number };
@@ -22,6 +23,13 @@ export function useCamera(initial: Camera, { synced, projectId }: ViewOptions) {
   const current = useRef(camera);
   const remote = useRef<Camera | undefined>(undefined);
   const channel = useRef<BroadcastChannel | null>(null);
+  const visible = useContext(PaneVisible);
+  const shown = useRef(visible);
+  // Follow a synced window in a hidden tab, but render only once it is on screen.
+  useEffect(() => {
+    shown.current = visible;
+    if (visible) setCamera(current.current);
+  }, [visible]);
   useEffect(() => {
     setLinked(false);
     if (!synced || typeof BroadcastChannel === "undefined") return;
@@ -47,7 +55,7 @@ export function useCamera(initial: Camera, { synced, projectId }: ViewOptions) {
       if (x === data.x && y === data.y && zoom === data.zoom) return;
       // Remote updates never go through move, so two synced viewers cannot echo one another.
       current.current = remote.current = data;
-      setCamera(data);
+      if (shown.current) setCamera(data);
     };
     port.postMessage({ type: "join", id });
     window.addEventListener("pagehide", leave);

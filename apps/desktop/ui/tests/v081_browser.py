@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 from playwright.sync_api import expect, sync_playwright
 from v033_browser import bodies, calls, project, responses, runs, serve, stamp
-from v035_browser import click, fit
+from v035_browser import click, fit, run_unsaved
 from v070_browser import dist
 
 
@@ -91,7 +91,7 @@ def analog(page, url):
         if endpoint == "pex":
             cell.fill("  amp_core  ")
         with page.expect_response("**/api/analog/" + endpoint):
-            click(panel, action)
+            run_unsaved(panel, action)
         expect(panel.get_by_role("status")).to_have_text("Cancelled")
         expect(panel.get_by_role("alert")).to_have_count(0)
         assert requests[-1][1]["cell_name"] == value
@@ -130,8 +130,8 @@ def recovery(page, url):
     for path in ("signoff/lvs/cancel/mychip", "digital/lec/cancel", "sim/cancel/mychip", "ams/cosim/cancel"):
         responses["/api/" + path] = dict(cancelled=True)
 
-    def recover(container, action, path):
-        click(page, action)
+    def recover(container, action, path, start=click):
+        start(page, action)
         button = container.get_by_role("button", name="Cancel Running Job")
         expect(button).to_be_enabled()
         expect(container.locator(".job-conflict")).to_contain_text("already running")
@@ -153,10 +153,10 @@ def recovery(page, url):
         panel.locator(f'[name="{key}"]').fill(value)
     panel.get_by_label("Port", exact=True).fill("clk")
     panel.get_by_label("Analog Node", exact=True).fill("sense")
-    recover(panel, "Run Co-Sim", "ams/cosim/cancel")
+    recover(panel, "Run Co-Sim", "ams/cosim/cancel", run_unsaved)
     page.route("**/api/ams/cosim", lambda r: r.fulfill(json=dict(succeeded=False, error="cancelled")))
     with page.expect_response("**/api/ams/cosim"):
-        click(panel, "Run Co-Sim")
+        run_unsaved(panel, "Run Co-Sim")
     expect(panel.get_by_role("status")).to_have_text("Cancelled")
     expect(panel.locator(".red")).to_have_count(0)
     print("Errors excludes informational stderr. All four 409 recovery buttons cancelled the correct job.")

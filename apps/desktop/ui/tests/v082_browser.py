@@ -204,7 +204,7 @@ def overlays(page):
     page.evaluate(probe, mock_asset)
     click(page, "Layout")
     page.wait_for_function("draws > 0")
-    canvas = page.get_by_label("Binary RGBA8 layout")
+    canvas = page.get_by_label("Binary RGBA8 layout").locator("visible=true")
     click(page, "Ruler")
     canvas.click(position=dict(x=60, y=70))
     canvas.click(position=dict(x=160, y=140))

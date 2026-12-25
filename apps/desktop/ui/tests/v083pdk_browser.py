@@ -34,7 +34,7 @@ def fixture():
 
 
 def overlays(page):
-    canvas = page.get_by_label("Binary RGBA8 layout")
+    canvas = page.get_by_label("Binary RGBA8 layout").locator("visible=true")
     expect(canvas).to_be_visible()
     page.wait_for_function("draws > 0")
     page.wait_for_timeout(250)

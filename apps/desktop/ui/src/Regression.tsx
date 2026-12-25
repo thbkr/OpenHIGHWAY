@@ -3,6 +3,7 @@ import { Play, Square } from "lucide-react";
 import type { CoverageSummary, RegressionRecord, TestbenchInfo } from "./contracts/protocol";
 import type { RunnerProps } from "./SimulationRunner";
 import { Badge, DigitalTable } from "./DigitalTable";
+import { useRunGuard } from "./SaveGuard";
 import { regressionTests } from "./regressionModel";
 
 export type RegressionProps = {
@@ -40,14 +41,15 @@ function status(run: RegressionRecord) {
   return run.cancelled ? "Cancelled" : !run.completed ? "Running" : run.failed_tests ? "Fail" : "Pass";
 }
 
-type Props = RegressionProps & Pick<RunnerProps, "client" | "project" | "locked" | "jump"> & {
+type Props = RegressionProps & Pick<RunnerProps, "client" | "project" | "locked" | "jobsActive" | "jump"> & {
   suite: boolean;
   benches: TestbenchInfo[];
   loading: boolean;
   open: (path: string, bench: string) => void;
 };
 
-export function Regression({ suite, client, project, locked, jump, benches, loading, open, regressions, merge, connected }: Props) {
+export function Regression({ suite, client, project, locked, jobsActive, jump, benches, loading, open, regressions, merge, connected }: Props) {
+  const guard = useRunGuard();
   const [excluded, exclude] = useState<string[]>([]);
   const [coverage, collect] = useState(false);
   const [jobs, setJobs] = useState("2");
@@ -100,7 +102,7 @@ export function Regression({ suite, client, project, locked, jump, benches, load
         <label>Parallel Jobs<input type="number" min={1} max={16} step={1} value={jobs}
           disabled={busy} onChange={e => setJobs(e.target.value)} /></label>
         {active ? <button className="cancel push" disabled={pending} onClick={run}><Square />Cancel</button>
-          : <button className="primary push" onClick={run} disabled={locked || pending || loading || !enabled.length ||
+          : <button className="primary push" onClick={() => guard("The regression", () => void run())} disabled={locked || jobsActive || pending || loading || !enabled.length ||
             !Number.isInteger(+jobs) || +jobs < 1 || +jobs > 16}><Play />Run Regression</button>}
       </div>
     </section>

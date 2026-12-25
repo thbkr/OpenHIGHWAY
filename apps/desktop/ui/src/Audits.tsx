@@ -2,6 +2,7 @@ import { useState } from "react";
 import type { CdcAuditResponse, ProjectManifest, SdcAuditResponse } from "./contracts/protocol";
 import type { SourceLocation } from "./Sources";
 import type { OpenHighwayClient } from "./transport/client";
+import { useRunGuard } from "./SaveGuard";
 import { Badge, DigitalTable } from "./DigitalTable";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
 
@@ -17,7 +18,8 @@ function useAudit<T>(request: () => Promise<T>) {
   const [result, setResult] = useState<T>();
   const [error, fail] = useState("");
   const [busy, setBusy] = useState(false);
-  async function run() {
+  const guard = useRunGuard();
+  async function start() {
     setBusy(true);
     setResult(undefined);
     fail("");
@@ -25,7 +27,7 @@ function useAudit<T>(request: () => Promise<T>) {
     catch (e) { fail(String(e)); }
     finally { setBusy(false); }
   }
-  return { run, busy, result, error };
+  return { run: () => guard("The audit", () => void start(), "sources"), busy, result, error };
 }
 
 function Crossings({ data, jump }: { data: CdcAuditResponse; jump: AuditProps["jump"] }) {

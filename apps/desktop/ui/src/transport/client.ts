@@ -462,19 +462,35 @@ export class HttpError extends Error {
   constructor(readonly status: number, message: string) { super(message); }
 }
 
+/** The request never got an answer from OpenHIGHWAY itself. */
+export class ConnectionError extends Error {
+  constructor() { super("The OpenHIGHWAY server is not responding. Check that it is running, then try again."); }
+}
+
+/** Explain a failed save. Edits always stay in the window that could not save them. */
+export function saveFailure(e: unknown) {
+  return e instanceof ConnectionError
+    ? "Not saved. The server is disconnected. Your changes are still open in this window. Save again after it reconnects."
+    : e instanceof Error ? e.message : String(e);
+}
+
 export class HttpTransport implements OpenHighwayClient {
   mode = "http" as const;
 
   constructor(private readonly baseUrl = "") {}
 
   private async json<T>(path: string, method = "GET", body?: unknown): Promise<T> {
-    const res = await fetch(this.baseUrl + path, {
+    let res: Response;
+    // fetch() rejects with a browser-specific TypeError when nothing answers.
+    try { res = await fetch(this.baseUrl + path, {
       method,
       headers: body === undefined ? {} : { "Content-Type": "application/json" },
       body: JSON.stringify(body),
-    });
+    }); } catch { throw new ConnectionError(); }
     if (!res.ok) {
       const detail = await res.json().catch(() => null);
+      // The server always explains its own errors. An empty 5xx is a proxy without a server behind it.
+      if (res.status >= 500 && !detail) throw new ConnectionError();
       if (res.status === 404 && !detail)
         throw new HttpError(res.status, `HTTP 404 on ${path.split("?")[0]}. Check server version and workspace path.`);
       throw new HttpError(res.status, detail?.error ?? detail?.message ?? `HTTP ${res.status} on ${path}`);

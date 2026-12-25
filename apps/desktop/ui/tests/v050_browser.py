@@ -32,7 +32,7 @@ def drag(page, locator):
 
 def layout(page):
     click(page, "Layout")
-    canvas = page.get_by_label("Binary RGBA8 layout")
+    canvas = page.get_by_label("Binary RGBA8 layout").locator("visible=true")
     page.wait_for_function("framesRendered > 0")
     page.wait_for_timeout(200)
     before = page.evaluate("framesRendered")

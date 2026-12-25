@@ -1,4 +1,5 @@
-import { runOutcome, runSelection } from "./flowHistory";
+import { runOutcome, runSelection, sameTarget } from "./flowHistory";
+import { errorJob, eventJob, jobProgress, runResult } from "./jobStatus";
 import { mergeTunes } from "./autoTuneModel";
 import { mergeRegressions } from "./regressionModel";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -73,6 +74,16 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const [cosimLogs, setCosimLogs] = useState<LogLine[]>([]);
   const [regressions, setRegressions] = useState<RegressionRecord[]>([]);
   const activeProject = useRef(project.id);
+  // Error events name a job but not its project. Remember who owns each job, and
+  // hold an error from an unknown job until an event or a response claims it.
+  const owners = useRef(new Map<string, string>());
+  const unclaimed = useRef(new Map<string, string>());
+  const claim = useCallback((job: string, owner: string) => {
+    owners.current.set(job, owner);
+    const message = unclaimed.current.get(job);
+    unclaimed.current.delete(job);
+    if (message && owner === activeProject.current) setError(message);
+  }, []);
   useEffect(() => {
     activeProject.current = project.id;
     setRegressions([]);
@@ -80,12 +91,14 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     setCosimLogs([]);
   }, [project.id]);
   const mergeAutoTunes = useCallback((records: AutoTuneRecord[]) => {
+    records.forEach(r => claim(r.tune_id, r.project_id));
     if (activeProject.current === project.id) setTunes(prev => mergeTunes(prev, records, project.id));
-  }, [project.id]);
+  }, [project.id, claim]);
   const mergeRegressionRuns = useCallback((records: RegressionRecord[]) => {
+    records.forEach(r => claim(r.reg_id, r.project_id));
     if (activeProject.current !== project.id) return;
     setRegressions(prev => mergeRegressions(prev, records.filter(r => r.project_id === project.id)));
-  }, [project.id]);
+  }, [project.id, claim]);
   const simStream = useRef<((lines: LogLine[]) => void) | null>(null);
   const [verificationLogs, setVerificationLogs] = useState<LogLine[]>();
   const [outcomes, setOutcomes] = useState(new Map<string, ReturnType<typeof runOutcome>>());
@@ -94,6 +107,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const [monteCarlo, setMonteCarlo] = useState<MonteCarloRecord[]>([]);
   const [mcError, setMcError] = useState("");
   function mergeRuns(records: MonteCarloRecord[]) {
+    records.forEach(r => claim(r.mc_id, r.project_id));
     setMonteCarlo(prev => mergeMonteCarlo(prev, records));
   }
   const [sweeps, setSweeps] = useState<SweepRecord[]>([]);
@@ -110,15 +124,22 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const previousScope = useRef(scope);
   const [subscribedGraph, setSubscribedGraph] = useState<FlowGraph>();
   const connected = !!graph && graph === subscribedGraph;
-  // Restore progress even when the Auto-Tune panel has not been mounted yet.
+  const [disconnected, setDisconnected] = useState(false);
+  // The run that ended while this window was open. Archived runs never set it.
+  const [finished, finish] = useState<RunRecord>();
+  const [cleared, setCleared] = useState<{ source: string; logs: number; verification: number }>();
+  // Restore progress even when the Auto-Tune or Regression panel has not been mounted yet.
   useEffect(() => {
     if (!connected || project.domain === "analog") return;
     let active = true;
     client.listAutoTunes(project.id).then(records => {
       if (active) mergeAutoTunes(records);
     }).catch(() => { /* The Auto-Tune panel offers a separate history read. */ });
+    client.listRtlRegressions(project.id).then(records => {
+      if (active) mergeRegressionRuns(records);
+    }).catch(() => { /* So does the Regression panel. */ });
     return () => { active = false; };
-  }, [client, project.id, project.domain, connected, mergeAutoTunes]);
+  }, [client, project.id, project.domain, connected, mergeAutoTunes, mergeRegressionRuns]);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState("");
 
@@ -128,9 +149,12 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     if (switched) {
       setVerificationLogs(undefined);
       setReview(undefined);
+      finish(undefined);
     }
     setError("");
     function handleAuxiliaryEvent(event: AppEvent) {
+      const source = eventJob(event);
+      if (source) claim(source.job, source.project);
       if (event.event === "auto_tune_updated") {
         if (event.run.project_id === project.id) mergeAutoTunes([event.run]);
         return true;
@@ -140,6 +164,13 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         return true;
       }
       if (event.event === "monte_carlo_updated") {
+        // This error has no job ID, but the final record repeats it as a warning.
+        const { warning, project_id } = event.run;
+        const failed = warning && [...unclaimed.current.keys()].find(message => warning.includes(message));
+        if (failed) {
+          unclaimed.current.delete(failed);
+          if (project_id === project.id) setError(failed);
+        }
         if (event.run.project_id === project.id) mergeRuns([event.run]);
         return true;
       }
@@ -164,7 +195,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     }
     if (!graph) {
       if (switched) setSession({ nodes: [], logs: [] });
-      return client.subscribeEvents(handleAuxiliaryEvent);
+      return client.subscribeEvents(handleAuxiliaryEvent, ready => setDisconnected(!ready));
     }
     setSession(prev => {
       if (switched || !prev.nodes.length)
@@ -180,6 +211,20 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       return { ...prev, nodes };
     });
 
+    function reportError(event: Extract<AppEvent, { event: "error" }>) {
+      const { message, project_id } = event as typeof event & { project_id?: string | null };
+      const job = errorJob(message);
+      const owner = project_id ?? (job && owners.current.get(job));
+      if (owner) {
+        if (owner === project.id) setError(message);
+      } else if (job || /^The Monte Carlo analysis could not start/i.test(message)) {
+        unclaimed.current.set(job ?? message, message);
+        if (unclaimed.current.size > 50) unclaimed.current.delete(unclaimed.current.keys().next().value!);
+      } else {
+        // Only problems with the stream itself name no job.
+        setError(message);
+      }
+    }
     // The stream covers every project. Match the planned graph before adopting a run ID.
     // A replay or point update may arrive before the persistence snapshot resolves.
     let generation = 0;
@@ -201,17 +246,20 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
           return;
         }
         if (event.event === "error") {
-          setError(event.message);
+          reportError(event);
           return;
         }
         if (event.event === "run_started") {
           if (event.graph.id !== graph.id || event.graph.backend_id !== graph.backend_id) return;
+          claim(event.run_id, project.id);
+          finish(undefined);
           setStarting(false);
           setVerificationLogs(undefined);
           setReview(undefined);
         }
         if (event.event === "run_finished") {
           const { record } = event;
+          if (record.project_id === project.id) finish(record);
           setHistory((prev) => (prev.some((r) => r.run_id === record.run_id) ? prev : [...prev, record]));
         }
         const now = new Date().toISOString();
@@ -219,6 +267,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
       (ready) => {
         const token = ++generation;
+        setDisconnected(!ready);
         if (ready) {
           if (project.backend_id === "spice") {
             setMcError("");
@@ -229,7 +278,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
           }
           setSweepError("");
           client.listSweeps(project.id).then(
-            records => { if (token === generation) setSweeps(merge(records)); },
+            records => {
+              records.forEach(r => claim(r.sweep_id, r.project_id));
+              if (token === generation) setSweeps(merge(records));
+            },
             e => { if (token === generation) setSweepError(String(e)); },
           );
         } else streamed.clear();
@@ -244,10 +296,11 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       },
     );
     return () => { ++generation; unsubscribe(); };
-  }, [client, graph, scope, sampleSession, onPhysicalLog, mergeRegressionRuns, mergeAutoTunes]);
+  }, [client, graph, scope, sampleSession, onPhysicalLog, mergeRegressionRuns, mergeAutoTunes, claim]);
 
   function restoreRuns(projectId: string, records: RunRecord[]) {
     selectRun(undefined);
+    finish(undefined);
     setSession({ nodes: [], logs: [] });
     setOutcomes(new Map());
     setHistory((prev) => [
@@ -263,7 +316,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     setError("");
     try {
       // Only run_started sets the active ID. Even run_finished can precede the response.
-      await client.runFlow(manifest, targetNodeId);
+      claim(await client.runFlow(manifest, targetNodeId), manifest.id);
     } catch (e) {
       setStarting(false);
       setError(String(e));
@@ -320,7 +373,16 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   }, [client, project.id, unresolved]);
   const loaded = archive?.key === key ? archive : undefined;
   const logs = archivedId ? loaded?.lines ?? emptyLogs : session.logs;
-  const dockLogs = useMemo(() => verificationLogs?.length ? logs.concat(verificationLogs) : logs, [logs, verificationLogs]);
+  // Clearing only moves the start of the view. Diagnostics and outcomes still read every line.
+  const logSource = JSON.stringify([key, session.runId]);
+  const hidden = cleared?.source === logSource ? cleared : undefined;
+  const dockLogs = useMemo(() => {
+    const verification = verificationLogs ?? emptyLogs;
+    // A new verification starts from an empty list, so an older offset no longer applies.
+    const skip = hidden && hidden.verification <= verification.length ? hidden.verification : 0;
+    const lines = hidden ? logs.slice(hidden.logs) : logs;
+    return verification.length ? lines.concat(verification.slice(skip)) : lines;
+  }, [logs, verificationLogs, hidden]);
   useEffect(() => {
     if (session.active || !session.runId || !session.nodes.some(n => n.status === "cancelled")) return;
     const record = runs.find(r => r.run_id === session.runId);
@@ -328,6 +390,16 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     const outcome = runOutcome({ ...record, cancelled: true }, session.logs);
     setOutcomes(prev => new Map(prev).set(record.run_id, outcome));
   }, [session, runs]);
+  const jobs = useMemo(() => {
+    const own = <T extends { project_id: string }>(records: T[]) => records.filter(r => r.project_id === project.id);
+    return jobProgress({ sweeps: own(sweeps), mcRuns: own(monteCarlo), tunes: own(tunes), regressions: own(regressions) });
+  }, [project.id, sweeps, monteCarlo, tunes, regressions]);
+  const result = useMemo(() => {
+    if (!finished || running || finished.project_id !== project.id || !sameTarget(finished, project)) return;
+    const stopped = runOutcome(finished, session.runId === finished.run_id ? session.logs : []).stopped ||
+      (session.runId === finished.run_id && session.nodes.some(n => n.status === "cancelled"));
+    return { ...runResult(finished, stopped), run: finished };
+  }, [finished, running, project, session]);
   return {
     ...session,
     tunes: tunes.filter(r => r.project_id === project.id),
@@ -352,6 +424,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     archivedId,
     fresh: !session.runId && !session.logs.length && !review && !running,
     loadingLogs: !!archivedId && !loaded,
+    logsCleared: !!hidden,
+    jobs,
+    result,
+    disconnected,
     logs, dockLogs, outcomes,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
     sweepError,
@@ -372,6 +448,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     start,
     cancel,
     running,
-    clear: () => archivedId ? setArchive({ key, lines: [] }) : setSession((prev) => ({ ...prev, logs: [] })),
+    clear: () => setCleared({ source: logSource, logs: logs.length, verification: verificationLogs?.length ?? 0 }),
+    unclear: () => setCleared(undefined),
   };
 }

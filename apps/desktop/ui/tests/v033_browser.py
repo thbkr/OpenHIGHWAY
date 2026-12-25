@@ -41,6 +41,7 @@ responses = {
         dict(id=s[2:], group="Design", label=s, status="pending", produced_artifacts=[]) for s in stages]),
     "/api/sweeps/mychip": [],
     "/api/autotune": [],
+    "/api/rtl/regression": [],
     "/api/diagnostics/analyze": dict(diagnostics=[]),
     "/api/project/mychip/checkpoints": [dict(node_id=s[2:], label=s, odb_path=s + ".odb",
                                           def_path="3_place.def" if s == "3_place" else None) for s in stages],
@@ -106,7 +107,7 @@ window.fetch = async (url, opts) => {
 
 
 def check_canvas(page):
-    canvas = page.get_by_label("Binary RGBA8 layout")
+    canvas = page.get_by_label("Binary RGBA8 layout").locator("visible=true")
     expect(canvas).to_be_visible()
     page.wait_for_function("draws > 0")
     canvas.click()

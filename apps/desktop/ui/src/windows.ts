@@ -15,8 +15,9 @@ export function readWindow(search: string) {
   };
 }
 
-export function windowTitle(project: string, dirty: boolean, panel?: DetachedPanelKind) {
-  return panel ? panelNames[panel] + " — " + project : project + (dirty ? "*" : "") + " — OpenHIGHWAY";
+export function windowTitle(project: string, dirty: boolean, panel?: DetachedPanelKind, status?: string) {
+  if (panel) return panelNames[panel] + " — " + project;
+  return (status ? status + " · " : "") + project + (dirty ? "*" : "") + " — OpenHIGHWAY";
 }
 
 export async function popup(req: OpenDetachedWindowRequest, mode: "http" | "mock"): Promise<DetachedWindowInfo> {

@@ -3,6 +3,7 @@ import { useState } from "react";
 import { cornerOptions, mcDefaults, MonteCarloFields } from "./AnalogSetup";
 import type { ConfigSchema, MonteCarloConfig, MonteCarloRecord, MonteCarloSpecStats, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
+import { useRunGuard } from "./SaveGuard";
 
 const percent = (n: number) => n.toFixed(1) + "%";
 
@@ -130,6 +131,7 @@ export function MonteCarlo({ client, project, schema, locked, records, listError
   client: OpenHighwayClient; project: ProjectManifest; schema: ConfigSchema; locked: boolean;
   records: MonteCarloRecord[]; listError: string; merge: (runs: MonteCarloRecord[]) => void;
 }) {
+  const guard = useRunGuard();
   const corners = cornerOptions(project, schema);
   const [draft, edit] = useState<MonteCarloConfig>();
   const config = draft ?? project.analog_setup?.monte_carlo ?? mcDefaults(corners);
@@ -151,7 +153,7 @@ export function MonteCarlo({ client, project, schema, locked, records, listError
     finally { wait(false); }
   }
   return <div className="ade ade-mc">
-    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!active && !busy && !locked) void submit(false); }}>
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!active && !busy && !locked) guard("Monte Carlo", () => void submit(false)); }}>
       <MonteCarloFields value={config} corners={corners} update={edit} />
       <div className="ade-row">
         <button className="primary" disabled={locked || busy || !!active || !config.corner}>Run Monte Carlo</button>

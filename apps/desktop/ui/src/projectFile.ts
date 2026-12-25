@@ -1,4 +1,5 @@
 import type { BackendInfo, DesignDomain, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile } from "./contracts/protocol";
+import { workspacePath } from "./transport/workspace";
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
@@ -131,4 +132,17 @@ export function projectFolderPreview(domain: DesignDomain) {
     ...(digital ? ["macros/"] : []),
     "logs/", "outputs/",
   ];
+}
+
+/** Project files that Save can overwrite. Imported JSON projects need Save As first. */
+export const isProjectFile = (path: string) => /\.ohw$/i.test(path);
+
+export function suggestedSavePath(path: string, project?: Pick<ProjectManifest, "top_module">) {
+  return (path || project?.top_module || "project").replace(/\.(ohw|json)$/i, "") + (isProjectFile(path) ? "-copy" : "") + ".ohw";
+}
+
+export function saveDestination(input: string, native: boolean) {
+  if (!input.trim()) throw new Error("Enter a project file name.");
+  const path = isProjectFile(input.trim()) ? input.trim() : input.trim() + ".ohw";
+  return native ? path : workspacePath(path);
 }

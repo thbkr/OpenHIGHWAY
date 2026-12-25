@@ -17,6 +17,13 @@ def click(page, text):
     page.get_by_role("button", name=text, exact=True).click()
 
 
+def run_unsaved(target, label):
+    """Start a job and keep the unsaved edits in memory."""
+    click(target, label)
+    page = getattr(target, "page", target)
+    click(page.locator("dialog[open]"), "Run without saving")
+
+
 def fit(page, width, height=820):
     page.set_viewport_size(dict(width=width, height=height))
     page.wait_for_timeout(160)
@@ -107,7 +114,7 @@ def exercise(page, url):
     click(page, "PPA & Timing")
     logs = popup(page, "Logs")
     click(page, "Collapse console")
-    click(page, "Run LVS")
+    run_unsaved(page, "Run LVS")
     expect(page.locator(".lvs-progress")).to_be_visible()
     expect(page.locator(".logs")).to_contain_text("power-pin")
     expect(logs.locator(".logs")).to_contain_text("power-pin")

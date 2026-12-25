@@ -84,8 +84,6 @@ def exercise(page, url, console_errors):
     saved["post_pnr"] = dict(proof, engine="yosys_equiv", target_stage="post_pnr", checked_points=81)
     page.reload()
     expect(page.locator(".lec")).to_contain_text("81 checked")
-    expect(page.locator(".session-note")).to_contain_text("No live logs yet")
-    click(page, "View latest run logs")
     expect(page.locator(".logs")).to_contain_text("Restored r2")
     expect(page.locator(".session-note")).to_have_count(0)
     assert len(bodies("project/open")) == 2

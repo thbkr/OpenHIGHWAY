@@ -7,11 +7,14 @@ import type { OpenHighwayClient } from "./transport/client";
 import type { SourceLocation } from "./Sources";
 import { isPackageOrHeader, pathKey, simSettings, simulationErrors, simulationRequest, sourceLinks, withProfile } from "./hdl";
 import { Modal } from "./Modal";
+import { useRunGuard } from "./SaveGuard";
 
 export type RunnerProps = {
   client: OpenHighwayClient;
   project: ProjectManifest;
   locked: boolean;
+  /** A sweep, tuning run, Monte Carlo analysis or regression is running. */
+  jobsActive: boolean;
   busyChanged: (value: boolean) => void;
   save: (profiles: SimProfile[]) => Promise<void>;
   stream: RefObject<((lines: LogLine[]) => void) | null>;
@@ -35,13 +38,14 @@ function Console({ text, files, jump }: Pick<RunnerProps, "jump"> & { text: stri
   return <pre className="sim-console" role="log" ref={element}>{parts}{text.slice(offset) || (!text && "Ready for simulation.")}</pre>;
 }
 
-export function SimulationRunner({ client, project, locked, busyChanged, stream, save, jump, open, active,
+export function SimulationRunner({ client, project, locked, jobsActive, busyChanged, stream, save, jump, open, active,
   suite, toggle, regressions, merge, connected }: RunnerProps & RegressionProps & {
   suite: boolean;
   toggle: () => void;
   active: boolean;
   open: (id: string, bench: string) => void;
 }) {
+  const guard = useRunGuard();
   const [benches, setBenches] = useState<TestbenchInfo[]>([]);
   const [files, setFiles] = useState<string[]>([]);
   const [loading, setLoading] = useState(true);
@@ -119,7 +123,8 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
   };
   const { topError, argsError } = simulationErrors(request);
   const invalid = topError || argsError;
-  const disabled = locked || running || loading || stopping;
+  const regressing = regressions.some(r => !r.completed && !r.cancelled);
+  const disabled = locked || regressing || running || loading || stopping;
 
   useEffect(() => () => { stream.current = null; }, [stream]);
   async function run() {
@@ -179,7 +184,8 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
   const feedback = <JobNotice {...notice} job="RTL simulation" stopping={stopping} cancel={cancel} />;
   const action = (inline: boolean) => running
     ? <button type="button" className="cancel" disabled={stopping} onClick={cancel}><Square />{stopping ? "Cancelling…" : "Cancel"}</button>
-    : <button type="button" className="primary" disabled={disabled || !!invalid || !path.trim()} onClick={run}>
+    : <button type="button" className="primary" disabled={disabled || !!invalid || !path.trim()}
+      title={regressing ? "Available after the regression finishes" : undefined} onClick={() => guard("The simulation", () => void run())}>
         {result ? <RotateCw /> : <Play />}{inline ? result ? "Re-run" : "Run" : "Run simulation"}
       </button>;
   const modePicker = <select aria-label="SimMode" value={mode} disabled={running}
@@ -216,7 +222,7 @@ export function SimulationRunner({ client, project, locked, busyChanged, stream,
       {!config && feedback}
       {!config && (error || invalid) && <small className="red" role="alert">{error || invalid}</small>}
     </div>
-    <Regression {...{ suite, client, project, locked, jump, benches, loading, open, regressions, merge, connected }} />
+    <Regression {...{ suite, client, project, locked, jobsActive, jump, benches, loading, open, regressions, merge, connected }} />
     {config && active && <Modal title="Configure Simulation" close={() => configure(false)}>
       <div className="sim-setup">
         <fieldset disabled={running || loading} className="sim-inputs">
