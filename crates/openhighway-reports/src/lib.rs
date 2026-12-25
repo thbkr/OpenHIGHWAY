@@ -8,6 +8,7 @@
 //! - [`layout_overlays`] and [`inspect_layout_point`]: what the reports say about places of a layout.
 //! - [`sdc_audit`]: what the timing constraints of a project miss.
 //! - [`drc`]: parsers for violations of design rules.
+//! - [`ngspice`]: parsers for the output of ngspice.
 //! - [`sta`]: parsers for the output of OpenSTA.
 //! - [`yosys`]: a parser for the output of the Yosys command `stat`.
 
@@ -18,6 +19,7 @@ mod ir_drop;
 mod layout;
 mod librelane;
 mod netlist;
+pub mod ngspice;
 mod orfs;
 mod pdk_cells;
 mod setup;

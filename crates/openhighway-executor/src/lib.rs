@@ -7,6 +7,7 @@
 mod analog;
 mod ast;
 mod backend;
+mod cosim;
 mod deep_scan;
 mod doctor;
 mod events;
@@ -32,8 +33,8 @@ mod tapeout;
 mod trr;
 
 pub use backend::{
-    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions, SpecLimits, ToolCheck,
-    Trial, TrialOutcome,
+    DeviceModels, ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, RtlOptions,
+    SpecLimits, ToolCheck, Trial, TrialOutcome,
 };
 pub use events::EventStream;
 pub use manager::{RunManager, default_workspace_root};

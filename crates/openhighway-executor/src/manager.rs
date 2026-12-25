@@ -2,12 +2,12 @@ use chrono::Utc;
 use openhighway_core::{
     AppEvent, CancelLvsResponse, CancelSimResponse, CleanWorkResponse, CoreError, DeepScanRequest,
     DeepScanResponse, DesignDomain, DiagnosticSeverity, DoctorReport, ExecutionTargetConfig,
-    ExtractOdbDefRequest, ExtractOdbDefResponse, LecRequest, LecResult, LvsResult,
-    MonteCarloRecord, MonteCarloRequest, PreflightIssue, PreflightRequest, PreflightResponse,
-    ProjectManifest, RegressionRecord, RegressionRequest, Result, RtlLintRequest, RtlLintResponse,
-    RtlSimRequest, RtlSimResult, RunLvsRequest, RunRecord, SchematicPreviewRequest,
-    SchematicPreviewResponse, SweepRecord, SweepRequest, TapeoutExportRequest,
-    TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
+    ExtractOdbDefRequest, ExtractOdbDefResponse, LecRequest, LecResult, LogSeverity, LvsResult,
+    MixedSignalCosimRequest, MixedSignalCosimResult, MonteCarloRecord, MonteCarloRequest,
+    PreflightIssue, PreflightRequest, PreflightResponse, ProjectManifest, RegressionRecord,
+    RegressionRequest, Result, RtlLintRequest, RtlLintResponse, RtlSimRequest, RtlSimResult,
+    RunLvsRequest, RunRecord, SchematicPreviewRequest, SchematicPreviewResponse, SweepRecord,
+    SweepRequest, TapeoutExportRequest, TapeoutExportResponse, TrrReportRequest, TrrReportResponse,
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_viz_core::LayoutStore;
@@ -22,6 +22,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::ExecutableBackend;
 use crate::analog::AnalogJobs;
+use crate::cosim::{self, Cosim};
 use crate::deep_scan::{DeepScan, native_slang};
 use crate::doctor;
 use crate::events::{EventHub, EventStream};
@@ -85,6 +86,8 @@ pub struct RunManager {
     proving: ActiveJobs,
     /// Projects with a layout that is being packed.
     packing: ActiveJobs,
+    /// Projects with RTL that is being simulated together with a circuit.
+    cosimulating: ActiveJobs,
     /// Projects with an analog layout that is being worked on.
     pub(crate) analog: AnalogJobs,
     /// OpenROAD needs much memory, so databases are read one after the other.
@@ -175,6 +178,7 @@ impl RunManager {
             comparing: ActiveJobs::default(),
             proving: ActiveJobs::default(),
             packing: ActiveJobs::default(),
+            cosimulating: ActiveJobs::default(),
             analog: AnalogJobs::default(),
             extraction: tokio::sync::Mutex::default(),
             cleaning: Projects::default(),
@@ -585,6 +589,70 @@ impl RunManager {
         }
     }
 
+    /// Simulates RTL together with a circuit: Verilator compiles the RTL into a library that ngspice
+    /// loads. Failures of the tools are part of the result. Its progress is published while it runs, as the
+    /// log of a run with the id `cosim-<project id>`. Fails with `Cancelled` if it is cancelled. Dropping
+    /// the future stops it.
+    pub async fn run_mixed_signal_cosim(
+        &self,
+        request: MixedSignalCosimRequest,
+    ) -> Result<MixedSignalCosimResult> {
+        let root = self.workspace_root();
+        let project_id = request.project.id.clone();
+        let backend = self.backend(&request.project.backend_id).cloned().ok();
+        // Whatever the project is made with, this one knows the devices of the PDK.
+        let simulator = self.backends.get("spice").cloned();
+        let cancel = self.stopping.child_token();
+        let _cosimulating = {
+            let mut cosimulating = lock(&self.cosimulating);
+            self.require_not_cleaning(&project_id)?;
+            if cosimulating.contains_key(&project_id) {
+                return Err(CoreError::Conflict(format!(
+                    "project '{project_id}' already has a running co-simulation"
+                )));
+            }
+            JobClaim::new(&self.cosimulating, &mut cosimulating, &project_id, &cancel)
+        };
+        let own_root = root.clone();
+        let cosim = blocking(move || {
+            let rtl = backend.and_then(|backend| backend.rtl_options(&request.project).ok());
+            Cosim::new(request, rtl, simulator.as_deref(), own_root)
+        })
+        .await?;
+        let hub = Arc::clone(&self.hub);
+        let mut log = LiveLog::create(cosim::NODE, hub, &project_id, root).await;
+        let result = cosim.run(&cancel, &mut log).await;
+        // Whatever happens after it was cancelled is the consequence of that.
+        let result = match cancel.is_cancelled() {
+            true => Err(CoreError::Cancelled),
+            false => result,
+        };
+        let (severity, text) = match &result {
+            Ok(result) => match &result.error {
+                None => {
+                    let seconds = result.duration_ms as f64 / 1e3;
+                    let text = format!("Co-simulation finished after {seconds:.1} s");
+                    (LogSeverity::Info, text)
+                }
+                Some(error) => (LogSeverity::Error, error.clone()),
+            },
+            Err(CoreError::Cancelled) => {
+                (LogSeverity::Warning, "Co-simulation was cancelled".into())
+            }
+            Err(e) => (LogSeverity::Error, e.to_string()),
+        };
+        log.end(severity, text).await;
+        result
+    }
+
+    /// Stops the co-simulation of a project, and waits until the next one can be started. Tells whether
+    /// there was one. The pending [`Self::run_mixed_signal_cosim`] fails with `Cancelled`.
+    pub async fn cancel_mixed_signal_cosim(&self, project_id: &str) -> CancelLvsResponse {
+        CancelLvsResponse {
+            cancelled: cancel_job(&self.cosimulating, project_id).await,
+        }
+    }
+
     /// Checks the RTL of a project, or some files, with a linter. Dropping the future stops it.
     pub async fn lint_rtl(&self, request: RtlLintRequest) -> Result<RtlLintResponse> {
         let root = self.workspace_root();
@@ -850,6 +918,7 @@ impl RunManager {
             let comparing = lock(&self.comparing);
             let proving = lock(&self.proving);
             let packing = lock(&self.packing);
+            let cosimulating = lock(&self.cosimulating);
             let analog = self.analog.all().map(|(what, jobs)| (what, lock(jobs)));
             let mut analog = analog.iter();
             let running = if active.values().any(|r| r.project_id == project_id) {
@@ -870,6 +939,8 @@ impl RunManager {
                 Some("LEC")
             } else if packing.contains_key(&project_id) {
                 Some("export")
+            } else if cosimulating.contains_key(&project_id) {
+                Some("co-simulation")
             } else {
                 let job = analog.find(|(_, jobs)| jobs.contains_key(&project_id));
                 job.map(|(what, _)| *what)
@@ -916,6 +987,7 @@ impl RunManager {
             &self.comparing,
             &self.proving,
             &self.packing,
+            &self.cosimulating,
         ];
         let analog = self.analog.all().map(|(_, jobs)| jobs);
         let ended: Vec<CancellationToken> = jobs

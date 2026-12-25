@@ -7,8 +7,8 @@ use openhighway_core::{
     LogSeverity, MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
 };
 use openhighway_executor::{
-    ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits, ToolCheck, Trial,
-    TrialOutcome,
+    DeviceModels, ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits,
+    ToolCheck, Trial, TrialOutcome,
 };
 use openhighway_reports::{DEVICE_PARAMETERS, DEVICE_TABLE, parse_device_table};
 use openhighway_runtime::DockerImageFamily;
@@ -17,7 +17,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 
 use crate::config::{
-    Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
+    self, Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
 };
 use crate::netlist::{Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench};
 use crate::post_layout::{self, Source, extracted_netlist};
@@ -317,6 +317,10 @@ impl ExecutableBackend for SpiceBackend {
             passed: metrics.passed,
             measurements: quantities(&metrics),
         })
+    }
+
+    fn device_models(&self, pdk: &str, corner: &str, dir: &str) -> Result<Option<DeviceModels>> {
+        config::device_models(pdk, corner, dir).map(Some)
     }
 }
 

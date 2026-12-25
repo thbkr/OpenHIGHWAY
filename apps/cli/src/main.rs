@@ -19,6 +19,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 mod analog;
+mod cosim;
 mod review;
 mod run;
 mod signoff;
@@ -272,6 +273,8 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Simulate RTL together with a circuit, with Verilator and ngspice. Ctrl-C cancels it
+    Cosim(cosim::CosimArgs),
     /// Check, extract and package the layouts of analog circuits
     #[command(subcommand)]
     Analog(analog::AnalogCommands),
@@ -663,6 +666,7 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             };
             return review::inspect(workspace.root()?, &request, json);
         }
+        Commands::Cosim(args) => return cosim::run(args).await,
         Commands::Analog(command) => return analog::run(command).await,
         Commands::Waves {
             waveform,

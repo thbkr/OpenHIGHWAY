@@ -6,6 +6,7 @@ use openhighway_backend_common::{
 use openhighway_core::{
     ConfigSchema, CoreError, GeneratedConfigBundle, MonteCarloMode, ProjectManifest, Result,
 };
+use openhighway_executor::DeviceModels;
 use std::collections::BTreeMap;
 
 use crate::netlist::{Contents, EXPORTED, is_netlist, path_from, testbench};
@@ -343,17 +344,51 @@ fn model_cards(
     }
 }
 
+impl ModelCard {
+    /// The line of a netlist. `pdk` is the directory of the PDK, seen from there.
+    fn line(&self, pdk: &str) -> String {
+        let path = |file: &str| format!("{pdk}/libs.tech/ngspice/{file}");
+        match self {
+            Self::Section(file, section) => format!(".lib \"{}\" {section}", path(file)),
+            Self::File(file) => format!(".include \"{}\"", path(file)),
+            Self::Parameters(parameters) => format!(".param {parameters}"),
+        }
+    }
+
+    /// Name of the file that it loads.
+    fn file(&self) -> Option<&'static str> {
+        match self {
+            Self::Section(file, _) | Self::File(file) => file.rsplit('/').next(),
+            Self::Parameters(_) => None,
+        }
+    }
+}
+
 /// Whether a file is one of those that the decks load for the PDK.
 pub(crate) fn is_model_file(pdk: &str, path: &str) -> bool {
-    fn name(path: &str) -> &str {
-        path.rsplit('/').next().unwrap_or(path)
-    }
+    let name = path.rsplit('/').next().unwrap_or(path);
     let cards = model_cards(pdk, "tt", None).into_iter().flatten();
-    let mut files = cards.filter_map(|card| match card {
-        ModelCard::Section(file, _) | ModelCard::File(file) => Some(file),
-        ModelCard::Parameters(_) => None,
-    });
-    files.any(|file| name(file).eq_ignore_ascii_case(name(path)))
+    let mut files = cards.filter_map(|card| card.file());
+    files.any(|file| file.eq_ignore_ascii_case(name))
+}
+
+/// The models of a PDK for netlists that are not generated here.
+pub(crate) fn device_models(pdk: &str, corner: &str, dir: &str) -> Result<DeviceModels> {
+    // The supply is only known if the corner tells it.
+    let corner = Corner::parse(corner.trim(), f64::NAN, 0.0)?;
+    let cards = model_cards(pdk, &corner.process, None).unwrap_or_default();
+    let mut files: Vec<String> = cards
+        .iter()
+        .filter_map(ModelCard::file)
+        .map(Into::into)
+        .collect();
+    files.dedup();
+    Ok(DeviceModels {
+        cards: cards.iter().map(|card| card.line(dir)).collect(),
+        files,
+        temperature_c: corner.temperature_c,
+        supply_v: Some(corner.voltage_v).filter(|v| v.is_finite()),
+    })
 }
 
 /// Makes the models and parameters of one trial of a Monte Carlo analysis random.
@@ -386,13 +421,9 @@ pub(crate) fn deck(
     if sweep.load_models {
         let mode = variation.map(|v| v.mode);
         let cards = model_cards(&project.pdk, &corner.process, mode).expect("checked above");
-        let path = |file: &str| format!("../{PDK_LINK}/libs.tech/ngspice/{file}");
         for card in cards {
-            deck += &match card {
-                ModelCard::Section(file, section) => format!(".lib \"{}\" {section}\n", path(file)),
-                ModelCard::File(file) => format!(".include \"{}\"\n", path(file)),
-                ModelCard::Parameters(parameters) => format!(".param {parameters}\n"),
-            };
+            deck += &card.line(&format!("../{PDK_LINK}"));
+            deck.push('\n');
         }
     }
     deck += &format!(
