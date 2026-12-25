@@ -1127,7 +1127,9 @@ fn circuits_become_projects_that_keep_their_workspace() {
     let destination = fixture.base.join("amp");
     let request = new_project(&destination, &[source.to_str().unwrap()]);
     let store = fixture.store(ProjectScope::AnyLocation);
-    let scan = |_: &[(String, String)], _: Option<&str>| unreachable!("there is no RTL");
+    let scan = |_: &[(String, String)], _: Option<&str>, _: &[openhighway_core::MacroReference]| {
+        unreachable!("there is no RTL")
+    };
     // The directory of these tests is a temporary one.
     let created = store.create_project(&request, &scan);
     assert!(matches!(created, Err(CoreError::Config(_))));

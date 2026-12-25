@@ -4,11 +4,11 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
-use super::code::{Assignment, Connection, Instance, Item, Part, Process, Statement};
-use super::code::{expand, items, modules};
 use super::graph::{Bits, Edge, Graph, Id, Kind, Location, Net, Node};
 use super::shape::Shape;
 use crate::classify::File;
+use crate::code::{Assignment, Connection, Instance, Item, Part, Process, Statement};
+use crate::code::{expand, items, modules};
 use crate::expr::Scope;
 use crate::lexer::{after_group, is_identifier, join, split};
 use crate::preprocess::{View, preprocess};
@@ -642,14 +642,21 @@ impl<'l, 't, 'a> Elaborator<'l, 't, 'a> {
         found: &mut Vec<&'i Item<'t, 'a>>,
     ) {
         for item in items {
-            let Item::If {
-                condition,
-                then,
-                other,
-            } = item
-            else {
-                found.push(item);
-                continue;
+            let (condition, then, other) = match item {
+                Item::If {
+                    condition,
+                    then,
+                    other,
+                } => (condition, then, other),
+                // What is repeated is looked at once. Its index is no known value.
+                Item::For { body: inner, .. } | Item::Block { items: inner, .. } => {
+                    Self::chosen(inner, scope, found);
+                    continue;
+                }
+                item => {
+                    found.push(item);
+                    continue;
+                }
             };
             let holds = scope.evaluate(condition).map(|value| value != 0);
             if holds != Some(false) {
@@ -714,7 +721,8 @@ impl<'l, 't, 'a> Elaborator<'l, 't, 'a> {
                     Some(module) => _ = self.add_instance(module, instance, context, depth),
                     None => self.add_black_box(context, instance),
                 },
-                Item::Declaration(_) | Item::If { .. } => {}
+                // Those with items of their own are not among the chosen ones.
+                Item::Declaration(_) | Item::If { .. } | Item::For { .. } | Item::Block { .. } => {}
             }
         }
     }

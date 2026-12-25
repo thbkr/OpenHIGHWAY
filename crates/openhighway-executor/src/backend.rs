@@ -5,12 +5,16 @@ use openhighway_core::{
     Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
-use openhighway_workspace::{Workspace, is_verilog_header, portable_path};
+use openhighway_workspace::{Workspace, is_verilog, is_verilog_header, portable_path};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::macro_stubs::{MacroModule, macro_modules};
+use crate::run::blocking;
+use crate::script::tool_root;
 
 /// Result of a node that ran to completion. Failures are reported as `Err` instead.
 #[derive(Debug, Default)]
@@ -50,6 +54,8 @@ pub struct RtlOptions {
     pub slang: Option<Vec<String>>,
     /// Whether registers lose the values that they have at the start.
     pub drops_initial_values: bool,
+    /// The top module of the result if it is not that of the project, such as a chip with a padring.
+    pub top_module: Option<String>,
 }
 
 impl RtlOptions {
@@ -234,6 +240,39 @@ impl ExecContext {
             text: text.into(),
         };
         let _ = self.log_tx.send(line).await;
+    }
+
+    /// Path and text of the Verilog sources, as far as they are in the workspace. Others are on the
+    /// execution target only.
+    pub async fn sources(&self) -> Result<Vec<(String, String)>> {
+        let mut files = self.project.source_files.clone();
+        files.retain(|file| is_verilog(file) || is_verilog_header(file));
+        self.texts(files).await
+    }
+
+    /// Path and text of those files that are in the workspace.
+    pub async fn texts(&self, files: Vec<String>) -> Result<Vec<(String, String)>> {
+        let root = self.workspace_root.clone();
+        let read = move || {
+            let texts = files.into_iter().filter_map(|file| {
+                let bytes = std::fs::read(root.join(&file)).ok()?;
+                Some((file, String::from_utf8_lossy(&bytes).into_owned()))
+            });
+            Ok(texts.collect::<Vec<_>>())
+        };
+        blocking(read).await
+    }
+
+    /// What the hard macros of the project are to its sources, by name.
+    pub async fn macro_modules(&self) -> Result<Vec<(String, MacroModule)>> {
+        let sources = match self.project.macros.is_empty() {
+            true => return Ok(vec![]),
+            false => self.sources().await?,
+        };
+        let (project, root) = (&self.project, &self.workspace_root);
+        let tool_root = tool_root(&project.target);
+        let runtime = &*self.runtime;
+        macro_modules(project, &sources, root, runtime, tool_root, &self.cancel).await
     }
 
     /// Runs a command in the workspace root, streaming its output to the live log.

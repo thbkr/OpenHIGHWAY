@@ -1,6 +1,8 @@
 //! Edits GDSII files in place, without a loss of anything that the reader does not know.
 
 use openhighway_core::{CoreError, Result};
+use std::collections::{BTreeSet, HashSet};
+use std::ops::Range;
 
 use crate::gds::{Records, record};
 
@@ -93,6 +95,108 @@ pub fn edit_macro_gds(mut gds: Vec<u8>, edit: &MacroGdsEdit) -> Result<Vec<u8>> 
         gds.splice(end..end, rectangle(edit.outline_layer, width, height));
     }
     Ok(gds)
+}
+
+/// A layout without its empty cells.
+#[derive(Debug, PartialEq)]
+pub struct WithoutEmptyCells {
+    pub gds: Vec<u8>,
+    /// Names of the cells that are gone.
+    pub removed: Vec<String>,
+    /// Names of cells that others refer to, but that are not in the file.
+    pub missing: Vec<String>,
+}
+
+/// Removes all cells with nothing in them, and references to them. KLayout takes them for cells that a
+/// library still has to provide, so flows that merge the layouts of macros fail. The cell `top` stays.
+pub fn remove_empty_cells(gds: Vec<u8>, top: &str) -> Result<WithoutEmptyCells> {
+    struct Cell {
+        bytes: Range<usize>,
+        name: String,
+        has_shapes: bool,
+        /// Names of cells, and the bytes of the references to them.
+        references: Vec<(String, Range<usize>)>,
+    }
+    let mut cells: Vec<Cell> = Vec::new();
+    let mut records = Records::open(&gds[..])?;
+    // The reference that is being read.
+    let mut reference: Option<(String, usize)> = None;
+    loop {
+        let kind = records.next()?;
+        let start = records.offset as usize;
+        let end = start + 4 + records.data.len();
+        if kind == record::ENDLIB {
+            break;
+        }
+        if kind == record::BGNSTR {
+            cells.push(Cell {
+                bytes: start..end,
+                name: String::new(),
+                has_shapes: false,
+                references: vec![],
+            });
+        }
+        let Some(cell) = cells.last_mut() else {
+            continue;
+        };
+        match kind {
+            record::STRNAME => cell.name = records.string(),
+            record::ENDSTR => cell.bytes.end = end,
+            record::SREF | record::AREF => reference = Some((String::new(), start)),
+            record::SNAME => {
+                if let Some((name, _)) = &mut reference {
+                    *name = records.string();
+                }
+            }
+            record::ENDEL => match reference.take() {
+                Some((name, start)) => cell.references.push((name, start..end)),
+                None => cell.has_shapes = true,
+            },
+            _ => {}
+        }
+    }
+
+    // A cell that only refers to empty ones is empty as well.
+    let mut empty: BTreeSet<&str> = BTreeSet::new();
+    loop {
+        let found = cells.iter().filter(|cell| {
+            let mut references = cell.references.iter();
+            let is_empty =
+                !cell.has_shapes && references.all(|(name, _)| empty.contains(name.as_str()));
+            is_empty && cell.name != top && !empty.contains(cell.name.as_str())
+        });
+        let found: Vec<&str> = found.map(|cell| cell.name.as_str()).collect();
+        if found.is_empty() {
+            break;
+        }
+        empty.extend(found);
+    }
+
+    let mut kept = Vec::with_capacity(gds.len());
+    let mut copied = 0;
+    let mut leave_out = |range: &Range<usize>| {
+        kept.extend_from_slice(&gds[copied..range.start]);
+        copied = range.end;
+    };
+    for cell in &cells {
+        if empty.contains(cell.name.as_str()) {
+            leave_out(&cell.bytes);
+            continue;
+        }
+        let references = cell.references.iter();
+        let gone = references.filter(|(name, _)| empty.contains(name.as_str()));
+        gone.for_each(|(_, range)| leave_out(range));
+    }
+    kept.extend_from_slice(&gds[copied..]);
+    let defined: HashSet<&str> = cells.iter().map(|cell| cell.name.as_str()).collect();
+    let references = cells.iter().flat_map(|cell| &cell.references);
+    let missing = references.filter(|(name, _)| !defined.contains(name.as_str()));
+    let missing: BTreeSet<&String> = missing.map(|(name, _)| name).collect();
+    Ok(WithoutEmptyCells {
+        removed: empty.iter().map(|name| name.to_string()).collect(),
+        missing: missing.into_iter().cloned().collect(),
+        gds: kept,
+    })
 }
 
 /// The records of a rectangle from the origin on.
@@ -210,6 +314,47 @@ mod tests {
             ..NOTHING
         };
         assert_eq!(edit_macro_gds(gds, &edit).unwrap(), library());
+    }
+
+    #[test]
+    fn empty_cells_are_removed_with_their_references() {
+        let mut writer = Writer::new();
+        writer.cell("nfet$4", |_| {});
+        writer.cell("LEAF", |w| w.rect(1, [0, 0, 10, 10]));
+        // Only has something empty.
+        writer.cell("vias", |w| w.sref("nfet$4", [0, 0], false, 0));
+        writer.cell("TOP", |w| {
+            w.sref("vias", [5, 5], false, 90);
+            w.rect(2, [0, 0, 100, 30]);
+            w.aref("nfet$4", [4, 2], [[0, 0], [400, 0], [0, 100]]);
+            w.sref("LEAF", [100, 200], true, 90);
+            w.sref("nfet$4", [0, 0], false, 0);
+        });
+        let left = remove_empty_cells(writer.finish().to_vec(), "TOP").unwrap();
+        assert_eq!(left.removed, ["nfet$4", "vias"]);
+        assert!(left.missing.is_empty());
+        let mut writer = Writer::new();
+        writer.cell("LEAF", |w| w.rect(1, [0, 0, 10, 10]));
+        writer.cell("TOP", |w| {
+            w.rect(2, [0, 0, 100, 30]);
+            w.sref("LEAF", [100, 200], true, 90);
+        });
+        assert_eq!(left.gds, writer.finish());
+
+        // Nothing to do, and a cell that is not there.
+        let gds = library();
+        let left = remove_empty_cells(gds.clone(), "TOP").unwrap();
+        assert_eq!((left.gds, left.removed), (gds, vec![]));
+        let mut writer = Writer::new();
+        writer.cell("TOP", |w| w.sref("OTHER", [0, 0], false, 0));
+        let gds = writer.finish().to_vec();
+        let left = remove_empty_cells(gds.clone(), "TOP").unwrap();
+        assert_eq!((left.gds, left.missing), (gds, vec!["OTHER".to_string()]));
+        // The macro itself stays.
+        let mut writer = Writer::new();
+        writer.cell("TOP", |_| {});
+        let gds = writer.finish().to_vec();
+        assert_eq!(remove_empty_cells(gds.clone(), "TOP").unwrap().gds, gds);
     }
 
     #[test]

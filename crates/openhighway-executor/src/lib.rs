@@ -16,11 +16,14 @@ mod lec;
 mod lint;
 mod live_log;
 mod lvs;
+mod macro_stubs;
 mod manager;
 mod monte_carlo;
 mod odb;
 mod pareto;
 mod pdk;
+pub mod post_layout;
+mod probe;
 mod regression;
 mod results;
 mod rtl_sim;
@@ -39,6 +42,7 @@ pub use backend::{
     SpecLimits, ToolCheck, Trial, TrialOutcome,
 };
 pub use events::EventStream;
+pub use macro_stubs::MacroModule;
 pub use manager::{RunManager, default_workspace_root};
 pub use odb::WRITE_DEF_TCL;
 pub use openhighway_runtime::remove_orphaned_containers;

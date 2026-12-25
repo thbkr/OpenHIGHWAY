@@ -8,6 +8,41 @@ use serde_json::{Map, Value, json};
 
 pub(crate) const PIN_ORDER_CFG: &str = "pin_order.cfg";
 
+/// `PDN_HORIZONTAL_HALO` and `PDN_VERTICAL_HALO` of LibreLane.
+const DEFAULT_PDN_HALO_UM: f64 = 10.0;
+
+/// Name of the file with the empty module for a macro.
+pub(crate) fn stub_file(name: &str) -> String {
+    format!("{name}.bb.v")
+}
+
+/// Name of the copy of a Liberty file that [`without_short_transitions`] has changed.
+pub(crate) fn library_copy(name: &str) -> String {
+    format!("{name}.relaxed.lib")
+}
+
+/// No cell of sky130 can drive a pin as fast as this, in ns.
+const SHORTEST_TRANSITION_NS: f64 = 0.05;
+
+/// The memories of sky130 limit the transitions at their inputs to the end of their tables, 0.04 ns. No
+/// cell is that fast, so OpenROAD stops (`RSZ-0090`). Without the limits of the pins, the default of the
+/// library and that of LibreLane count. None if there is no such limit.
+pub(crate) fn without_short_transitions(library: &str) -> Option<String> {
+    let unit = library.split_once("time_unit")?.1.split(';').next()?;
+    if !unit.contains("\"1ns\"") {
+        return None;
+    }
+    let is_short = |line: &str| {
+        let limit = line.trim().strip_prefix("max_transition");
+        let limit = limit.and_then(|rest| rest.trim_start().strip_prefix(':'));
+        let limit = limit.and_then(|rest| rest.trim().strip_suffix(';'));
+        let limit = limit.and_then(|value| value.trim().parse::<f64>().ok());
+        limit.is_some_and(|limit| limit < SHORTEST_TRANSITION_NS)
+    };
+    let kept: Vec<&str> = library.lines().filter(|line| !is_short(line)).collect();
+    (kept.len() < library.lines().count()).then(|| kept.join("\n") + "\n")
+}
+
 /// Adds the settings for macros and pins. Returns the content of [`PIN_ORDER_CFG`] if there are any pins.
 pub(crate) fn add(
     project: &ProjectManifest,
@@ -37,6 +72,8 @@ pub(crate) fn add(
         let mut files = json!({
             "gds": [reference.gds_path],
             "lef": [reference.lef_path],
+            // Written before the flow starts, unless the sources have a module for it.
+            "vh": [format!("dir::{}", stub_file(name))],
             "instances": instances,
         });
         if let Some(library) = reference.lib_path.as_ref().filter(|path| !path.is_empty()) {
@@ -62,6 +99,15 @@ pub(crate) fn add(
         );
         config.insert("FP_MACRO_HORIZONTAL_HALO".into(), json!(horizontal));
         config.insert("FP_MACRO_VERTICAL_HALO".into(), json!(vertical));
+        // The power grid keeps a distance of its own, and fails if it reaches over rows of cells (PDN-0008).
+        for (name, halo) in [
+            ("PDN_HORIZONTAL_HALO", horizontal),
+            ("PDN_VERTICAL_HALO", vertical),
+        ] {
+            if halo < DEFAULT_PDN_HALO_UM {
+                config.insert(name.into(), json!(halo));
+            }
+        }
     }
 
     let mut edges = edge_pins(project)?;
@@ -117,6 +163,20 @@ fn pin_order(edges: &[EdgePins], [vertical, horizontal]: [f64; 2]) -> String {
         section
     });
     sections.collect::<Vec<_>>().join("\n")
+}
+
+/// Name and LEF files of the macros in a configuration, separated by `|`. For scripts.
+pub(crate) fn macro_lefs(config: &Value) -> Vec<String> {
+    let macros = config["MACROS"].as_object().into_iter().flatten();
+    let lefs = macros.map(|(name, files)| {
+        let lefs = match &files["lef"] {
+            Value::Array(lefs) => lefs.iter().filter_map(Value::as_str).collect(),
+            lef => Vec::from_iter(lef.as_str()),
+        };
+        std::iter::once(name.as_str()).chain(lefs)
+    });
+    lefs.map(|words| words.collect::<Vec<_>>().join("|"))
+        .collect()
 }
 
 /// Files of the macros in a configuration, which may also come from the additional settings.

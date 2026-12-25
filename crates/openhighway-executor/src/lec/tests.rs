@@ -183,3 +183,17 @@ fn the_digest_is_about_everything_that_is_read() {
     assert_ne!(rtl_digest(&options, &root).unwrap(), first);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+#[test]
+fn arithmetic_is_tried_as_the_synthesis_builds_it() {
+    let known = ["plain", "prefix", "tree", "booth"];
+    for backend in ["orfs", "librelane", "other"] {
+        let kinds: Vec<&str> = kinds_of_arithmetic(backend).split(' ').collect();
+        assert!(kinds.contains(&"plain"), "{backend}");
+        let mut parts = kinds.iter().flat_map(|kind| kind.split('_'));
+        assert!(parts.all(|part| known.contains(&part)), "{kinds:?}");
+    }
+    // What these flows do by default comes first.
+    assert!(kinds_of_arithmetic("orfs").starts_with("prefix "));
+    assert!(kinds_of_arithmetic("librelane").starts_with("booth_tree "));
+}

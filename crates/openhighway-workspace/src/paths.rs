@@ -36,7 +36,7 @@ pub fn is_plain_path(s: &str) -> bool {
 }
 
 /// Whether the name of a file ends with one of the extensions, which are in lower case.
-fn has_extension(path: &str, extensions: &[&str]) -> bool {
+pub(crate) fn has_extension(path: &str, extensions: &[&str]) -> bool {
     let extension = path.rsplit('/').next().and_then(|n| n.rsplit_once('.'));
     extension.is_some_and(|(_, e)| extensions.contains(&e.to_ascii_lowercase().as_str()))
 }
@@ -54,6 +54,12 @@ pub fn is_verilog_header(path: &str) -> bool {
 /// Files that are named as SystemVerilog, including headers.
 pub fn is_systemverilog(path: &str) -> bool {
     has_extension(path, &["sv", "svh"])
+}
+
+/// Netlists, and schematics with their symbols.
+pub fn is_circuit(path: &str) -> bool {
+    let netlists = ["spice", "spi", "sp", "cir", "ckt", "cdl", "net"];
+    has_extension(path, &netlists) || has_extension(path, &["sch", "sym"])
 }
 
 /// Whether a path is named like something that is not used any more: one of the words in the names

@@ -424,6 +424,52 @@ async fn one_lvs_per_project_that_stops_with_the_caller() {
 }
 
 #[tokio::test]
+async fn lint_knows_the_macros_of_the_project() {
+    let workspace = Workspace::new();
+    let rtl = "module dut (input a);\n  sram u_ram (.clk(a));\n  rom u_rom ();\nendmodule\n";
+    workspace.write("rtl/dut.sv", rtl);
+    let lef = "MACRO sram\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n PIN clk\n DIRECTION INPUT ;\n END clk\n\
+        PIN VDD\n DIRECTION INOUT ;\n USE POWER ;\n END VDD\nEND sram\n";
+    workspace.write("ip/sram.lef", lef);
+    // Like Verilator, but only for these two modules.
+    workspace.write_tool(
+        "verilator",
+        "if [ \"$1\" = --version ]; then echo 'Verilator 5.020 2024-01-01'; exit; fi\n\
+         for file; do case $file in *.v|*.sv) cat \"$file\" ;; esac; done > all.v\n\
+         for name in sram rom; do\n\
+         grep -q \"^module $name\" all.v || { failed=1; echo \"%Error-MODMISSING: rtl/dut.sv:2:3: Cannot find file containing module: '$name'\" >&2; }\n\
+         done\nexit ${failed:-0}\n",
+    );
+    let mut project = workspace.project();
+    project.source_files = vec!["rtl/dut.sv".into()];
+    let ram = r#"{"name": "sram", "lef_path": "ip/sram.lef", "gds_path": "ip/sram.gds"}"#;
+    let request = |project: &ProjectManifest| RtlLintRequest {
+        project: project.clone(),
+        files: vec![],
+    };
+    let missing = |result: &RtlLintResponse| -> Vec<String> {
+        let issues = result.issues.iter();
+        issues.map(|issue| issue.message.clone()).collect()
+    };
+    let manager = workspace.manager();
+    let result = manager.lint_rtl(request(&project)).await.unwrap();
+    assert_eq!(result.error_count, 2, "{result:?}");
+    project.macros = vec![serde_json::from_str(ram).unwrap()];
+    // A module that is not registered is still missing.
+    let result = manager.lint_rtl(request(&project)).await.unwrap();
+    assert!(!result.passed);
+    assert_eq!(missing(&result).len(), 1, "{result:?}");
+    assert!(missing(&result)[0].contains("'rom'"));
+
+    workspace.write("rtl/dut.sv", &rtl.replace("  rom u_rom ();\n", ""));
+    let sources = "module rom; endmodule\n";
+    workspace.write("rtl/rom.sv", sources);
+    project.source_files.push("rtl/rom.sv".into());
+    let result = manager.lint_rtl(request(&project)).await.unwrap();
+    assert!(result.passed && result.issues.is_empty(), "{result:?}");
+}
+
+#[tokio::test]
 async fn lint_checks_the_sources_of_the_project() {
     let workspace = Workspace::new();
     workspace.write(

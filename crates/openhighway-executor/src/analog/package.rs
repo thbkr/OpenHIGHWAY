@@ -5,16 +5,18 @@ use openhighway_core::{
     PackageAnalogMacroRequest, PackageAnalogMacroResponse, ProjectManifest, Result,
 };
 use openhighway_rtl::lexer::is_identifier;
-use openhighway_viz_core::{MacroGdsEdit, edit_macro_gds, inspect_macro_lef, is_pin_name};
-use openhighway_workspace::{Workspace, is_plain_path};
+use openhighway_rtl::macro_pins::{Pin, classify, listed, verilog};
+use openhighway_viz_core::{
+    MacroGdsEdit, edit_macro_gds, inspect_macro_lef, is_pin_name, remove_empty_cells,
+};
+use openhighway_workspace::{Workspace, is_plain_path, pin_shapes};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::pins::{Pin, classify, listed};
 use super::reference::Reference;
-use super::views::{Cell, annotate_lef, liberty, verilog};
+use super::views::{Cell, annotate_lef, liberty};
 use super::{Layout, UNSUPPORTED, cell_name, fetch, is_supported};
 use crate::live_log::LiveLog;
 use crate::pdk::foundry_name;
@@ -175,12 +177,25 @@ impl Package {
             size_um: [raw.width_um, raw.height_um],
             keep_dates,
         };
-        let edited = edit_macro_gds(gds.clone(), &edit)?;
+        let clean = remove_empty_cells(gds.clone(), name)?;
+        if !clean.removed.is_empty() {
+            warnings.push(format!(
+                "The cells {} of the layout are empty, so the macro does not have them. Flows would stop because of them.",
+                listed(&clean.removed)
+            ));
+        }
+        if !clean.missing.is_empty() {
+            warnings.push(format!(
+                "The layout refers to the cells {}, but does not contain them, so the macro is not complete. Export it together with the cells of its libraries.",
+                listed(&clean.missing)
+            ));
+        }
+        let edited = edit_macro_gds(clean.gds, &edit)?;
         if gds_path != self.layout.path {
             workspace.write_bytes(&gds_path, &edited, true)?;
         } else if edited != gds {
             return Err(CoreError::Config(format!(
-                "the macro would replace its own layout '{gds_path}' by one with another origin or outline. Choose another output directory"
+                "the macro would replace its own layout '{gds_path}' by one with another origin or outline, or without its empty cells. Choose another output directory"
             )));
         }
 
@@ -212,7 +227,7 @@ impl Package {
         let (lib_path, verilog_path) = (path("lib"), path("bb.v"));
         let layout = &self.layout.path;
         for (path, comment, text) in [
-            (&verilog_path, ["//", ""], verilog(name, &pins)),
+            (&verilog_path, ["//", ""], verilog(name, &pins, &[])),
             (&lib_path, ["/*", " */"], liberty(&cell, &pins)),
         ] {
             let text = signed(comment, layout, &text);
@@ -230,6 +245,10 @@ impl Package {
         }
         let (power, problem) = supply(&info, &pins);
         warnings.extend(problem);
+        if let Some(power) = &power {
+            let shapes = pin_shapes(&workspace, &lef_path, name)?;
+            warnings.extend(narrow_supply(&shapes, power, &made.pdk));
+        }
         Ok(PackageAnalogMacroResponse {
             macro_name: name.clone(),
             macro_reference: MacroReference {
@@ -356,6 +375,42 @@ fn supply(info: &MacroLefInfo, pins: &[Pin]) -> (Option<MacroPowerConfig>, Optio
     (Some(config), problem)
 }
 
+/// Metal layers of sky130 that have straps of the power grid above them.
+const SKY130_STRAP_PINS: [&str; 2] = ["met4", "met5"];
+/// The straps on met5 are connected by vias of 0.8 µm, which need more room on met4 the more current
+/// there is. Pins of 1 µm got none at all, and the flow stopped with `PSM-0069`.
+const SKY130_SUPPLY_WIDTH_UM: f64 = 2.0;
+
+/// Tells which supply pins are too narrow for vias of the power grid, if that is known for the PDK.
+fn narrow_supply(
+    shapes: &[(String, String, [f64; 4])],
+    power: &MacroPowerConfig,
+    pdk: &str,
+) -> Option<String> {
+    if !foundry_name(pdk).is_some_and(|name| name.starts_with("sky130")) {
+        return None;
+    }
+    let width = |pin: &str| {
+        let own = shapes
+            .iter()
+            .filter(|(name, layer, _)| name == pin && SKY130_STRAP_PINS.contains(&layer.as_str()));
+        let widths = own.map(|(_, _, [x0, y0, x1, y1])| (x1 - x0).min(y1 - y0));
+        widths.reduce(f64::max)
+    };
+    let pins = [power.vdd_pin.as_str(), power.gnd_pin.as_str()];
+    let narrow = pins.into_iter().filter_map(|pin| {
+        let width = width(pin).filter(|width| *width < SKY130_SUPPLY_WIDTH_UM - 1e-6)?;
+        Some(format!("{pin} ({width:.3} um)"))
+    });
+    let narrow: Vec<String> = narrow.collect();
+    (!narrow.is_empty()).then(|| {
+        format!(
+            "The supply pins {} are narrow. The power grid may have no room for its vias on them, so that the flow stops with PDN-0233 or PSM-0069. Make them at least {SKY130_SUPPLY_WIDTH_UM} um wide in the layout.",
+            listed(&narrow)
+        )
+    })
+}
+
 /// Layer and datatype for the outline of placement and routing. LibreLane refuses macros without one.
 fn outline_layer(pdk: &str) -> [u16; 2] {
     match foundry_name(pdk) {
@@ -394,6 +449,26 @@ mod tests {
         assert!(is_as_generated(file.replace("a.gds", "b.gds").as_bytes()));
         assert!(!is_as_generated(file.replace("(a)", "(b)").as_bytes()));
         assert!(!is_as_generated(b""));
+    }
+
+    #[test]
+    fn narrow_supply_pins_are_told() {
+        let shape = |pin: &str, layer: &str, box_um: [f64; 4]| (pin.into(), layer.into(), box_um);
+        let power = r#"{"vdd_pin": "VDD", "gnd_pin": "VSS"}"#;
+        let power: MacroPowerConfig = serde_json::from_str(power).unwrap();
+        // The widest shape on the layers of the power grid counts.
+        let shapes = [
+            shape("VDD", "met4", [0.0, 0.0, 50.0, 1.0]),
+            shape("VDD", "met4", [0.0, 8.0, 50.0, 9.6]),
+            shape("VDD", "met1", [0.0, 0.0, 50.0, 5.0]),
+            shape("VSS", "met5", [0.0, 0.0, 2.0, 50.0]),
+            shape("vin", "met4", [0.0, 0.0, 0.3, 0.3]),
+        ];
+        let warning = narrow_supply(&shapes, &power, "sky130A").unwrap();
+        assert!(warning.contains("VDD (1.600 um)"), "{warning}");
+        assert!(!warning.contains("VSS (") && warning.contains("PDN-0233"));
+        assert_eq!(narrow_supply(&shapes[2..], &power, "sky130A"), None);
+        assert_eq!(narrow_supply(&shapes, &power, "gf180mcuD"), None);
     }
 
     #[test]

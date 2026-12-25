@@ -4,20 +4,47 @@
 //! input always gives the same answer, in a few milliseconds.
 
 use openhighway_core::{AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse, FlowDiagnostic};
+use openhighway_workspace::Workspace;
 
 mod fixes;
+mod macros;
 mod rules;
 mod scan;
 
 /// Diagnostics in the order in which they should be solved: problems of the environment first,
 /// then those of the sources, then those of the layout.
 pub fn analyze(request: &AnalyzeDiagnosticsRequest) -> AnalyzeDiagnosticsResponse {
+    analyze_with(request, &|_| None)
+}
+
+/// Like [`analyze`], but also looks into the sources of the project if the log names a module and not
+/// its file.
+pub fn analyze_in(
+    workspace: Option<&Workspace>,
+    request: &AnalyzeDiagnosticsRequest,
+) -> AnalyzeDiagnosticsResponse {
+    analyze_with(request, &|path| workspace?.read_lossy(path).ok())
+}
+
+fn analyze_with(
+    request: &AnalyzeDiagnosticsRequest,
+    read: &dyn Fn(&str) -> Option<String>,
+) -> AnalyzeDiagnosticsResponse {
     let found = scan::scan(&request.logs);
-    let context = rules::Context { request, found };
+    let context = rules::Context {
+        request,
+        found,
+        read,
+    };
     let mut diagnostics: Vec<FlowDiagnostic> = [
         rules::environment,
         rules::rtl,
         rules::spice,
+        macros::instances,
+        macros::placement,
+        macros::power_grid,
+        macros::repair,
+        macros::streamout,
         rules::congestion,
         rules::setup,
         rules::drc,

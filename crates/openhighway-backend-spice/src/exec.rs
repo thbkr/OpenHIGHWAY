@@ -6,6 +6,7 @@ use openhighway_core::{
     AnalogCornerMetrics, AnalogSimView, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode,
     LogSeverity, MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
 };
+use openhighway_executor::post_layout::{check_file, extracted_netlist};
 use openhighway_executor::{
     DeviceModels, ExecContext, ExecutableBackend, MonteCarloPlan, NodeOutcome, SpecLimits,
     ToolCheck, Trial, TrialOutcome,
@@ -22,7 +23,7 @@ use crate::config::{
 use crate::netlist::{
     Contents, EXPORTED, adapt_export, has_supply, is_netlist, path_from, testbench, uses_supply,
 };
-use crate::post_layout::{self, Source, extracted_netlist};
+use crate::post_layout::{self, Source};
 use crate::results::{
     self, NON_SATURATED, Outputs, corner_metrics, field_of, parse_log, quantities,
 };
@@ -42,7 +43,7 @@ const SUPPLY_COMMENT: &str = "* supply: ";
 const LINK_PDK: &str = r#"
 link=$1; pdk=$2; configured=$3; required=$4
 mkdir -p "$(dirname "$link")" || exit 1
-rm -f -- "${link:?}"
+rm -f -- "${link:?}" "${link:?}-models"
 if [ -n "$configured" ]; then
   set -- "$configured"
 else
@@ -50,7 +51,15 @@ else
 fi
 for root in "$@"; do
   if [ -n "$root" ] && [ -d "$root/$pdk/libs.tech" ]; then
-    ln -s "$(cd "$root/$pdk" && pwd)" "$link" && echo "Using PDK $root/$pdk"
+    installed=$(cd "$root/$pdk" && pwd) && ln -s "$installed" "$link" || exit 1
+    # sky130 has the same models once more in one library, which takes a third of the time.
+    models=$installed/libs.tech/combined
+    if [ -f "$models/sky130.lib.spice" ]; then
+      note=" with the models of libs.tech/combined"
+    else
+      models=$installed/libs.tech/ngspice
+    fi
+    ln -s "$models" "$link-models" && echo "Using PDK $root/$pdk$note"
     exit
   fi
 done
@@ -121,6 +130,14 @@ if [ -s .devices.txt ]; then
 fi
 rm -f -- .devices.txt
 exit "$(cat .exit_code)"
+"#;
+
+/// Whether there is a file with the waveforms of a simulation in the directory `$1`.
+const FIND_WAVEFORMS: &str = r#"
+for raw in "$1"/*.raw; do
+  if [ -f "$raw" ] && head -c 65536 "$raw" | grep -a -q '^No\. Points: *[1-9]'; then exit 0; fi
+done
+exit 1
 "#;
 
 /// For the Environment Doctor. `$1` is the tool location of the target (may be empty).
@@ -197,7 +214,7 @@ impl ExecutableBackend for SpiceBackend {
 
     fn check_files(&self, project: &ProjectManifest, workspace: &Workspace) -> Result<()> {
         match extracted_netlist(project)? {
-            Some(path) => post_layout::check_file(workspace, &path),
+            Some(path) => check_file(workspace, &path),
             None => Ok(()),
         }
     }
@@ -322,6 +339,11 @@ impl ExecutableBackend for SpiceBackend {
         let path = format!("{}/{DECK}", trial.dir);
         ctx.runtime.write_text_file(&path, &deck).await?;
         let metrics = run_deck(ctx, &sweep, &corner, &trial.dir).await?;
+        if has_no_results(&metrics) && sweep.setup.is_empty() {
+            return Err(failed(
+                "the simulation measured nothing, so that there is nothing to compare between trials; add `.meas` cards to the testbench",
+            ));
+        }
         show_results(ctx, &trial.dir).await?;
         Ok(TrialOutcome {
             passed: metrics.passed,
@@ -495,8 +517,17 @@ async fn run_deck(
     if !failed.is_empty() {
         let text = format!("Failed measurements: {}", failed.join(", "));
         ctx.log(LogSeverity::Warning, text).await;
+    } else if has_no_results(&metrics) {
+        let text = "The testbench has no measurements, so that the waveforms are the only result. Add `.meas` cards to compare numbers with specifications.";
+        ctx.log(LogSeverity::Info, text).await;
     }
     Ok(metrics)
+}
+
+/// Whether a simulation left waveforms at most.
+fn has_no_results(metrics: &AnalogCornerMetrics) -> bool {
+    let quantities = quantities(metrics);
+    quantities.keys().all(|name| name == NON_SATURATED)
 }
 
 /// A `sim_<corner>` node.
@@ -592,14 +623,15 @@ async fn evaluate(
     };
     let node = &sweep.output_node;
     let metrics = corner_metrics(corner, &measurements, &outputs, node, &sweep.limits);
-    // The waveforms are the result of analyses that somebody configured without any measurement.
-    // Otherwise, an empty row that counts as passed would be misleading.
-    let is_empty = quantities(&metrics)
-        .keys()
-        .all(|name| name == NON_SATURATED);
-    if is_empty && measurements.failed.is_empty() && !measurements.is_configured {
+    // Without measurements, the waveforms are the result. Without any of both, an empty row that counts
+    // as passed would be misleading.
+    let is_empty = has_no_results(&metrics) && measurements.failed.is_empty();
+    if is_empty
+        && !measurements.is_configured
+        && run_script(ctx, FIND_WAVEFORMS, &[dir]).await? != 0
+    {
         return Err(failed(
-            "the simulation measured nothing; add `.meas` cards to the testbench",
+            "the simulation measured nothing, and wrote no waveforms; add an analysis such as `.tran` or `.meas` cards to the testbench",
         ));
     }
     Ok((metrics, measurements.failed))

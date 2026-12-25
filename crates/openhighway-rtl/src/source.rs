@@ -56,6 +56,8 @@ pub(crate) struct Module<'a> {
     pub(crate) instances: Vec<&'a str>,
     /// Starts something at the beginning of a simulation, and ends it or records waveforms.
     pub(crate) controls_simulation: bool,
+    /// The code after the ports.
+    pub(crate) body: Tokens<'a>,
 }
 
 impl Module<'_> {
@@ -76,6 +78,8 @@ pub(crate) struct Source<'a> {
     pub(crate) defines: HashMap<&'a str, Tokens<'a>>,
     /// Macros that are used.
     pub(crate) macros: HashSet<&'a str>,
+    /// Names of `primitive` tables.
+    pub(crate) primitives: HashSet<&'a str>,
     /// Modules of `bind` directives.
     pub(crate) binds: HashSet<&'a str>,
     pub(crate) has_concurrent_assertions: bool,
@@ -104,6 +108,9 @@ pub(crate) fn parse(code: &str, view: View) -> Source<'_> {
     for scope in tokens.windows(2) {
         if scope[1] == "::" && is_identifier(scope[0]) {
             source.references.insert(scope[0]);
+        }
+        if scope[0] == "primitive" {
+            source.primitives.insert(scope[1]);
         }
     }
 
@@ -261,6 +268,7 @@ fn parse_module<'a>(name: &'a str, tokens: &[&'a str]) -> Module<'a> {
     }
     module.controls_simulation = has_initial && has_control;
     module.instances = instances(body);
+    module.body = body.to_vec();
     module
 }
 

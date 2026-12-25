@@ -6,6 +6,7 @@ use openhighway_core::{
     SweepRecord, SweepRequest, WaveformArtifact, WaveformInfo, WaveformQueryRequest,
     WaveformQueryResponse,
 };
+use openhighway_diagnostics::analyze_in;
 use serde_json::{Value, json};
 
 use crate::workspace::{Answer, Desktop, answer};
@@ -52,8 +53,11 @@ pub async fn list_sweeps(state: Desktop<'_>, project_id: String) -> Answer<Vec<S
 }
 
 #[tauri::command(async)]
-pub fn analyze_diagnostics(req: AnalyzeDiagnosticsRequest) -> AnalyzeDiagnosticsResponse {
-    openhighway_diagnostics::analyze(&req)
+pub fn analyze_diagnostics(
+    state: Desktop,
+    req: AnalyzeDiagnosticsRequest,
+) -> AnalyzeDiagnosticsResponse {
+    analyze_in(state.workspace().ok().as_ref(), &req)
 }
 
 #[cfg(test)]

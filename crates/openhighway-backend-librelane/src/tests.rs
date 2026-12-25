@@ -167,6 +167,7 @@ fn a_floorplan_places_macros_and_pins() {
         json!({ "ram": {
             "gds": ["ip/ram.gds"],
             "lef": ["ip/ram.lef"],
+            "vh": ["dir::ram.bb.v"],
             "lib": { "*": ["ip/ram.lib"] },
             "instances": {
                 "g_bank[1].u_ram": { "location": [20.0, 30.5], "orientation": "FS" },
@@ -179,6 +180,9 @@ fn a_floorplan_places_macros_and_pins() {
     assert_eq!(config["PL_MACRO_HALO"], "10 6");
     assert_eq!(config["FP_MACRO_HORIZONTAL_HALO"], 10.0);
     assert_eq!(config["FP_MACRO_VERTICAL_HALO"], 6.0);
+    // Not over the rows of cells that begin there.
+    assert_eq!(config["PDN_VERTICAL_HALO"], 6.0);
+    assert_eq!(config.get("PDN_HORIZONTAL_HALO"), None);
     assert_eq!(config["FP_PIN_ORDER_CFG"], "dir::pin_order.cfg");
     let order = &files["pin_order.cfg"];
     let sections: Vec<&str> = order.split("\n\n").collect();
@@ -939,6 +943,76 @@ mod flow {
                  LAYER met1 WIDTH 0.14 ; END met1"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn macros_get_empty_modules_and_outlines() {
+        let ws = Workspace::new("macros", "module counter; ram u_ram (.A(1'b0)); endmodule");
+        std::fs::create_dir_all(ws.0.join("ip")).unwrap();
+        let lef = "MACRO ram\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n PIN A\n DIRECTION INPUT ;\n PORT\n\
+            LAYER met1 ;\n RECT 4 0 4.4 0.4 ;\n LAYER via ;\n RECT 0 0 1 1 ;\n LAYER met2 ;\n\
+            RECT 0 0 1 1 ;\n END\n END A\n PIN VDD\n USE POWER ;\n PORT\n LAYER met4 ;\n\
+            RECT 3 3 6 3.5 ;\n RECT 0 4 9 5 ;\n END\n END VDD\n OBS\n LAYER met3 ;\n\
+            RECT 1 1 8 8 ;\n END\nEND ram\n";
+        std::fs::write(ws.0.join("ip/ram.lef"), lef).unwrap();
+        std::fs::write(ws.0.join("ip/ram.gds"), "").unwrap();
+        let library = |limit: &str| {
+            format!("time_unit : \"1ns\";\npin (A) {{\n  max_transition : {limit};\n}}\n")
+        };
+        std::fs::write(ws.0.join("ip/ram.lib"), library("0.04")).unwrap();
+        let mut project = project();
+        project.macros = floorplanned().macros;
+        let work = ws.0.join(".openhighway-work/proj-1");
+        let config = || -> Value {
+            let text = std::fs::read_to_string(work.join("config.json")).unwrap();
+            serde_json::from_str(&text).unwrap()
+        };
+
+        let done = run(&ws, project.clone()).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(config()["MACROS"]["ram"]["vh"], json!(["dir::ram.bb.v"]));
+        let stub = std::fs::read_to_string(work.join("ram.bb.v")).unwrap();
+        assert!(
+            stub.contains("module ram") && stub.contains("input"),
+            "{stub}"
+        );
+        let outline = work.join("runs/openhighway/outlines/ram.mag");
+        let outline = std::fs::read_to_string(outline);
+        let outline = outline.unwrap_or_else(|e| panic!("{e}: {:#?}", done.logs));
+        // Without vias, blockages, and supplies inside. The metal of the small pin goes on in the macro.
+        assert_eq!(
+            outline,
+            "string LEFview TRUE\nmet1 4 0 4.4 2\nmet2 0 0 1 1\nmet4 0 4 9 5\n"
+        );
+        assert!(done.has_log(
+            "-c MAGIC_DRC_MAGLEFS=.openhighway-work/proj-1/runs/openhighway/outlines/ram.mag"
+        ));
+        assert!(done.has_log("checks the macros from outside only: ram"));
+        // No cell could drive the pin fast enough.
+        let copy = json!({ "*": ["dir::ram.relaxed.lib"] });
+        assert_eq!(config()["MACROS"]["ram"]["lib"], copy);
+        let copy = std::fs::read_to_string(work.join("ram.relaxed.lib")).unwrap();
+        assert_eq!(copy, "time_unit : \"1ns\";\npin (A) {\n}\n");
+        assert!(done.has_log("RSZ-0090"));
+
+        // The timing depends on the file itself, too.
+        std::fs::write(ws.0.join("ip/ram.lib"), library("1.5")).unwrap();
+        let done = run(&ws, project.clone()).await;
+        assert_eq!(done.executed(), ALL);
+        let own = json!({ "*": ["ip/ram.lib"] });
+        assert_eq!(config()["MACROS"]["ram"]["lib"], own);
+
+        // The user decides, and the sources have the module.
+        let own = json!({ "MAGIC_DRC_USE_GDS": false });
+        project.config.insert("extra_json".into(), own);
+        let module = "module counter; ram u_ram (.A(1'b0)); endmodule\n\
+            (* blackbox *) module ram (input A); endmodule";
+        std::fs::write(ws.0.join("src/counter.v"), module).unwrap();
+        let done = run(&ws, project).await;
+        assert!(done.record.succeeded, "{:#?}", done.logs);
+        assert_eq!(done.executed(), ALL);
+        assert_eq!(config()["MACROS"]["ram"].get("vh"), None);
+        assert!(!done.has_log("MAGIC_DRC_MAGLEFS"));
     }
 
     #[tokio::test]

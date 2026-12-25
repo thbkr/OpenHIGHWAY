@@ -3,8 +3,8 @@
 # LVS_TOP      Name of the design in both files.
 # LVS_GDS, LVS_NETLIST  The files to compare.
 # LVS_PDK      Name of the PDK in open_pdks.
-# LVS_LEFS     LEF files of the macros. Those and the memories of the PDK are black boxes: only what is
-#              connected to their pins is compared.
+# LVS_LEFS     LEF files of the macros. Those, and the memories and I/O cells of the PDK, are black boxes:
+#              only what is connected to their pins is compared.
 # LVS_REPORT   Where the report goes. It is the only file that is written to the workspace.
 
 netgen=
@@ -25,7 +25,7 @@ export LVS_GDS LVS_NETLIST
 enter_scratch
 
 # The macros in the netlist, as their LEF files describe them. The first description counts.
-for lef in $LVS_LEFS "$PDKPATH"/libs.ref/*sram*/lef/*.lef; do
+for lef in $LVS_LEFS "$PDKPATH"/libs.ref/*sram*/lef/*.lef "$PDKPATH"/libs.ref/*_io/lef/*.lef; do
   case $lef in /*) ;; *) lef=$root/$lef ;; esac
   if [ -f "$lef" ]; then echo "$lef"; fi
 done > lefs

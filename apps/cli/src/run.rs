@@ -4,7 +4,10 @@ use openhighway_core::{
     AnalyzeDiagnosticsRequest, AppEvent, LogSeverity, NodeStatus, ProjectManifest, QuickFixAction,
     RunMetrics, RunRecord,
 };
+use openhighway_diagnostics::analyze_in;
 use openhighway_executor::RunManager;
+use openhighway_workspace::Workspace;
+use std::path::Path;
 use std::process::ExitCode;
 
 use crate::Error;
@@ -16,6 +19,7 @@ pub(crate) async fn run(
     runs: &RunManager,
     project: ProjectManifest,
     target_node_id: Option<String>,
+    root: &Path,
     json: bool,
 ) -> Result<ExitCode, Error> {
     let mut events = runs.subscribe();
@@ -61,7 +65,7 @@ pub(crate) async fn run(
         if let AppEvent::RunFinished { record } = event {
             if !json && !interrupted {
                 analysis.metrics = Some(record.metrics.clone());
-                print_diagnostics(&analysis);
+                print_diagnostics(root, &analysis);
             }
             return Ok(match record.succeeded {
                 true => ExitCode::SUCCESS,
@@ -115,8 +119,9 @@ fn print_event(event: &AppEvent) {
     }
 }
 
-fn print_diagnostics(analysis: &AnalyzeDiagnosticsRequest) {
-    for diagnostic in openhighway_diagnostics::analyze(analysis).diagnostics {
+fn print_diagnostics(root: &Path, analysis: &AnalyzeDiagnosticsRequest) {
+    let workspace = Workspace::open(root).ok();
+    for diagnostic in analyze_in(workspace.as_ref(), analysis).diagnostics {
         println!("\n{}: {}", diagnostic.title, diagnostic.summary);
         if let Some(evidence) = &diagnostic.evidence {
             println!("  > {evidence}");

@@ -114,7 +114,7 @@ fn find_clocks(workspace: &Workspace, project: &ProjectManifest) -> Result<Vec<S
     let files: Vec<File> = files.map(|(path, text)| File::new(path, text)).collect();
     let files: Vec<&File> = files.iter().collect();
     let found = top::find_module(&files, project.top_module.trim());
-    Ok(found.map_or(vec![], |top| top::clock_ports(top.module)))
+    Ok(found.map_or(vec![], |top| top::clock_ports(top, &files)))
 }
 
 fn configured_period(project: &ProjectManifest) -> Option<f64> {
@@ -161,16 +161,15 @@ fn starter(top: &str, clocks: &[String], period_ns: f64, pdk: &str) -> String {
     if clocks.len() > 1 {
         let groups = clocks.iter().map(|port| {
             let name = name(port);
-            format!(" \\\n#   -group [get_clocks {{{name}}}]")
+            format!(" \\\n  -group [get_clocks {{{name}}}]")
         });
         let groups: String = groups.collect();
         text += &format!(
             "\n# ---- Clock domain crossings ----\n\
-             # Without groups, all clocks count as related, and paths between them have to meet timing.\n\
-             # If the clocks come from independent sources, remove the comment signs below. Paths between the\n\
-             # groups are then not checked at all, so every crossing needs a synchronizer in the RTL.\n\
-             # Clocks that are derived from each other belong into the same group.\n\
-             # set_clock_groups -asynchronous{groups}\n"
+             # This counts all clocks as independent. Paths between the groups are not checked at all, so every\n\
+             # crossing needs a synchronizer in the RTL.\n\
+             # Clocks that are derived from each other belong into the same group: -group [get_clocks {{a b}}]\n\
+             set_clock_groups -asynchronous{groups}\n"
         );
     }
     text

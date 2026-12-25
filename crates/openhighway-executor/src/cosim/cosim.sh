@@ -20,9 +20,9 @@ has g++ || missing "The C++ compiler g++, which Verilator needs, was"
 workspace=$PWD
 results=$workspace/${COSIM_DIR:?}
 if [ ! -w "$results" ]; then echo "the directory $COSIM_DIR cannot be written" >&2; exit 1; fi
-rm -f -- "${results:?}/${COSIM_LIBRARY:?}.so" "${results:?}/cosim.raw" "${results:?}/ngspice.log" "${results:?}/pdk" "${results:?}/.spiceinit"
+rm -f -- "${results:?}/${COSIM_LIBRARY:?}.so" "${results:?}/cosim.raw" "${results:?}/ngspice.log" "${results:?}/pdk" "${results:?}/pdk-models" "${results:?}/.spiceinit"
 
-# Finds the models of the PDK. The netlist loads them through a link next to it, because they are
+# Finds the models of the PDK. The netlist loads them through links next to it, because they are
 # somewhere else on every machine.
 link_models() {
   for pdk in $COSIM_PDKS; do
@@ -33,7 +33,11 @@ link_models() {
     fi
     for root in "$@"; do
       if [ -n "$root" ] && [ -d "$root/$pdk/libs.tech/ngspice" ]; then
-        ln -s "$(cd "$root/$pdk" && pwd)" "$results/pdk" || exit 1
+        installed=$(cd "$root/$pdk" && pwd) && ln -s "$installed" "$results/pdk" || exit 1
+        # sky130 has the same models once more in one library, which takes a third of the time.
+        models=$installed/libs.tech/combined
+        if [ ! -f "$models/sky130.lib.spice" ]; then models=$installed/libs.tech/ngspice; fi
+        ln -s "$models" "$results/pdk-models" || exit 1
         # Settings that the models rely on. Images may preset those of another PDK.
         case $pdk in
           ihp-*) for model in "$results"/pdk/libs.tech/ngspice/osdi/*.osdi; do echo "osdi '$COSIM_DIR/${model#"$results"/}'"; done ;;

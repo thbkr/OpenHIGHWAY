@@ -798,11 +798,11 @@ impl RunManager {
     pub async fn run_lvs(&self, request: RunLvsRequest) -> Result<LvsResult> {
         let root = self.workspace_root();
         let project_id = request.project.id.clone();
-        let images = match self.backend(&request.project.backend_id) {
-            Ok(backend) => backend.docker_images(),
-            Err(_) => DockerImageFamily::EDA,
-        };
-        let Some(comparison) = Lvs::new(request, root.clone())? else {
+        let backend = self.backend(&request.project.backend_id).ok();
+        let images = backend.map_or(DockerImageFamily::EDA, |backend| backend.docker_images());
+        let rtl = backend.and_then(|backend| backend.rtl_options(&request.project).ok());
+        let top_cell = rtl.and_then(|rtl| rtl.top_module);
+        let Some(comparison) = Lvs::new(request, top_cell, root.clone())? else {
             return Ok(lvs::unsupported());
         };
         let cancel = self.stopping.child_token();

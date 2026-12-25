@@ -5,16 +5,21 @@ use openhighway_core::{
     ProjectManifest, QuickFix,
 };
 
+use openhighway_rtl::defines_module;
+use openhighway_workspace::is_verilog;
+
 use crate::fixes;
 use crate::scan::{Evidence, Found, Position, Signal};
 
 pub(crate) struct Context<'a> {
     pub(crate) request: &'a AnalyzeDiagnosticsRequest,
     pub(crate) found: Found,
+    /// Reads a file of the project, if that is possible.
+    pub(crate) read: &'a dyn Fn(&str) -> Option<String>,
 }
 
 impl Context<'_> {
-    fn project(&self) -> &ProjectManifest {
+    pub(crate) fn project(&self) -> &ProjectManifest {
         &self.request.project
     }
 
@@ -22,7 +27,7 @@ impl Context<'_> {
         self.request.failed_node_id.is_some()
     }
 
-    fn diagnostic(
+    pub(crate) fn diagnostic(
         &self,
         rule_id: &str,
         title: &str,
@@ -46,7 +51,7 @@ impl Context<'_> {
     }
 
     /// Errors only if they stopped the flow.
-    fn severity(&self) -> DiagnosticSeverity {
+    pub(crate) fn severity(&self) -> DiagnosticSeverity {
         match self.failed() {
             true => DiagnosticSeverity::Error,
             false => DiagnosticSeverity::Warning,
@@ -61,6 +66,38 @@ impl Context<'_> {
         };
         sources.find(has).map(String::as_str)
     }
+
+    /// The source file that defines a module. Without the files, one that is named like it.
+    fn file_of_module(&self, module: &str) -> Option<String> {
+        let sources = self.project().source_files.iter();
+        let mut sources = sources.filter(|path| is_verilog(path));
+        let defines = |path: &&String| {
+            (self.read)(path)
+                .is_some_and(|text| text.contains(module) && defines_module(&text, module))
+        };
+        let found = sources.clone().find(defines).or_else(|| {
+            sources.find(|path| {
+                let name = path.rsplit('/').next().unwrap_or(path);
+                name.split('.')
+                    .next()
+                    .is_some_and(|stem| stem.eq_ignore_ascii_case(module))
+            })
+        });
+        found.cloned()
+    }
+}
+
+/// The names after `module` in messages such as ``Module `\a' referenced in module `\b'``.
+fn modules_in(text: &str) -> Vec<String> {
+    let lower = text.to_ascii_lowercase();
+    let names = lower.match_indices("module").filter_map(|(at, word)| {
+        let rest = text[at + word.len()..].trim_start_matches([':', ' ']);
+        let rest = rest.strip_prefix(['`', '\''])?;
+        let name = rest[..rest.find('\'')?].trim_start_matches('\\');
+        // How Verilator writes names with several underscores.
+        Some(name.replace("__05F", "_"))
+    });
+    names.filter(|name| !name.is_empty()).collect()
 }
 
 pub(crate) fn environment(cx: &Context) -> Vec<FlowDiagnostic> {
@@ -200,12 +237,12 @@ fn in_project(project: &ProjectManifest, path: &str) -> String {
 
 pub(crate) fn rtl(cx: &Context) -> Vec<FlowDiagnostic> {
     const RULE: &str = "rtl.syntax_or_port_error";
-    const VERILOG: &[&str] = &["v", "sv"];
     let at_position = |(Position { path, line }, evidence): &(Position, Evidence)| {
         let path = in_project(cx.project(), path);
         let message = evidence.text.to_ascii_lowercase();
         let title = match () {
             _ if message.contains("syntax error") => "Syntax error in the RTL",
+            _ if missing_module(cx.project(), &evidence.text).is_some() => "Module is missing",
             _ if ["pin", "port"].iter().any(|w| message.contains(w)) => "Port does not match",
             _ if message.contains("module") => "Module is missing",
             _ => "Error in the RTL",
@@ -213,12 +250,16 @@ pub(crate) fn rtl(cx: &Context) -> Vec<FlowDiagnostic> {
         // The file manager does not leave the workspace.
         let is_inside = !path.starts_with('/') && !path.contains(':');
         let open = is_inside.then(|| fixes::open_file(&path, Some(*line)));
+        let summary = match missing_module(cx.project(), &evidence.text) {
+            Some(summary) => format!("{summary} It is used in {path} at line {line}."),
+            None => format!("The tools could not read {path} at line {line}."),
+        };
         FlowDiagnostic {
             line_number: Some(*line),
             ..cx.diagnostic(
                 RULE,
                 title,
-                format!("The tools could not read {path} at line {line}."),
+                summary,
                 Some(evidence),
                 open.into_iter().collect(),
             )
@@ -230,22 +271,27 @@ pub(crate) fn rtl(cx: &Context) -> Vec<FlowDiagnostic> {
         return positions;
     }
 
-    let (title, summary, evidence) = if let Some(evidence) = cx.found.get(Signal::NoModule) {
-        let summary = format!(
-            "A module or file that the design needs was not found. Check that all sources are part of the project, and that the top module is really called '{}'.",
-            cx.project().top_module
-        );
-        ("Module is missing", summary, evidence)
+    let top = &cx.project().top_module;
+    let (title, summary, evidence, module) = if let Some(evidence) = cx.found.get(Signal::NoModule)
+    {
+        let mut modules = modules_in(&evidence.text).into_iter();
+        let summary = missing_module(cx.project(), &evidence.text).unwrap_or_else(|| {
+            "A module or file that the design needs was not found. Check that all sources are part of the project.".into()
+        });
+        let summary = format!("{summary} The top module is '{top}'.");
+        // The one that uses it is the place to look.
+        let user = modules.nth(1);
+        ("Module is missing", summary, evidence, user)
     } else if let Some(evidence) = cx.found.get(Signal::NoPort) {
         let summary = format!(
-            "The top module '{}' does not have a port that the constraints refer to. Usually that is the clock port in the project settings.",
-            cx.project().top_module
+            "The top module '{top}' does not have a port that the constraints refer to. Usually that is the clock port in the project settings."
         );
-        ("Port is missing", summary, evidence)
+        ("Port is missing", summary, evidence, Some(top.clone()))
     } else {
         return vec![];
     };
-    let source = cx.source(VERILOG).map(String::from);
+    // Any other file would only mislead.
+    let source = module.and_then(|module| cx.file_of_module(&module));
     let open = source.as_ref().map(|path| fixes::open_file(path, None));
     let diagnostic = cx.diagnostic(
         RULE,
@@ -258,6 +304,32 @@ pub(crate) fn rtl(cx: &Context) -> Vec<FlowDiagnostic> {
         Some(path) => diagnostic.in_file(path),
         None => diagnostic,
     }]
+}
+
+/// What to do about a module that a message says is missing.
+fn missing_module(project: &ProjectManifest, text: &str) -> Option<String> {
+    let lower = text.to_ascii_lowercase();
+    let is_missing = [
+        "cannot find file containing module",
+        "is not part of the design",
+        "' not found!",
+    ]
+    .iter()
+    .any(|message| lower.contains(message));
+    let module = modules_in(text).into_iter().next().filter(|_| is_missing)?;
+    if module == project.top_module {
+        return Some(format!(
+            "No source file has the top module '{module}'. Check its name in the project settings."
+        ));
+    }
+    Some(match project.macros.iter().any(|m| m.name == module) {
+        true => format!(
+            "The tools do not know the macro '{module}'. They need an empty module '(* blackbox *) module {module} (…);' among the sources, or a LEF and a Liberty file in the macro library that can be read."
+        ),
+        false => format!(
+            "No source file has the module '{module}'. Add the file that defines it, or register it in the macro library if it is a hard macro such as a memory."
+        ),
+    })
 }
 
 trait InFile {
@@ -319,6 +391,13 @@ pub(crate) fn spice(cx: &Context) -> Vec<FlowDiagnostic> {
 }
 
 pub(crate) fn congestion(cx: &Context) -> Vec<FlowDiagnostic> {
+    // More space for wires does not help then.
+    if Signal::MACROS
+        .iter()
+        .any(|signal| cx.found.get(*signal).is_some())
+    {
+        return vec![];
+    }
     let overfull = cx.found.get(Signal::Overfull);
     let Some(evidence) = cx.found.get(Signal::Congestion).or(overfull) else {
         return vec![];
@@ -420,6 +499,9 @@ pub(crate) fn drc(cx: &Context) -> Vec<FlowDiagnostic> {
     let mut summary = format!("The layout has {}.", problems.join(" and "));
     if has_drc {
         summary += " Their markers are shown in the Layout view. If they are where wires are dense, more space helps.";
+        if !cx.project().macros.is_empty() {
+            summary += " Those inside of a macro come from the macro and not from the wires around it: Magic does not know the rules that memories are drawn with, so compare them with the DRC of KLayout.";
+        }
     }
     if has_lvs {
         summary += " An LVS error means that the layout does not match the netlist, often because of a short, an open wire or a missing power connection. The log lists the nets.";

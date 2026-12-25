@@ -8,6 +8,7 @@ use openhighway_backend_orfs::OrfsBackend;
 use openhighway_core::*;
 use openhighway_executor::{ExecutableBackend, RunManager};
 use openhighway_workspace::append_run;
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
@@ -773,5 +774,35 @@ async fn real_yosys_compares_what_macros_and_nameless_registers_get() {
         let mut found: Vec<&str> = found.map(|m| m.signal.as_str()).collect();
         found.sort_unstable();
         assert_eq!(found, signals, "{new}: {result:?}");
+    }
+
+    // Liberty files have no parameters, so that the memory gets a module that is made from its LEF.
+    let library = "tools/share/pdk/sky130A/libs.ref/memory/lib/memory.lib";
+    workspace.write(
+        "rtl/dut.v",
+        &MEMORY.replace("ram u_ram", "ram #(.VERBOSE(0)) u_ram"),
+    );
+    workspace.write(&format!("{RESULTS}/1_2_yosys.v"), MEMORY_NETLIST);
+    let pin = |(name, direction): (&str, &str)| {
+        format!(" PIN {name}\n  DIRECTION {direction} ;\n END {name}\n")
+    };
+    let pins = ["a", "m", "d", "e"].iter().flat_map(|name| {
+        let direction = if ["a", "m"].contains(name) {
+            "INPUT"
+        } else {
+            "OUTPUT"
+        };
+        [0, 1].map(|bit| pin((&format!("{name}[{bit}]"), direction)))
+    });
+    let pins: String = pins.chain([pin(("clk", "INPUT"))]).collect();
+    let lef = format!("MACRO ram\n CLASS BLOCK ;\n SIZE 9 BY 9 ;\n{pins}END ram\n");
+    workspace.write("ip/ram.lef", &lef);
+    for library in [json!(library), json!(null)] {
+        let mut request = request.clone();
+        let ram =
+            json!({ "name": "ram", "lef_path": "ip/ram.lef", "gds_path": "", "lib_path": library });
+        request.project.macros = vec![serde_json::from_value(ram).unwrap()];
+        let result = manager.run_formal_lec(request).await.unwrap();
+        assert!(result.passed && result.checked_points == 6, "{result:?}");
     }
 }

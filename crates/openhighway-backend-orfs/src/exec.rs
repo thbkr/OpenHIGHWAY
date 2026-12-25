@@ -19,7 +19,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
 use crate::config::{self, CONFIG_MK, flow_home, input_files};
-use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_PLACEMENT_TCL};
+use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_NETS_TCL, MACRO_PLACEMENT_TCL};
 use crate::power::PDN_MACROS_TCL;
 use crate::reports::{self, FINAL_DEF, FINAL_GDS, FINISH_RPT, METADATA, ROUTE_DRC_RPT, SYNTH_STAT};
 
@@ -278,7 +278,14 @@ impl ExecutableBackend for OrfsBackend {
         let dir = work_dir(&ctx.project);
         let mut outdated = Vec::new();
         let mut had_config = false;
-        for (name, content) in self.generate_config(&ctx.project)?.files {
+        let sources = ctx.sources().await?;
+        for warning in config::padring_warnings(&ctx.project, &sources)? {
+            ctx.log(LogSeverity::Warning, format!("Padring: {warning}"))
+                .await;
+        }
+        for (name, content) in
+            config::generate(&ctx.project, &self.config_schema(), Some(&sources))?.files
+        {
             let path = format!("{dir}/{name}");
             let existing = read_if_exists(ctx, &path).await?;
             had_config |= name == CONFIG_MK && existing.is_some();
@@ -294,7 +301,13 @@ impl ExecutableBackend for OrfsBackend {
             // ORFS does not track changed variables and would keep serving the old results.
             // Cleaning precedes writing, so an interrupted clean is repeated on the next run.
             let is_late = |name: &str| {
-                [MACRO_PLACEMENT_TCL, IO_CONSTRAINTS_TCL, PDN_MACROS_TCL].contains(&name)
+                [
+                    MACRO_PLACEMENT_TCL,
+                    IO_CONSTRAINTS_TCL,
+                    PDN_MACROS_TCL,
+                    MACRO_NETS_TCL,
+                ]
+                .contains(&name)
             };
             let (text, goals) = if outdated.iter().all(|(name, ..)| is_late(name)) {
                 (
@@ -393,10 +406,11 @@ impl ExecutableBackend for OrfsBackend {
 async fn export_rtl(ctx: &ExecContext) -> Result<()> {
     let project = &ctx.project;
     let results = results_dir(ctx);
+    let top = config::synthesis_options(project, &OrfsBackend::new().config_schema())?.top_module;
     let args = vec![
         results.clone(),
         ORFS_RTL_NETLIST.into(),
-        project.top_module.clone(),
+        top.unwrap_or_else(|| project.top_module.clone()),
     ];
     let args = script_args(ctx, EXPORT_RTL, args);
     let (output, lines) = ctx.exec_capture("sh", args).await?;

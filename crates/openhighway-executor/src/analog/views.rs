@@ -1,10 +1,7 @@
-//! Writes what tools of the digital flow need to know of a macro: its LEF, a Verilog stub and a
-//! Liberty file.
+//! Writes what tools of the digital flow need to know of a macro: its LEF and a Liberty file.
 
 use openhighway_core::MacroPinRole;
-use openhighway_rtl::lexer::is_identifier;
-
-use super::pins::Pin;
+use openhighway_rtl::macro_pins::Pin;
 
 /// Tells what the pins are for in a LEF of Magic, which does not know. Wells are left out: they are no
 /// layers for wires, and not all PDKs define them for the router.
@@ -71,47 +68,6 @@ pub(super) fn annotate_lef(lef: &str, pins: &[Pin]) -> String {
         }
     }
     text
-}
-
-fn verilog_name(name: &str) -> String {
-    match is_identifier(name) {
-        true => name.into(),
-        // The space ends it.
-        false => format!("\\{name} "),
-    }
-}
-
-/// An empty module with the pins of the macro.
-pub(super) fn verilog(name: &str, pins: &[Pin]) -> String {
-    let declare = |pin: &Pin| {
-        let direction = match pin.spec.role {
-            MacroPinRole::DigitalIn => "input",
-            MacroPinRole::DigitalOut => "output",
-            _ => "inout",
-        };
-        let range = match pin.range {
-            Some((low, high)) => format!("[{high}:{low}] "),
-            None => String::new(),
-        };
-        format!("    {direction} {range}{}", verilog_name(&pin.spec.name))
-    };
-    let (supplies, signals): (Vec<&Pin>, Vec<&Pin>) = pins.iter().partition(|pin| pin.is_supply());
-    let signals: Vec<String> = signals.into_iter().map(declare).collect();
-    let mut text = format!(
-        "// The interface of the macro, without its contents.\n(* blackbox *)\nmodule {name} (\n"
-    );
-    if !supplies.is_empty() {
-        let supplies: Vec<String> = supplies.into_iter().map(declare).collect();
-        let end = if signals.is_empty() { "" } else { "," };
-        text += &format!(
-            "`ifdef USE_POWER_PINS\n{}{end}\n`endif\n",
-            supplies.join(",\n")
-        );
-    }
-    if !signals.is_empty() {
-        text += &format!("{}\n", signals.join(",\n"));
-    }
-    text + ");\nendmodule\n"
 }
 
 /// What a Liberty file says besides the pins.
@@ -280,30 +236,6 @@ mod tests {
             pin("VDD!", MacroPinRole::Power, None),
             pin("vss", MacroPinRole::Ground, None),
         ]
-    }
-
-    #[test]
-    fn stubs_have_all_pins() {
-        let expected = "\
-(* blackbox *)
-module stage (
-`ifdef USE_POWER_PINS
-    inout \\VDD! ,
-    inout vss,
-`endif
-    input en,
-    output [1:0] q,
-    inout vin
-);
-endmodule
-";
-        let text = verilog("stage", &pins());
-        assert_eq!(text.split_once('\n').unwrap().1, expected);
-        // No comma is left if there are only some of them.
-        let text = verilog("stage", &pins()[3..]);
-        assert!(text.contains("    inout vss\n`endif\n);"), "{text}");
-        let text = verilog("stage", &pins()[..1]);
-        assert!(text.contains("module stage (\n    input en\n);"), "{text}");
     }
 
     #[test]

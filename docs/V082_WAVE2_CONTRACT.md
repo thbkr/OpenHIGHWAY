@@ -116,3 +116,46 @@ Strict ownership: `apps/desktop/ui/**` ONLY. **Never modify Rust files, `apps/de
   - `node --test tests/*.test.mjs` (all existing + new Wave 2 unit tests)
   - Existing Chromium regression suites + new Wave 2 Chromium suite (`P1-19` RTL macro instance placement, `P1-25` `.bb.v` default checked, `P1-38` `cosim_setup` save/reopen persistence, `P1-39` Padring "Import RTL Ports", 0px horizontal overflow, 0 extra backend renders on Layout Ruler/Heatmap/Inspect).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be written strictly in **English**.
+
+---
+
+## 4. Backend Notes
+
+What the items of section 1 do not tell, and where the tools needed something else than planned. Checked with ORFS (Yosys 0.68) in `openroad/orfs`, and with LibreLane 3.1, Yosys 0.71, Magic, KLayout, Netgen, Verilator, slang and ngspice 47 in `hpretl/iic-osic-tools`. No route, command or type has changed.
+
+### 4.1 RTL scans, Preflight and SDC
+- **`top_ports` and `macro_instances`** list the ports of the requested top module, and all instances that a floorplan can name: those in the top module, and black boxes at any depth, with paths such as `u_core.u_ram` and the names of generate blocks. Black boxes come first. The text scanner evaluates parameters and generate loops as far as it understands them; Deep Scan asks slang.
+- **Deep Scan (`P1-33`)** does not write the syntax tree any more. A small generated module asks slang for the parameters, port widths and black boxes of the top module, so that JPEG takes 1.4 s instead of 25 s, and what stays on disk is a cache file of a few kB instead of 2 GB.
+- **Clocks (`P1-11`):** an input that registers only take as data is no clock, even with a name such as `sck`.
+- **Missing modules (`P1-11`)** are an error, or a warning if a part of the design could not be evaluated, such as an unknown macro of the preprocessor or a parameter of an enumeration type. Verilog libraries in `extra_mk_vars` or `extra_json` switch the check off.
+- **Quick Fix (`P1-12`):** a missing module opens the file that uses it, since the file that should define it does not exist.
+- **Clock groups (`P1-37`):** `set_clock_groups -asynchronous` stops all timing checks between the clocks. The file says so, and how to group clocks that belong together.
+
+### 4.2 Hard macros
+- **Empty modules (`P1-10`, `P1-18`):** LibreLane and Lint get `<macro>.bb.v`, made from the pins in the LEF file, unless the sources already have a module of that name. ORFS takes macros from their Liberty files and needs none.
+- **Magic DRC (`P1-9`):** LibreLane still checks everything around the macros in the GDSII. Magic gets outlines of the macros instead of their insides, with only those shapes that wires of the chip can touch. The inside of a macro is therefore not checked. `MAGIC_DRC_MAGLEFS` or `MAGIC_DRC_USE_GDS` in `extra_json` switches this off.
+- **Liberty files of sky130 memories (`RSZ-0090`):** they limit transitions to 0.04 ns, which no cell can drive. LibreLane gets a copy without these limits, so that its own ones count, and the log says so. ORFS does not need this.
+- **Turned macros (`P1-20`):** a `sky130_sram_*` macro with `E`, `W`, `FE` or `FW` is an error, since its supply pins then run along the straps of the power grid. For other macros, the direction of the supply pins in the LEF decides, and it is a warning. In addition, ORFS now fails in the floorplan stage if the grid does not reach a macro, instead of in the last one.
+- **Halos:** `PDN_HORIZONTAL_HALO` and `PDN_VERTICAL_HALO` of LibreLane follow a halo of the floorplan below 10 um. The flow stopped with `PDN-0008` before.
+- **Small macros in LibreLane:** the straps of sky130 are 153 um apart by default. If none crosses the supply pins, the flow stops with `PDN-0233`, and the diagnostic points to `PDN_HPITCH` and `PDN_VPITCH`. The straps of ORFS are close enough.
+- **Projects from folders (`P1-22`):** a LEF file is taken if the RTL uses its macro, or if it was chosen itself. GDSII and Liberty files belong to it by name, and the typical corner is preferred. Behavioral models of memories go to `sim_files`.
+- **Parameters of macros in ORFS:** Yosys stops at instances such as `#(.VERBOSE(0))`, which are common with memories of OpenRAM, since the module that ORFS makes from the Liberty file has no parameters. Preflight reports it as `macro_parameters`, and its Quick Fix sets `hdl_frontend` to `slang`, which accepts them.
+
+### 4.3 Chips with a padring (`P1-24`)
+- With `padring.enabled`, ORFS builds the chip around the design: `DESIGN_NAME` is the top module of the wrapper, `VERILOG_FILES` has the wrapper, `FOOTPRINT_TCL` places the cells, and the die and the core have the size of the ring. All are made again for every run, so nothing has to be generated before. Results stay in the directories of the design.
+- LVS, LEC and the tapeout package use the chip as their top module. Its ports have the names of the signals with `_PAD`, which matters for an SDC file of your own.
+- `ihp-sg13g2` is the only platform of ORFS that comes with I/O cells. For others, Preflight asks for `ADDITIONAL_LEFS`, `ADDITIONAL_GDS` and `ADDITIONAL_LIBS`.
+- LibreLane Classic has no step for I/O cells. Preflight and the log say that it builds the design without its padring.
+
+### 4.4 Analog and mixed signal
+- **Packager (`P1-25`, `P1-26`):** the warning about narrow supply pins is for sky130 only, since there is no known limit for the other PDKs. Empty cells are removed from the packaged GDSII. The original is never changed.
+- **Analog nets in ORFS (`RSZ-0074`):** nets at `INOUT` pins and pins with `USE ANALOG` of macros are set to "do not touch" after the power grid is made.
+- **Models of SKY130 (`P1-35`):** the combined models give a spread of process variations that is smaller, because they vary fewer parameters. In a five-transistor amplifier, the sigma of the bandwidth was 0.17 % instead of 0.86 % for process variations alone, and about the same for mismatch. Nominal results differ by up to 0.2 dB in gain and 2.6 % in bandwidth. Runs without `libs.tech/combined` use the ngspice library as before, and the log names the one in use.
+- **Model files (`P1-31`):** variables of Xschem such as `$::SKYWATER_MODELS` are replaced in exported netlists, also for gf180mcuD and ihp-sg13g2.
+- **Waveforms only (`P1-29`):** a run without measurements succeeds if its `.raw` file has points. Trials of a Monte Carlo analysis still need a measurement.
+- **Co-simulation (`P1-28`):** subcircuits that the testbench uses but does not define are taken from the other sources, together with what they use. Testbenches among them only give their subcircuits. With `sim_view: post_layout_pex`, the extracted netlist replaces the subcircuit of the same name; a missing one is an error, and one that the testbench does not use is a warning.
+
+### 4.5 LEC (`P1-32`)
+- Adders and multipliers are tried in the kinds that the synthesis of the backend builds, the most likely first, with 180 s for each. JPEG passes in 65 s. With one wrong gate in its netlist, the comparison ends after six minutes and names the signal.
+- Macros without a Liberty file, and those that the RTL gives parameters, are compared with the empty modules of 4.2.
+- **Known limits**, as before: a register of the RTL that nothing writes can be reported as missing in the netlist, such as word 0 of the register file of `riscv32i` with LibreLane.

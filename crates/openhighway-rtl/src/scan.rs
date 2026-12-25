@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 
 use crate::classify::{File, Kind, classify, dependencies, sort_by_dependency};
 use crate::lexer::without_comments;
+use crate::structure::Structure;
 use crate::top;
 
 pub(crate) fn is_rtl(path: &str) -> bool {
@@ -95,7 +96,7 @@ fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlSc
     }
     let named = top_module.and_then(|name| top::find_module(&design, name));
     let found = named.or_else(|| top::find_top(&design));
-    let detected_clocks = found.map(|top| top::clock_ports(top.module));
+    let detected_clocks = found.map(|top| top::clock_ports(top, &design));
     let detected_clocks = detected_clocks.unwrap_or_default();
     RtlScanReport {
         rtl_files: design.iter().map(|f| f.path.to_string()).collect(),
@@ -110,7 +111,15 @@ fn report(paths: &[String], texts: &[String], top_module: Option<&str>) -> RtlSc
             .unwrap_or_default(),
         estimated_io_pins: found.map(|top| top::io_pins(top, &design, &HashMap::new())),
         detected_modules,
-        top_ports: Vec::new(),
-        macro_instances: Vec::new(),
+        top_ports: found
+            .map(|top| top::ports(top, &design))
+            .unwrap_or_default(),
+        macro_instances: found
+            .map(|top| {
+                Structure::new(&design)
+                    .instances(top, &[], &HashMap::new())
+                    .instances
+            })
+            .unwrap_or_default(),
     }
 }

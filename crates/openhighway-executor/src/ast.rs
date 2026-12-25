@@ -1,7 +1,8 @@
 //! Reads the syntax tree that `slang --ast-json --ast-json-detailed-types` writes. It has every
-//! expression of the design, up to hundreds of megabytes, so that everything else is skipped.
+//! expression of the design, up to gigabytes, so that everything else is skipped. It is only needed if a
+//! [`crate::probe`] does not work.
 
-use openhighway_core::RtlParameterInfo;
+use openhighway_core::{RtlMacroInstance, RtlParameterInfo, RtlPortInfo};
 use openhighway_rtl::clock_names;
 use serde::Deserialize;
 use serde_json::Value;
@@ -14,6 +15,8 @@ pub(crate) struct Design {
     pub(crate) top: String,
     /// None if the size of a port is unknown.
     pub(crate) pins: Option<u32>,
+    /// Those with a size.
+    pub(crate) ports: Vec<RtlPortInfo>,
     /// Those that can be set from outside, with their values.
     pub(crate) parameters: Vec<RtlParameterInfo>,
     /// All modules of the sources, also unused ones.
@@ -21,6 +24,8 @@ pub(crate) struct Design {
     pub(crate) clocks: Vec<String>,
     /// Ports that are interfaces.
     pub(crate) interfaces: Vec<String>,
+    /// Those in the top module, and black boxes below it. None if they were not looked for.
+    pub(crate) instances: Option<Vec<RtlMacroInstance>>,
 }
 
 #[derive(Deserialize)]
@@ -146,8 +151,20 @@ pub(crate) fn read(json: impl Read, top: Option<&str>) -> serde_json::Result<Opt
     let of_kind = |kind: &'static str| members.iter().filter(move |m| m.kind == kind);
     // `.name({a, b})` is a port that consists of several.
     let ports = || of_kind("Port").chain(of_kind("MultiPort"));
-    let widths = ports().map(|port| width(port.r#type.as_ref()?, &types, 0));
-    let pins: Option<u64> = widths.sum();
+    let widths = ports().map(|port| Some((port, width(port.r#type.as_ref()?, &types, 0)?)));
+    let widths: Vec<Option<(&Member, u64)>> = widths.collect();
+    let pins: Option<u64> = widths.iter().map(|port| Some(port.as_ref()?.1)).sum();
+    let known = widths.into_iter().flatten();
+    let known = known.map(|(port, width)| RtlPortInfo {
+        name: port.name.clone(),
+        direction: match port.direction.as_str() {
+            "In" => "input",
+            "Out" => "output",
+            _ => "inout",
+        }
+        .into(),
+        width: u32::try_from(width).unwrap_or(u32::MAX),
+    });
     let clocks = ports().filter(|port| {
         port.direction == "In" && port.r#type.as_ref().is_some_and(|t| is_bit(t, &types, 0))
     });
@@ -166,10 +183,12 @@ pub(crate) fn read(json: impl Read, top: Option<&str>) -> serde_json::Result<Opt
     let modules = modules.filter(|definition| definition.definition_kind == "Module");
     Ok(Some(Design {
         pins: pins.map(|pins| u32::try_from(pins).unwrap_or(u32::MAX)),
+        ports: known.collect(),
         parameters: parameters.collect(),
         modules: modules.map(|definition| definition.name).collect(),
         clocks,
         interfaces: interfaces.collect(),
+        instances: None,
         top,
     }))
 }
@@ -269,7 +288,7 @@ fn size(range: &str) -> Option<u64> {
 }
 
 /// `32'd8` as `8`. Other values stay as they are.
-fn plain_number(text: &str) -> String {
+pub(crate) fn plain_number(text: &str) -> String {
     let (sign, rest) = match text.strip_prefix('-') {
         Some(rest) => ("-", rest),
         None => ("", text),

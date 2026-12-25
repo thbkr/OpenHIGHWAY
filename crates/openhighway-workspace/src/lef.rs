@@ -1,10 +1,13 @@
-//! Reads what the floorplan editor shows of a macro from its LEF file.
+//! Reads the size and the pins of macros from their LEF files.
 
 use openhighway_core::{CoreError, MacroLefInfo, MacroPinGeometry, Result};
-use openhighway_workspace::Workspace;
+use std::collections::BTreeMap;
 use std::iter::Peekable;
 
-use super::Area;
+use crate::Workspace;
+
+/// Lower-left and upper-right corner in µm.
+type Area = [f64; 4];
 
 /// Size, class and pins of the macro in a LEF file of the workspace. If there are several, it is the
 /// one that has the name of the file, or else the first one.
@@ -39,8 +42,8 @@ fn text(bytes: Vec<u8>) -> String {
     String::from_utf8(bytes).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
-/// The macro with a name, or else the first one.
-pub(super) fn find_macro(text: &str, path: &str, name: &str) -> Result<MacroLefInfo> {
+/// The macro with a name in the text of a LEF file, or else the first one. `path` is only told in messages.
+pub fn find_macro(text: &str, path: &str, name: &str) -> Result<MacroLefInfo> {
     let invalid = |problem| CoreError::Config(format!("'{path}' {problem}"));
     let mut reader = Reader::new(text);
     let mut first = None;
@@ -57,13 +60,21 @@ pub(super) fn find_macro(text: &str, path: &str, name: &str) -> Result<MacroLefI
     Ok(found)
 }
 
+/// The hard macros in the text of a LEF file, as opposed to the cells of a library. Ends at the first
+/// mistake.
+pub(crate) fn block_macros(text: &str) -> Vec<MacroLefInfo> {
+    let mut reader = Reader::new(text);
+    let macros = std::iter::from_fn(|| reader.next_macro().ok().flatten());
+    let is_block = |info: &MacroLefInfo| {
+        let class = info.class_name.as_deref().unwrap_or("BLOCK");
+        class.to_ascii_uppercase().starts_with("BLOCK")
+    };
+    macros.filter(is_block).collect()
+}
+
 /// Name, width and height of the macro in a file that has a name, or else of the first one. Reads
 /// only the start of the file if that is enough.
-pub(super) fn macro_size(
-    workspace: &Workspace,
-    path: &str,
-    name: &str,
-) -> Result<(String, [f64; 2])> {
+pub fn macro_size(workspace: &Workspace, path: &str, name: &str) -> Result<(String, [f64; 2])> {
     let mut start = workspace.read_start(path, START_BYTES)?;
     // The last line may be incomplete.
     start.truncate(start.iter().rposition(|b| *b == b'\n').unwrap_or(0));
@@ -74,6 +85,50 @@ pub(super) fn macro_size(
     }
     let found = find_macro(&read(workspace, path)?, path, name)?;
     Ok((found.macro_name, [found.width_um, found.height_um]))
+}
+
+/// How far the shapes of some pins of a macro reach along x and y on each layer, in µm: a wire along x
+/// only counts for x, and one that is as wide as long for neither. `pins` has groups of pins, and the
+/// result has the layers of each. They are empty if the file has no such macro.
+pub fn pin_extents<const N: usize>(
+    workspace: &Workspace,
+    path: &str,
+    name: &str,
+    pins: [&[&str]; N],
+) -> Result<[BTreeMap<String, [f64; 2]>; N]> {
+    let mut extents = [(); N].map(|()| BTreeMap::new());
+    for (pin, layer, [x0, y0, x1, y1]) in pin_shapes(workspace, path, name)? {
+        let mut groups = pins.iter();
+        let Some(group) = groups.position(|pins| pins.contains(&pin.as_str())) else {
+            continue;
+        };
+        let along: &mut [f64; 2] = extents[group].entry(layer).or_default();
+        let excess = (x1 - x0) - (y1 - y0);
+        along[0] += excess.max(0.0);
+        along[1] += (-excess).max(0.0);
+    }
+    Ok(extents)
+}
+
+/// Pin, layer and area of the shapes of the pins of a macro, relative to its origin. Empty if the file has
+/// no such macro.
+pub fn pin_shapes(
+    workspace: &Workspace,
+    path: &str,
+    name: &str,
+) -> Result<Vec<(String, String, Area)>> {
+    let text = read(workspace, &workspace.relative_path(path)?)?;
+    let mut reader = Reader::new(&text);
+    reader.is_collecting = true;
+    while let Ok(Some(found)) = reader.next_macro() {
+        let shapes = std::mem::take(&mut reader.collected);
+        if found.macro_name == name {
+            let shapes = shapes.into_iter();
+            let shapes = shapes.map(|(pin, layer, area)| (pin.into(), layer.into(), area));
+            return Ok(shapes.collect());
+        }
+    }
+    Ok(vec![])
 }
 
 type Parsed<T> = std::result::Result<T, String>;
@@ -143,6 +198,10 @@ impl<'a> Iterator for Tokens<'a> {
 
 struct Reader<'a> {
     tokens: Peekable<Tokens<'a>>,
+    /// Whether to keep the shapes of pins, which most callers do not need.
+    is_collecting: bool,
+    /// Pin, layer and area of shapes, relative to the origin of the macro.
+    collected: Vec<(&'a str, &'a str, Area)>,
 }
 
 impl<'a> Reader<'a> {
@@ -154,6 +213,8 @@ impl<'a> Reader<'a> {
         };
         Self {
             tokens: tokens.peekable(),
+            is_collecting: false,
+            collected: vec![],
         }
     }
 
@@ -273,7 +334,7 @@ impl<'a> Reader<'a> {
                 }
                 // They end with a plain `END`.
                 "OBS" | "DENSITY" => {
-                    self.shapes(&keyword)?;
+                    self.shapes(&keyword, "")?;
                 }
                 _ => {
                     self.statement();
@@ -306,8 +367,9 @@ impl<'a> Reader<'a> {
 
     fn read_pin(&mut self, line: usize) -> Parsed<(MacroPinGeometry, PinUse)> {
         let mut pin_use = PinUse::Other;
+        let name = self.word(line)?;
         let mut pin = MacroPinGeometry {
-            name: self.word(line)?.into(),
+            name: name.into(),
             direction: None,
             layer: None,
             bounds_um: None,
@@ -338,7 +400,7 @@ impl<'a> Reader<'a> {
                     };
                 }
                 "PORT" => {
-                    let (layer, bounds) = self.shapes(&keyword)?;
+                    let (layer, bounds) = self.shapes(&keyword, name)?;
                     pin.layer = pin.layer.or(layer);
                     pin.bounds_um = join(pin.bounds_um, bounds);
                 }
@@ -349,8 +411,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// Reads a block of shapes: the first layer that has some, and the bounds of all.
-    fn shapes(&mut self, block: &str) -> Parsed<(Option<String>, Option<Area>)> {
+    /// Reads a block of shapes, maybe of a pin: the first layer that has some, and the bounds of all.
+    fn shapes(&mut self, block: &str, pin: &'a str) -> Parsed<(Option<String>, Option<Area>)> {
         let (mut current, mut layer, mut bounds) = (None, None, None);
         loop {
             let (line, keyword) = self
@@ -376,6 +438,9 @@ impl<'a> Reader<'a> {
             };
             if layer.is_none() {
                 layer = current.map(String::from);
+            }
+            if let Some(layer) = current.filter(|_| self.is_collecting) {
+                self.collected.push((pin, layer, shape));
             }
             bounds = join(bounds, Some(shape));
         }

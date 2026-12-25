@@ -13,6 +13,7 @@
 //! - [`save_outputs`]: keeps the results of a run that people look for.
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
+//! - [`inspect_macro_lef`]: the size and the pins of a hard macro.
 //! - [`map_setting`]: reads settings of projects that are maps.
 //! - [`open_viewer`], [`reveal`]: start external viewers for results, and the file manager.
 //! - [`external_viewers`]: which viewers are installed.
@@ -25,7 +26,9 @@ mod create;
 mod files;
 mod history;
 mod import;
+mod lef;
 mod logs;
+mod macros;
 mod maps;
 mod monte_carlo;
 mod outputs;
@@ -45,12 +48,13 @@ pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
 pub use history::{append_run, load_runs, set_lvs_errors};
+pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents, pin_shapes};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
 pub use maps::{map_setting, parse_map};
 pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
-    is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
+    is_circuit, is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
     portable as portable_path, project_slug, work_dir,
 };
 pub use project_dirs::ProjectDirs;

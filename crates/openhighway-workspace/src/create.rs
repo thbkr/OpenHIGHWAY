@@ -2,8 +2,8 @@
 
 use chrono::Utc;
 use openhighway_core::{
-    CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig, OHW_EXTENSION,
-    OpenedProject, ProjectFileEnvelope, ProjectManifest, Result, RtlScanReport,
+    CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig, MacroReference,
+    OHW_EXTENSION, OpenedProject, ProjectFileEnvelope, ProjectManifest, Result, RtlScanReport,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -13,18 +13,23 @@ use std::path::{Component, Path, PathBuf};
 use crate::files::{CLOSED_DIRS, Workspace, failed};
 use crate::import::{Copied, Plan, Planned, copy, resolve, resolve_absolute, same_content};
 use crate::logs::LOGS_DIR;
+use crate::macros::{self, find_macros, is_lef, is_macro_file};
 use crate::outputs::OUTPUTS_DIR;
-use crate::paths::{is_legacy, is_plain_path, is_verilog, is_verilog_header, portable};
+use crate::paths::{
+    has_extension, is_circuit, is_legacy, is_plain_path, is_verilog, is_verilog_header, portable,
+};
 use crate::projects::{ProjectScope, ProjectStore};
 use crate::templates::{file_stem, unique_id};
 
 const SOURCES_DIR: &str = "sources";
 const SIM_DIR: &str = "sim";
 const CONSTRAINTS_DIR: &str = "constraints";
+const MACROS_DIR: &str = "macros";
 
-/// Sorts Verilog files, given by path and text, into design and testbench. The other argument is
-/// the top module if the user has named one. Comes from `openhighway-rtl`, which needs this crate.
-pub type RtlScanner = dyn Fn(&[(String, String)], Option<&str>) -> RtlScanReport;
+/// Sorts Verilog files, given by path and text, into design and testbench. The other arguments are the
+/// top module if the user has named one, and the hard macros, whose models are for simulation. Comes from
+/// `openhighway-rtl`, which needs this crate.
+pub type RtlScanner = dyn Fn(&[(String, String)], Option<&str>, &[MacroReference]) -> RtlScanReport;
 
 /// Whether a directory looks like one that [`ProjectStore::create_project`] has made.
 pub(crate) fn is_project_dir(dir: &Path) -> bool {
@@ -32,27 +37,17 @@ pub(crate) fn is_project_dir(dir: &Path) -> bool {
     has(SOURCES_DIR) && (has(LOGS_DIR) || has(OUTPUTS_DIR))
 }
 
-fn extension(name: &str) -> String {
-    let extension = name.rsplit_once('.').map_or("", |(_, extension)| extension);
-    extension.to_ascii_lowercase()
-}
-
 fn is_constraint(name: &str) -> bool {
-    ["sdc", "xdc", "pcf"].contains(&extension(name).as_str())
+    has_extension(name, &["sdc", "xdc", "pcf"])
 }
 
 fn is_rtl(name: &str) -> bool {
     is_verilog(name) || is_verilog_header(name)
 }
 
-/// Netlists, and schematics with their symbols.
-fn is_circuit(name: &str) -> bool {
-    ["spice", "spi", "sp", "cir", "ckt", "cdl", "sch", "sym"].contains(&extension(name).as_str())
-}
-
 /// Headers that could just as well be those of a C program.
 fn is_ambiguous(name: &str) -> bool {
-    ["h", "inc"].contains(&extension(name).as_str())
+    has_extension(name, &["h", "inc"])
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -60,6 +55,7 @@ enum Folder {
     Sources,
     Sim,
     Constraints,
+    Macros,
 }
 
 impl Folder {
@@ -68,6 +64,7 @@ impl Folder {
             Self::Sources => SOURCES_DIR,
             Self::Sim => SIM_DIR,
             Self::Constraints => CONSTRAINTS_DIR,
+            Self::Macros => MACROS_DIR,
         }
     }
 }
@@ -77,6 +74,8 @@ struct Import {
     file: Planned,
     /// Position of what the user has chosen, which is this file or a directory around it.
     chosen: usize,
+    /// Whether the user has chosen this file, and not a directory around it.
+    is_chosen: bool,
     /// Path inside the chosen directory, or the name of the chosen file.
     inner: String,
     /// Location on this computer.
@@ -220,15 +219,24 @@ struct Findings {
     sim_files: Vec<usize>,
     top_module: Option<String>,
     clock_port: Option<String>,
+    macros: Vec<macros::Found>,
 }
 
 /// Finds the files below what the user has chosen.
 fn collect(store: &ProjectStore, request: &CreateProjectRequest) -> Result<Vec<Import>> {
-    let is_analog = request.domain == DesignDomain::Analog;
-    let is_relevant: fn(&str) -> bool = match is_analog {
-        true => |name| is_circuit(name) || is_constraint(name),
-        false => |name| is_rtl(name) || is_constraint(name),
+    let is_source: fn(&str) -> bool = match request.domain {
+        DesignDomain::Analog => is_circuit,
+        DesignDomain::Digital => is_rtl,
+        DesignDomain::MixedSignal => |name| is_rtl(name) || is_circuit(name),
     };
+    let is_relevant: fn(&str) -> bool = match request.domain {
+        DesignDomain::Analog => |name| is_circuit(name) || is_constraint(name),
+        DesignDomain::Digital => |name| is_rtl(name) || is_constraint(name) || is_macro_file(name),
+        DesignDomain::MixedSignal => {
+            |name| is_rtl(name) || is_circuit(name) || is_constraint(name) || is_macro_file(name)
+        }
+    };
+    let has_macros = request.domain != DesignDomain::Analog;
     let mut plan = Plan::default();
     let mut imports: Vec<Import> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
@@ -258,14 +266,15 @@ fn collect(store: &ProjectStore, request: &CreateProjectRequest) -> Result<Vec<I
                 continue;
             }
             let inner = portable(&file.target);
-            let is_circuit = is_analog && is_circuit(&inner);
             imports.push(Import {
                 chosen,
-                folder: match is_constraint(&inner) {
-                    true => Folder::Constraints,
-                    false => Folder::Sources,
+                is_chosen: !is_dir,
+                folder: match inner.as_str() {
+                    inner if is_constraint(inner) => Folder::Constraints,
+                    inner if has_macros && is_macro_file(inner) => Folder::Macros,
+                    _ => Folder::Sources,
                 },
-                is_listed: is_circuit || (!is_analog && is_rtl(&inner)),
+                is_listed: is_source(&inner),
                 inner,
                 real,
                 file,
@@ -275,6 +284,65 @@ fn collect(store: &ProjectStore, request: &CreateProjectRequest) -> Result<Vec<I
         }
     }
     Ok(imports)
+}
+
+/// Whether a text has a name that is not a part of a longer one.
+fn mentions(text: &str, name: &str) -> bool {
+    let is_part = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$';
+    text.match_indices(name).any(|(start, _)| {
+        !text[..start].ends_with(is_part) && !text[start + name.len()..].starts_with(is_part)
+    })
+}
+
+/// Drops the elements of two lists that belong together, except for those with a true in `kept`.
+fn keep(imports: &mut Vec<Import>, texts: &mut Vec<String>, kept: &[bool]) {
+    let mut keep = kept.iter();
+    imports.retain(|_| *keep.next().expect("one for each"));
+    let mut keep = kept.iter();
+    texts.retain(|_| *keep.next().expect("one for each"));
+}
+
+/// Finds the hard macros that the design uses, and drops the files of all others. A directory may have a
+/// whole library of memories. Those that the user has chosen by themselves count as well.
+fn examine_macros(imports: &mut Vec<Import>, texts: &mut Vec<String>) -> Vec<macros::Found> {
+    let files: Vec<(&str, &str)> = imports
+        .iter()
+        .zip(texts.iter())
+        .map(|(import, text)| match import.folder {
+            Folder::Macros => (import.inner.as_str(), text.as_str()),
+            _ => ("", ""),
+        })
+        .collect();
+    let mut found = find_macros(&files);
+    let mut rtl = imports.iter().zip(texts.iter());
+    let rtl: Vec<&String> = rtl
+        .by_ref()
+        .filter(|(import, _)| import.is_listed && is_rtl(&import.inner))
+        .map(|(_, text)| text)
+        .collect();
+    found.retain(|found| {
+        rtl.is_empty()
+            || imports[found.lef].is_chosen
+            || rtl.iter().any(|text| mentions(text, &found.name))
+    });
+    let is_used = |i: usize| {
+        let mut found = found.iter();
+        found.any(|m| m.lef == i || m.gds == Some(i) || m.lib == Some(i))
+    };
+    let kept: Vec<bool> = imports
+        .iter()
+        .enumerate()
+        .map(|(i, import)| import.folder != Folder::Macros || import.is_chosen || is_used(i))
+        .collect();
+    // Positions among those that are left
+    let position = |i: usize| kept[..i].iter().filter(|kept| **kept).count();
+    for found in &mut found {
+        found.lef = position(found.lef);
+        found.gds = found.gds.map(position);
+        found.lib = found.lib.map(position);
+    }
+    keep(imports, texts, &kept);
+    found
 }
 
 /// Sorts Verilog files into design and testbench.
@@ -287,30 +355,37 @@ fn examine_rtl(
     // Headers of the C++ code around a design are not needed.
     let is_needed = |import: &Import| {
         let name = import.inner.rsplit('/').next().unwrap_or_default();
-        let is_chosen_file = import.file.target.components().count() == 1
-            && Path::new(request.import_paths[import.chosen].trim()).file_name()
-                == import.real.file_name();
         !is_ambiguous(name)
-            || is_chosen_file
+            || import.is_chosen
             || imports.iter().zip(texts.iter()).any(|(other, text)| {
                 other.is_listed && !is_ambiguous(&other.inner) && text.contains(name)
             })
     };
     let needed: Vec<bool> = imports.iter().map(is_needed).collect();
-    let mut keep = needed.iter();
-    imports.retain(|_| *keep.next().expect("one for each"));
-    let mut keep = needed.iter();
-    texts.retain(|_| *keep.next().expect("one for each"));
+    keep(imports, texts, &needed);
+    let macros = examine_macros(imports, texts);
 
     let mut files: Vec<(String, String)> = Vec::new();
     let mut positions: HashMap<String, usize> = HashMap::new();
-    for (i, import) in imports.iter().enumerate().filter(|(_, i)| i.is_listed) {
+    let is_rtl = |(_, import): &(usize, &Import)| import.is_listed && is_rtl(&import.inner);
+    for (i, import) in imports.iter().enumerate().filter(is_rtl) {
         // With the directories above, whose names tell testbenches from designs.
         let path = portable(&import.real);
         positions.insert(path.clone(), i);
         files.push((path, texts[i].clone()));
     }
-    let report = scan(&files, given(&request.top_module));
+    let circuits = |(i, import): (usize, &Import)| {
+        (import.is_listed && !positions.contains_key(&portable(&import.real))).then_some(i)
+    };
+    let circuits: Vec<usize> = imports.iter().enumerate().filter_map(circuits).collect();
+    if files.is_empty() && !circuits.is_empty() {
+        return Findings {
+            macros,
+            ..examine_circuits(imports, texts)
+        };
+    }
+    let references: Vec<MacroReference> = macros.iter().map(|m| reference(m, imports)).collect();
+    let report = scan(&files, given(&request.top_module), &references);
     let find = |paths: &[String]| -> Vec<usize> {
         let positions = paths.iter().filter_map(|path| positions.get(path));
         positions.copied().collect()
@@ -321,10 +396,37 @@ fn examine_rtl(
         imports[*i].folder = Folder::Sim;
     }
     Findings {
-        source_files: find(&report.rtl_files),
+        source_files: [find(&report.rtl_files), circuits].concat(),
         sim_files,
         top_module: report.suggested_top_module,
         clock_port: report.suggested_clock_port,
+        macros,
+    }
+}
+
+fn examine_circuits(imports: &[Import], texts: &[String]) -> Findings {
+    let listed = (0..imports.len()).filter(|i| imports[*i].is_listed);
+    Findings {
+        source_files: listed.collect(),
+        top_module: match subcircuits(texts)[..] {
+            [name] => Some(name.into()),
+            _ => None,
+        },
+        ..Findings::default()
+    }
+}
+
+/// Without a layout if there is none, which the check before the flow tells.
+fn reference(found: &macros::Found, imports: &[Import]) -> MacroReference {
+    let path = |i: usize| imports[i].path.clone();
+    MacroReference {
+        name: found.name.clone(),
+        lef_path: path(found.lef),
+        gds_path: found.gds.map(path).unwrap_or_default(),
+        lib_path: found.lib.map(path),
+        origin_um: None,
+        orientation: None,
+        power: found.power.clone(),
     }
 }
 
@@ -350,7 +452,12 @@ fn place(
     is_local: bool,
 ) {
     let project_dir = destination.real_root.join(&destination.dir);
-    let folders = [Folder::Sources, Folder::Sim, Folder::Constraints];
+    let folders = [
+        Folder::Sources,
+        Folder::Sim,
+        Folder::Constraints,
+        Folder::Macros,
+    ];
     // Files in one of them already have their place.
     let inside_folder =
         |real: &Path| folders.map(|folder| real.starts_with(project_dir.join(folder.name())));
@@ -483,23 +590,15 @@ impl ProjectStore {
 
         let mut imports = collect(self, request)?;
         let mut texts: Vec<String> = Vec::new();
-        texts.extend(imports.iter().map(|import| match import.is_listed {
-            true => read_text(&import.file),
-            false => String::new(),
+        texts.extend(imports.iter().map(|import| {
+            let is_outline = import.folder == Folder::Macros && is_lef(&import.inner);
+            match import.is_listed || is_outline {
+                true => read_text(&import.file),
+                false => String::new(),
+            }
         }));
         let findings = match request.domain {
-            DesignDomain::Analog => {
-                let listed = (0..imports.len()).filter(|i| imports[*i].is_listed);
-                let subcircuits = subcircuits(&texts);
-                Findings {
-                    source_files: listed.collect(),
-                    top_module: match subcircuits[..] {
-                        [name] => Some(name.into()),
-                        _ => None,
-                    },
-                    ..Findings::default()
-                }
-            }
+            DesignDomain::Analog => examine_circuits(&imports, &texts),
             _ => examine_rtl(&mut imports, &mut texts, request, scan),
         };
         let target = request.target.clone().unwrap_or(match cfg!(windows) {
@@ -513,7 +612,7 @@ impl ProjectStore {
         place(&mut imports, &texts, &destination, request, is_local);
 
         let paths = |files: &[usize]| files.iter().map(|i| imports[*i].path.clone()).collect();
-        let mut constraints = imports.iter().filter(|i| extension(&i.inner) == "sdc");
+        let mut constraints = imports.iter().filter(|i| has_extension(&i.inner, &["sdc"]));
         let sdc = match (constraints.next(), constraints.next()) {
             (Some(only), None) => Some(only.path.clone()),
             _ => None,
@@ -534,7 +633,11 @@ impl ProjectStore {
             sim_profiles: vec![],
             target,
             config: configuration(request, clock_port, sdc)?,
-            macros: vec![],
+            macros: findings
+                .macros
+                .iter()
+                .map(|m| reference(m, &imports))
+                .collect(),
             floorplan: None,
             analog_setup: None,
             cosim_setup: None,

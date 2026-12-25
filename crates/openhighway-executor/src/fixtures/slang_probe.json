@@ -1,0 +1,636 @@
+{
+  "name": "CHANNELS",
+  "kind": "Parameter",
+  "addr": 4481802755776,
+  "type": "int",
+  "initializer": {
+    "kind": "IntegerLiteral",
+    "type": "int",
+    "value": "2",
+    "constant": "2"
+  },
+  "value": "2",
+  "isLocal": false,
+  "isPort": true,
+  "isBody": false
+},
+{
+  "name": "DEPTH",
+  "kind": "Parameter",
+  "addr": 4481802756112,
+  "type": "int unsigned",
+  "initializer": {
+    "kind": "Conversion",
+    "type": "int unsigned",
+    "operand": {
+      "kind": "BinaryOp",
+      "type": "int",
+      "op": "Multiply",
+      "left": {
+        "kind": "IntegerLiteral",
+        "type": "int",
+        "value": "8",
+        "constant": "8"
+      },
+      "right": {
+        "kind": "IntegerLiteral",
+        "type": "int",
+        "value": "8",
+        "constant": "8"
+      },
+      "constant": "64"
+    },
+    "constant": "32'd64"
+  },
+  "value": "32'd64",
+  "isLocal": false,
+  "isPort": true,
+  "isBody": false
+},
+{
+  "name": "openhighway_probe_i",
+  "kind": "Instance",
+  "addr": 4481802843656,
+  "body": {
+    "name": "openhighway_probe",
+    "kind": "InstanceBody",
+    "addr": 4481802843784,
+    "members": [
+      {
+        "name": "W0",
+        "kind": "Parameter",
+        "addr": 4481802843968,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802835544 clk_i"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D0",
+        "kind": "Parameter",
+        "addr": 4481802844136,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802835544 clk_i"
+              }
+            ],
+            "constant": "0"
+          },
+          "constant": "0"
+        },
+        "value": "0",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W1",
+        "kind": "Parameter",
+        "addr": 4481802844304,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802835824 spi_clk"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D1",
+        "kind": "Parameter",
+        "addr": 4481802844472,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802835824 spi_clk"
+              }
+            ],
+            "constant": "0"
+          },
+          "constant": "0"
+        },
+        "value": "0",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W2",
+        "kind": "Parameter",
+        "addr": 4481802844640,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "4481802755200 bus_pkg::req_t[1:0]",
+                "symbol": "4481802836104 req_i"
+              }
+            ],
+            "constant": "82"
+          },
+          "constant": "82"
+        },
+        "value": "82",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D2",
+        "kind": "Parameter",
+        "addr": 4481802844808,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "4481802755200 bus_pkg::req_t[1:0]",
+                "symbol": "4481802836104 req_i"
+              }
+            ],
+            "constant": "2"
+          },
+          "constant": "2"
+        },
+        "value": "2",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W3",
+        "kind": "Parameter",
+        "addr": 4481802844976,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[31:0]",
+                "symbol": "4481802836384 data_o"
+              }
+            ],
+            "constant": "32"
+          },
+          "constant": "32"
+        },
+        "value": "32",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D3",
+        "kind": "Parameter",
+        "addr": 4481802845144,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[31:0]",
+                "symbol": "4481802836384 data_o"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W4",
+        "kind": "Parameter",
+        "addr": 4481802845312,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[3:0]$[0:1]",
+                "symbol": "4481802836640 split_o"
+              }
+            ],
+            "constant": "8"
+          },
+          "constant": "8"
+        },
+        "value": "8",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D4",
+        "kind": "Parameter",
+        "addr": 4481802845480,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[3:0]$[0:1]",
+                "symbol": "4481802836640 split_o"
+              }
+            ],
+            "constant": "2"
+          },
+          "constant": "2"
+        },
+        "value": "2",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W5",
+        "kind": "Parameter",
+        "addr": 4481802845648,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[5:0]",
+                "symbol": "4481802836896 level_i"
+              }
+            ],
+            "constant": "6"
+          },
+          "constant": "6"
+        },
+        "value": "6",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D5",
+        "kind": "Parameter",
+        "addr": 4481802845816,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[5:0]",
+                "symbol": "4481802836896 level_i"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W6",
+        "kind": "Parameter",
+        "addr": 4481802845984,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "int unsigned",
+                "symbol": "4481802837176 count_i"
+              }
+            ],
+            "constant": "32"
+          },
+          "constant": "32"
+        },
+        "value": "32",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D6",
+        "kind": "Parameter",
+        "addr": 4481802846224,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "int unsigned",
+                "symbol": "4481802837176 count_i"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W7",
+        "kind": "Parameter",
+        "addr": 4481802846392,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "4481802756440 dma.word",
+                "symbol": "4481802837456 word_i"
+              }
+            ],
+            "constant": "8"
+          },
+          "constant": "8"
+        },
+        "value": "8",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D7",
+        "kind": "Parameter",
+        "addr": 4481802846560,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "4481802756440 dma.word",
+                "symbol": "4481802837456 word_i"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W8",
+        "kind": "Parameter",
+        "addr": 4481802846728,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802837736 pad"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D8",
+        "kind": "Parameter",
+        "addr": 4481802846896,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "4481802837736 pad"
+              }
+            ],
+            "constant": "0"
+          },
+          "constant": "0"
+        },
+        "value": "0",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W9",
+        "kind": "Parameter",
+        "addr": 4481802847064,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[4:0]",
+                "symbol": "4481802838032 state_o"
+              }
+            ],
+            "constant": "5"
+          },
+          "constant": "5"
+        },
+        "value": "5",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D9",
+        "kind": "Parameter",
+        "addr": 4481802847232,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[4:0]",
+                "symbol": "4481802838032 state_o"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "openhighway_probe_mark",
+        "kind": "Net",
+        "addr": 4481802847400,
+        "type": "logic",
+        "netType": {
+          "name": "wire",
+          "kind": "NetType",
+          "addr": 4481800542464,
+          "type": "logic"
+        }
+      }
+    ],
+    "definition": "4481799128832 openhighway_probe"
+  },
+  "connections": [
+  ]
+}

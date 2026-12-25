@@ -105,7 +105,8 @@ pub fn generate_padring(
         let ring = ring::arrange(library, plan, &mut issues);
         let core = Core {
             top,
-            ports: core_ports(workspace, project),
+            ports: module_ports(&sources(workspace, project), top),
+            parameters: &[],
         };
         let pdk = one_line(&project.pdk);
         let wrapper = wrapper::wrapper(&ring, core, &pdk, is_known, &mut issues);
@@ -159,13 +160,102 @@ fn write(workspace: &Workspace, path: &str, content: &str) -> Result<()> {
     workspace.write(path, content, true).map(|_| ())
 }
 
-/// The ports of the top module. Empty if its RTL is not there.
-fn core_ports(
-    workspace: &Workspace,
-    project: &ProjectManifest,
-) -> Vec<openhighway_core::NetlistPortInfo> {
+/// Path and text of the sources that are there.
+fn sources(workspace: &Workspace, project: &ProjectManifest) -> Vec<(String, String)> {
     let sources = project.source_files.iter();
     let sources = sources.filter(|path| is_verilog(path) || is_verilog_header(path));
     let texts = sources.filter_map(|path| Some((path.clone(), workspace.read_lossy(path).ok()?)));
-    module_ports(&texts.collect::<Vec<_>>(), project.top_module.trim())
+    texts.collect()
+}
+
+/// The chip around the design of a project, for flows that build it with its padring.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Chip {
+    pub top_module: String,
+    /// Verilog of the top module, which has the design and the I/O cells inside.
+    pub wrapper: String,
+    /// Places the I/O cells, in OpenROAD.
+    pub script: String,
+    pub die_um: [f64; 4],
+    pub core_um: [f64; 4],
+    /// Space that the I/O cells take, from the edge of the die.
+    pub ring_um: f64,
+    /// What is not right with the padring, but does not stop a flow.
+    pub warnings: Vec<String>,
+    /// The port of the chip for each signal of the pads, such as `clk_PAD` for `clk`.
+    ports: Vec<(String, String)>,
+}
+
+impl Chip {
+    /// Name of the instance of the design.
+    pub const CORE: &'static str = wrapper::CORE;
+
+    /// The chip of a project, if its padring is enabled. `sources` have the ports of the design, by path
+    /// and text. Without them, the ports are assumed to be called like the signals of the pads.
+    /// `parameters` are those of the design. Fails if the padring has errors.
+    pub fn of(
+        project: &ProjectManifest,
+        sources: &[(String, String)],
+        parameters: &[(String, String)],
+    ) -> Result<Option<Self>> {
+        let plan = project.floorplan.as_ref().and_then(|f| f.padring.as_ref());
+        let Some(plan) = plan.filter(|plan| plan.enabled) else {
+            return Ok(None);
+        };
+        if plan.pads.len() > MAX_PADS {
+            return invalid(format!("a padring cannot have more than {MAX_PADS} pads"));
+        }
+        let top = project.top_module.trim();
+        let (library, is_known) = Library::of(&project.pdk);
+        let mut issues = Issues::default();
+        let mut made = None;
+        if ring::check_size(plan, &mut issues) {
+            let ring = ring::arrange(library, plan, &mut issues);
+            let core = Core {
+                top,
+                ports: module_ports(sources, top),
+                parameters,
+            };
+            let pdk = one_line(&project.pdk);
+            let wrapper = wrapper::wrapper(&ring, core, &pdk, is_known, &mut issues);
+            let signals = ring
+                .pads
+                .iter()
+                .zip(&wrapper.nets)
+                .filter_map(|(pad, net)| Some((ring::signal(pad.plan)?.to_string(), net.clone()?)));
+            let margin = plan.pad_ring_margin_um;
+            let [width, height] = ring.die;
+            made = Some(Self {
+                ports: signals.collect(),
+                script: script::script(&ring, &wrapper.module, &pdk, false),
+                die_um: [0.0, 0.0, width, height],
+                core_um: [margin, margin, width - margin, height - margin],
+                ring_um: ring.depth,
+                warnings: vec![],
+                top_module: wrapper.module,
+                wrapper: wrapper.verilog,
+            });
+        }
+        let (errors, others): (Vec<_>, Vec<_>) = issues
+            .0
+            .into_iter()
+            .partition(|issue| issue.severity == DiagnosticSeverity::Error);
+        if let Some(error) = errors.first() {
+            return invalid(format!(
+                "the padring cannot be built, so solve its problems or disable it: {}",
+                error.message
+            ));
+        }
+        if let Some(chip) = &mut made {
+            chip.warnings = others.into_iter().map(|issue| issue.message).collect();
+        }
+        Ok(made)
+    }
+
+    /// The port that a pad connects to a port of the design.
+    pub fn port_of(&self, signal: &str) -> Option<&str> {
+        let mut ports = self.ports.iter();
+        let port = ports.find(|(name, _)| name == signal);
+        port.map(|(_, port)| port.as_str())
+    }
 }

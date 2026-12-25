@@ -28,6 +28,36 @@ pub(crate) enum Signal {
     Slack,
     Drc,
     Lvs,
+    /// The floorplan has a place for an instance that the design does not have.
+    UnknownInstance,
+    /// An instance of a macro has no place.
+    UnplacedMacro,
+    /// The macros do not fit into the core.
+    NoMacroSpace,
+    /// Straps could not be connected.
+    BrokenGrid,
+    /// The power grid does not reach something.
+    Unpowered,
+    /// A Liberty file asks for faster edges than any cell can drive.
+    FastEdges,
+    /// Repair after routing did not understand a net.
+    BrokenRepair,
+    /// Magic wrote a GDSII file with several designs.
+    ManyTopCells,
+}
+
+impl Signal {
+    /// Problems with macros and power. What else the log says is then a consequence of them.
+    pub(crate) const MACROS: [Self; 8] = [
+        Self::UnknownInstance,
+        Self::UnplacedMacro,
+        Self::NoMacroSpace,
+        Self::BrokenGrid,
+        Self::Unpowered,
+        Self::FastEdges,
+        Self::BrokenRepair,
+        Self::ManyTopCells,
+    ];
 }
 
 /// Case does not matter.
@@ -98,6 +128,16 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("drc errors found", Signal::Drc),
     ("lvs errors found", Signal::Lvs),
     ("netlists do not match", Signal::Lvs),
+    ("mpl-0020", Signal::UnknownInstance),
+    ("no macro instance ", Signal::UnknownInstance),
+    ("pdn-0235", Signal::UnplacedMacro),
+    ("mpl-0048", Signal::NoMacroSpace),
+    ("pdn-0233", Signal::BrokenGrid),
+    ("psm-0069", Signal::Unpowered),
+    ("power grid does not reach the macros", Signal::Unpowered),
+    ("rsz-0090", Signal::FastEdges),
+    ("rsz-0074", Signal::BrokenRepair),
+    ("multiple top cells", Signal::ManyTopCells),
 ];
 
 static MATCHER: LazyLock<AhoCorasick> = LazyLock::new(|| {

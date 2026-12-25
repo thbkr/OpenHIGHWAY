@@ -3,26 +3,45 @@
 # LEC_TOP      Name of the design in both.
 # LEC_NETLIST  The netlist.
 # LEC_READ     Commands of Yosys that read the RTL.
-# LEC_LIBS     Liberty files of the macros, which are black boxes.
+# LEC_LIBS     Liberty files or empty modules of the macros, which are black boxes.
 # LEC_PDKS     Names that the PDK may have.
+# LEC_KINDS    Kinds of arithmetic that the synthesis may use, the most likely one first. The words in a
+#              name, with _ between them, are: booth, tree, prefix. None of them is `plain`.
+# LEC_SECONDS  The most seconds that the comparison with one kind of arithmetic may take.
 # LEC_REPORT   Where the report goes. It is the only file that is written to the workspace.
 
 yosys=$(find_yosys) || exit 93
 
 root=$PWD
 enter_scratch
+# Yosys leaves files there if it is stopped.
+TMPDIR=$scratch; export TMPDIR
 # The RTL may read files with paths that are relative to the workspace.
 cd "$root" || exit 1
 
 # Runs commands of Yosys, which are the input. Arguments: a name for the log, and the most seconds that
-# it may take, if there is a limit.
+# it may take, if there is a limit. If that is over, there is a file `stopped`.
 yosys_run() {
+  rm -f "$scratch/stopped"
   cat > "$scratch/$1.ys"
   "$yosys" -ql "$scratch/$1.log" "$scratch/$1.ys" < /dev/null > "$scratch/$1.out" 2>&1 &
   process=$!
   if [ -n "$2" ]; then stop_after "$2" "$process"; fi
   # Shells tell when a process was stopped.
   { wait "$process"; } 2>/dev/null
+}
+# Lists a process, and what it has started. The ABC of Yosys would go on without it.
+family() {
+  { ps -A -o pid= -o ppid= 2>/dev/null || sed 's/^\([0-9]*\) (.*) . \([0-9]*\) .*/\1 \2/' /proc/[0-9]*/stat 2>/dev/null; } |
+    awk -v first="$1" '
+      { parent[$1] = $2 }
+      END {
+        print first; family[first]
+        do {
+          is_new = 0
+          for (p in parent) if (!(p in family) && parent[p] in family) { print p; family[p]; is_new = 1 }
+        } while (is_new)
+      }'
 }
 # Stops a process if it is still running after some seconds.
 stop_after() {
@@ -34,7 +53,7 @@ stop_after() {
       seconds=$((seconds + 1))
     done
     : > "$scratch/stopped"
-    kill "$2"
+    kill $(family "$2")
   ) > /dev/null 2>&1 &
 }
 # What ended runs of Yosys: its errors, or the last thing that it said if it has crashed. Arguments: the
@@ -104,8 +123,14 @@ $again
 $registers"
 
 macros=
-for lib in $LEC_LIBS; do macros="$macros
-read_liberty -lib -ignore_miss_dir -ignore_miss_func -overwrite $lib"; done
+for lib in $LEC_LIBS; do
+  case $lib in
+    *.v) read='read_verilog -lib -overwrite' ;;
+    *) read='read_liberty -lib -ignore_miss_dir -ignore_miss_func -overwrite' ;;
+  esac
+  macros="$macros
+$read $lib"
+done
 
 # Functions of the cells, from the Liberty files of the PDK. Each corner has the same.
 liberty_files() {
@@ -120,7 +145,8 @@ liberty_files() {
 }
 # Copies the cells that are listed in the file `wanted` to one library, and removes them from the list.
 # Cells that gate a clock have no function there, so they become modules in gating.v. Memories and other
-# cells with buses have none that Yosys can read, so each gets a library of black boxes, box.*.lib.
+# cells with buses have none that Yosys can read, and what I/O cells do with a pad is not logic, so each
+# gets a library of black boxes, box.*.lib.
 copy_cells() {
   : > "$scratch/cells"
   : > "$scratch/gating.v"
@@ -171,16 +197,17 @@ copy_cells() {
         }
         !in_cell && /^[ \t]*cell[ \t]*\(/ {
           name = argument($0)
-          if (name in missing) { in_cell = 1; depth = has_bus = 0; text = ""; kind = ""; pins = 0; split("", role); split("", is_output) }
+          if (name in missing) { in_cell = 1; depth = is_box = 0; text = ""; kind = ""; pins = 0; split("", role); split("", is_output) }
         }
         in_cell {
           text = text $0 "\n"
           if ($0 ~ /clock_gating_integrated_cell/) { kind = $0; sub(/^[^:]*:[ \t"]*/, "", kind); sub(/[" \t;].*/, "", kind) }
-          if ($0 ~ /^[ \t]*(bus|bundle|memory)[ \t]*\(/) has_bus = 1
+          if ($0 ~ /^[ \t]*(bus|bundle|memory)[ \t]*\(/) is_box = 1
           if ($0 ~ /^[ \t]*pin[ \t]*\(/) pin[++pins] = argument($0)
           if ($0 ~ /^[ \t]*direction[ \t]*:/) {
             if ($0 ~ /output/) is_output[pins] = 1
             if ($0 ~ /internal/) pins--
+            if ($0 ~ /inout/) is_box = 1
           }
           if ($0 ~ /clock_gate_[a-z]*_pin[ \t]*:[ \t"]*true/) { r = $0; sub(/.*clock_gate_/, "", r); sub(/_pin.*/, "", r); role[r] = pin[pins] }
           line = $0; opened = gsub(/\{/, "", line); depth += opened - gsub(/\}/, "", line)
@@ -188,7 +215,7 @@ copy_cells() {
           if (begun && depth <= 0) {
             in_cell = begun = 0; delete missing[name]
             if (kind != "" && role["clock"] != "" && role["out"] != "") gate()
-            else if (has_bus) { file = box "." name ".lib"; printf "library (box) {\n%s%s}\n", types, text > file; close(file) }
+            else if (is_box) { file = box "." name ".lib"; printf "library (box) {\n%s%s}\n", types, text > file; close(file) }
             else printf "%s", text >> cells
           }
         }
@@ -431,11 +458,12 @@ module \$equiv (A, B, Y);
   (* keep *) \$equiv _TECHMAP_REPLACE_ (.A(A), .B(A), .Y(Y));
 endmodule
 END
-# Compares the modules gold and gate of two files. Arguments: a name for the results, the files, options
-# of equiv_make. Results: all comparisons in NAME.cells, those that are not proven in NAME.left, and lines
-# with the cell, the signal and its two drivers in NAME.signals.
+# Compares the modules gold and gate of two files, in a limited time. Nothing is proven if that is over.
+# Arguments: a name for the results, the files, options of equiv_make. Results: all comparisons in
+# NAME.cells, those that are not proven in NAME.left, lines with the cell, the signal and its two drivers
+# in NAME.signals, and NAME.stopped if the time was over.
 compare() {
-  yosys_run "$1" <<END || return 1
+  yosys_run "$1" "$LEC_SECONDS" <<END
 read_rtlil $scratch/$2.il
 read_rtlil $scratch/$3.il
 equiv_make $4 gold gate equiv
@@ -452,7 +480,13 @@ opt_clean
 tee -o $scratch/$1.status equiv_status
 $write $scratch/$1.next.il
 END
-  cells_left "$1.status" > "$scratch/$1.left"
+  code=$?
+  rm -f "$scratch/$1.stopped"
+  if [ -e "$scratch/stopped" ] && [ -s "$scratch/$1.il" ]; then
+    cp "$scratch/$1.cells" "$scratch/$1.left"
+    : > "$scratch/$1.stopped"
+  elif [ "$code" = 0 ]; then cells_left "$1.status" > "$scratch/$1.left"
+  else return 1; fi
   awk '
     $1 == "cell" { cell = $2 == "$equiv" ? "equiv/" $3 : "" }
     cell != "" && $1 == "connect" { net[$2] = $3 }
@@ -462,7 +496,7 @@ END
 # Tries what is left with a SAT solver, which can take very long. Arguments: the name, the seconds that it
 # may take, and `undefined` if undefined values of the RTL must be taken into account, which is slower.
 compare_rest() {
-  if [ ! -s "$scratch/$1.left" ]; then return 0; fi
+  if [ ! -s "$scratch/$1.left" ] || [ ! -e "$scratch/$1.next.il" ]; then return 0; fi
   if [ -z "$3" ]; then
     yosys_run "$1.sat" "$2" <<END
 read_rtlil $scratch/$1.next.il
@@ -484,8 +518,9 @@ tee -o $scratch/$1.sat.status equiv_status
 END
     code=$?
   else return 0; fi
-  # 143: it was stopped.
-  case $code in 0) cells_left "$1.sat.status" > "$scratch/$1.left" ;; 143) ;; *) return 1 ;; esac
+  if [ -e "$scratch/stopped" ]; then return 0; fi
+  if [ "$code" != 0 ]; then return 1; fi
+  cells_left "$1.sat.status" > "$scratch/$1.left"
 }
 
 # The synthesis gives the states of state machines other codes, mostly with one bit per state. The codes
@@ -820,8 +855,8 @@ END
     $1 == "u" && ($2 in unnamed) { print $1, $2, $3 != "x", $3 == "x" ? $3 : 1 - $3 }
     ' "$scratch/cut.unnamed" "$scratch/gold.unknown" "$scratch/gate.unknown" > "$scratch/classes"
   : > "$scratch/guessed"
-  rounds=0
-  while [ "$rounds" -lt 100 ]; do
+  rounds=0; began=$(date +%s)
+  while [ "$rounds" -lt 100 ] && [ $(($(date +%s) - began)) -lt "$LEC_SECONDS" ]; do
     rounds=$((rounds + 1))
     awk '
       FILENAME != ARGV[1] {
@@ -936,7 +971,7 @@ opt -fast -full
 memory_map
 opt -full
 tribuf -logic
-techmap
+$(map_arithmetic)
 opt
 opt_dff
 opt_merge
@@ -949,7 +984,7 @@ like_rtl() {
   echo "read_rtlil $scratch/$(if [ -s "$scratch/recoded" ]; then echo recoded; else echo proc; fi).il"
   name_states
   arithmetic
-  echo "$gates"
+  echo "$gates" | sed "s|^techmap\$|$(map_arithmetic)|"
 }
 # The flows build multipliers and sums in different ways, and a SAT solver cannot prove for larger ones that
 # they do the same. This is the way that has most in common with the netlist.
@@ -959,31 +994,97 @@ arithmetic() {
   echo alumacc
   case $kind in *tree*) echo arith_tree ;; esac
 }
+prefix_adders=+/choices/kogge-stone.v
+map_arithmetic() {
+  case $kind in *prefix*) echo "techmap -map +/techmap.v -map $prefix_adders" ;; *) echo techmap ;; esac
+}
+# Lists the kinds that this Yosys has, and that make a difference for the RTL.
+possible_kinds() {
+  if ! "$yosys" -p "read_verilog $prefix_adders" > /dev/null 2>&1; then set -- "$@" prefix; fi
+  if "$yosys" -p 'help arith_tree' 2>&1 | grep -q 'No such command'; then set -- "$@" tree; fi
+  if ! grep -q 'cell \$mul ' "$scratch/proc.il"; then set -- "$@" booth; fi
+  for kind in $LEC_KINDS; do
+    for word; do case $kind in *$word*) continue 2 ;; esac; done
+    echo "$kind"
+  done
+}
+kind_name() {
+  echo "$kind" | sed -e 's/plain/the default arithmetic of Yosys/' -e 's/booth/Booth multipliers/' \
+    -e 's/tree/adder trees/' -e 's/prefix/Kogge-Stone adders/' -e 's/_/, /g'
+}
+# Tells real differences from those that are only hard to prove: looks for values of the inputs and
+# registers that lead to different values for the first ones of `suspects`. Arguments: the name of a
+# comparison, and how many signals to try, each for a few seconds. Result: those in `different`. Fails if
+# there are none.
+find_differences() {
+  : > "$scratch/different"
+  yosys_run difference 100 <<END
+read_rtlil $scratch/$1.il
+setattr -set keep 1 w:*_gold w:*_gate
+techmap -max_iter 1 -map $scratch/follow.v t:\$equiv
+delete t:\$equiv
+cd equiv
+$(head -n "$2" "$scratch/suspects" | awk -v prefix="$scratch/difference." '
+  FILENAME == ARGV[1] { drivers[$2] = $3 " " $4; next }
+  $0 in drivers {
+    split(drivers[$0], wire); wires = wires " w:" wire[1] " w:" wire[2]
+    proofs = proofs "tee -o " prefix FNR " sat -timeout 5 -tempinduct -tempinduct-inductonly -maxsteps 1 -prove " drivers[$0] "\n"
+  }
+  # Only the logic in front of them, and of the registers that they come from, matters.
+  END {
+    if (wires == "") exit
+    print "select -set near" wires " %ci*:-$_FF_"
+    print "select -set far @near %ci2:+$_FF_ %ci*:-$_FF_"
+    print "delete @near @far %u %n"
+    printf "%s", proofs
+  }' "$scratch/$1.signals" -)
+END
+  number=0
+  while read -r name; do
+    number=$((number + 1))
+    if grep -q 'proof failed' "$scratch/difference.$number" 2>/dev/null; then echo "$name" >> "$scratch/different"; fi
+  done < "$scratch/suspects"
+  rm -f "$scratch"/difference.[0-9]*
+  [ -s "$scratch/different" ]
+}
 choose_arithmetic() {
-  like_synthesis | prepare || exit
-  if match_registers; then like_synthesis | prepare || exit; fi
-  if ! grep -q 'cell \$\(mul\|add\|sub\) ' "$scratch/proc.il"; then return; fi
-  if ! compare plain gold_valid gate_valid || [ ! -s "$scratch/plain.left" ]; then return; fi
-  say "step:Looking for the kind of arithmetic that the netlist has..."
-  best=plain
-  kinds=booth
-  if ! "$yosys" -p 'help arith_tree' 2>&1 | grep -q 'No such command'; then kinds='tree booth booth_tree'; fi
-  for kind in $kinds; do
-    case $kind in booth*) if ! grep -q 'cell \$mul ' "$scratch/proc.il"; then continue; fi ;; esac
+  if ! grep -q 'cell \$\(mul\|add\|sub\) ' "$scratch/proc.il"; then
     like_synthesis | prepare || exit
-    if compare "$kind" gold_valid gate_valid && [ "$(count_lines "$kind.left")" -lt "$(count_lines "$best.left")" ]; then
-      best=$kind
-      if [ ! -s "$scratch/$kind.left" ]; then return; fi
+    if match_registers; then like_synthesis | prepare || exit; fi
+    return
+  fi
+  best=
+  kinds=$(possible_kinds)
+  number=0
+  for kind in $kinds; do
+    number=$((number + 1))
+    like_synthesis | prepare || exit
+    if [ $number = 1 ] && match_registers; then like_synthesis | prepare || exit; fi
+    say "step:Comparing $(count_lines points.names) signals with $(kind_name) ($number of $(echo "$kinds" | grep -c .), at most $LEC_SECONDS s)..."
+    if ! compare "$kind" gold_valid gate_valid; then continue; fi
+    if [ -e "$scratch/$kind.stopped" ]; then say "step:Stopped, since it takes too long."
+    else say "step:$(count_lines "$kind.left") signals are left."; fi
+    if [ -z "$best" ] || [ "$(count_lines "$kind.left")" -lt "$(count_lines "$best.left")" ]; then best=$kind; fi
+    if [ ! -s "$scratch/$kind.left" ]; then break; fi
+    # Another kind does not help if the netlist is wrong.
+    if [ "$(count_lines "$kind.left")" -le 20 ]; then
+      awk 'FILENAME == ARGV[1] { left[$1]; next } $1 in left { print $2 }' "$scratch/$kind.left" "$scratch/$kind.signals" > "$scratch/suspects"
+      if find_differences "$kind" 3; then break; fi
     fi
   done
-  kind=$best
-  like_synthesis | prepare || exit
+  if [ -z "$best" ]; then return; fi
+  if [ "$kind" != "$best" ]; then
+    kind=$best
+    like_synthesis | prepare || exit
+  fi
+  # This is the first attempt of the proof.
+  for file in "$scratch/$kind".*; do mv "$file" "$scratch/equiv.${file#"$scratch/$kind."}"; done
 }
 
 # Compares with Yosys. Result: the signals that are not proven in unproven.names. Arguments: a name, the
 # seconds that the SAT solver may take, and those for undefined values.
 prove_with_yosys() {
-  if ! compare "$1" gold_valid gate_valid || ! compare_rest "$1" "$2" || { [ -n "$3" ] && ! compare_rest "$1" "$3" undefined; }; then
+  if { [ ! -e "$scratch/$1.left" ] && ! compare "$1" gold_valid gate_valid; } || ! compare_rest "$1" "$2" || { [ -n "$3" ] && ! compare_rest "$1" "$3" undefined; }; then
     say "problem:$(problem "$1" "$1.sat" | head -n 1)"; problem "$1" "$1.sat"; exit 98
   fi
   sed -n 's/^Presumably equivalent wires: .* -> //p' "$scratch/$1.log" > "$scratch/$1.compared"
@@ -1116,27 +1217,11 @@ prove() {
 }
 prove
 
-# Tells real differences from those that are only hard to prove, for some of the signals: looks for values
-# of the inputs and registers that lead to different values.
 : > "$scratch/different"
-if [ -s "$scratch/unproven.names" ] && [ -s "$scratch/equiv.il" ]; then
+if [ -s "$scratch/unproven.names" ]; then
   say "step:Looking for inputs that show the difference..."
-  grep -v '^\$' "$scratch/unproven.names" | head -n 20 > "$scratch/suspects"
-  yosys_run difference 100 <<END
-read_rtlil $scratch/equiv.il
-setattr -set keep 1 w:*_gold w:*_gate
-techmap -max_iter 1 -map $scratch/follow.v t:\$equiv
-delete t:\$equiv
-cd equiv
-$(awk -v prefix="$scratch/difference." '
-  FILENAME == ARGV[1] { drivers[$2] = $3 " " $4; next }
-  $0 in drivers { print "tee -o " prefix FNR " sat -timeout 5 -tempinduct -tempinduct-inductonly -maxsteps 1 -prove " drivers[$0] }' "$scratch/equiv.signals" "$scratch/suspects")
-END
-  number=0
-  while read -r name; do
-    number=$((number + 1))
-    if grep -q 'proof failed' "$scratch/difference.$number" 2>/dev/null; then echo "$name" >> "$scratch/different"; fi
-  done < "$scratch/suspects"
+  grep -v '^\$' "$scratch/unproven.names" > "$scratch/suspects"
+  find_differences equiv 20
 fi
 
 # Ports of only one of the designs have not been compared. Neither have inputs of macros that the netlist does
@@ -1184,6 +1269,9 @@ report=$report/$(basename "$LEC_REPORT")
 
 head -n 200 "$scratch/mismatches" | while read -r line; do say "mismatch:$line"; done
 if [ -s "$scratch/mismatches" ]; then
+  if [ -e "$scratch/$attempt.stopped" ]; then
+    say "note:The comparison was stopped after $LEC_SECONDS s. That happens with multipliers if the netlist has another kind than those that Yosys can make."
+  fi
   if [ -s "$scratch/states.note" ]; then say "$(cat "$scratch/states.note")"; fi
   if [ -s "$scratch/guessed" ]; then
     names=$(awk 'FILENAME == ARGV[1] { guessed[$1]; next } $2 in guessed { sub(/^\$missing\./, "", $4); print $4 }' "$scratch/guessed" "$scratch/gold.unknown" | head -n 5 | tr '\n' ' ')

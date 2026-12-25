@@ -1,12 +1,13 @@
 //! Finds the top module of a design, and what is of interest about it.
 
-use openhighway_core::{NetlistPortInfo, RtlParameterInfo};
+use openhighway_core::{NetlistPortInfo, RtlParameterInfo, RtlPortInfo};
 use std::collections::{HashMap, HashSet};
 
 use crate::classify::File;
 use crate::expr::Scope;
 use crate::lexer::{join, without_comments};
 use crate::source::{Direction, Module, Port, Source};
+use crate::structure::Structure;
 
 /// A module with the file it is in.
 #[derive(Clone, Copy)]
@@ -63,14 +64,21 @@ pub(crate) fn find_top<'s, 'a>(files: &[&'s File<'a>]) -> Option<Top<'s, 'a>> {
     unused.rev().max_by_key(rank).copied()
 }
 
-/// Inputs of one bit that are named like clocks, the most usual names first.
-pub(crate) fn clock_ports(module: &Module) -> Vec<String> {
-    let inputs = module.ports.iter().filter(|port| {
+/// Inputs of one bit that are named like clocks, the most usual names first. Not those that registers
+/// only sample, such as the clock of a serial interface in a design with a faster one.
+pub(crate) fn clock_ports<'s, 'a>(top: Top<'s, 'a>, files: &[&'s File<'a>]) -> Vec<String> {
+    let inputs = top.module.ports.iter().filter(|port| {
         port.direction == Some(Direction::Input)
             && port.unpacked.is_empty()
             && !port.data_type.contains(&"[")
     });
-    clock_names(inputs.map(|port| port.name))
+    let mut clocks = clock_names(inputs.map(|port| port.name));
+    if !clocks.is_empty() {
+        let names: Vec<&str> = clocks.iter().map(String::as_str).collect();
+        let sampled = Structure::new(files).sampled(top, &names);
+        clocks.retain(|name| !sampled.contains(name));
+    }
+    clocks
 }
 
 /// The names that look like those of clocks, the most usual ones first.
@@ -159,8 +167,22 @@ pub fn module_ports(files: &[(String, String)], module: &str) -> Vec<NetlistPort
     let Some(top) = find_module(&files, module) else {
         return vec![];
     };
-    let widths = port_widths(top, &files, &HashMap::new());
-    let ports = widths.into_iter().map(|(port, width)| NetlistPortInfo {
+    let ports = ports(top, &files).into_iter();
+    let ports = ports.map(|port| NetlistPortInfo {
+        name: port.name,
+        direction: port.direction,
+        width: port.width,
+    });
+    ports.collect()
+}
+
+/// The ports of a module, except for those that a macro gives the name to. A width that cannot be told
+/// counts as one.
+pub(crate) fn ports(top: Top, files: &[&File]) -> Vec<RtlPortInfo> {
+    let widths = port_widths(top, files, &HashMap::new());
+    let is_named = |port: &Port| port.data_type.last() != Some(&"`");
+    let ports = widths.into_iter().filter(|(port, _)| is_named(port));
+    let ports = ports.map(|(port, width)| RtlPortInfo {
         name: port.name.into(),
         direction: match port.direction {
             Some(Direction::Input) => "input",
@@ -180,7 +202,19 @@ pub(crate) fn io_pins(top: Top, files: &[&File], overrides: &HashMap<String, i64
     u32::try_from(pins).unwrap_or(u32::MAX)
 }
 
-/// The ports with a direction, and their number of bits.
+/// Whether a port is an interface: `bus_if bus` or `bus_if.master bus`. After another port, it seems to
+/// have the direction of that one.
+pub(crate) fn is_interface(port: &Port, files: &[&File]) -> bool {
+    let Some(name) = port.data_type.first() else {
+        return port.direction.is_none();
+    };
+    let mut modules = files.iter().flat_map(|file| &file.source.modules);
+    port.direction.is_none()
+        || port.data_type.get(1) == Some(&".")
+        || modules.any(|module| module.is_other && module.name == *name)
+}
+
+/// The ports that are no interfaces, and their number of bits.
 fn port_widths<'s, 'a>(
     top: Top<'s, 'a>,
     files: &[&File],
@@ -194,7 +228,8 @@ fn port_widths<'s, 'a>(
     let defines = defines.map(|(name, value)| (*name, value)).collect();
     let (module, file) = (&top.module.declarations, &top.source.declarations);
     let scope = Scope::new(module, file, &packages, &defines, overrides);
-    let ports = top.module.ports.iter().filter(|p| p.direction.is_some());
+    let ports = top.module.ports.iter();
+    let ports = ports.filter(|port| !is_interface(port, files));
     let widths = ports.map(|port| {
         let width = scope.width(&port.data_type, &port.unpacked);
         (port, width.unwrap_or(1))

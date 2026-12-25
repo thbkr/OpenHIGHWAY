@@ -166,24 +166,28 @@ impl Dir {
         fs::write(path, text).unwrap();
     }
 
+    fn project(&self, backend: &str, config: Value) -> ProjectManifest {
+        let pdk = if config["pdk"] == "asap7" {
+            "asap7"
+        } else {
+            "sky130hd"
+        };
+        serde_json::from_value(json!({
+            "id": "p", "name": "p", "domain": "digital", "pdk": pdk, "backend_id": backend,
+            "top_module": "top", "source_files": ["rtl/top.sv"], "target": { "kind": "local" },
+            "config": config, "macros": [],
+            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
     fn check(
         &self,
         backend: &str,
         config: Value,
         checks: Option<&SetupChecks>,
     ) -> Result<SdcAuditResponse> {
-        let pdk = if config["pdk"] == "asap7" {
-            "asap7"
-        } else {
-            "sky130hd"
-        };
-        let project: ProjectManifest = serde_json::from_value(json!({
-            "id": "p", "name": "p", "domain": "digital", "pdk": pdk, "backend_id": backend,
-            "top_module": "top", "source_files": ["rtl/top.sv"], "target": { "kind": "local" },
-            "config": config, "macros": [],
-            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
-        }))
-        .unwrap();
+        let project = self.project(backend, config);
         audit_constraints(&Workspace::open(&self.0).unwrap(), &project, checks)
     }
 
@@ -438,4 +442,28 @@ fn results_of_the_tool_are_added() {
     ];
     assert_eq!(codes(&response), expected);
     assert!(!response.passed);
+}
+
+/// What the audit offers as a fix has to be one.
+#[test]
+fn generated_constraints_pass() {
+    let dir = Dir::new("starter");
+    dir.write("top.sdc", "create_clock -name clk_a -period 10 [get_ports clk_a]\ncreate_clock -name clk_b -period 8 [get_ports clk_b]\n");
+    let config = json!({ "custom_sdc_file": "top.sdc", "clock_period_ns": 10 });
+    let before = dir.check("orfs", config, None).unwrap();
+    assert!(before.missing_clock_groups);
+
+    let project = dir.project("orfs", json!({ "clock_period_ns": 10 }));
+    let request = serde_json::from_value(json!({ "project": project })).unwrap();
+    let workspace = Workspace::open(&dir.0).unwrap();
+    let written = crate::generate_starter_sdc(&workspace, &request).unwrap();
+    assert_eq!(written.clock_ports, ["clk_a", "clk_b"]);
+    let after = dir.sdc(&written.content);
+    assert!(
+        !after.missing_clock_groups,
+        "{after:?}\n{}",
+        written.content
+    );
+    assert_eq!(after.defined_clocks.len(), 2);
+    assert!(!codes(&after).contains(&"missing_clock_groups"));
 }
