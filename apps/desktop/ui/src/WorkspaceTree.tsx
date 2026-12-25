@@ -1,7 +1,17 @@
 import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight, File, FileCode2, Folder, FolderOpen } from "lucide-react";
 import type { WorkspaceEntry } from "./contracts/protocol";
+import { projectDirectory } from "./projectFile";
 import { parentDir, type WorkspaceClient } from "./transport/workspace";
+
+export function WorkspaceHeader({ projectPath }: { projectPath: string }) {
+  const directory = projectDirectory(projectPath);
+  const basename = directory.split(/[\\/]/).at(-1) || directory;
+  return <div className="workspace-root" title={directory || undefined}>
+    <h3>Workspace{directory && <span>{directory === "." ? "Workspace root" : basename}</span>}</h3>
+    {directory && <code title={directory}>{directory}</code>}
+  </div>;
+}
 
 type TreeProps = {
   client: WorkspaceClient;

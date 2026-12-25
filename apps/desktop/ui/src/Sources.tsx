@@ -30,7 +30,7 @@ import { SourceTools } from "./SourceTools";
 import type { OpenHighwayClient } from "./transport/client";
 import { projectFolders } from "./projectFile";
 import { packagesFirst } from "./hdl";
-import { WorkspaceTree } from "./WorkspaceTree";
+import { WorkspaceHeader, WorkspaceTree } from "./WorkspaceTree";
 import { Modal, saveShortcut } from "./Modal";
 
 const theme = EditorView.theme(
@@ -141,7 +141,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
   const canPreview = buffer && /\.sch$/i.test(buffer.path);
   useEffect(() => showSchematic(false), [buffer?.path]);
   useEffect(() => onDocument(buffer?.path), [onDocument, buffer?.path]);
-  const [expanded, expand] = useState(() => new Set(parents(sources[0] ?? "")));
+  const [expanded, expand] = useState(new Set<string>());
   const [revision, refresh] = useState(0);
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<Action>();
@@ -158,7 +158,17 @@ export default function Sources({ lint, onDocument, location, client, active, pr
     return () => busyChanged(false);
   }, [busy, busyChanged]);
 
-  useEffect(() => { refresh((n) => n + 1); }, [projectPath, cleanRevision]);
+  useEffect(() => { refresh((n) => n + 1); }, [cleanRevision]);
+
+  // A new workspace can reuse the same relative file names. Reset only the
+  // browser on a path change so Save As keeps any unsaved editor buffer.
+  useEffect(() => {
+    const path = sources[0] ?? simulation[0];
+    setEntries([]);
+    showWorkspace(false);
+    select(path ? { path, name: path.split("/").pop()!, is_dir: false } : undefined);
+    expand(new Set(parents(path ?? "")));
+  }, [project.id, projectPath]);
 
   async function perform(fn: () => Promise<void>) {
     if (disabled) return;
@@ -352,6 +362,7 @@ export default function Sources({ lint, onDocument, location, client, active, pr
         <LintPanel lint={lint} />
       </div>
       <aside>
+        <WorkspaceHeader projectPath={projectPath} />
         <details open className="compile-order">
           <summary><ChevronDown />Design Sources <small>({sources.length})</small></summary>
           {project.domain !== "analog" && <div className="order-tools">
@@ -399,19 +410,18 @@ export default function Sources({ lint, onDocument, location, client, active, pr
           </details>)}
         <details open className="project-tree">
           <summary><ChevronDown />Project Folder Browser</summary>
-          <h3>{root ? <button className="purple" onClick={() => showWorkspace(!workspace)}>
-              {workspace ? "Show project folder" : "Show full workspace"}
-            </button> : "Workspace"}
-            <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
-          </h3>
+          {root && <button className="purple" onClick={() => showWorkspace(!workspace)}>
+            {workspace ? "Show project folder" : "Show full workspace"}
+          </button>}
           <div className="tree-tools">
             <button title="New File" disabled={disabled} onClick={() => show("New File")}><FilePlus2 /></button>
             <button title="New Folder" disabled={disabled} onClick={() => show("New Folder")}><FolderPlus /></button>
             <button title="Rename / Move" disabled={disabled || !entry} onClick={() => show("Rename / Move")}><Pencil /></button>
             <button title="Delete" disabled={disabled || !entry} onClick={() => show("Delete")}><Trash2 /></button>
+            <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
           </div>
           <div className="file-tree">
-            <WorkspaceTree client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
+            <WorkspaceTree key={JSON.stringify([project.id, projectPath])} client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
               select={choose} sources={[...sources, ...simulation, ...constraints]} disabled={disabled} />
           </div>
           {entry && (

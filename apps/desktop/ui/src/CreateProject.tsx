@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
 import type { BackendInfo, CreateProjectRequest, DesignDomain, ExecutionTargetConfig } from "./contracts/protocol";
-import { projectFolders, projectSlug } from "./projectFile";
+import { effectiveDestination, projectFilePath, projectFolderPreview } from "./projectFile";
 import type { OpenHighwayClient } from "./transport/client";
 import { workspacePath } from "./transport/workspace";
 
@@ -19,6 +19,7 @@ export function CreateProject({ client, backends, busy, close, create }: {
 }) {
   const [name, setName] = useState("");
   const [dir, setDir] = useState("");
+  const [subdirectory, setSubdirectory] = useState(true);
   const [paths, setPaths] = useState("");
   const [copy, setCopy] = useState(true);
   const [domain, setDomain] = useState<DesignDomain>("digital");
@@ -31,6 +32,15 @@ export function CreateProject({ client, backends, busy, close, create }: {
   const backend = choices.find(b => b.id === id) ?? choices[0];
   const selected = backend?.supported_pdks.includes(pdk) ? pdk : backend?.supported_pdks[0];
   const location = (path: string) => client.mode === "tauri" ? path : workspacePath(path);
+
+  const directoryLabel = subdirectory ? "Project location" : "Destination directory";
+  let destination = "";
+  let pathError = "";
+  try {
+    const path = dir.trim() || "<destination>";
+    const parent = client.mode === "tauri" ? path : workspacePath(path, true) || ".";
+    destination = location(effectiveDestination(parent, name, subdirectory));
+  } catch (e) { pathError = String(e); }
 
   async function browse(what: "destination" | "files" | "folder") {
     setPicking(true);
@@ -55,24 +65,28 @@ export function CreateProject({ client, backends, busy, close, create }: {
       : kind === "docker" ? { kind, image: "", mounts: [] } : { kind };
     try {
       fail("");
+      if (pathError || !dir.trim()) return;
       const files = paths.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(location);
-      create({ name: name.trim(), destination_dir: location(dir.trim()), domain, backend_id: backend.id,
+      create({ name: name.trim(), destination_dir: destination, domain, backend_id: backend.id,
         pdk: selected, target, import_paths: [...new Set(files)], copy_sources: copy });
     } catch (e) { fail(String(e)); }
   }
 
   return <form className="create-project" onSubmit={e => { e.preventDefault(); submit(e.currentTarget); }}>
     <label>Project name<input autoFocus required placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
-    <label>Destination directory
+    <label>{directoryLabel}
       <span className="input-row">
-        <input required value={dir} onChange={e => setDir(e.target.value)} placeholder="designs/my_design" spellCheck={false} />
+        <input required aria-label={directoryLabel} value={dir} onChange={e => setDir(e.target.value)}
+          placeholder={subdirectory ? "designs" : "designs/my_design"} spellCheck={false} />
         {client.pickDirectory && <button type="button" className="browse" disabled={picking || busy}
           onClick={() => browse("destination")}>Browse…</button>}
       </span>
     </label>
+    <label className="inline-check"><input type="checkbox" checked={subdirectory}
+      onChange={e => setSubdirectory(e.target.checked)} />Create project subdirectory</label>
     <div className="folder-preview">
-      <code>{(dir.trim() || "<destination>").replace(/[\\/]+$/, "")}/{projectSlug(name)}.ohw</code>
-      <small>{projectFolders.map(folder => folder + "/").join("   ")}</small>
+      {pathError ? <small className="amber">{pathError}</small> : <code>{projectFilePath(destination, name)}</code>}
+      <small>{projectFolderPreview(domain).join("   ")}</small>
     </div>
     {!choices.length && <small className="amber">No installed backend supports this domain.</small>}
     <div className="project-options">
@@ -98,6 +112,8 @@ export function CreateProject({ client, backends, busy, close, create }: {
     <label>Initial files and folders (optional)
       <textarea rows={3} placeholder="One file or folder per line" value={paths} onChange={e => setPaths(e.target.value)} />
     </label>
+    <small>When copying, Add Folder preserves subdirectories under sources/. Add Files groups files by role
+      in sources/rtl, sources/include, sources/analog, sim, constraints, or macros.</small>
     {client.pickImportPaths ? <div className="input-row">
       <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("files")}><FilePlus2 />Add Files</button>
       <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("folder")}><FolderPlus />Add Folder</button>
@@ -106,7 +122,7 @@ export function CreateProject({ client, backends, busy, close, create }: {
     {error && <div className="error" role="alert">{error}</div>}
     <div className="actions">
       <button className="cancel" type="button" disabled={busy} onClick={close}>Cancel</button>
-      <button className="primary" disabled={busy || picking || !name.trim() || !dir.trim() || !selected}>
+      <button className="primary" disabled={busy || picking || !name.trim() || !dir.trim() || !!pathError || !selected}>
         <FolderOpen />{busy ? "Creating…" : "Create & Open"}
       </button>
     </div>
