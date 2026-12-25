@@ -22,6 +22,7 @@ use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::events::EventHub;
+use crate::live_log::LiveLog;
 use crate::manager::{lock, new_id};
 use crate::run::{LOG_BUFFER, blocking, guarded};
 use crate::{ExecContext, ExecutableBackend, MonteCarloPlan, Trial, TrialOutcome};
@@ -375,7 +376,9 @@ impl Job {
             let (backend, dir) = (&job.backend, &job.dir);
             backend.prepare_monte_carlo(&ctx, &job.request, dir).await
         });
-        let (result, error) = tokio::join!(prepare, last_error(log));
+        let (hub, root) = (Arc::clone(&self.hub), self.workspace_root.clone());
+        let mut shown = LiveLog::create("monte_carlo", hub, &self.project.id, root).await;
+        let (result, error) = tokio::join!(prepare, last_error(log, Some(&mut shown)));
         result.map_err(|e| with_details(e, error))
     }
 
@@ -392,7 +395,7 @@ impl Job {
         let simulation = guarded(&cancel, async move {
             job.backend.run_trial(&ctx, &job.request, &own).await
         });
-        let (result, error) = tokio::join!(simulation, last_error(log));
+        let (result, error) = tokio::join!(simulation, last_error(log, None));
         let (outcome, error) = match result {
             Ok(outcome) => (outcome, None),
             Err(CoreError::Cancelled) => return None,
@@ -418,10 +421,17 @@ impl Job {
     }
 }
 
-/// Reads a log to its end. Returns the last line of a tool that tells about an error.
-async fn last_error(mut log: mpsc::Receiver<LogLine>) -> Option<String> {
+/// Reads a log to its end, and shows it if there is one for clients. That of every trial would be too much.
+/// Returns the last line of a tool that tells about an error.
+async fn last_error(
+    mut log: mpsc::Receiver<LogLine>,
+    mut shown: Option<&mut LiveLog>,
+) -> Option<String> {
     let mut error = None;
     while let Some(line) = log.recv().await {
+        if let Some(shown) = &mut shown {
+            shown.add(vec![(line.severity, line.text.clone())]).await;
+        }
         let text = line.text.trim();
         let is_error = line.severity == LogSeverity::Error
             || ["[ERROR]", "Error"]

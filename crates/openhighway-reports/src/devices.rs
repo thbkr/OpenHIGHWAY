@@ -2,7 +2,8 @@
 //!
 //! Quantities have the sign that they have in a device of the n type: they are positive if a
 //! device operates the way it is meant to, also for PMOS and PNP. This is how the compact models
-//! report them, too, with few exceptions.
+//! report them, too, with few exceptions. The source of a MOSFET is the terminal that acts as one, whatever
+//! the netlist calls it: extracted netlists do not know which one was meant.
 
 use openhighway_core::{
     AnalogDeviceType, AnalogOpReport, AnalogOpReportRequest, CoreError, DeviceOpEntry,
@@ -30,6 +31,8 @@ const CORNER_PREFIX: &str = "sim_";
 const TYPICAL_CORNER: &str = "tt_25c";
 /// Saturated transistors closer to the linear region than this are pointed out.
 const LOW_HEADROOM_V: f64 = 0.05;
+/// Terminals that are this close to each other are connected. Leakage alone does not bring them there.
+const TIED_OFF_V: f64 = 1e-9;
 /// Transistors that one warning names at most.
 const MAX_NAMED: usize = 8;
 
@@ -43,18 +46,26 @@ pub struct DeviceTable {
     pub devices: Vec<DeviceOpEntry>,
 }
 
+/// The regions in which a MOSFET does not work as an amplifier or a current source.
+const NON_SATURATED: [OperatingRegion; 3] = [
+    OperatingRegion::Linear,
+    OperatingRegion::Cutoff,
+    OperatingRegion::Subthreshold,
+];
+
 impl DeviceTable {
-    /// MOSFETs in the cutoff or linear region.
+    /// MOSFETs that are not in saturation, which are those that the warnings of the report name.
     pub fn non_saturated(&self) -> u32 {
-        let outside = |device: &&DeviceOpEntry| {
-            is_mosfet(device)
-                && matches!(
-                    device.region,
-                    OperatingRegion::Cutoff | OperatingRegion::Linear
-                )
-        };
+        let outside =
+            |device: &&DeviceOpEntry| is_mosfet(device) && NON_SATURATED.contains(&device.region);
         self.devices.iter().filter(outside).count() as u32
     }
+}
+
+/// Whether all terminals of a MOSFET are connected to each other, like those of a dummy. It has no operating point.
+fn is_tied_off(device: &DeviceOpEntry) -> bool {
+    let is_zero = |voltage: Option<f64>| voltage.is_some_and(|v| v.abs() < TIED_OFF_V);
+    is_mosfet(device) && is_zero(device.vgs_v) && is_zero(device.vds_v)
 }
 
 fn is_mosfet(device: &DeviceOpEntry) -> bool {
@@ -269,19 +280,17 @@ fn mosfet(device: &Parameters, id: f64, known_types: &BTreeMap<String, String>) 
     } else {
         AnalogDeviceType::Nmos
     };
-    let (vgs, vds) = (device.get("vgs"), device.get("vds"));
+    let (vgs, vds) = match (device.get("vgs"), device.get("vds")) {
+        // The terminals have changed places.
+        (vgs, Some(vds)) if vds < 0.0 => (vgs.map(|vgs| vgs - vds), Some(-vds)),
+        voltages => voltages,
+    };
     // The simple models have the sign of the terminal voltage here.
     let von = device.get("von").map(|von| if is_p { -von } else { von });
     let vth = device.get("vth").or(von);
     let vdsat = device.get("vdsat").or(device.get("vdss")).map(f64::abs);
-    // Drain and source change places if the voltage is negative.
-    let swapped = vds.is_some_and(|vds| vds < 0.0);
-    let drive = match (vgs, vds) {
-        (Some(vgs), Some(vds)) if swapped => Some(vgs - vds),
-        _ => vgs,
-    };
-    let overdrive = drive.zip(vth).map(|(vgs, vth)| vgs - vth);
-    let headroom = vds.zip(vdsat).map(|(vds, vdsat)| vds.abs() - vdsat);
+    let overdrive = vgs.zip(vth).map(|(vgs, vth)| vgs - vth);
+    let headroom = vds.zip(vdsat).map(|(vds, vdsat)| vds - vdsat);
     let is_on = overdrive.map(|overdrive| overdrive >= 0.0);
     let region = match (id.abs(), is_on, headroom) {
         (id, _, _) if id < 1e-12 => OperatingRegion::Cutoff,
@@ -292,7 +301,7 @@ fn mosfet(device: &Parameters, id: f64, known_types: &BTreeMap<String, String>) 
         _ => OperatingRegion::Unknown,
     };
     let quantities = Quantities {
-        current: Some(if swapped { -id.abs() } else { id.abs() }),
+        current: Some(id.abs()),
         vgs,
         vds,
         vth,
@@ -302,7 +311,12 @@ fn mosfet(device: &Parameters, id: f64, known_types: &BTreeMap<String, String>) 
         gds: device.get("gds"),
         cgg: device.get("cgg"),
     };
-    entry(device, device_type, region, quantities)
+    let mut entry = entry(device, device_type, region, quantities);
+    if is_tied_off(&entry) {
+        entry.region = OperatingRegion::Unknown;
+        entry.headroom_v = None;
+    }
+    entry
 }
 
 fn bipolar(device: &Parameters, known_types: &BTreeMap<String, String>) -> DeviceOpEntry {
@@ -337,6 +351,16 @@ fn bipolar(device: &Parameters, known_types: &BTreeMap<String, String>) -> Devic
     entry(device, device_type, region, quantities)
 }
 
+fn summarize(mut named: Vec<String>, what: &str) -> Option<String> {
+    let count = named.len();
+    if count > MAX_NAMED {
+        named.truncate(MAX_NAMED);
+        named.push(format!("and {} more", count - MAX_NAMED));
+    }
+    let subject = if count == 1 { "MOSFET" } else { "MOSFETs" };
+    (count > 0).then(|| format!("{count} {subject} {what}: {}.", named.join(", ")))
+}
+
 /// What a designer should look at.
 fn warnings(devices: &[DeviceOpEntry]) -> Vec<String> {
     let mosfets: Vec<&DeviceOpEntry> = devices.iter().filter(|d| is_mosfet(d)).collect();
@@ -346,20 +370,19 @@ fn warnings(devices: &[DeviceOpEntry]) -> Vec<String> {
             d.region == region
                 && limit.is_none_or(|limit| d.headroom_v.is_some_and(|headroom| headroom < limit))
         });
-        let mut named: Vec<String> = affected
+        let named = affected
             .map(|device| match (region, mv(device)) {
                 (OperatingRegion::Cutoff, _) | (_, None) => device.instance.clone(),
                 (_, Some(headroom)) => format!("{} ({headroom})", device.instance),
             })
             .collect();
-        let count = named.len();
-        if count > MAX_NAMED {
-            named.truncate(MAX_NAMED);
-            named.push(format!("and {} more", count - MAX_NAMED));
-        }
-        let subject = if count == 1 { "MOSFET" } else { "MOSFETs" };
-        (count > 0).then(|| format!("{count} {subject} {what}: {}.", named.join(", ")))
+        summarize(named, what)
     };
+    let tied_off = mosfets.iter().filter(|d| is_tied_off(d));
+    let tied_off = summarize(
+        tied_off.map(|device| device.instance.clone()).collect(),
+        "with all terminals connected to each other, as dummies have, not counted",
+    );
     let warnings = [
         list(
             OperatingRegion::Linear,
@@ -377,6 +400,7 @@ fn warnings(devices: &[DeviceOpEntry]) -> Vec<String> {
             Some(LOW_HEADROOM_V),
             "saturated with a headroom of less than 50 mV",
         ),
+        tied_off,
     ];
     warnings.into_iter().flatten().collect()
 }

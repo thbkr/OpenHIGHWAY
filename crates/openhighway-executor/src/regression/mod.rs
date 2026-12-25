@@ -489,23 +489,31 @@ impl Regression {
                     .any(|t| ["module", "interface"].contains(t))
             };
             let unused = coverage.unused().filter(has_modules).map(String::from);
-            Ok((unused.collect::<Vec<_>>(), coverage))
+            let unused: Vec<String> = unused.collect();
+            Ok((unused, coverage))
         });
-        let (unused, coverage) = read.await.unwrap_or_else(|e| {
+        let (mut unused, coverage) = read.await.unwrap_or_else(|e| {
             problem = Some(format!("The coverage could not be read: {e}."));
             (vec![], Coverage::new(&[]))
         });
         let mut warnings: Vec<String> = problem.into_iter().collect();
         warnings.extend(self.missing_coverage());
-        if !unused.is_empty() && !self.covered.is_empty() {
+        if self.covered.is_empty() {
+            // There are no totals that these files could be missing in.
+            unused.clear();
+        }
+        if !unused.is_empty() {
             let names: Vec<&str> = unused.iter().map(String::as_str).collect();
+            let used = coverage.used();
             warnings.push(format!(
-                "No test that counts uses {}, so the totals do not include {}.",
+                "The totals are those of {used} of the {} RTL files of the design. No test that counts uses the other {} ({}), so the coverage of the whole design is lower.",
+                used + names.len(),
+                if names.len() == 1 { "one".into() } else { names.len().to_string() },
                 listed(&names),
-                if names.len() == 1 { "it" } else { "them" }
             ));
         }
-        coverage.summary((!warnings.is_empty()).then(|| warnings.join(" ")))
+        let warning = (!warnings.is_empty()).then(|| warnings.join(" "));
+        coverage.summary(&unused, warning)
     }
 
     /// Why the coverage of some tests is missing.

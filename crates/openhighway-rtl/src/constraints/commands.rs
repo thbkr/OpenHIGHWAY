@@ -85,12 +85,52 @@ pub(super) struct Constraints<'r> {
     pub(super) unknown_objects: BTreeMap<String, u32>,
     /// Lines whose effect cannot be told.
     pub(super) skipped: BTreeSet<(u32, String)>,
+    /// Lines that are not what somebody meant.
+    pub(super) broken: BTreeMap<(u32, String), Broken>,
+}
+
+/// What is wrong with a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Broken {
+    /// Something begins with `#` in the middle of it. OpenSTA stops there, ...
+    Comment,
+    /// ... except for a few commands that only get a warning. They are complete in front of it.
+    TolerableComment,
+    /// It is only an option, because the command that it belongs to ended before.
+    Option,
+    /// `set_clock_groups` without a group. OpenSTA says nothing.
+    NoGroups,
+    /// `set_clock_groups` that does not tell how the groups are related.
+    NoRelation,
 }
 
 /// Options and other arguments of a command.
 struct Arguments<'a> {
     options: Vec<(&'a str, &'a str)>,
     others: Vec<&'a str>,
+}
+
+/// The options of `set_clock_groups`.
+const GROUP_OPTIONS: [&str; 7] = [
+    "-name",
+    "-group",
+    "-comment",
+    "-asynchronous",
+    "-logically_exclusive",
+    "-physically_exclusive",
+    "-allow_paths",
+];
+
+/// Replaces abbreviations of options, which are allowed as long as they are unique.
+fn with_full_options(words: &[String], options: &[&str]) -> Vec<String> {
+    let full = |word: &String| {
+        let mut matching = options.iter().filter(|o| o.starts_with(word.as_str()));
+        match (matching.next(), matching.next()) {
+            (Some(option), None) if word.starts_with('-') => option.to_string(),
+            _ => word.clone(),
+        }
+    };
+    words.iter().map(full).collect()
 }
 
 impl<'a> Arguments<'a> {
@@ -438,6 +478,30 @@ impl<'r> Constraints<'r> {
         self.cover_if_ports(line, name, &to, false);
     }
 
+    fn clock_groups(&mut self, line: u32, name: &str, words: &[String]) {
+        let words = with_full_options(words, &GROUP_OPTIONS);
+        let arguments = Arguments::new(&words, &GROUP_OPTIONS[..3]);
+        let has_relation = GROUP_OPTIONS[3..6]
+            .iter()
+            .any(|option| arguments.get(option).is_some());
+        let groups = arguments.all(&["-group"]);
+        // One group is apart from all other clocks.
+        let has_group = groups.iter().any(|group| !group.trim().is_empty());
+        self.has_groups |= has_relation && has_group;
+        if !has_relation {
+            self.break_at(line, name, Broken::NoRelation);
+        } else if !has_group {
+            self.break_at(line, name, Broken::NoGroups);
+        }
+    }
+
+    /// The first problem of a line counts.
+    fn break_at(&mut self, line: u32, name: &str, broken: Broken) {
+        if self.broken.len() < MAX_NOTES {
+            self.broken.entry((line, name.into())).or_insert(broken);
+        }
+    }
+
     /// Names without `get_ports` may be those of clocks or pins here.
     fn cover_if_ports(&mut self, line: u32, name: &str, lists: &[&str], are_inputs: bool) {
         let known = self.unknown_objects.clone();
@@ -481,7 +545,7 @@ impl Commands for Constraints<'_> {
             "create_generated_clock" => self.create_generated_clock(line, words),
             "set_input_delay" | "set_output_delay" => self.io_delay(line, name, words),
             "set_false_path" | "set_max_delay" => self.exception(line, name, words),
-            "set_clock_groups" => self.has_groups = true,
+            "set_clock_groups" => self.clock_groups(line, name, words),
             // The port has a fixed value, and no timing.
             "set_case_analysis" => {
                 let ports = words.iter().skip(1).flat_map(|list| split(list));
@@ -561,9 +625,33 @@ impl Commands for Constraints<'_> {
             "current_design" | "sizeof_collection" => return None,
             // Loads, transitions and the like do not matter here.
             _ if name.starts_with("set_") => {}
-            _ => return None,
+            _ => {
+                let is_option = |c: char| c.is_ascii_lowercase() || c == '_';
+                let option = name.strip_prefix('-');
+                if option.is_some_and(|o| !o.is_empty() && o.chars().all(is_option)) {
+                    self.break_at(line, name, Broken::Option);
+                }
+                return None;
+            }
         }
         Some(result)
+    }
+
+    fn commented(&mut self, line: u32, name: &str, arguments: &[String]) {
+        let has = |options: &[&str]| {
+            let mut words = arguments.iter();
+            words.any(|word| options.iter().any(|option| word.starts_with(option)))
+        };
+        let is_complete = match name {
+            "set_clock_groups" => has(&["-g"]),
+            "set_false_path" => has(&["-from", "-to", "-through", "-rise", "-fall"]),
+            _ => false,
+        };
+        let broken = match is_complete {
+            true => Broken::TolerableComment,
+            false => Broken::Comment,
+        };
+        self.break_at(line, name, broken);
     }
 
     fn read(&mut self, path: &str) -> Option<String> {

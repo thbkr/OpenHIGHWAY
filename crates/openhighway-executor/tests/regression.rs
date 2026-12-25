@@ -178,6 +178,10 @@ async fn tests_run_at_the_same_time_and_add_up_their_coverage() {
     );
     let mut request = workspace.request(&["tb_a", "tb_b", "tb_exit", "tb_error", "tb_missing"]);
     request.collect_coverage = true;
+    workspace.write("rtl/spare.v", "module spare(input a);\nendmodule\n");
+    workspace.write("rtl/spare_pkg.sv", "package spare_pkg;\nendpackage\n");
+    let spare = ["rtl/spare.v", "rtl/spare_pkg.sv"].map(String::from);
+    request.project.source_files.extend(spare);
     let manager = workspace.manager();
     let mut events = manager.subscribe();
     let started = manager.start_rtl_regression(request).await.unwrap();
@@ -205,15 +209,21 @@ async fn tests_run_at_the_same_time_and_add_up_their_coverage() {
     assert!(!workspace.0.join("arguments").exists());
 
     let coverage = run.coverage.as_ref().unwrap();
-    let [file] = &coverage.files[..] else {
+    let [file, spare] = &coverage.files[..] else {
         panic!("{coverage:?}");
     };
     assert_eq!(file.file_path, "rtl/dut.v");
+    assert_eq!(spare.file_path, "rtl/spare.v");
+    assert_eq!((spare.lines_total, spare.line_pct), (0, 0.0));
+    assert_eq!((coverage.total_lines_hit, coverage.total_lines), (2, 2));
     assert_eq!((file.lines_hit, file.lines_total), (2, 2));
     assert_eq!((coverage.total_toggles_hit, coverage.total_toggles), (1, 2));
     // Those that failed do not count.
     let warning = coverage.warning.as_deref().unwrap();
     assert!(warning.contains("tb/tb_exit.v"), "{warning}");
+    let totals =
+        "1 of the 2 RTL files of the design. No test that counts uses the other one (rtl/spare.v)";
+    assert!(warning.contains(totals), "{warning}");
     let calls = std::fs::read_to_string(workspace.0.join("verilator.calls")).unwrap();
     assert!(
         calls

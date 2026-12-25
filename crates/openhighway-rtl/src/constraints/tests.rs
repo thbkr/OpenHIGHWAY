@@ -327,6 +327,89 @@ fn the_relationship_of_clocks_has_to_be_given() {
 }
 
 #[test]
+fn comments_only_begin_in_front_of_commands() {
+    let dir = Dir::new("comments");
+    let groups = "set_clock_groups -asynchronous -group [get_clocks a] -group [get_clocks b]";
+    let audit = |changed: &str| dir.sdc(&COMPLETE.replace(groups, changed));
+    let error = |response: &SdcAuditResponse, code: &str| {
+        let issue = response.issues.iter().find(|issue| issue.code == code);
+        let issue = issue.unwrap_or_else(|| panic!("{:?}", response.issues));
+        assert!(issue.detail.contains("Line 3"), "{issue:?}");
+        issue.severity == DiagnosticSeverity::Error
+    };
+    for own_line in [
+        format!("{groups} ;# independent"),
+        format!("# {groups} # x\n{groups}"),
+        "set_clock_groups -async -group a -group {b}".to_string(),
+    ] {
+        let response = audit(&own_line);
+        assert_eq!(codes(&response), Vec::<&str>::new(), "{own_line}");
+        assert!(response.passed && !response.missing_clock_groups);
+    }
+    // The groups are gone.
+    for cut in [
+        "set_clock_groups -asynchronous # -group [get_clocks a] -group [get_clocks b]",
+        "set_clock_groups -asynchronous #-group [get_clocks a] -group [get_clocks b]",
+        "set_clock_groups -asynchronous # both \\\n  -group [get_clocks a] -group [get_clocks b]",
+    ] {
+        let response = audit(cut);
+        assert_eq!(
+            codes(&response),
+            ["missing_clock_groups", "misplaced_comment"],
+            "{cut}"
+        );
+        assert!(error(&response, "misplaced_comment"));
+        assert!(!response.passed && response.missing_clock_groups);
+    }
+    let response = audit("set_clock_groups -asynchronous # both\n  -group a -group b");
+    assert!(error(&response, "misplaced_comment"));
+    assert!(codes(&response).contains(&"broken_command"));
+    // OpenSTA takes the groups, and warns.
+    let response = audit(&format!("{groups} # independent"));
+    assert_eq!(codes(&response), ["misplaced_comment"]);
+    assert!(!error(&response, "misplaced_comment") && response.passed);
+    // It does not take a delay.
+    let delay = "set_input_delay 2 -clock a [all_inputs -no_clocks]";
+    let response = dir.sdc(&COMPLETE.replace(delay, &format!("{delay} # outside")));
+    assert_eq!(codes(&response), ["misplaced_comment"]);
+    assert!(!response.passed);
+
+    let response = audit("set_clock_groups -asynchronous");
+    assert!(!error(&response, "incomplete_clock_groups") && response.missing_clock_groups);
+    let response = audit("set_clock_groups -group a -group b");
+    assert!(error(&response, "incomplete_clock_groups") && response.missing_clock_groups);
+    // Other uses of the character.
+    let response = audit(&format!(
+        "{groups} -comment \"# 1\" ; puts # ; set c {{#}} ; set l [split a#b #]"
+    ));
+    assert_eq!(codes(&response), Vec::<&str>::new());
+}
+
+#[test]
+fn the_flow_has_a_default_clock() {
+    let dir = Dir::new("default-clock");
+    dir.write(
+        "rtl/top.sv",
+        "module top (input clk, d, output reg q); always @(posedge clk) q <= d; endmodule\n",
+    );
+    for (backend, key, name) in [
+        ("orfs", "clock_period_ns", "core_clock"),
+        ("librelane", "CLOCK_PERIOD", "clk"),
+    ] {
+        let period = |config: Value| {
+            let response = dir.check(backend, config, None).unwrap();
+            assert_eq!(codes(&response), ["default_constraints"], "{response:?}");
+            assert_eq!(response.defined_clocks[0].name, name);
+            response.defined_clocks[0].period_ns
+        };
+        assert_eq!(period(json!({})), Some(10.0));
+        assert_eq!(period(json!({key: null})), Some(10.0));
+        assert_eq!(period(json!({key: 4.5})), Some(4.5));
+        assert_eq!(period(json!({key: "2.5"})), Some(2.5));
+    }
+}
+
+#[test]
 fn constraints_for_nothing_are_told() {
     let dir = Dir::new("unknown");
     let text = COMPLETE.to_string()

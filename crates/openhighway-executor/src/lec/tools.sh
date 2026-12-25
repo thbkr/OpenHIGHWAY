@@ -24,3 +24,5 @@ find_yosys() {
 }
 find_eqy() { find_program eqy "$(dirname "$yosys")/eqy" /foss/tools/bin/eqy; }
 
+# Yosys comes with it.
+find_abc() { find_program yosys-abc "$(dirname "$yosys")/yosys-abc" /foss/tools/bin/yosys-abc; }

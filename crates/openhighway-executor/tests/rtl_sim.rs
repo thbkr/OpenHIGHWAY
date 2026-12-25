@@ -402,7 +402,10 @@ async fn errors_of_the_testbench_are_failures() {
         let result = manager.run_rtl_sim(request.clone()).await.unwrap();
         assert!(!result.succeeded);
         let error = result.error.unwrap();
-        assert!(error.ends_with("expected 5, got x"), "{error}");
+        assert!(
+            error.contains("ERROR: rtl/tb.v:12: expected 5, got x. "),
+            "{error}"
+        );
     }
 
     printing("0 errors, no warnings");
@@ -749,6 +752,100 @@ async fn gate_level_simulations_use_the_netlist() {
     request.project.top_module = "elsewhere".into();
     let e = error(&request).await;
     assert!(e.contains("does not use the module 'elsewhere'"), "{e}");
+}
+
+const SPECIFY: &str = "`timescale 1ns/10ps
+module lib__inv_1 (A);
+endmodule
+module lib__dff_1 (Q, CLK `ifdef USE_POWER_PINS , VDD `endif );
+`ifndef FUNCTIONAL
+  specify $setuphold (posedge CLK, posedge D, 0, 0, n,,, CLK_delayed, D_delayed); endspecify
+`else
+  buf (Q, CLK);
+`endif
+endmodule
+module lib__dfr_1 (Q, CLK);
+  specify
+    $setuphold (posedge CLK, posedge D, 0, 0, notifier,,, delayed_CLK, delayed_D);
+  endspecify
+endmodule
+";
+
+#[tokio::test]
+async fn cells_that_verilator_cannot_simulate_are_refused() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let mut request = gate_level(&workspace);
+    let netlist = |cell: &str| {
+        let path = ".openhighway-work/p/results/test_pdk/dut/base/1_synth.v";
+        let cells = format!("  lib__inv_1 _0_ (\n    .A(clk));\n  {cell} _1_ (\n    .Q(q));\n");
+        workspace.write(path, &format!("module dut(clk, q);\n{cells}endmodule\n"));
+    };
+    let library = "tools/flow/platforms/test_pdk/verilog/lib.v";
+    workspace.write(library, SPECIFY);
+    workspace.write("tools/version", "Verilator 5.054 2026-11-01");
+    workspace.write_tool("verilator", FAKE_VERILATOR);
+    let run = async |request: &RtlSimRequest| manager.run_rtl_sim(request.clone()).await.unwrap();
+
+    // Without the macro, this one would need the block as well.
+    netlist("lib__dff_1");
+    request.simulator = RtlSimulator::Verilator;
+    request.clean_build = true;
+    let result = run(&request).await;
+    assert!(result.succeeded, "{result:?}");
+    netlist("lib__dfr_1");
+    let result = run(&request).await;
+    let e = result.error.unwrap();
+    assert!(!result.succeeded && result.simulator_used == "verilator");
+    assert!(e.contains("lib__dfr_1") && e.contains("`specify`"), "{e}");
+    assert!(e.contains("Choose Icarus Verilog"), "{e}");
+
+    request.simulator = RtlSimulator::Auto;
+    let result = run(&request).await;
+    assert!(result.succeeded && result.simulator_used == "iverilog");
+    // Verilator does not stand in for it.
+    let failing = "#!/bin/sh\nif [ \"$1\" != -V ]; then echo 'tb.v:1: error: no' >&2; exit 2; fi\n";
+    workspace.write_tool("iverilog", failing);
+    let result = run(&request).await;
+    assert_eq!(result.simulator_used, "iverilog");
+    let e = result.error.unwrap();
+    assert!(e.contains("cannot be compiled: tb.v:1: error: no"), "{e}");
+}
+
+#[tokio::test]
+async fn unknown_values_in_netlists_are_explained() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let mut request = gate_level(&workspace);
+    workspace.write(
+        ".openhighway-work/p/results/test_pdk/dut/base/1_synth.v",
+        "module dut(clk, q);\n  lib__inv_1 _0_ (\n    .A(clk));\nendmodule\n",
+    );
+    let library = "tools/flow/platforms/test_pdk/verilog/lib.v";
+    workspace.write(library, SPECIFY);
+    let simulation = |line: &str| {
+        let script = format!("#!/bin/sh\necho data > openhighway-waves/waves.fst\necho '{line}'\n");
+        workspace.write_tool("vvp", &script);
+    };
+    let run = async |request: &RtlSimRequest| manager.run_rtl_sim(request.clone()).await.unwrap();
+
+    simulation("ERROR: rtl/tb.v:9: sum X045e3da, expected 5045e3da");
+    let e = run(&request).await.error.unwrap();
+    assert!(
+        e.contains("sum X045e3da, expected 5045e3da. The output"),
+        "{e}"
+    );
+    assert!(e.contains("unknown bits ('X045e3da')"), "{e}");
+    assert!(e.contains("registers without a reset"), "{e}");
+    simulation("sum X045e3da");
+    assert_eq!(run(&request).await.error, None);
+    simulation("ERROR: rtl/tb.v:9: sum 0, expected 5045e3da");
+    let e = run(&request).await.error.unwrap();
+    assert!(!e.contains("unknown"), "{e}");
+    simulation("ERROR: rtl/tb.v:9: sum X045e3da, expected 5045e3da");
+    request.sim_mode = SimMode::Rtl;
+    let e = run(&request).await.error.unwrap();
+    assert!(!e.contains("unknown"), "{e}");
 }
 
 /// Runs only where the tools are installed.

@@ -18,6 +18,7 @@ mod package;
 mod pex;
 mod reference;
 mod saved;
+mod technology;
 mod verify;
 mod views;
 
@@ -28,6 +29,7 @@ pub(crate) use saved::{AnalogSignoff, LayoutCheck, analog_signoff};
 
 /// Extraction of large layouts takes long.
 const TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
+const MAX_LAYOUT_BYTES: u64 = 1 << 30;
 
 /// Goes in front of all scripts below.
 const LAYOUT: &str = include_str!("layout.sh");
@@ -90,6 +92,7 @@ impl Layout {
         }
         // Fails if it leads out of the workspace, or is a directory.
         workspace.read_start(&path, 1)?;
+        technology::check(&workspace, &path, &project.pdk)?;
         let mut files = vec![path.clone()];
         if extension == "mag" {
             files.extend(siblings(workspace_root, &path)?);

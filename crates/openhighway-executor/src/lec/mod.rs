@@ -45,8 +45,10 @@ const PROOF_PROBLEM: i32 = 98;
 pub(crate) struct Lec {
     request: LecRequest,
     workspace_root: PathBuf,
-    /// The netlist that someone chose.
+    /// The netlist that someone chose, or the one that the flow has made if that is known already.
     netlist: Option<String>,
+    /// Whether someone chose it. Such a result is no proof about what the flow has made, so it is kept apart.
+    is_custom: bool,
     rtl: RtlOptions,
     /// Commands of Yosys that read the RTL.
     read: String,
@@ -167,7 +169,9 @@ impl Lec {
         let workspace = Workspace::open(&workspace_root)?;
         let is_remote = is_remote(&request.project.target);
         let given = request.netlist_path.as_deref().map(str::trim);
-        let netlist = match given.filter(|path| !path.is_empty()) {
+        let given = given.filter(|path| !path.is_empty());
+        let is_custom = given.is_some();
+        let netlist = match given {
             Some(path) => {
                 let path = workspace.relative_path(path)?;
                 if !is_plain_path(&path) || !path.to_ascii_lowercase().ends_with(".v") {
@@ -176,10 +180,14 @@ impl Lec {
                     )));
                 }
                 // It may be on the server only.
-                if !is_remote && !workspace.locate(&path).is_ok_and(|file| file.is_file()) {
-                    return Err(CoreError::Config(format!(
-                        "there is no netlist '{path}' in the workspace"
-                    )));
+                if !is_remote {
+                    let file = workspace.locate(&path).ok().filter(|file| file.is_file());
+                    let file = file.ok_or_else(|| {
+                        CoreError::Config(format!("there is no netlist '{path}' in the workspace"))
+                    })?;
+                    std::fs::File::open(file).map_err(|e| {
+                        CoreError::Config(format!("the netlist '{path}' cannot be read: {e}"))
+                    })?;
                 }
                 Some(path)
             }
@@ -193,6 +201,7 @@ impl Lec {
         };
         Ok(Self {
             netlist,
+            is_custom,
             rtl,
             read,
             request,
@@ -211,7 +220,12 @@ impl Lec {
 
     /// Path of the report, relative to the workspace.
     fn report(&self) -> String {
-        saved::file(&self.request.project.id, self.request.target_stage, "rpt")
+        saved::file(&self.request.project.id, self.subject(), "rpt")
+    }
+
+    /// The stage whose netlist is compared, if it is the one of the flow.
+    fn subject(&self) -> Option<LecTargetStage> {
+        (!self.is_custom).then_some(self.request.target_stage)
     }
 
     /// Compares them. Mismatches are the result. Fails if the tools cannot do that.
@@ -286,8 +300,11 @@ impl Lec {
             rtl_sha256,
             result: result.clone(),
         };
-        let (root, id) = (self.workspace_root.clone(), project.id.clone());
-        if let Err(e) = blocking(move || saved::save(&root, &id, &saved)).await {
+        let (root, file) = (
+            self.workspace_root.clone(),
+            saved::file(&project.id, self.subject(), "json"),
+        );
+        if let Err(e) = blocking(move || saved::save(&root.join(file), &saved)).await {
             result.detail += &format!(" The result could not be saved: {e}");
         }
         Ok(result)
@@ -416,9 +433,13 @@ impl Lec {
                             )));
                         }
                         NETLIST_PROBLEM => {
-                            return Err(CoreError::Runtime(format!(
-                                "Yosys cannot use the netlist '{netlist}': {because}"
-                            )));
+                            let text =
+                                format!("Yosys cannot use the netlist '{netlist}': {because}");
+                            // A better one can be chosen.
+                            return Err(match self.is_custom {
+                                true => CoreError::Config(text),
+                                false => CoreError::Runtime(text),
+                            });
                         }
                         PROOF_PROBLEM => {
                             return Err(CoreError::Runtime(format!(

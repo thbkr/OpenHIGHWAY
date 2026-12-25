@@ -153,6 +153,7 @@ impl ExecutableBackend for Formula {
             ..DigitalMetrics::default()
         };
         Ok(NodeOutcome {
+            failed: false,
             warnings: false,
             metrics: Some(RunMetrics {
                 digital: Some(digital),

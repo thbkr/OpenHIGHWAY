@@ -15,13 +15,15 @@ use std::collections::BTreeSet;
 use crate::cdc::{ClockTree, clock_tree};
 use crate::preflight::text;
 use crate::scan::read;
-use crate::sdc::platform_time_unit_ns;
+use crate::sdc::{DEFAULT_PERIOD_NS, configured_period, platform_time_unit_ns};
 use crate::top::{clock_names, is_reset_name, module_ports};
-use commands::{Clock, Constraints, Direction, Port};
+use commands::{Broken, Clock, Constraints, Direction, Port};
 use tcl::{Interpreter, join};
 
 /// The constraints that our ORFS backend writes if the project has none of its own.
 const GENERATED_SDC: &str = "constraint.sdc";
+/// The default of both backends.
+const DEFAULT_CLOCK_PORT: &str = "clk";
 /// Names in a text. Lists in the response are complete.
 const MAX_NAMES: usize = 8;
 
@@ -44,7 +46,6 @@ struct Keys {
     extra_constraints: &'static str,
     extra: &'static str,
     clock_port: &'static str,
-    period: &'static str,
 }
 
 /// The constraints of a project.
@@ -67,14 +68,12 @@ pub fn audit_constraints(
             extra_constraints: "SDC_FILE",
             extra: "extra_mk_vars",
             clock_port: "clock_port",
-            period: "clock_period_ns",
         },
         "librelane" => Keys {
             constraints: "PNR_SDC_FILE",
             extra_constraints: "PNR_SDC_FILE",
             extra: "extra_json",
             clock_port: "CLOCK_PORT",
-            period: "CLOCK_PERIOD",
         },
         other => {
             return Err(CoreError::Config(format!(
@@ -161,22 +160,17 @@ fn active(
     }
     // Both flows give one clock to one port, and the same delay to all others.
     let ports = text(project, keys.clock_port);
-    let port = ports.split_whitespace().next().unwrap_or_default();
-    let period: Option<f64> = text(project, keys.period).parse().ok();
-    let period = period.map_or(String::new(), |ns| format!("-period {}", ns / unit_ns));
-    let clock = match port {
-        "" => String::new(),
-        port => {
-            let name = if project.backend_id == "orfs" {
-                "core_clock"
-            } else {
-                port
-            };
-            format!("create_clock -name {{{name}}} {period} [get_ports {{{port}}}]\n")
-        }
+    let port = ports
+        .split_whitespace()
+        .next()
+        .unwrap_or(DEFAULT_CLOCK_PORT);
+    let name = match project.backend_id.as_str() {
+        "orfs" => "core_clock",
+        _ => port,
     };
+    let period = configured_period(project).unwrap_or(DEFAULT_PERIOD_NS) / unit_ns;
     let text = format!(
-        "{clock}set_input_delay 1 [all_inputs -no_clocks]\nset_output_delay 1 [all_outputs]\n"
+        "create_clock -name {{{name}}} -period {period} [get_ports {{{port}}}]\nset_input_delay 1 [all_inputs -no_clocks]\nset_output_delay 1 [all_outputs]\n"
     );
     Ok(Active { path: None, text })
 }
@@ -335,6 +329,56 @@ impl Audit<'_, '_> {
             );
             let title = "Divided clock is not defined";
             add(Warning, "undefined_generated_clock", title, detail, &names);
+        }
+        for ((line, name), broken) in &constraints.broken {
+            const COMMENT: &str = "misplaced_comment";
+            const COMMENT_TITLE: &str = "Comment in the middle of a command";
+            let comment = format!(
+                "Line {line}: '#' only begins a comment in front of a command. In the middle of {name}, it is one more argument"
+            );
+            let (severity, code, title, detail) = match broken {
+                Broken::Comment => (
+                    Error,
+                    COMMENT,
+                    COMMENT_TITLE,
+                    format!(
+                        "{comment}, and what follows it is no part of the constraint. OpenSTA stops there or ignores it. Put the comment into a line of its own, or a ';' in front of it."
+                    ),
+                ),
+                Broken::TolerableComment => (
+                    Warning,
+                    COMMENT,
+                    COMMENT_TITLE,
+                    format!(
+                        "{comment}. OpenSTA only gives a warning, but other tools stop. Put a ';' in front of the comment."
+                    ),
+                ),
+                Broken::Option => (
+                    Error,
+                    "broken_command",
+                    "Line is not a command",
+                    format!(
+                        "Line {line} begins with {name}, which is an option of the command before it. That one ended too early: every line but its last one needs a \\ at its very end, and must have no comment."
+                    ),
+                ),
+                Broken::NoGroups => (
+                    Warning,
+                    "incomplete_clock_groups",
+                    "Clock groups are missing",
+                    format!(
+                        "Line {line}: {name} without -group has no effect. Give each group of related clocks with -group."
+                    ),
+                ),
+                Broken::NoRelation => (
+                    Error,
+                    "incomplete_clock_groups",
+                    "Relationship of the clock groups is missing",
+                    format!(
+                        "Line {line}: {name} needs -asynchronous, -logically_exclusive or -physically_exclusive. OpenSTA stops there."
+                    ),
+                ),
+            };
+            add(severity, code, title, detail, &[]);
         }
         if !constraints.unknown_objects.is_empty() {
             let objects = constraints.unknown_objects.iter();

@@ -14,26 +14,26 @@ pub(crate) struct SavedLec {
     pub(crate) rtl_sha256: Option<String>,
 }
 
-/// Path of a file about a stage, relative to the workspace.
-pub(super) fn file(project_id: &str, stage: LecTargetStage, extension: &str) -> String {
-    let stage = super::stage_name(stage);
-    format!("{}/lec/lec_{stage}.{extension}", work_dir(project_id))
+/// Path of a file about the netlist that the flow has made in a stage, or about one that someone chose if
+/// there is no stage. Relative to the workspace.
+pub(super) fn file(project_id: &str, stage: Option<LecTargetStage>, extension: &str) -> String {
+    let subject = stage.map_or("custom", super::stage_name);
+    format!("{}/lec/lec_{subject}.{extension}", work_dir(project_id))
 }
 
-pub(super) fn save(workspace_root: &Path, project_id: &str, saved: &SavedLec) -> Result<()> {
-    let path = workspace_root.join(file(project_id, saved.result.target_stage, "json"));
+pub(super) fn save(path: &Path, saved: &SavedLec) -> Result<()> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
     Ok(std::fs::write(path, serde_json::to_vec_pretty(saved)?)?)
 }
 
-/// None if there is no result, or it is from another version.
+/// The latest result about the netlist that the flow has made. None if there is none, or it is from another version.
 pub(crate) fn saved_lec(
     workspace_root: &Path,
     project_id: &str,
     stage: LecTargetStage,
 ) -> Option<SavedLec> {
-    let text = std::fs::read(workspace_root.join(file(project_id, stage, "json"))).ok()?;
+    let text = std::fs::read(workspace_root.join(file(project_id, Some(stage), "json"))).ok()?;
     serde_json::from_slice(&text).ok()
 }

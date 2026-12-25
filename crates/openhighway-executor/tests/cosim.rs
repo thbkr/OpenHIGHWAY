@@ -456,7 +456,12 @@ async fn mistakes_in_requests_are_errors() {
         "the circuit has no node nothing",
     )
     .await;
-    fails(&|r| r.vdd_v = 0.0, "the supply").await;
+    fails(
+        &|r| r.vdd_v = 0.0,
+        "the supply (vdd_v) must be positive (> 0 V) and at most 1000 V, not 0 V",
+    )
+    .await;
+    fails(&|r| r.vdd_v = -1.8, "positive (> 0 V)").await;
     fails(&|r| r.vdd_v = f64::NAN, "the supply").await;
     fails(&|r| r.v_il_v = Some(1.5), "must be below").await;
     fails(&|r| r.t_rise_ns = Some(0.0), "the rise time").await;

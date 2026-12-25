@@ -544,6 +544,36 @@ fn pads_are_spread_along_their_edge() {
 }
 
 #[test]
+fn missing_bond_pads_are_reported() {
+    let dir = Dir::new("bondpad");
+    let mut request = request("ihp-sg13g2", supplies());
+    let code = "missing_bondpad_cell".to_string();
+    // The platform of ORFS has them.
+    assert!(!codes(&dir.generate(&request)).contains(&code));
+    request.project.backend_id = "librelane".into();
+    let response = dir.generate(&request);
+    assert!(response.valid);
+    let issue = response.issues.iter().find(|issue| issue.code == code);
+    let message = &issue.unwrap().message;
+    assert!(
+        message.contains("do not have the cell 'bondpad_70x70'"),
+        "{message}"
+    );
+    // In the I/O cells of other PDKs.
+    request.project.pdk = "sky130A".into();
+    assert!(!codes(&dir.generate(&request)).contains(&code));
+    request.project.pdk = "ihp-sg13g2".into();
+    let mut without = request.clone();
+    let pads = plan(&mut without).pads.iter_mut();
+    pads.for_each(|pad| pad.bondpad = false);
+    assert!(!codes(&dir.generate(&without)).contains(&code));
+    let cell =
+        json!({ "name": "bondpad_70x70", "lef_path": "ip/pad.lef", "gds_path": "ip/pad.gds" });
+    request.project.macros = vec![serde_json::from_value(cell).unwrap()];
+    assert!(!codes(&dir.generate(&request)).contains(&code));
+}
+
+#[test]
 fn rails_of_sky130_are_connected_where_there_is_space() {
     let dir = Dir::new("bridges");
     let mut pads = supplies();

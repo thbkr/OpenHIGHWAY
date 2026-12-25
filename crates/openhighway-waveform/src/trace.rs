@@ -91,8 +91,21 @@ fn first(range: Range<usize>, holds: impl Fn(usize) -> bool) -> usize {
     low
 }
 
+/// The values of a signal, digital or analog.
+pub(crate) enum Trace {
+    Digital(DigitalTrace),
+    Analog(AnalogTrace),
+}
+
 /// Changes of a digital signal.
-pub(crate) struct DigitalTrace {
+pub(crate) enum DigitalTrace {
+    Recorded(Recorded),
+    /// Positions and new values.
+    Values(Vec<(f64, String)>),
+}
+
+/// A signal of a VCD or FST file.
+pub(crate) struct Recorded {
     signal: Signal,
     /// Positions that the signal refers to.
     times: Arc<Vec<f64>>,
@@ -100,7 +113,7 @@ pub(crate) struct DigitalTrace {
     changes: Option<Vec<u32>>,
 }
 
-impl DigitalTrace {
+impl Recorded {
     pub(crate) fn new(signal: Signal, times: Arc<Vec<f64>>) -> Self {
         let indices = signal.time_indices();
         let value = |i: usize| signal.data().get_value_at(i);
@@ -167,6 +180,39 @@ impl DigitalTrace {
             y.push(last);
         }
         (x, y)
+    }
+}
+
+impl DigitalTrace {
+    /// Values that follow each other at ascending positions.
+    pub(crate) fn from_values(mut values: Vec<(f64, String)>) -> Self {
+        // Only the last one of several at the same position can be seen.
+        values.reverse();
+        values.dedup_by(|a, b| a.0 == b.0);
+        values.reverse();
+        values.dedup_by(|a, b| a.1 == b.1);
+        Self::Values(values)
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Recorded(signal) => signal.len(),
+            Self::Values(values) => values.len(),
+        }
+    }
+
+    fn x(&self, i: usize) -> f64 {
+        match self {
+            Self::Recorded(signal) => signal.x(i),
+            Self::Values(values) => values[i].0,
+        }
+    }
+
+    fn value(&self, i: usize) -> String {
+        match self {
+            Self::Recorded(signal) => signal.value(i),
+            Self::Values(values) => values[i].1.clone(),
+        }
     }
 
     /// The closest transition before or after a position, which does not count itself.

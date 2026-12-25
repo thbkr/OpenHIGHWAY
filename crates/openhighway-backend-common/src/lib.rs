@@ -4,9 +4,11 @@
 use openhighway_core::{CoreError, LogSeverity, ProjectManifest, Result, RunMetrics};
 use openhighway_executor::ExecContext;
 
+mod instances;
 mod power;
 mod settings;
 
+pub use instances::{INSTANCE_COUNTS_KEY, InstanceCounts, log_instance_counts};
 pub use openhighway_viz_core::{
     Area, Chip, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins,
     macro_references, other_pins, padring_problem, placed_macros, powered_macros,

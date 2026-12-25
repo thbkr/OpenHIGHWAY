@@ -392,7 +392,7 @@ async fn layouts_become_macros() {
         .await
         .unwrap();
     assert_eq!((made.width_um, made.height_um), (20.0, 10.0));
-    assert_eq!(made.gds_path, "macros/stage/stage.gds");
+    assert_eq!(made.gds_path, "macros/p_stage/stage.gds");
     // The corner is at (0, 0), like that of the abstract view, and LibreLane needs an outline.
     let expected = gds(0, &[[68, 20], [235, 4]]);
     assert_eq!(
@@ -415,7 +415,7 @@ async fn layouts_become_macros() {
     let reference = &made.macro_reference;
     assert_eq!(
         reference.lib_path.as_deref(),
-        Some("macros/stage/stage.lib")
+        Some("macros/p_stage/stage.lib")
     );
     let power = reference.power.as_ref().unwrap();
     assert_eq!(
@@ -466,8 +466,8 @@ async fn layouts_become_macros() {
             .collect::<Vec<_>>(),
         lib.lines().skip(1).collect::<Vec<_>>()
     );
-    assert!(workspace.0.join("macros/stage/stage.lib.bak").exists());
-    assert!(!workspace.0.join("macros/stage/stage.bb.v.bak").exists());
+    assert!(workspace.0.join("macros/p_stage/stage.lib.bak").exists());
+    assert!(!workspace.0.join("macros/p_stage/stage.bb.v.bak").exists());
     let calls = workspace.read("calls");
     assert!(
         calls.contains("|||1\n") && calls.contains("VSS|||\n"),
@@ -478,8 +478,50 @@ async fn layouts_become_macros() {
         output_dir: Some("ip/analog".into()),
         ..workspace.package()
     };
-    let made = manager.package_analog_macro(elsewhere).await.unwrap();
+    let made = manager
+        .package_analog_macro(elsewhere.clone())
+        .await
+        .unwrap();
     assert_eq!(made.lef_path, "ip/analog/stage.lef");
+
+    // Another project with a macro of the same name does not replace it by default, ...
+    let renamed = |w: &String| w.contains("another macro at the same place");
+    let lib = workspace.read(&made.lib_path);
+    let mut other = workspace.package();
+    other.project.id = "q".into();
+    let made = manager.package_analog_macro(other.clone()).await.unwrap();
+    assert_eq!(made.gds_path, "macros/q_stage/stage.gds");
+    assert!(!made.warnings.iter().any(renamed), "{:?}", made.warnings);
+    // ... and the earlier one is kept otherwise.
+    other.output_dir = elsewhere.output_dir.clone();
+    let made = manager.package_analog_macro(other).await.unwrap();
+    assert!(made.warnings.iter().any(renamed), "{:?}", made.warnings);
+    assert_eq!(workspace.read("ip/analog/stage.lib.bak"), lib);
+    for name in ["stage.lef.bak", "stage.gds.bak", "stage.bb.v.bak"] {
+        assert!(workspace.0.join("ip/analog").join(name).exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn layouts_of_other_pdks_are_refused() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let layers = [[1, 0], [5, 0], [6, 0], [8, 0]];
+    std::fs::write(workspace.0.join("layout/stage.gds"), gds(0, &layers)).unwrap();
+    let package = manager.package_analog_macro(workspace.package()).await;
+    let verify = manager.run_analog_verify(workspace.verify()).await;
+    let pex = manager
+        .extract_analog_pex(workspace.pex(PexMode::COnly))
+        .await;
+    for error in [package.unwrap_err(), verify.unwrap_err(), pex.unwrap_err()] {
+        let CoreError::Config(text) = error else {
+            panic!("{error:?}");
+        };
+        assert!(
+            text.contains("was drawn for another PDK") && text.contains("4 layers of ihp-sg13g2"),
+            "{text}"
+        );
+    }
 }
 
 #[tokio::test]

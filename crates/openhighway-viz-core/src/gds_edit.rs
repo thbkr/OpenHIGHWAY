@@ -21,6 +21,23 @@ pub struct MacroGdsEdit<'a> {
     pub keep_dates: bool,
 }
 
+/// Layers and datatypes of all shapes in a GDSII file. Labels do not count.
+pub fn gds_layers(gds: &[u8]) -> Result<BTreeSet<[u16; 2]>> {
+    let mut records = Records::open(gds)?;
+    let mut layers = BTreeSet::new();
+    let mut layer = 0;
+    loop {
+        match records.next()? {
+            record::LAYER => layer = records.u16()?,
+            record::DATATYPE | record::BOXTYPE => {
+                layers.insert([layer, records.u16()?]);
+            }
+            record::ENDLIB => return Ok(layers),
+            _ => {}
+        }
+    }
+}
+
 /// Edits a cell of a GDSII file.
 pub fn edit_macro_gds(mut gds: Vec<u8>, edit: &MacroGdsEdit) -> Result<Vec<u8>> {
     let cell = edit.cell;

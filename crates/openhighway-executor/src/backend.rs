@@ -16,9 +16,11 @@ use crate::macro_stubs::{MacroModule, macro_modules};
 use crate::run::blocking;
 use crate::script::tool_root;
 
-/// Result of a node that ran to completion. Failures are reported as `Err` instead.
+/// Result of a node that ran to completion. Failures are reported as `Err` instead, unless they leave results.
 #[derive(Debug, Default)]
 pub struct NodeOutcome {
+    /// Marks the node `Failed` although it has metrics. It has logged the reason.
+    pub failed: bool,
     /// Marks the node `SucceededWithWarnings`, e.g. for remaining DRC or timing violations.
     pub warnings: bool,
     /// Metrics known after this node; merged into the metrics of the run.

@@ -391,6 +391,90 @@ fn nested_sweeps_become_one_curve_each() {
 }
 
 #[test]
+fn co_simulations_have_digital_signals() {
+    // Two bits that change at 1 ns and 3 ns, with edges of 0.2 ns, and the circuit that they drive.
+    let samples = [
+        (0.0, 0.0, 0.0),
+        (1.0, 0.0, 0.0),
+        (1.1, 0.5, 0.5),
+        (1.2, 1.0, 1.0),
+        (3.0, 1.0, 1.0),
+        (3.1, 1.0, 0.5),
+        (3.2, 1.0, 0.0),
+        (5.0, 1.0, 0.0),
+    ];
+    let raw = |title: &str| {
+        let mut text = format!(
+            "Title: {title}\nDate: today\nPlotname: Transient Analysis\nFlags: real\n\
+             No. Variables: 5\nNo. Points: {}\nVariables:\n\t0\ttime\ttime\n\t1\tdig_code\tnotype\n\
+             \t2\tv(dac)\tvoltage\n\t3\tv(dig_code_0)\tvoltage\n\t4\tv(dig_code_1)\tvoltage\nValues:\n",
+            samples.len()
+        );
+        for (i, (time, low, high)) in samples.iter().enumerate() {
+            let (time, code, dac) = (time * 1e-9, low + 2.0 * high, 0.9 * high);
+            text += &format!("{i}\t{time:e}\n\t{code}\n\t{dac}\n\t{low}\n\t{high}\n");
+        }
+        text
+    };
+    let ws = TestWorkspace::new("cosim");
+    ws.write(
+        "cosim.raw",
+        raw("* Mixed-signal co-simulation of 'sar' and tb.spice"),
+    );
+    ws.write("other.raw", raw("* an amplifier"));
+    let store = ws.store();
+    let info = store.describe("cosim.raw").unwrap();
+    let kinds: Vec<_> = info
+        .signals
+        .iter()
+        .map(|s| (s.name.as_str(), s.domain, s.kind, s.bit_width))
+        .collect();
+    use {SignalKind::*, WaveformDomain::*};
+    let expected = [
+        ("dig_code", Digital, Wire, 2),
+        ("v(dac)", Analog, Voltage, 1),
+        ("v(dig_code_0)", Digital, Wire, 1),
+        ("v(dig_code_1)", Digital, Wire, 1),
+    ];
+    assert_eq!(kinds, expected);
+    let (initial, transitions) = digital(query(
+        &store,
+        "cosim.raw",
+        "tran1.dig_code",
+        info.x_bounds,
+        512,
+    ));
+    assert_eq!(initial, None);
+    let ns = info.x_bounds[1] / 5.0;
+    let expected = [(0.0, "00", false), (1.0, "11", false), (3.0, "01", false)];
+    assert_eq!(transitions.len(), expected.len());
+    for ((x, value, multi), expected) in transitions.iter().zip(expected) {
+        assert_eq!((x / ns).round(), expected.0);
+        assert_eq!((value.as_str(), *multi), (expected.1, expected.2));
+    }
+    let edge = |signal_id: &str, from: f64, direction| {
+        let request = WaveformEdgeRequest {
+            document_id: "cosim.raw".into(),
+            signal_id: signal_id.into(),
+            from_x: from * ns,
+            direction,
+        };
+        let edge = store.find_edge(&request).unwrap();
+        (edge.x.map(|x| (x / ns).round()), edge.value)
+    };
+    let next = edge("tran1.dig_code", 1.5, EdgeDirection::Next);
+    assert_eq!(next, (Some(3.0), Some("01".into())));
+    let previous = edge("tran1.v(dig_code_0)", 4.0, EdgeDirection::Prev);
+    assert_eq!(previous, (Some(1.0), Some("1".into())));
+    let last = edge("tran1.v(dig_code_0)", 1.5, EdgeDirection::Next);
+    assert_eq!(last, (None, None));
+
+    // The same names in a circuit without RTL mean nothing.
+    let info = store.describe("other.raw").unwrap();
+    assert!(info.signals.iter().all(|s| s.domain == Analog));
+}
+
+#[test]
 fn unfinished_raw_files_show_what_is_there() {
     let ws = TestWorkspace::new("unfinished");
     let complete = std::fs::read(ws.0.join("mixed.raw")).unwrap();

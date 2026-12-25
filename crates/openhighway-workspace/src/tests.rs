@@ -901,6 +901,43 @@ fn cleaning_keeps_the_history() {
     assert!(fixture.root.join(".openhighway-work/p2/config.mk").exists());
 }
 
+#[test]
+fn trials_of_the_auto_tuner_go_with_the_history() {
+    let fixture = Fixture::new();
+    let clean = |id, keep| clean_work_dir(&fixture.root, id, keep).unwrap();
+    let time = "20251225T091500123";
+    let trial = |id: &str, index: u32| work_dir(&format!("{id}-tune-{time}-7-{index}"));
+    // The id of the second project has a hash in the names of its directories.
+    let trials = [trial("p", 1), trial("p", 12), trial("my chip", 1)];
+    let others = [
+        work_dir("p2"),
+        trial("p2", 1),
+        // Belong to other projects, although their names start alike.
+        trial("p-tune", 1),
+        work_dir("p-tune-1"),
+        work_dir("p-tune-up-1-2"),
+        work_dir(&format!("p-tune-{time}-7-1-copy")),
+        // Not the directory of the project `my chip`.
+        trial("my_chip", 1),
+        // Not trials of the tuner.
+        work_dir(&format!("p-sweep-{time}-7-1")),
+    ];
+    for path in trials.iter().chain(&others) {
+        fixture.put(&format!("{path}/6_final.gds"), "12345");
+    }
+    let exists = |path: &String| fixture.root.join(path).exists();
+    assert_eq!(clean("p", true).removed_bytes, 0);
+    assert!(trials.iter().all(exists));
+    // Even if there is nothing else.
+    assert_eq!(clean("p", false).removed_bytes, 10);
+    assert_eq!(trials.each_ref().map(exists), [false, false, true]);
+    assert_eq!(clean("my chip", false).removed_bytes, 5);
+    assert!(!exists(&trials[2]));
+    for path in &others {
+        assert!(exists(path), "{path}");
+    }
+}
+
 #[cfg(not(windows))]
 #[test]
 fn file_managers_never_open_the_file_itself() {

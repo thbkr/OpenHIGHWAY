@@ -4,7 +4,7 @@ use openhighway_core::{
     CoreError, DiagnosticSeverity, FloorplanIssue, FloorplanValidationResponse, MacroReference,
     PinEdge, ProjectManifest,
 };
-use openhighway_rtl::{has_own_connections, placement_problems};
+use openhighway_rtl::{has_own_connections, place_origins, placement_problems};
 use openhighway_workspace::{Workspace, macro_size};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -60,6 +60,12 @@ pub fn validate_floorplan(
     project: &ProjectManifest,
 ) -> FloorplanValidationResponse {
     let mut issues = Issues::default();
+    // As a run places its macros.
+    let mut project = project.clone();
+    for problem in place_origins(workspace, &mut project) {
+        issues.add(problem.severity, problem.code, None, problem.message);
+    }
+    let project = &project;
     let sizes = macro_sizes(workspace, project, &mut issues);
 
     let plan = project.floorplan.as_ref();

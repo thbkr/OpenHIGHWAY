@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::columns::{Column, Columns, Part, Samples, ascending, is_logarithmic, runs};
+use crate::cosim::{Logic, Names};
 use crate::units::{scale, time_unit};
 
 struct Variable {
@@ -19,6 +20,7 @@ enum Values {
 }
 
 struct Plot {
+    title: String,
     /// Like ngspice calls it: `tran1`, `ac1`, ...
     name: String,
     variables: Vec<Variable>,
@@ -147,6 +149,22 @@ impl Plot {
         }
     }
 
+    /// The samples of a variable that is a digital signal of a co-simulation.
+    fn logic(&self, names: &Names, name: &str) -> Option<Vec<Arc<Vec<f64>>>> {
+        let bits = match names.logic(name)? {
+            Logic::Bit => vec![name.to_string()],
+            Logic::Bus(bits) => bits,
+        };
+        let samples = bits.iter().map(|bit| {
+            let i = self.variables.iter().position(|v| v.name == *bit)?;
+            match &self.values[i] {
+                Values::Real(values) => Some(Arc::clone(values)),
+                Values::Complex(_) => None,
+            }
+        });
+        samples.collect()
+    }
+
     /// Adds all variables over the first one.
     fn sweep(&self, x: &[f64], signals: &mut Vec<Column>) {
         let indices: Vec<f64>;
@@ -157,6 +175,11 @@ impl Plot {
                 (&indices[..], vec![0..x.len()])
             }
         };
+        let names = self.variables.iter().map(|v| v.name.as_str()).collect();
+        let names = match self.variables[0].quantity.as_str() {
+            "time" if runs.len() == 1 => Names::new(&self.title, names),
+            _ => None,
+        };
         for (i, run) in runs.iter().enumerate() {
             let suffix = if runs.len() > 1 {
                 format!(" [{}]", i + 1)
@@ -164,38 +187,48 @@ impl Plot {
                 String::new()
             };
             let run_x = Arc::new(ascending(x, x, run));
-            let mut add = |variable: &Variable, name: String, unit: Option<&str>, y| {
+            let column = |variable: &Variable, name: String, unit: Option<&str>, y| {
                 let mut info = self.info(variable, name + &suffix);
                 if let Some(unit) = unit {
                     info.unit = Some(unit.into());
                     info.kind = SignalKind::Other;
                 }
                 let x = Arc::clone(&run_x);
-                signals.push(Column { info, x, y });
+                Column { info, x, y }
             };
             for (variable, values) in self.variables.iter().zip(&self.values).skip(1) {
                 let name = &variable.name;
+                if let Some(bits) = names.as_ref().and_then(|names| self.logic(names, name)) {
+                    let info = self.info(variable, name.clone());
+                    let bits = bits.iter().map(|volts| Arc::new(ascending(volts, x, run)));
+                    let bits: Vec<_> = bits.collect();
+                    signals.push(Column {
+                        info: WaveformSignalInfo {
+                            bit_width: bits.len() as u32,
+                            kind: SignalKind::Wire,
+                            domain: WaveformDomain::Digital,
+                            unit: None,
+                            ..info
+                        },
+                        x: Arc::clone(&run_x),
+                        y: Samples::Logic(bits),
+                    });
+                    continue;
+                }
                 match values {
                     Values::Real(values) => {
                         let y = Samples::Real(Arc::new(ascending(values, x, run)));
-                        add(variable, name.clone(), None, y);
+                        signals.push(column(variable, name.clone(), None, y));
                     }
                     Values::Complex(values) => {
                         let y = Arc::new(ascending(values, x, run));
                         let part = |part| Samples::Complex(part, Arc::clone(&y));
-                        add(variable, name.clone(), None, part(Part::Magnitude));
-                        add(
-                            variable,
-                            format!("db({name})"),
-                            Some("dB"),
-                            part(Part::Decibel),
-                        );
-                        add(
-                            variable,
-                            format!("phase({name})"),
-                            Some("deg"),
-                            part(Part::Phase),
-                        );
+                        let (db, phase) = (format!("db({name})"), format!("phase({name})"));
+                        signals.extend([
+                            column(variable, name.clone(), None, part(Part::Magnitude)),
+                            column(variable, db, Some("dB"), part(Part::Decibel)),
+                            column(variable, phase, Some("deg"), part(Part::Phase)),
+                        ]);
                     }
                 }
             }
@@ -278,7 +311,7 @@ impl<'a> Reader<'a> {
 
     /// The next plot with the name of its analysis. None at the end of the file.
     fn plot(&mut self) -> Result<Option<(String, Plot)>> {
-        let mut name = String::new();
+        let (mut title, mut name) = (String::new(), String::new());
         let (mut complex, mut count, mut points) = (false, 0usize, 0usize);
         let mut variables: Vec<Variable> = Vec::new();
         let binary = loop {
@@ -299,6 +332,7 @@ impl<'a> Reader<'a> {
                 number.map_err(|_| invalid(format!("'{key}' is not a number")))
             };
             match key.to_ascii_lowercase().as_str() {
+                "title" => title = value.into(),
                 "plotname" => name = value.into(),
                 "flags" => {
                     let flags: Vec<&str> = value.split_whitespace().collect();
@@ -347,6 +381,7 @@ impl<'a> Reader<'a> {
             }
         });
         let plot = Plot {
+            title,
             name: String::new(),
             values: values.collect(),
             variables,

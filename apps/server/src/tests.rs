@@ -83,6 +83,52 @@ async fn post_json(app: &Router, path: &str, body: Value) -> (StatusCode, Value)
     (status, serde_json::from_slice(&bytes).unwrap_or_default())
 }
 
+#[tokio::test]
+async fn requests_that_do_not_fit_are_answered_with_json() {
+    let app = app();
+    let send = async |request: Request| {
+        let response = app.clone().oneshot(request).await.unwrap();
+        let (parts, body) = response.into_parts();
+        let bytes = axum::body::to_bytes(body, usize::MAX).await.unwrap();
+        let length = parts.headers.get(header::CONTENT_LENGTH);
+        assert!(length.is_none_or(|length| length == bytes.len().to_string().as_str()));
+        assert_eq!(parts.headers[header::CONTENT_TYPE], "application/json");
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        (parts.status, body["error"].as_str().unwrap().to_string())
+    };
+    let post = |path: &str, kind: Option<&str>, body: &str| {
+        let request = kind.into_iter().fold(Request::post(path), |request, kind| {
+            request.header(header::CONTENT_TYPE, kind)
+        });
+        request.body(Body::from(body.to_string())).unwrap()
+    };
+    let json = Some("application/json");
+    // One route of each kind of module.
+    for path in [
+        "/api/flow/run",
+        "/api/digital/lec",
+        "/api/analog/monte-carlo/start",
+        "/api/ams/cosim",
+    ] {
+        let (status, error) = send(post(path, json, "{\"project\": {\"id\": 7}}")).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}");
+        assert!(
+            error.contains("invalid type: integer `7`"),
+            "{path}: {error}"
+        );
+        let (status, error) = send(post(path, json, "{")).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        assert!(error.contains("EOF"), "{path}: {error}");
+        let (status, error) = send(post(path, None, "{}")).await;
+        assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{path}");
+        assert!(error.contains("application/json"), "{path}: {error}");
+    }
+    let request = Request::get("/api/analog/monte-carlo");
+    let (status, error) = send(request.body(Body::empty()).unwrap()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(error.contains("project_id"), "{error}");
+}
+
 async fn serve(app: Router) -> SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

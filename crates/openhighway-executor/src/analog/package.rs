@@ -9,7 +9,7 @@ use openhighway_rtl::macro_pins::{Pin, classify, listed, verilog};
 use openhighway_viz_core::{
     MacroGdsEdit, edit_macro_gds, inspect_macro_lef, is_pin_name, remove_empty_cells,
 };
-use openhighway_workspace::{Workspace, is_plain_path, pin_shapes};
+use openhighway_workspace::{ProjectDirs, Workspace, is_plain_path, pin_shapes};
 use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::reference::Reference;
 use super::views::{Cell, annotate_lef, liberty};
-use super::{Layout, UNSUPPORTED, cell_name, fetch, is_supported};
+use super::{Layout, MAX_LAYOUT_BYTES, UNSUPPORTED, cell_name, fetch, is_supported};
 use crate::live_log::LiveLog;
 use crate::pdk::foundry_name;
 use crate::run::blocking;
@@ -29,7 +29,6 @@ const DIR: &str = "package";
 const PACKAGE: (&str, &str) = (include_str!("package.sh"), "Magic");
 
 const DEFAULT_LEAKAGE_MW: f64 = 0.1;
-const MAX_LAYOUT_BYTES: u64 = 1 << 30;
 
 /// A checked request.
 #[derive(Clone)]
@@ -91,7 +90,11 @@ impl Package {
                     )));
                 }
             },
-            None => format!("macros/{name}/{name}"),
+            // Projects of the same workspace may have macros with the same name.
+            None => {
+                let dirs = ProjectDirs::find(&workspace, &project.id, &project.source_files)?;
+                format!("{}/{name}", dirs.generated_file("macros", name))
+            }
         };
         Ok(Self {
             request,
@@ -139,6 +142,35 @@ impl Package {
         let mut response = blocking(move || own.write(&made, &ports)).await?;
         response.duration_ms = start.elapsed().as_millis() as u64;
         Ok(response)
+    }
+
+    /// Another project may have a macro at the same place, or somebody may have made one by hand. Its files
+    /// get other names, and the warning tells which.
+    fn keep_others(&self, workspace: &Workspace) -> Result<Option<String>> {
+        let path = |extension: &str| format!("{}.{extension}", self.output);
+        let first_line = |extension: &str| {
+            let start = workspace.read_start(&path(extension), 4096).ok()?;
+            let text = String::from_utf8_lossy(&start).into_owned();
+            Some(text.lines().next().unwrap_or_default().to_string())
+        };
+        let (id, layout) = (&self.request.project.id, self.layout.path.as_str());
+        let mut signed = ["bb.v", "lib"].into_iter().filter_map(first_line);
+        if signed.any(|line| is_own(&line, id, layout)) {
+            return Ok(None);
+        }
+        let mut kept = Vec::new();
+        for path in ["lef", "gds", "lib", "bb.v"].map(path) {
+            if path != layout && workspace.read_start(&path, 1).is_ok() {
+                workspace.keep(&path)?;
+                kept.push(path);
+            }
+        }
+        Ok((!kept.is_empty()).then(|| {
+            format!(
+                "There was another macro at the same place, which project '{id}' has not made. Its files {} were renamed to '.bak'. If another project uses it, choose another output directory for this one, and give the files their names back.",
+                listed(&kept)
+            )
+        }))
     }
 
     /// Writes all files of the macro.
@@ -191,12 +223,14 @@ impl Package {
             ));
         }
         let edited = edit_macro_gds(clean.gds, &edit)?;
-        if gds_path != self.layout.path {
-            workspace.write_bytes(&gds_path, &edited, true)?;
-        } else if edited != gds {
+        if gds_path == self.layout.path && edited != gds {
             return Err(CoreError::Config(format!(
                 "the macro would replace its own layout '{gds_path}' by one with another origin or outline, or without its empty cells. Choose another output directory"
             )));
+        }
+        warnings.extend(self.keep_others(&workspace)?);
+        if gds_path != self.layout.path {
+            workspace.write_bytes(&gds_path, &edited, true)?;
         }
 
         let lef = String::from_utf8_lossy(&workspace.read_start(&made.lef, MAX_LAYOUT_BYTES)?)
@@ -230,7 +264,7 @@ impl Package {
             (&verilog_path, ["//", ""], verilog(name, &pins, &[])),
             (&lib_path, ["/*", " */"], liberty(&cell, &pins)),
         ] {
-            let text = signed(comment, layout, &text);
+            let text = signed(comment, layout, &self.request.project.id, &text);
             warnings.extend(replace(&workspace, path, &text)?);
         }
         let outputs = pins.iter().filter(|pin| {
@@ -273,6 +307,21 @@ impl Package {
     }
 }
 
+/// Whether the first line of a generated file belongs to a project, or to a layout if it was written by a
+/// version that did not name the project.
+fn is_own(first_line: &str, project_id: &str, layout: &str) -> bool {
+    match first_line.split_once(" for project ") {
+        Some((_, rest)) => rest.starts_with(&format!("{}, checksum ", quoted(project_id))),
+        None => first_line.contains(&format!(" from {layout}, checksum ")),
+    }
+}
+
+/// In one line, and without an end of the comment.
+fn quoted(project_id: &str) -> String {
+    let id = project_id.replace(|c: char| c.is_control() || "'*/".contains(c), "_");
+    format!("'{id}'")
+}
+
 fn parse_origin(text: &str) -> Option<[f64; 2]> {
     let mut numbers = text.split_whitespace().map(str::parse);
     Some([numbers.next()?.ok()?, numbers.next()?.ok()?])
@@ -305,9 +354,11 @@ fn checksum(text: &str) -> String {
 }
 
 /// Generated text with a comment in front that tells whether someone has changed it since.
-fn signed([start, end]: [&str; 2], layout: &str, text: &str) -> String {
-    let checksum = checksum(text);
-    format!("{start} Generated by OpenHIGHWAY from {layout}, checksum {checksum}{end}\n{text}")
+fn signed([start, end]: [&str; 2], layout: &str, project_id: &str, text: &str) -> String {
+    let (project, checksum) = (quoted(project_id), checksum(text));
+    format!(
+        "{start} Generated by OpenHIGHWAY from {layout} for project {project}, checksum {checksum}{end}\n{text}"
+    )
 }
 
 fn is_as_generated(file: &[u8]) -> bool {
@@ -443,12 +494,30 @@ mod tests {
 
     #[test]
     fn changes_of_users_are_noticed() {
-        let file = signed(["/*", " */"], "a.gds", "library (a) {\n}\n");
-        assert!(file.starts_with("/* Generated by OpenHIGHWAY from a.gds, checksum "));
+        let file = signed(["/*", " */"], "a.gds", "p", "library (a) {\n}\n");
+        assert!(
+            file.starts_with("/* Generated by OpenHIGHWAY from a.gds for project 'p', checksum ")
+        );
         assert!(is_as_generated(file.as_bytes()));
         assert!(is_as_generated(file.replace("a.gds", "b.gds").as_bytes()));
         assert!(!is_as_generated(file.replace("(a)", "(b)").as_bytes()));
         assert!(!is_as_generated(b""));
+    }
+
+    #[test]
+    fn macros_belong_to_a_project() {
+        for id in ["p", "it's a */ project\n"] {
+            let file = signed(["/*", " */"], "a.gds", id, "library (a) {\n}\n");
+            assert_eq!(file.matches("*/").count(), 1);
+            let line = file.lines().next().unwrap();
+            assert!(is_own(line, id, "b.gds"), "{line}");
+            assert!(!is_own(line, "other", "a.gds"), "{line}");
+        }
+        // Of earlier versions.
+        let line = "// Generated by OpenHIGHWAY from ip/a.gds, checksum 0123456789abcdef";
+        assert!(is_own(line, "p", "ip/a.gds"));
+        assert!(!is_own(line, "p", "a.gds"));
+        assert!(!is_own("module stage (", "p", "a.gds"));
     }
 
     #[test]

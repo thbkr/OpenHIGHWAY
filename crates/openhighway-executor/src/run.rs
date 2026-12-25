@@ -4,8 +4,11 @@ use openhighway_core::{
     ProjectManifest, Result, RunMetrics, RunRecord,
 };
 use openhighway_reports::key_reports;
+use openhighway_rtl::{MacroProblem, place_origins};
 use openhighway_runtime::ExecutionRuntime;
-use openhighway_workspace::{OUTPUTS_DIR, RunLog, save_outputs, stage_checkpoints, work_dir};
+use openhighway_workspace::{
+    OUTPUTS_DIR, RunLog, Workspace, save_outputs, stage_checkpoints, work_dir,
+};
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -59,6 +62,7 @@ impl Run {
     /// Runs all planned waves. Returns the record of the run for the caller to publish.
     pub(crate) async fn execute(mut self) -> RunRecord {
         let started_at = Utc::now();
+        let unused_origins = self.place_origins().await;
         let planned: HashSet<&String> = self.waves.iter().flatten().collect();
         for node in &mut self.graph.nodes {
             // Nodes outside the requested subgraph stay `Pending`.
@@ -72,6 +76,17 @@ impl Run {
             run_id: run.run_id.clone(),
             graph: run.graph.clone(),
         });
+        let lines = unused_origins.into_iter().map(|problem| LogLine {
+            seq: 0,
+            timestamp: Utc::now(),
+            node_id: None,
+            severity: LogSeverity::Warning,
+            text: format!("{}.", problem.message),
+        });
+        let lines: Vec<LogLine> = lines.collect();
+        if !lines.is_empty() {
+            log.add(&run.hub, &run.run_id, lines).await;
+        }
 
         let ready = match run.prepare(&log).await {
             Ok(()) => true,
@@ -111,6 +126,21 @@ impl Run {
             succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
             metrics,
         }
+    }
+
+    /// Macros that are not in the floorplan may have a place of their own.
+    async fn place_origins(&mut self) -> Vec<MacroProblem> {
+        let (mut project, root) = ((*self.project).clone(), self.workspace_root.clone());
+        let placed = blocking(move || {
+            let problems = place_origins(&Workspace::open(&root)?, &mut project);
+            Ok((project, problems))
+        });
+        // Without a workspace, the run fails anyway.
+        let Ok((project, problems)) = placed.await else {
+            return vec![];
+        };
+        self.project = Arc::new(project);
+        problems
     }
 
     /// Copies the latest layout and the reports of the stages that succeeded.
@@ -224,6 +254,7 @@ impl Run {
         };
         let status = match result {
             Ok(NodeOutcome {
+                failed,
                 warnings,
                 metrics: update,
             }) => {
@@ -234,10 +265,10 @@ impl Run {
                         metrics: metrics.clone(),
                     });
                 }
-                if warnings {
-                    NodeStatus::SucceededWithWarnings
-                } else {
-                    NodeStatus::Succeeded
+                match (failed, warnings) {
+                    (true, _) => NodeStatus::Failed,
+                    (false, true) => NodeStatus::SucceededWithWarnings,
+                    (false, false) => NodeStatus::Succeeded,
                 }
             }
             Err(CoreError::Cancelled) => NodeStatus::Cancelled,

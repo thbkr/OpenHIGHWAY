@@ -29,7 +29,9 @@ pub use floorplan::{
     edge_pins, generate_padring, is_pin_name, macro_references, other_pins, placed_macros,
     powered_macros, validate_floorplan,
 };
-pub use gds_edit::{MacroGdsEdit, WithoutEmptyCells, edit_macro_gds, remove_empty_cells};
+pub use gds_edit::{
+    MacroGdsEdit, WithoutEmptyCells, edit_macro_gds, gds_layers, remove_empty_cells,
+};
 pub use heatmap::{heatmap, heatmap_bins};
 pub use inspect::{InspectQuery, inspect};
 pub use openhighway_rtl::padring_problem;

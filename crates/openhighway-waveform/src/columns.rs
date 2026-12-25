@@ -4,7 +4,8 @@ use openhighway_core::WaveformSignalInfo;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::trace::AnalogTrace;
+use crate::cosim;
+use crate::trace::{AnalogTrace, Trace};
 
 /// Sweeps of more parameters than this are not told apart by eye. They are shown sample by sample.
 const MAX_RUNS: usize = 64;
@@ -28,6 +29,8 @@ pub(crate) struct Column {
 pub(crate) enum Samples {
     Real(Arc<Vec<f64>>),
     Complex(Part, Arc<Vec<[f64; 2]>>),
+    /// Voltages from 0 to 1 that stand for the bits of a digital signal, the lowest one first.
+    Logic(Vec<Arc<Vec<f64>>>),
 }
 
 /// What is shown of complex values.
@@ -40,7 +43,7 @@ pub(crate) enum Part {
 }
 
 impl Column {
-    pub(crate) fn trace(&self) -> AnalogTrace {
+    pub(crate) fn trace(&self) -> Trace {
         let y = match &self.y {
             Samples::Real(values) => values.to_vec(),
             Samples::Complex(part, values) => {
@@ -51,8 +54,9 @@ impl Column {
                     Part::Phase => continuous_phase(values),
                 }
             }
+            Samples::Logic(bits) => return Trace::Digital(cosim::trace(&self.x, bits)),
         };
-        AnalogTrace::new(Arc::clone(&self.x), y)
+        Trace::Analog(AnalogTrace::new(Arc::clone(&self.x), y))
     }
 }
 

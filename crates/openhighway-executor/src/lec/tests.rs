@@ -22,6 +22,7 @@ fn result(marked: &[(&str, &str)]) -> LecResult {
         request: request(project(&[])),
         workspace_root: PathBuf::new(),
         netlist: None,
+        is_custom: false,
         rtl: RtlOptions::default(),
         read: String::new(),
     };

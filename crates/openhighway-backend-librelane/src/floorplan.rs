@@ -92,11 +92,6 @@ pub(crate) fn add(
         .map(|[left, bottom, right, top]| [left.max(right), bottom.max(top)])
         .reduce(|a, b| [a[0].max(b[0]), a[1].max(b[1])]);
     if let Some([horizontal, vertical]) = halo {
-        // The name in OpenLane, and those in LibreLane.
-        config.insert(
-            "PL_MACRO_HALO".into(),
-            json!(format!("{horizontal} {vertical}")),
-        );
         config.insert("FP_MACRO_HORIZONTAL_HALO".into(), json!(horizontal));
         config.insert("FP_MACRO_VERTICAL_HALO".into(), json!(vertical));
         // The power grid keeps a distance of its own, and fails if it reaches over rows of cells (PDN-0008).
