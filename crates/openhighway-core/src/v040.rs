@@ -74,6 +74,9 @@ pub struct FloorplanPlan {
     pub macro_placements: Vec<MacroInstancePlacement>,
     #[serde(default)]
     pub io_pin_groups: Vec<IoPinGroup>,
+    /// Optional full-chip I/O padring & bondpad configuration persisted in `.ohw`.
+    #[serde(default)]
+    pub padring: Option<crate::PadringPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

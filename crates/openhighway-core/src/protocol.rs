@@ -131,5 +131,6 @@ pub enum AppEvent {
     SweepUpdated { sweep: crate::SweepRecord },
     MonteCarloUpdated { run: crate::MonteCarloRecord },
     RegressionUpdated { run: crate::RegressionRecord },
+    AutoTuneUpdated { run: crate::AutoTuneRecord },
     Error { message: String },
 }

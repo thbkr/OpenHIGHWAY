@@ -288,6 +288,7 @@ export type AppEvent =
   | { event: "sweep_updated"; sweep: SweepRecord }
   | { event: "monte_carlo_updated"; run: MonteCarloRecord }
   | { event: "regression_updated"; run: RegressionRecord }
+  | { event: "auto_tune_updated"; run: AutoTuneRecord }
   | { event: "error"; message: string };
 
 // --- v0.2 Contracts (crates/openhighway-core/src/workspace.rs & protocol.rs) ---
@@ -905,6 +906,7 @@ export interface FloorplanPlan {
   snap_grid_um?: number | null;
   macro_placements: MacroInstancePlacement[];
   io_pin_groups: IoPinGroup[];
+  padring?: PadringPlan | null;
 }
 
 export interface InspectMacroLefRequest {
@@ -1626,4 +1628,204 @@ export interface TrrReportResponse {
   checklist: TapeoutChecklistItem[];
   sections_included: string[];
   warnings?: string[];
+}
+
+// --- v0.8.0 Contracts (crates/openhighway-core/src/v080.rs) ---
+
+export type BridgePinDirection = "analog_to_digital" | "digital_to_analog";
+
+export interface MixedSignalBridgePin {
+  name: string;
+  analog_node: string;
+  direction: BridgePinDirection;
+  bit_width?: number;
+  vdd_v?: number | null;
+}
+
+export interface MixedSignalCosimRequest {
+  project: ProjectManifest;
+  digital_top: string;
+  digital_sources?: string[];
+  analog_netlist: string;
+  bridges: MixedSignalBridgePin[];
+  vdd_v?: number;
+  v_il_v?: number | null;
+  v_ih_v?: number | null;
+  t_rise_ns?: number | null;
+  t_fall_ns?: number | null;
+  tran_step_ns: number;
+  tran_stop_ns: number;
+  corner?: string | null;
+}
+
+export interface MixedSignalCosimResult {
+  succeeded: boolean;
+  engine: string;
+  duration_ms: number;
+  waveform_path?: string | null;
+  bridge_spice_path?: string | null;
+  digital_signals?: string[];
+  analog_signals?: string[];
+  measurements?: Record<string, number>;
+  error?: string | null;
+  warnings?: string[];
+}
+
+export type PadRole =
+  | "digital_in"
+  | "digital_out"
+  | "digital_inout"
+  | "analog_io"
+  | "vdd_core"
+  | "vss_core"
+  | "vdd_io"
+  | "vss_io"
+  | "avdd"
+  | "avss"
+  | "corner"
+  | "spacer";
+
+export interface PadPlacement {
+  instance_name: string;
+  edge: PinEdge;
+  order: number;
+  role: PadRole;
+  signal_name?: string | null;
+  cell_name?: string | null;
+  bondpad?: boolean;
+}
+
+export interface PadringPlan {
+  enabled?: boolean;
+  die_width_um: number;
+  die_height_um: number;
+  pad_ring_margin_um: number;
+  pad_pitch_um?: number | null;
+  corner_cell?: string | null;
+  pads?: PadPlacement[];
+}
+
+export interface PadringGenerateRequest {
+  project: ProjectManifest;
+  padring?: PadringPlan | null;
+  output_dir?: string | null;
+  write_files?: boolean;
+}
+
+export interface PadringGenerateResponse {
+  valid: boolean;
+  issues: FloorplanIssue[];
+  wrapper_verilog_path: string;
+  padring_tcl_path: string;
+  pin_map_path: string;
+  files: Record<string, string>;
+  pad_count: number;
+  core_bounds_um: [number, number, number, number];
+}
+
+export interface SlurmStatusRequest {
+  target: ExecutionTargetConfig;
+  user_only?: boolean;
+}
+
+export interface SlurmPartitionInfo {
+  name: string;
+  state: string;
+  nodes_total: number;
+  nodes_idle: number;
+  nodes_allocated: number;
+  cpus_total: number;
+  cpus_idle: number;
+  max_time?: string | null;
+}
+
+export interface SlurmJobInfo {
+  job_id: string;
+  name: string;
+  user: string;
+  partition: string;
+  state: string;
+  elapsed: string;
+  time_limit?: string | null;
+  nodes: number;
+  cpus: number;
+  reason_or_nodelist: string;
+  is_openhighway: boolean;
+}
+
+export interface SlurmClusterStatus {
+  available: boolean;
+  cluster_name?: string | null;
+  host: string;
+  checked_at: string;
+  partitions?: SlurmPartitionInfo[];
+  jobs?: SlurmJobInfo[];
+  detail: string;
+}
+
+export interface SlurmCancelRequest {
+  target: ExecutionTargetConfig;
+  job_id: string;
+}
+
+export interface SlurmCancelResponse {
+  job_id: string;
+  cancelled: boolean;
+  detail: string;
+}
+
+export type AutoTuneObjective =
+  | "close_timing"
+  | "max_fmax"
+  | "min_area"
+  | "min_power"
+  | "balanced_ppa";
+
+export interface AutoTuneKnob {
+  key: string;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+}
+
+export interface AutoTuneRequest {
+  project: ProjectManifest;
+  objective?: AutoTuneObjective;
+  max_trials?: number;
+  knobs?: AutoTuneKnob[];
+  target_node_id?: string | null;
+  require_drc_clean?: boolean;
+  require_timing_clean?: boolean;
+}
+
+export interface AutoTuneTrial {
+  index: number;
+  overrides: Record<string, unknown>;
+  rationale: string;
+  status: SweepPointStatus;
+  score?: number | null;
+  constraints_met: boolean;
+  metrics?: RunMetrics | null;
+  duration_ms?: number | null;
+  error?: string | null;
+}
+
+export interface AutoTuneRecord {
+  tune_id: string;
+  project_id: string;
+  backend_id: string;
+  pdk: string;
+  objective: AutoTuneObjective;
+  knobs: AutoTuneKnob[];
+  max_trials: number;
+  completed_trials: number;
+  best_trial_index?: number | null;
+  best_overrides?: Record<string, unknown>;
+  converged: boolean;
+  started_at: string;
+  finished_at?: string | null;
+  completed: boolean;
+  cancelled: boolean;
+  trials: AutoTuneTrial[];
 }
