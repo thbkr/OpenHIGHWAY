@@ -160,11 +160,13 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
     }
   }
 
-  const [mode, show] = useState<"grid" | "mc" | "tune">("grid");
+  const canTune = project.domain !== "analog" && project.backend_id !== "spice";
+  const [selectedMode, show] = useState<"grid" | "mc" | "tune">("grid");
+  const mode = selectedMode === "tune" && !canTune ? "grid" : selectedMode;
   const modes = <div className="ade ade-row">
     <button aria-pressed={mode === "grid"} onClick={() => show("grid")}>Parameter Sweep</button>
     {monteCarlo && <button aria-pressed={mode === "mc"} onClick={() => show("mc")}>Monte Carlo</button>}
-    <button aria-pressed={mode === "tune"} onClick={() => show("tune")}>Auto-Tune</button>
+    {canTune && <button aria-pressed={mode === "tune"} onClick={() => show("tune")}>Auto-Tune</button>}
   </div>;
   if (mode === "tune") return <div className="sweep">{modes}
     <AutoTune {...tune} {...{ client, project, fields, locked, apply }} />

@@ -112,7 +112,7 @@ def exercise(page, url):
     expect(page.locator(".logs")).to_contain_text("power-pin")
     expect(logs.locator(".logs")).to_contain_text("power-pin")
     click(page, "Cancel LVS")
-    expect(page.locator(".digital-summary")).to_contain_text("LVS cancelled")
+    expect(page.locator(".digital-summary").get_by_role("status")).to_have_text("Cancelled")
     fit(logs, 640, 420)
     logs.close()
     for panel in panels:

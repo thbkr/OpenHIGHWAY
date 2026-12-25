@@ -6,9 +6,21 @@ import type { OpenHighwayClient } from "./transport/client";
 const fmt = (n: number) => String(+n.toPrecision(5));
 const percent = (n: number) => n.toFixed(1) + "%";
 
+const hasLimits = (s: MonteCarloSpecStats) => s.limit_min != null || s.limit_max != null;
+
+export function overallYield(run: MonteCarloRecord) {
+  const partial = run.cancelled && run.completed_trials < run.total_trials;
+  const value = !run.stats.some(hasLimits) ? "N/A (No specs)" :
+    run.completed_trials ? percent(run.overall_yield_pct) : "N/A";
+  return { partial, value };
+}
+
 function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
   const [index, select] = useState<number>();
   const { bins, mean, sigma3_low, sigma3_high, limit_min, limit_max } = stat;
+  const limited = hasLimits(stat);
+  const counts = (bin: typeof bins[number]) => limited
+    ? `${bin.pass_count} pass / ${bin.count - bin.pass_count} fail` : `${bin.count} samples`;
   if (!bins.length) return <small>No distribution yet.</small>;
   const peak = Math.max(1, ...bins.map(b => b.count));
   const min = Math.min(bins[0].low, sigma3_low, limit_min ?? Infinity, limit_max ?? Infinity);
@@ -25,12 +37,14 @@ function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
       {bins.map((b, i) => {
         const width = Math.max(1, x(b.high) - x(b.low) - 2);
         return <g key={i} transform={`translate(${x(b.low) + 1},166)`} tabIndex={0} role="button"
-          aria-label={`${fmt(b.low)} to ${fmt(b.high)}, ${b.pass_count} pass, ${b.count - b.pass_count} fail`}
+          aria-label={`${fmt(b.low)} to ${fmt(b.high)}, ${counts(b)}`}
           onPointerEnter={() => select(i)} onClick={() => select(i)} onFocus={() => select(i)}
           onKeyDown={e => { if (e.key === "Enter") select(i); }}>
           <rect width={width} height={132} y={-132} fill={i === index ? "#ffffff18" : "transparent"} />
-          <rect width={width} height={height(b.pass_count)} y={-height(b.pass_count)} fill="var(--mint)" />
-          <rect width={width} height={height(b.count - b.pass_count)} y={-height(b.count)} fill="var(--red)" />
+          {limited ? <>
+            <rect width={width} height={height(b.pass_count)} y={-height(b.pass_count)} fill="var(--mint)" />
+            <rect width={width} height={height(b.count - b.pass_count)} y={-height(b.count)} fill="var(--red)" />
+          </> : <rect width={width} height={height(b.count)} y={-height(b.count)} fill="var(--accent)" />}
         </g>;
       })}
       {markers.map(([label, value], i) => value != null && <g key={label} pointerEvents="none">
@@ -41,10 +55,10 @@ function Histogram({ stat }: { stat: MonteCarloSpecStats }) {
       {[0, .25, .5, .75, 1].map(f => <text key={f} x={45 + 510 * f} y="190" textAnchor="middle">{fmt(min + f * (max - min))}</text>)}
     </svg>
     <div className="ade-row">
-      <span className="green">● Pass</span><span className="red">● Fail</span>
+      {limited && <><span className="green">● Pass</span><span className="red">● Fail</span></>}
       {limit_min != null && <span className="amber">Min ≥ {fmt(limit_min)}</span>}
       {limit_max != null && <span className="amber">Max ≤ {fmt(limit_max)}</span>}
-      <small>{selected ? `${fmt(selected.low)} – ${fmt(selected.high)} · ${selected.pass_count} pass / ${selected.count - selected.pass_count} fail` : "Hover a bin for counts"}</small>
+      <small>{selected ? `${fmt(selected.low)} – ${fmt(selected.high)} · ${counts(selected)}` : "Hover a bin for counts"}</small>
     </div>
   </div>;
 }
@@ -60,6 +74,7 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
   const selected = run.trials.find(t => t.index === trial);
   const s = run.stats.find(s => s.name === name) ?? run.stats[0];
   const warning = varianceWarning(run);
+  const evaluated = run.stats.some(hasLimits);
   return <>
     {warning && <div className="ade-warning" role="alert">{warning}</div>}
     {s && <section className="ade-card">
@@ -68,12 +83,12 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
         <select aria-label="Measured spec" value={s.name} onChange={e => select(e.target.value)}>
           {run.stats.map(stat => <option key={stat.name} value={stat.name}>{stat.name} {stat.unit}</option>)}
         </select>
-        <small>{s.passed_count} / {s.sample_count} passed</small>
+        {hasLimits(s) && <small>{s.passed_count} / {s.sample_count} passed</small>}
       </div>
       <div className="ade-stats">
         {[["Mean", fmt(s.mean)], ["σ", fmt(s.std_dev)], ["±3σ", fmt(s.sigma3_low) + " … " + fmt(s.sigma3_high)],
           ["Min / Max", fmt(s.min) + " / " + fmt(s.max)], ["p05", fmt(s.p05)], ["Median", fmt(s.median)],
-          ["p95", fmt(s.p95)], ["Yield", percent(s.yield_pct)]].map(([label, value]) =>
+          ["p95", fmt(s.p95)], ["Yield", hasLimits(s) ? percent(s.yield_pct) : "N/A"]].map(([label, value]) =>
             <div key={label}><small>{label}</small><code>{value}</code></div>)}
       </div>
       <Histogram key={s.name} stat={s} />
@@ -89,13 +104,13 @@ function Distribution({ run }: { run: MonteCarloRecord }) {
             onClick={() => { select(stat.name); inspect(t.index); }}>
             <td data-label="Spec"><button>{stat.name}</button></td><td data-label="Trial">#{t.index}</td><td data-label="Seed">{t.seed}</td>
             <td data-label="Value">{t.measurements[stat.name] == null ? "—" : fmt(t.measurements[stat.name])} {stat.unit}</td>
-            <td data-label="Overall" className={t.passed ? "green" : "red"}>{t.passed ? "Pass" : "Fail"}</td>
+            <td data-label="Overall" className={!evaluated ? "muted" : t.passed ? "green" : "red"}>{!evaluated ? "N/A" : t.passed ? "Pass" : "Fail"}</td>
           </tr>;
         })}</tbody>
       </table></div>
       <select aria-label="Inspect trial" value={trial ?? ""} onChange={e => inspect(e.target.value === "" ? undefined : +e.target.value)}>
         <option value="">Inspect a trial…</option>
-        {run.trials.map(t => <option key={t.index} value={t.index}>#{t.index} · Seed {t.seed} · {t.succeeded ? t.passed ? "Pass" : "Fail" : "Error"}</option>)}
+        {run.trials.map(t => <option key={t.index} value={t.index}>#{t.index} · Seed {t.seed} · {!t.succeeded ? "Error" : !evaluated ? "N/A" : t.passed ? "Pass" : "Fail"}</option>)}
       </select>
       {selected && <div className="ade-row">
         {selected.error && <span className="red">{selected.error}</span>}
@@ -118,6 +133,7 @@ export function MonteCarlo({ client, project, schema, locked, records, listError
   const [error, fail] = useState("");
   const active = records.find(r => !r.completed && !r.cancelled);
   const run = records.find(r => r.mc_id === id) ?? active ?? records[0];
+  const yieldInfo = run && overallYield(run);
   async function submit(cancel: boolean) {
     wait(true);
     fail("");
@@ -148,7 +164,10 @@ export function MonteCarlo({ client, project, schema, locked, records, listError
           </option>)}
         </select>
         <small>{run.cancelled ? "Cancelled" : run.completed ? "Completed" : "Running"} · {run.completed_trials} / {run.total_trials}</small>
-        <b className="ade-badge">Overall yield {percent(run.overall_yield_pct)}</b>
+        <b className={yieldInfo.partial ? "ade-warning" : "ade-badge"}>
+          Overall yield {yieldInfo.value}
+          {yieldInfo.partial && ` · Partial (${run.completed_trials} / ${run.total_trials} trials)`}
+        </b>
       </div>
       <Distribution key={run.mc_id} run={run} />
     </> : <small>Run Monte Carlo to measure variation and yield.</small>}

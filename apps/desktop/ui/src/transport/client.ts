@@ -458,6 +458,10 @@ class TauriTransport implements OpenHighwayClient {
   }
 }
 
+export class HttpError extends Error {
+  constructor(readonly status: number, message: string) { super(message); }
+}
+
 class HttpTransport implements OpenHighwayClient {
   mode = "http" as const;
 
@@ -472,8 +476,8 @@ class HttpTransport implements OpenHighwayClient {
     if (!res.ok) {
       const detail = await res.json().catch(() => null);
       if (res.status === 404 && !detail)
-        throw new Error(`HTTP 404 on ${path.split("?")[0]}. Check server version and workspace path.`);
-      throw new Error(detail?.error ?? detail?.message ?? `HTTP ${res.status} on ${path}`);
+        throw new HttpError(res.status, `HTTP 404 on ${path.split("?")[0]}. Check server version and workspace path.`);
+      throw new HttpError(res.status, detail?.error ?? detail?.message ?? `HTTP ${res.status} on ${path}`);
     }
     return res.json();
   }

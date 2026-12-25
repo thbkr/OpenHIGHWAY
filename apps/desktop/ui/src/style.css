@@ -426,10 +426,11 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .wave-controls code { margin-left: 5px; color: #c2cbde }
 .wave-help { display: block; flex: none; color: var(--muted); padding: 6px 14px; background: #151821; max-height: 70px; overflow: auto }
 .wave-grid { display: grid; grid-template-rows: minmax(0, 1fr); grid-template-columns: clamp(175px, 17vw, 260px) minmax(0, 1fr); flex: 1; min-height: 280px }
-.signal-tree { background: #151821; border-right: 1px solid var(--line); display: grid; grid-template-rows: 35% 65%; min-width: 0 }
+.signal-tree { background: #151821; border-right: 1px solid var(--line); display: grid; grid-template-rows: 35% 65%; grid-template-columns: minmax(0, 1fr); min-width: 0 }
+.signal-tree section, .signal-tree h3, .signal-tree label, .signal-tree input[type=search] { min-width: 0 }
 .signal-tree section { display: flex; flex-direction: column; min-height: 0; padding: 7px 9px; border-bottom: 1px solid var(--line) }
 .signal-tree h3 { justify-content: space-between; padding-bottom: 6px }
-.signal-tree h3 button { color: #bdafff; font-size: 11px }
+.signal-tree h3 button { flex: none; white-space: nowrap; color: #bdafff; font-size: 11px }
 .scope-list, .signal-list { overflow: auto; flex: 1; min-height: 0 }
 .signal-tree input[type=search] { width: 100% }
 .signal-tree label, .signal-tree summary { display: flex; gap: 5px; align-items: center; padding: 5px 0; cursor: pointer }
@@ -709,3 +710,8 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .rtl-actions button { white-space: normal }
 .sdc-warning, .modal > .primary { margin-block: 10px }
 .sdc-warning .primary, .modal > .primary, .rtl-actions .primary, .source-tools .primary { padding: 7px 10px; background: #ac95ff; color: #151128; border-radius: 5px }
+
+.job-conflict {
+  display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 8px 12px;
+  color: var(--amber); background: #2c251c; border-left: 3px solid;
+}

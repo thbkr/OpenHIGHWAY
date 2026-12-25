@@ -1,3 +1,4 @@
+import type { JobNotice } from "./JobNotice";
 import type { LecState } from "./useLec";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -17,7 +18,8 @@ export type Context = OpenedProject & {
   lvsBusy: boolean;
   physical?: PhysicalState;
   lvs?: LvsResult;
-  lvsError?: string;
+  lvsNotice?: JobNotice;
+  lvsCancelling?: boolean;
 };
 
 export type Action =

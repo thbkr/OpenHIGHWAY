@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { AnalogOpReport, DeviceOpEntry } from "./contracts/protocol";
-import type { OpenHighwayClient } from "./transport/client";
+import { HttpError, type OpenHighwayClient } from "./transport/client";
 
 const columns = [
   ["instance", "Instance"], ["model", "Model"], ["region", "Region"], ["id_ua", "Id (µA)"],
@@ -14,12 +14,14 @@ export function biasWarning(d: DeviceOpEntry) {
     (["linear", "cutoff", "subthreshold"].includes(d.region) || (d.headroom_v != null && d.headroom_v < .05));
 }
 
-export function DeviceInspector({ client, projectId, live, revision }: {
-  client: OpenHighwayClient; projectId: string; live: boolean; revision: number;
+export function DeviceInspector({ client, projectId, live, revision, hasResults }: {
+  client: OpenHighwayClient; projectId: string; live: boolean; revision: number; hasResults: boolean;
 }) {
   const [report, setReport] = useState<AnalogOpReport>();
+  const [loading, setLoading] = useState(false);
   const [error, fail] = useState("");
   const [corner, select] = useState<string>();
+  const manual = useRef(false);
   const [refresh, reload] = useState(0);
   const [filter, setFilter] = useState("All");
   const [search, setSearch] = useState("");
@@ -28,10 +30,15 @@ export function DeviceInspector({ client, projectId, live, revision }: {
     let active = true;
     setReport(undefined);
     fail("");
-    if (!live) client.getAnalogOpReport({ project_id: projectId, corner }).then(
-      data => { if (active) setReport(data); }, e => { if (active) fail(String(e)); });
+    const load = !live && (hasResults || manual.current);
+    manual.current = false;
+    setLoading(load);
+    if (load) client.getAnalogOpReport({ project_id: projectId, corner }).then(
+      data => { if (active) setReport(data); },
+      e => { if (active && !(e instanceof HttpError && e.status === 404)) fail(String(e)); },
+    ).finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
-  }, [client, projectId, live, revision, corner, refresh]);
+  }, [client, projectId, live, revision, hasResults, corner, refresh]);
   const devices = report?.devices ?? [];
   const flagged = devices.filter(biasWarning);
   const rows = devices.filter(d => {
@@ -50,13 +57,17 @@ export function DeviceInspector({ client, projectId, live, revision }: {
     <div className="ade-row">
       <h3>Device OP Inspector</h3>
       <small>Latest .op · voltages in V</small>
-      {report && <select aria-label="OP corner" value={report.corner} onChange={e => select(e.target.value)}>
+      {report && <select aria-label="OP corner" value={report.corner} onChange={e => { manual.current = true; select(e.target.value); }}>
         {report.available_corners.map(c => <option key={c}>{c}</option>)}
       </select>}
-      <button disabled={live} onClick={() => { if (error) select(undefined); reload(n => n + 1); }}>Refresh</button>
+      <button disabled={live} onClick={() => {
+        manual.current = true;
+        if (!report) select(undefined);
+        reload(n => n + 1);
+      }}>Refresh</button>
     </div>
     {error ? <div className="muted">Run OP with the device table enabled. {error}</div> : !report ?
-      <small>{live ? "Waiting for PVT…" : "Loading device bias…"}</small> : <>
+      <small>{live ? "Waiting for PVT…" : loading ? "Loading device bias…" : "Run Operating Point / PVT to inspect device bias"}</small> : <>
       {!!(flagged.length || report.warnings?.length) && <div className="ade-warning" role="status">
         {flagged.length > 0 && <b>{flagged.length} MOSFETs outside saturation or below 50 mV headroom. </b>}
         {report.warnings?.join(" ")}
