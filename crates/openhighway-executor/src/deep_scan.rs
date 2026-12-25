@@ -1,12 +1,13 @@
-//! Finds the exact pins, parameters, modules and clocks of a design with the compiler `slang`: the one
-//! that came with OpenHIGHWAY, another one on this computer, or one on the execution target. Without any, the sources are only read like
-//! [`scan_files`] does. What a compiler found is kept until the design changes.
+//! Finds the exact pins, parameters, modules, clocks and black boxes of a design with the compiler
+//! `slang`: the one that came with OpenHIGHWAY, another one on this computer, or one on the execution
+//! target. Without any, the sources are only read like [`scan_files`] does. What a compiler found is
+//! kept until the design changes.
 
 use openhighway_core::{
-    CoreError, DeepScanRequest, DeepScanResponse, ExecutionTargetConfig, LogLine, ProjectManifest,
-    Result, RtlScanReport,
+    CoreError, DeepScanRequest, DeepScanResponse, ExecutionTargetConfig, LogLine, LogSeverity,
+    ProjectManifest, Result, RtlScanReport,
 };
-use openhighway_rtl::{defines_module, scan_files};
+use openhighway_rtl::{Outline, defines_module, outline, scan_files};
 use openhighway_runtime::{
     ExecRequest, ExecutionRuntime, LocalRuntime, build_runtime, find_program,
 };
@@ -21,6 +22,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::ast::{self, Design};
 use crate::manager::new_id;
+use crate::probe::Probe;
 use crate::run::blocking;
 use crate::script::{self, IMAGES, Script, TOOL_MISSING};
 
@@ -28,19 +30,21 @@ const TIMEOUT: Duration = Duration::from_secs(5 * 60);
 /// Below the run directory of a project.
 const CACHE: &str = "rtl-scan-cache";
 /// A part of the names in the cache. To be changed when the same sources give another report.
-const CACHE_VERSION: &str = "openhighway deep scan 1";
+const CACHE_VERSION: &str = "openhighway deep scan 2";
 const MAX_CACHED: usize = 50;
 /// Others were not written by hand, and contain nothing that matters here.
 const MAX_INCLUDE_BYTES: u64 = 16 << 20;
 
-/// Arguments: those of `slang`. `SCAN_DIR` is where it writes to.
+/// Arguments: those of `slang` for the sources. `SCAN_DIR` is where it writes to, `SCAN_TEXT` the file
+/// for the preprocessed text, if any, and `SCAN_OPTIONS` one with further options.
 const SCAN: &str = r#"
 has slang || exit 93
 mkdir -p "$SCAN_DIR" || exit 1
-slang "$@" 2>&1
+if [ -n "$SCAN_TEXT" ]; then slang -E "$@" >"$SCAN_TEXT" 2>/dev/null; fi
+slang -f "$SCAN_OPTIONS" "$@" 2>&1
 "#;
-/// Argument: the file.
-const REMOVE: &str = r#"rm -f "$1""#;
+/// Arguments: files.
+const REMOVE: &str = r#"rm -f "$@""#;
 
 const HOW_TO_ENABLE: &str = "Pins, parameters, modules and clocks are estimated from the text of the sources. For an exact Deep Scan, install slang (https://github.com/MikePopoloski/slang) so that it is on PATH or next to OpenHIGHWAY, or run the project with the Docker image hpretl/iic-osic-tools, which has it";
 
@@ -59,6 +63,8 @@ pub(crate) struct DeepScan {
     /// `NAME` or `NAME=VALUE`
     defines: Vec<String>,
     parameters: Vec<(String, String)>,
+    /// Modules that the project has a layout for.
+    macros: Vec<String>,
     /// What [`scan_files`] finds.
     estimate: RtlScanReport,
     /// Directory of the cache, relative to the workspace.
@@ -153,6 +159,7 @@ impl DeepScan {
             include_dirs,
             defines,
             parameters,
+            macros: project.macros.iter().map(|m| m.name.clone()).collect(),
             estimate,
             key: None,
             force_refresh: request.force_refresh,
@@ -185,6 +192,7 @@ impl DeepScan {
             add(name);
             add(value);
         }
+        self.macros.iter().for_each(|name| add(name));
         let digest = hasher.finalize();
         digest.iter().map(|byte| format!("{byte:02x}")).collect()
     }
@@ -207,7 +215,11 @@ impl DeepScan {
         let mut problems: Vec<String> = Vec::new();
         let mut found = None;
         for program in native.iter().filter(|_| self.key.is_some()) {
-            match self.run_native(program, cancel).await? {
+            let compiler = Compiler::Native {
+                program,
+                runtime: LocalRuntime::new(self.workspace_root.clone()),
+            };
+            match self.compile(&compiler, cancel).await? {
                 Outcome::Unusable(problem) => problems.extend(problem),
                 outcome => {
                     found = Some(("slang_native", outcome));
@@ -219,7 +231,12 @@ impl DeepScan {
         let is_local = matches!(self.target, ExecutionTargetConfig::Local { .. });
         if found.is_none() && !is_local {
             for target in script::targets(&self.target) {
-                match self.run_on(&target, cancel).await? {
+                let compiler = Compiler::OnTarget {
+                    runtime: build_runtime(&target, self.workspace_root.clone(), IMAGES),
+                    tool_root: script::tool_root(&target),
+                    is_remote: matches!(target, ExecutionTargetConfig::SshRemote { .. }),
+                };
+                match self.compile(&compiler, cancel).await? {
                     Outcome::Unusable(problem) => problems.extend(problem),
                     outcome => {
                         found = Some(("slang_docker", outcome));
@@ -296,16 +313,16 @@ impl DeepScan {
         }
     }
 
-    /// Options and files for the compiler, which writes to `output`.
-    fn arguments(&self, output: &str) -> Vec<String> {
+    /// Options and files for the compiler.
+    fn arguments(&self) -> Vec<String> {
         let fixed = [
             "--quiet",
             // Macros without Verilog, such as memories.
             "--ignore-unknown-modules",
             "--allow-toplevel-iface-ports",
-            "--ast-json-detailed-types",
-            "--ast-json",
-            output,
+            // It is an error if only some files have one.
+            "--timescale",
+            "1ns/1ps",
         ];
         let mut arguments: Vec<String> = fixed.map(String::from).into();
         let is_set = |name: &str| {
@@ -334,78 +351,118 @@ impl DeepScan {
         arguments
     }
 
-    async fn run_native(&self, program: &Path, cancel: &CancellationToken) -> Result<Outcome> {
-        let output = Output::new(self)?;
-        let runtime = LocalRuntime::new(self.workspace_root.clone());
-        let request = ExecRequest {
-            program: program.to_string_lossy().into_owned(),
-            args: self.arguments(&output.relative),
-            cwd: ".".into(),
-            env: BTreeMap::new(),
-            node_id: None,
-            plain_output: true,
-            cancel: cancel.clone(),
+    /// What the text of some files tells about the design, for questions to the compiler.
+    async fn outline(&self, texts: Vec<(String, String)>) -> Result<Option<Outline>> {
+        let Some(top) = self.top.clone() else {
+            return Ok(None);
         };
-        let (tx, mut rx) = mpsc::channel::<LogLine>(256);
-        let collect = async {
-            let mut lines = Vec::new();
-            while let Some(line) = rx.recv().await {
-                lines.push(line.text);
-            }
-            lines.join("\n")
+        let (macros, parameters) = (self.macros.clone(), self.parameters.clone());
+        blocking(move || {
+            let macros: Vec<&str> = macros.iter().map(String::as_str).collect();
+            Ok(outline(&texts, &top, &macros, &parameters))
+        })
+        .await
+    }
+
+    async fn compile(
+        &self,
+        compiler: &Compiler<'_>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome> {
+        let files = ScanFiles::new(self)?;
+        let result = match self.ask(compiler, &files, cancel).await {
+            Ok(None) => self.compile_all(compiler, &files, cancel).await,
+            Ok(Some(outcome)) => Ok(outcome),
+            Err(e) => Err(e),
         };
-        let run = async { tokio::join!(runtime.exec(request, tx), collect) };
-        let problem = |message: &str| {
-            Outcome::Unusable(Some(format!("'{}' failed: {message}", program.display())))
-        };
-        match tokio::time::timeout(TIMEOUT, run).await {
-            Err(_) => Ok(problem("it took too long")),
-            Ok((Err(e @ CoreError::Cancelled), _)) => Err(e),
-            Ok((Err(e), _)) => Ok(problem(&e.to_string())),
-            Ok((Ok(exit), messages)) => match output.read(exit.exit_code, &messages).await? {
-                Some(outcome) => Ok(outcome),
-                // Such as a version that does not know the options.
-                None => Ok(problem(&first_error(&messages))),
-            },
+        match result {
+            Err(e @ CoreError::Cancelled) => Err(e),
+            Err(e) => Ok(Outcome::Unusable(Some(compiler.problem(&e.to_string())))),
+            Ok(outcome) => Ok(outcome),
         }
     }
 
-    async fn run_on(
+    /// Only asks for what is needed. None if that does not work, such as for sources with mistakes.
+    async fn ask(
         &self,
-        target: &ExecutionTargetConfig,
+        compiler: &Compiler<'_>,
+        files: &ScanFiles,
+        cancel: &CancellationToken,
+    ) -> Result<Option<Outcome>> {
+        let Some(top) = &self.top else {
+            return Ok(None);
+        };
+        let written = self.outline(self.texts.clone()).await?;
+        let mut probe = Probe::new(top, written.unwrap_or_default());
+        // What is not known before the first time: macros and conditions of the preprocessor.
+        for is_first in [true, false] {
+            files.ask(&probe)?;
+            let started = compiler.start(self, files, is_first, cancel).await?;
+            if started.is_missing {
+                return Ok(Some(Outcome::Unusable(None)));
+            }
+            if is_first {
+                let text = std::fs::read(&files.text).unwrap_or_default();
+                let text = String::from_utf8_lossy(&text).into_owned();
+                let Some(outline) = self.outline(vec![(String::new(), text)]).await? else {
+                    return Ok(None);
+                };
+                let is_other = !probe.is_for(&outline);
+                probe = Probe::new(top, outline);
+                if is_other {
+                    let _ = std::fs::remove_file(&files.output);
+                    continue;
+                }
+            }
+            let Ok(file) = std::fs::File::open(&files.output) else {
+                return Ok(None);
+            };
+            // It is small, if it is what was asked for.
+            let Ok(Some(design)) = probe.read(file) else {
+                return Ok(None);
+            };
+            let is_own = |line: &str| line.contains(&files.relative(PROBE));
+            let mut errors = errors(&started.messages);
+            let error = errors.find(|line| !is_own(line)).map(String::from);
+            let errors = error.filter(|_| started.exit_code != 0);
+            return Ok(Some(Outcome::Done { design, errors }));
+        }
+        Ok(None)
+    }
+
+    /// Reads everything about the design, which can take long.
+    async fn compile_all(
+        &self,
+        compiler: &Compiler<'_>,
+        files: &ScanFiles,
         cancel: &CancellationToken,
     ) -> Result<Outcome> {
-        let output = Output::new(self)?;
-        let runtime = build_runtime(target, self.workspace_root.clone(), IMAGES);
-        let tool_root = script::tool_root(target);
-        let run = async {
-            let files: Vec<String> = self.files.iter().chain(&self.included).cloned().collect();
-            runtime.sync_inputs(&files).await?;
-            let script = Script {
-                code: SCAN,
-                args: self.arguments(&output.relative),
-                env: [("SCAN_DIR".into(), self.directory.clone())].into(),
-                timeout: TIMEOUT,
-            };
-            let finished = script.run(&*runtime, tool_root, cancel).await?;
-            if finished.exit_code != TOOL_MISSING
-                && matches!(target, ExecutionTargetConfig::SshRemote { .. })
-            {
-                output.fetch(&*runtime, tool_root, cancel).await;
-            }
-            Ok(finished)
-        };
-        match run.await {
-            Err(e @ CoreError::Cancelled) => Err(e),
-            Err(e) => Ok(Outcome::Unusable(Some(e.to_string()))),
-            Ok(finished) if finished.exit_code == TOOL_MISSING => Ok(Outcome::Unusable(None)),
-            Ok(finished) => {
-                let outcome = output.read(finished.exit_code, &finished.output).await?;
-                let message = first_error(&finished.output);
-                let problem = format!("slang on the execution target failed: {message}");
-                Ok(outcome.unwrap_or(Outcome::Unusable(Some(problem))))
-            }
+        files.ask_all()?;
+        let started = compiler.start(self, files, false, cancel).await?;
+        if started.is_missing {
+            return Ok(Outcome::Unusable(None));
         }
+        let message = first_error(&started.messages);
+        let errors = (started.exit_code != 0).then(|| message.clone());
+        // Such as a version that does not know the options.
+        let problem = Outcome::Unusable(Some(compiler.problem(&message)));
+        let (path, top) = (files.output.clone(), self.top.clone());
+        blocking(move || {
+            let Ok(file) = std::fs::File::open(&path) else {
+                return Ok(problem);
+            };
+            Ok(match ast::read(file, top.as_deref()) {
+                Ok(Some(design)) => Outcome::Done { design, errors },
+                Ok(None) => {
+                    let error = errors.unwrap_or_else(|| "there is no top module".into());
+                    Outcome::Rejected(error)
+                }
+                Err(e) => {
+                    Outcome::Unusable(Some(format!("the output of slang could not be read: {e}")))
+                }
+            })
+        })
+        .await
     }
 
     /// The report with what the compiler knows better.
@@ -417,6 +474,12 @@ impl DeepScan {
             ));
         }
         let mut report = self.estimate.clone();
+        if design.pins.is_some() {
+            report.top_ports = design.ports;
+        }
+        if let Some(instances) = design.instances {
+            report.macro_instances = instances;
+        }
         // Those of testbenches do not count.
         let simulation: HashSet<&String> = report
             .testbench_files
@@ -484,72 +547,210 @@ impl DeepScan {
     }
 }
 
-/// The file that the compiler writes. Removed when this is dropped, since it may be large.
-struct Output {
-    /// Relative to the workspace.
-    relative: String,
-    path: PathBuf,
-    top: Option<String>,
+/// One that works on the workspace.
+enum Compiler<'a> {
+    Native {
+        program: &'a Path,
+        runtime: LocalRuntime,
+    },
+    OnTarget {
+        runtime: Box<dyn ExecutionRuntime>,
+        tool_root: &'a str,
+        is_remote: bool,
+    },
 }
 
-impl Output {
-    fn new(scan: &DeepScan) -> Result<Self> {
-        // Containers would create it for another user.
-        std::fs::create_dir_all(scan.workspace_root.join(&scan.directory))?;
-        let relative = format!("{}/{}.ast", scan.directory, new_id("scan"));
-        Ok(Self {
-            path: scan.workspace_root.join(&relative),
-            relative,
-            top: scan.top.clone(),
-        })
-    }
+/// A compiler that ended.
+struct Started {
+    exit_code: i32,
+    messages: String,
+    is_missing: bool,
+}
 
-    /// Moves it here from a server. If that fails, there is nothing to read.
-    async fn fetch(
-        &self,
-        runtime: &dyn ExecutionRuntime,
-        tool_root: &str,
-        cancel: &CancellationToken,
-    ) {
-        let fetched = runtime.fetch_artifact_to_local(&self.relative, &self.path);
-        if fetched.await.is_err() {
-            return;
+impl Compiler<'_> {
+    fn problem(&self, message: &str) -> String {
+        match self {
+            Self::Native { program, .. } => format!("'{}' failed: {message}", program.display()),
+            Self::OnTarget { .. } => format!("slang on the execution target failed: {message}"),
         }
-        let remove = Script {
-            code: REMOVE,
-            args: vec![self.relative.clone()],
-            env: BTreeMap::new(),
-            timeout: Duration::from_secs(60),
-        };
-        let _ = remove.run(runtime, tool_root, cancel).await;
     }
 
-    /// None if the compiler did not get as far as to write it.
-    async fn read(&self, exit_code: i32, messages: &str) -> Result<Option<Outcome>> {
-        let (path, top) = (self.path.clone(), self.top.clone());
-        let errors = (exit_code != 0).then(|| first_error(messages));
-        blocking(move || {
-            let Ok(file) = std::fs::File::open(&path) else {
-                return Ok(None);
-            };
-            Ok(match ast::read(file, top.as_deref()) {
-                Ok(Some(design)) => Some(Outcome::Done { design, errors }),
-                Ok(None) => {
-                    let error = errors.unwrap_or_else(|| "there is no top module".into());
-                    Some(Outcome::Rejected(error))
+    /// Runs it with the options in `files`. With `has_text`, it also writes the preprocessed text.
+    async fn start(
+        &self,
+        scan: &DeepScan,
+        files: &ScanFiles,
+        has_text: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Started> {
+        let options = files.relative(OPTIONS);
+        match self {
+            Self::Native { program, runtime } => {
+                if has_text {
+                    let first = ["-E".into()].into_iter().chain(scan.arguments());
+                    let (_, lines) = native(program, runtime, first.collect(), cancel).await?;
+                    let lines = lines.iter();
+                    let text = lines.filter(|line| line.severity != LogSeverity::Stderr);
+                    let text: Vec<&str> = text.map(|line| line.text.as_str()).collect();
+                    std::fs::write(&files.text, text.join("\n"))?;
                 }
-                Err(e) => Some(Outcome::Unusable(Some(format!(
-                    "the output of slang could not be read: {e}"
-                )))),
-            })
-        })
-        .await
+                let args = ["-f".into(), options].into_iter().chain(scan.arguments());
+                let (exit_code, lines) = native(program, runtime, args.collect(), cancel).await?;
+                let lines: Vec<String> = lines.into_iter().map(|line| line.text).collect();
+                Ok(Started {
+                    exit_code,
+                    messages: lines.join("\n"),
+                    is_missing: false,
+                })
+            }
+            Self::OnTarget {
+                runtime,
+                tool_root,
+                is_remote,
+            } => {
+                let own = [OPTIONS, PROBE].map(|name| files.relative(name));
+                let sources = scan.files.iter().chain(&scan.included).cloned();
+                runtime
+                    .sync_inputs(&sources.chain(own.clone()).collect::<Vec<_>>())
+                    .await?;
+                let text = match has_text {
+                    true => files.relative(TEXT),
+                    false => String::new(),
+                };
+                let env = [
+                    ("SCAN_DIR", scan.directory.clone()),
+                    ("SCAN_TEXT", text),
+                    ("SCAN_OPTIONS", options),
+                ];
+                let script = Script {
+                    code: SCAN,
+                    args: scan.arguments(),
+                    env: env.map(|(name, value)| (name.into(), value)).into(),
+                    timeout: TIMEOUT,
+                };
+                let finished = script.run(&**runtime, tool_root, cancel).await?;
+                let is_missing = finished.exit_code == TOOL_MISSING;
+                if *is_remote {
+                    let mut written = vec![(files.relative(OUTPUT), &files.output)];
+                    written.extend(has_text.then(|| (files.relative(TEXT), &files.text)));
+                    for (relative, path) in written.iter().filter(|_| !is_missing) {
+                        // If that fails, there is nothing to read.
+                        let _ = runtime.fetch_artifact_to_local(relative, path).await;
+                    }
+                    let written = written.into_iter().map(|(relative, _)| relative);
+                    let remove = Script {
+                        code: REMOVE,
+                        args: written.chain(own).collect(),
+                        env: BTreeMap::new(),
+                        timeout: Duration::from_secs(60),
+                    };
+                    let _ = remove.run(&**runtime, tool_root, cancel).await;
+                }
+                Ok(Started {
+                    exit_code: finished.exit_code,
+                    messages: finished.output,
+                    is_missing,
+                })
+            }
+        }
     }
 }
 
-impl Drop for Output {
+/// Runs a program of this computer in the workspace.
+async fn native(
+    program: &Path,
+    runtime: &LocalRuntime,
+    args: Vec<String>,
+    cancel: &CancellationToken,
+) -> Result<(i32, Vec<LogLine>)> {
+    let request = ExecRequest {
+        program: program.to_string_lossy().into_owned(),
+        args,
+        cwd: ".".into(),
+        env: BTreeMap::new(),
+        node_id: None,
+        plain_output: true,
+        cancel: cancel.clone(),
+    };
+    let (tx, mut rx) = mpsc::channel::<LogLine>(256);
+    let collect = async {
+        let mut lines = Vec::new();
+        while rx.recv_many(&mut lines, 256).await > 0 {}
+        lines
+    };
+    let run = async { tokio::join!(runtime.exec(request, tx), collect) };
+    let finished = tokio::time::timeout(TIMEOUT, run).await;
+    let (exit, lines) = finished.map_err(|_| CoreError::Runtime("it took too long".into()))?;
+    Ok((exit?.exit_code, lines))
+}
+
+/// Extensions of the files of a scan.
+const OUTPUT: &str = "ast";
+const TEXT: &str = "txt";
+const PROBE: &str = "sv";
+const OPTIONS: &str = "f";
+
+/// Files for the compiler and from it. Removed when this is dropped, since they may be large.
+struct ScanFiles {
+    /// Relative to the workspace, without an extension.
+    stem: String,
+    root: PathBuf,
+    output: PathBuf,
+    /// The preprocessed text.
+    text: PathBuf,
+}
+
+impl ScanFiles {
+    fn new(scan: &DeepScan) -> Result<Self> {
+        let root = scan.workspace_root.clone();
+        // Containers would create it for another user.
+        std::fs::create_dir_all(root.join(&scan.directory))?;
+        let stem = format!("{}/{}", scan.directory, new_id("scan"));
+        Ok(Self {
+            output: root.join(format!("{stem}.{OUTPUT}")),
+            text: root.join(format!("{stem}.{TEXT}")),
+            stem,
+            root,
+        })
+    }
+
+    fn relative(&self, extension: &str) -> String {
+        format!("{}.{extension}", self.stem)
+    }
+
+    fn write(&self, extension: &str, text: &str) -> Result<()> {
+        Ok(std::fs::write(
+            self.root.join(self.relative(extension)),
+            text,
+        )?)
+    }
+
+    fn ask(&self, probe: &Probe) -> Result<()> {
+        self.write(PROBE, &probe.code())?;
+        let (output, source) = (self.relative(OUTPUT), self.relative(PROBE));
+        let options = probe.options();
+        self.write(
+            OPTIONS,
+            &format!("--ast-json {output}\n{options}{source}\n"),
+        )
+    }
+
+    fn ask_all(&self) -> Result<()> {
+        let _ = std::fs::remove_file(&self.output);
+        self.write(PROBE, "")?;
+        let output = self.relative(OUTPUT);
+        self.write(
+            OPTIONS,
+            &format!("--ast-json {output}\n--ast-json-detailed-types\n"),
+        )
+    }
+}
+
+impl Drop for ScanFiles {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        for extension in [OUTPUT, TEXT, PROBE, OPTIONS] {
+            let _ = std::fs::remove_file(self.root.join(self.relative(extension)));
+        }
     }
 }
 
@@ -591,9 +792,13 @@ pub(crate) fn slang_for(program: Option<&Path>, tool_root: &str) -> Vec<PathBuf>
 /// The most telling line: `rtl/top.sv:3:5: error: use of undeclared identifier 'x'`
 fn first_error(messages: &str) -> String {
     let mut lines = messages.lines().map(str::trim).filter(|l| !l.is_empty());
-    let error = lines.clone().find(|line| line.contains("error:"));
-    let line = error.or_else(|| lines.next());
+    let line = errors(messages).next().or_else(|| lines.next());
     line.unwrap_or("no output").into()
+}
+
+fn errors(messages: &str) -> impl Iterator<Item = &str> {
+    let lines = messages.lines().map(str::trim);
+    lines.filter(|line| line.contains("error:"))
 }
 
 fn is_name(text: &str) -> bool {

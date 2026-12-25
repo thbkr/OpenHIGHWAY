@@ -10,12 +10,14 @@
 //! - [`cdc_audit`]: finds signals that change their clock or reset domain without a synchronizer.
 //! - [`audit_constraints`]: finds what the timing constraints of a project miss.
 //! - [`module_ports`]: the ports of a module with their widths.
+//! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
 
 mod cdc;
 mod changes;
 mod classify;
+mod code;
 mod constraints;
 mod create;
 mod expr;
@@ -28,6 +30,7 @@ mod scan;
 mod sdc;
 mod selection;
 mod source;
+mod structure;
 mod top;
 
 pub use cdc::{ORFS_RTL_NETLIST, cdc_audit};
@@ -40,6 +43,7 @@ pub use preflight::preflight;
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
 pub use selection::{defines_module, gate_level_sources, packages_first};
+pub use structure::{DesignInstances, Outline, outline};
 pub use top::{clock_names, module_ports};
 
 #[cfg(test)]
@@ -50,3 +54,5 @@ mod v033_tests;
 mod v040_tests;
 #[cfg(test)]
 mod v051_tests;
+#[cfg(test)]
+mod v082_tests;

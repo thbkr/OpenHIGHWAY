@@ -21,6 +21,7 @@ mod monte_carlo;
 mod odb;
 mod pareto;
 mod pdk;
+mod probe;
 mod regression;
 mod results;
 mod rtl_sim;

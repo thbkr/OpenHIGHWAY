@@ -3,7 +3,6 @@
 //! The design is read from the netlist of the last synthesis if there is one, and otherwise from its
 //! sources. The rules are the same for both.
 
-mod code;
 mod graph;
 mod netlist;
 mod rules;

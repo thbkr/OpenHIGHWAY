@@ -114,7 +114,7 @@ fn find_clocks(workspace: &Workspace, project: &ProjectManifest) -> Result<Vec<S
     let files: Vec<File> = files.map(|(path, text)| File::new(path, text)).collect();
     let files: Vec<&File> = files.iter().collect();
     let found = top::find_module(&files, project.top_module.trim());
-    Ok(found.map_or(vec![], |top| top::clock_ports(top.module)))
+    Ok(found.map_or(vec![], |top| top::clock_ports(top, &files)))
 }
 
 fn configured_period(project: &ProjectManifest) -> Option<f64> {

@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use crate::classify::{File, Kind, classify, dependencies};
 use crate::lexer::{tokens, without_comments};
-use crate::top;
+use crate::top::{self, Top};
 
 /// With this many pins, an area that is calculated from the cells is often too small for them.
 const MANY_PINS: u32 = 250;
@@ -243,10 +243,10 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     if let Some(found) = found {
         // Constraints of the user name their clocks themselves. LibreLane needs the port anyway.
         if !(has_constraints && project.backend_id == "orfs") {
-            check_clock(project, keys.clock_port, found.module, &mut checks);
+            check_clock(project, keys.clock_port, found, &design, &mut checks);
         }
         let settings = map_setting(project, keys.extra).unwrap_or_default();
-        let clocks = top::clock_ports(found.module);
+        let clocks = top::clock_ports(found, &design);
         if clocks.len() > 1 && !has_constraints && !settings.contains_key(keys.extra_constraints) {
             let detail = format!(
                 "Detected clocks: {}. Single-clock auto-generated SDC only constrains one clock; generate a multi-clock SDC file to define periods and async clock groups.",
@@ -322,9 +322,11 @@ fn check_order(files: &[File], checks: &mut Checks) {
 fn check_clock(
     project: &ProjectManifest,
     key: &str,
-    module: &crate::source::Module,
+    top: Top,
+    files: &[&File],
     checks: &mut Checks,
 ) {
+    let module = top.module;
     let clock = match text(project, key) {
         // The default of both backends.
         text if text.is_empty() => "clk".to_string(),
@@ -344,7 +346,7 @@ fn check_clock(
         title,
         detail,
     );
-    let port = top::clock_ports(module).into_iter().next();
+    let port = top::clock_ports(top, files).into_iter().next();
     issue.quick_fix = port.map(|port| QuickFix {
         id: "use-clock-port".into(),
         label: format!("Use '{port}' as the clock"),

@@ -56,6 +56,8 @@ pub(crate) struct Module<'a> {
     pub(crate) instances: Vec<&'a str>,
     /// Starts something at the beginning of a simulation, and ends it or records waveforms.
     pub(crate) controls_simulation: bool,
+    /// The code after the ports.
+    pub(crate) body: Tokens<'a>,
 }
 
 impl Module<'_> {
@@ -261,6 +263,7 @@ fn parse_module<'a>(name: &'a str, tokens: &[&'a str]) -> Module<'a> {
     }
     module.controls_simulation = has_initial && has_control;
     module.instances = instances(body);
+    module.body = body.to_vec();
     module
 }
 

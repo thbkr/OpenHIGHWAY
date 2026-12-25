@@ -29,12 +29,24 @@ pub(super) enum Item<'t, 'a> {
         then: Vec<Item<'t, 'a>>,
         other: Vec<Item<'t, 'a>>,
     },
+    /// Code that is repeated: `for (genvar i = 0; i < 4; i++)`.
+    For {
+        header: Part<'t, 'a>,
+        body: Vec<Item<'t, 'a>>,
+    },
+    /// `begin : label … end`
+    Block {
+        label: Option<&'a str>,
+        items: Vec<Item<'t, 'a>>,
+    },
 }
 
 #[derive(Debug)]
 pub(super) struct Instance<'t, 'a> {
     pub(super) module: &'a str,
     pub(super) name: &'a str,
+    /// `[3:0]` of an array of instances.
+    pub(super) range: Part<'t, 'a>,
     pub(super) parameters: Vec<Connection<'t, 'a>>,
     pub(super) ports: Vec<Connection<'t, 'a>>,
 }
@@ -57,6 +69,8 @@ pub(super) struct ClockEdge<'t, 'a> {
 
 #[derive(Debug)]
 pub(super) struct Process<'t, 'a> {
+    /// `always`, `always_ff`, `always_comb` or `always_latch`.
+    pub(super) keyword: &'a str,
     /// Empty if this is not a register.
     pub(super) edges: Vec<ClockEdge<'t, 'a>>,
     pub(super) body: Statement<'t, 'a>,
@@ -217,10 +231,11 @@ impl<'t, 'a> Parser<'t, 'a> {
     }
 
     /// `: name`
-    fn label(&mut self) {
-        if self.peek() == ":" && is_identifier(self.next_but(1)) {
-            self.at += 2;
-        }
+    fn label(&mut self) -> Option<&'a str> {
+        let name = self.next_but(1);
+        let has_label = self.peek() == ":" && is_identifier(name);
+        self.at += if has_label { 2 } else { 0 };
+        has_label.then_some(name)
     }
 
     /// `#5`, `#1.5`, `#DELAY` or `#(…)`
@@ -248,11 +263,15 @@ impl<'t, 'a> Parser<'t, 'a> {
     fn item(&mut self, items: &mut Vec<Item<'t, 'a>>) {
         self.attributes();
         match self.peek() {
-            "always_ff" | "always" | "always_comb" | "always_latch" => {
+            keyword @ ("always_ff" | "always" | "always_comb" | "always_latch") => {
                 self.at += 1;
                 let edges = self.events();
                 let body = self.statement();
-                items.push(Item::Process(Process { edges, body }));
+                items.push(Item::Process(Process {
+                    keyword,
+                    edges,
+                    body,
+                }));
             }
             "assign" => {
                 self.at += 1;
@@ -284,19 +303,25 @@ impl<'t, 'a> Parser<'t, 'a> {
                     other,
                 });
             }
-            // What is repeated is looked at once. Its index is no known value.
             "for" => {
                 self.at += 1;
-                self.group();
-                self.item(items);
+                let header = self.group();
+                let mut body = vec![];
+                self.item(&mut body);
+                items.push(Item::For { header, body });
             }
             "begin" => {
                 self.at += 1;
-                self.label();
+                let label = self.label();
+                let mut inner = vec![];
                 while self.at < self.tokens.len() && !self.eat("end") {
-                    self.item(items);
+                    self.item(&mut inner);
                 }
                 self.label();
+                items.push(Item::Block {
+                    label,
+                    items: inner,
+                });
             }
             "case" => {
                 self.at += 1;
@@ -720,8 +745,9 @@ fn instances<'t, 'a>(statement: Part<'t, 'a>) -> Option<Vec<Instance<'t, 'a>>> {
             return None;
         }
         parser.at += 1;
+        let mut range: Part = &[];
         while parser.peek() == "[" {
-            parser.group();
+            range = parser.group();
         }
         if parser.peek() != "(" {
             return None;
@@ -729,6 +755,7 @@ fn instances<'t, 'a>(statement: Part<'t, 'a>) -> Option<Vec<Instance<'t, 'a>>> {
         found.push(Instance {
             module,
             name,
+            range,
             parameters: parameters.clone(),
             ports: connections(parser.group()),
         });
