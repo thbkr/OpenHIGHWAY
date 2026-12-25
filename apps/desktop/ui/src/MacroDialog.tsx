@@ -51,7 +51,7 @@ export default function MacroDialog({ client, project, locked, update, close }: 
   const [busy, wait] = useState(false);
   const [error, fail] = useState("");
   const [result, display] = useState<PackageAnalogMacroResponse>();
-  const [stub, include] = useState(false);
+  const [stub, include] = useState(true);
   const directory = folder ?? "macros/" + name;
   const duplicate = result && project.macros.some(m => m.name === result.macro_reference.name);
   function edit(index: number, change: Partial<MacroPinSpec>) {
@@ -78,7 +78,10 @@ export default function MacroDialog({ client, project, locked, update, close }: 
         <div className="ade-row"><b className="green">{result.macro_name}</b>
           <code>{result.width_um} × {result.height_um} µm</code><small>{result.pins.length} pins · {result.duration_ms} ms</small>
         </div>
-        {result.warnings?.map((warning, i) => <div className="ade-warning" key={i}>{warning}</div>)}
+        {!!result.warnings?.length && <div className="ade-warning" role="alert">
+          <strong>Packaging warnings</strong>
+          {result.warnings.map((warning, i) => <div key={i}>{warning}</div>)}
+        </div>}
         <div className="ade-row">{result.pins.map(pin => <small key={pin.name}>{pin.name} · {roles[pin.role]}</small>)}</div>
         <OutputFiles result={result} client={client} />
         {project.domain !== "analog" && <label className="inline-check">

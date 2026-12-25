@@ -2,12 +2,13 @@ import { PackageMacro } from "./PackageMacro";
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
-  FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest,
+  FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest, RtlMacroInstance,
 } from "./contracts/protocol";
 import {
-  applyBounds, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations,
+  applyBounds, availableInstances, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations,
   parseRect, patchPlan, projectBounds, reorder, seedPower, snap, transform, type Rect,
 } from "./floorplan";
+import { scanProjectTop } from "./rtlTools";
 import { FloorplanCanvas } from "./FloorplanCanvas";
 import type { OpenHighwayClient } from "./transport/client";
 import "./floorplan.css";
@@ -41,7 +42,8 @@ function useValidation(client: OpenHighwayClient, project: ProjectManifest) {
 }
 
 function ValidationBar({ result, error }: ReturnType<typeof useValidation>) {
-  const issues = result?.issues ?? [];
+  const priority = (code: string) => /unknown_macro_instance|rotat|pdn|psm.?0069/i.test(code);
+  const issues = [...(result?.issues ?? [])].sort((a, b) => Number(priority(b.code)) - Number(priority(a.code)));
   const errors = issues.filter(i => i.severity === "error").length;
   const warnings = issues.filter(i => i.severity === "warning").length;
   return <div className="fp-validation" role="status">
@@ -53,7 +55,7 @@ function ValidationBar({ result, error }: ReturnType<typeof useValidation>) {
         className={issue.severity === "error" ? "red" : "amber"}>
         {issue.code === "macro_missing_power_pins"
           ? <>{issue.instance_name && issue.instance_name + " · "}Set VDD and GND pins in Library</>
-          : <>{issue.code} {issue.instance_name}</>}
+          : <><b>{issue.code} {issue.instance_name}</b> · {issue.message}</>}
       </span>)}
     </>}
   </div>;
@@ -183,13 +185,15 @@ function PinEditor({ groups, save }: { groups: IoPinGroup[]; save: (groups: IoPi
   </>;
 }
 
-function Inspector({ instances, selected, select, change, remove }: {
+function Inspector({ instances, detected, selected, select, change, remove }: {
+  detected: RtlMacroInstance[];
   instances: MacroInstancePlacement[];
   selected: number;
   select: (i: number) => void;
   change: (patch: Partial<MacroInstancePlacement>) => void;
   remove: () => void;
 }) {
+  const listId = useId();
   const p = instances[selected];
   const [name, edit] = useState(p?.instance_name ?? "");
   if (!p) return <small>Place a macro from the library to edit its instance.</small>;
@@ -197,6 +201,7 @@ function Inspector({ instances, selected, select, change, remove }: {
     return !!value.trim() && !instances.some((m, i) => i !== selected && m.instance_name === value.trim());
   }
   const valid = unique(name);
+  const choices = availableInstances(p.macro_name, detected, instances, selected);
   return <>
     <label>Instance<select value={selected} onChange={e => select(+e.target.value)}>
       {instances.map((m, i) => <option key={i} value={i}>{m.instance_name} · {m.macro_name}</option>)}
@@ -204,13 +209,15 @@ function Inspector({ instances, selected, select, change, remove }: {
     <label className="fp-lock"><input type="checkbox" checked={!!p.locked}
       onChange={e => change({ locked: e.target.checked })} /> Lock placement</label>
     <fieldset disabled={p.locked} className="fp-group">
-      <label>RTL instance name<input value={name} aria-invalid={!valid} onChange={e => {
+      <label>RTL instance name<input list={listId} autoComplete="off" value={name} aria-invalid={!valid} onChange={e => {
         const next = e.target.value;
         edit(next);
         if (unique(next))
           change({ instance_name: next.trim() });
       }} onBlur={() => edit(p.instance_name)} /></label>
-      {!valid && <small className="red">Enter a unique name.</small>}
+      <datalist id={listId}>{choices.map(value => <option key={value} value={value} />)}</datalist>
+      {!valid ? <small className="red">Enter a unique name.</small> : !choices.includes(name) &&
+        <small className="amber">No matching RTL instance detected. Verify this name before running the flow.</small>}
       <div className="fp-pair">
         <NumberField name="X (µm)" value={p.x_um} change={x_um => change({ x_um })} />
         <NumberField name="Y (µm)" value={p.y_um} change={y_um => change({ y_um })} />
@@ -251,6 +258,25 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
   const [treeError, fail] = useState("");
   const listId = useId();
   const validation = useValidation(client, project);
+  const [detected, setDetected] = useState<RtlMacroInstance[]>();
+  const [scanError, setScanError] = useState("");
+  const hasMacros = project.macros.length > 0;
+  useEffect(() => {
+    setDetected(undefined);
+    setScanError("");
+    if (!hasMacros) return;
+    let active = true;
+    scanProjectTop(client, project, revision > 0).then(report => {
+      if (active) setDetected(report.macro_instances ?? []);
+    }, e => {
+      if (active) {
+        setScanError(String(e));
+        setDetected([]);
+      }
+    });
+    return () => { active = false; };
+  }, [client, project.id, project.top_module, project.source_files, hasMacros, revision]);
+
   const plan = editorPlan(project);
   const layouts = layoutSources(documents, paths);
   const instances = plan.macro_placements;
@@ -303,9 +329,12 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
   function place(name: string, info: MacroLefInfo) {
     const [x, y, right, top] = plan.core_area_um;
     const { width, height } = transform(info, "N");
-    let n = 0;
-    while (instances.some(m => m.instance_name === "u_" + name + n)) n++;
-    const p = { macro_name: name, instance_name: "u_" + name + n, orientation: "N",
+    let [instance_name] = availableInstances(name, detected ?? [], instances);
+    if (!instance_name) {
+      let n = 0;
+      do { instance_name = "u_" + name + n++; } while (instances.some(m => m.instance_name === instance_name));
+    }
+    const p = { macro_name: name, instance_name, orientation: "N",
       x_um: snap((x + right - width) / 2, plan.snap_grid_um),
       y_um: snap((y + top - height) / 2, plan.snap_grid_um) };
     patch({ macro_placements: [...instances, p] });
@@ -354,6 +383,8 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
             <button className="purple" title={layouts[0]} onClick={() => show("Bounds")}>
               Use {layouts[0].split(/[\\/]/).pop()} in Bounds
             </button>}
+          {hasMacros && !detected && <small role="status">Scanning RTL instances…</small>}
+          {scanError && <small className="amber" role="alert">RTL scan failed. Enter names manually. {scanError}</small>}
           {project.macros.map((m, i) => {
             const info = library.get(m.name);
             const used = instances.some(p => p.macro_name === m.name);
@@ -366,7 +397,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
               <PowerPins power={m.power} change={power => update({
                 ...project, macros: project.macros.map((macro, index) => index === i ? { ...macro, power } : macro),
               })} />
-              <button className="purple" disabled={!info} onClick={() => info && place(m.name, info)}>+ Place Instance</button>
+              <button className="purple" disabled={!info || !detected} onClick={() => info && place(m.name, info)}>+ Place Instance</button>
             </div>;
           })}
           {treeError && <small className="amber">{treeError}</small>}
@@ -386,7 +417,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
             }}>+ Add Macro</button>
           {!project.floorplan?.die_area_um && <small>Review die and core in Bounds before placing. The first placement saves these dimensions.</small>}
         </>}
-        {panel === "Inspector" && <Inspector key={selected} {...{ instances, selected, select }}
+        {panel === "Inspector" && <Inspector key={selected} detected={detected ?? []} {...{ instances, selected, select }}
           change={fields => move(selected, { ...current, ...fields })}
           remove={() => { patch({ macro_placements: instances.filter((_, i) => i !== selected) }); select(0); show("Library"); }} />}
         {panel === "IO pins" && <PinEditor groups={plan.io_pin_groups} save={io_pin_groups => patch({ io_pin_groups })} />}

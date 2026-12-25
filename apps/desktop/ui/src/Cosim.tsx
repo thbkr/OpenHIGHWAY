@@ -1,16 +1,34 @@
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { useEffect, useRef, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
-import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult } from "./contracts/protocol";
+import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
 import type { RunnerProps } from "./SimulationRunner";
 
-export type CosimStream = { cosimLogs: LogLine[]; clearCosim: () => void };
+export type CosimStream = {
+  cosimLogs: LogLine[];
+  clearCosim: () => void;
+  updateCosim: (setup: MixedSignalCosimSetup) => void;
+};
 const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
 
-export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, clearCosim, open }: CosimStream &
+export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, open }: CosimStream &
   Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { open: (path: string) => void }) {
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
-  const [pins, setPins] = useState([blankPin()]);
+  const setup = {
+    digital_top: project.domain === "mixed_signal" ? project.top_module : "",
+    digital_sources: project.source_files.filter(f => /\.s?v$/i.test(f)),
+    analog_netlist: project.source_files.find(f => /\.(spice|sp|cir|sch)$/i.test(f)) ?? "",
+    bridges: [blankPin()],
+    vdd_v: Number(project.config.vdd_v ?? 1.8),
+    tran_step_ns: tran?.step_ns,
+    tran_stop_ns: tran?.stop_ns,
+    ...project.cosim_setup,
+  };
+  const pins = setup.bridges;
+  const patch = (fields: MixedSignalCosimSetup) => updateCosim({ ...setup, ...fields });
+  const setPins = (bridges: MixedSignalBridgePin[]) => patch({ bridges });
+  // Keep unfinished lines editable while the manifest contains only workspace paths.
+  const [sources, editSources] = useState<string>();
   const [busy, running] = useState(false);
   const [stopping, stop] = useState(false);
   const [result, finish] = useState<MixedSignalCosimResult>();
@@ -21,12 +39,9 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }, [cosimLogs]);
 
-  async function start(data: FormData) {
-    const value = (key: string) => String(data.get(key) ?? "").trim();
-    const optional = (key: string) => value(key) ? Number(value(key)) : null;
-    const vdd_v = Number(value("vdd_v"));
-    const v_il_v = optional("v_il_v"), v_ih_v = optional("v_ih_v");
-    const tran_step_ns = Number(value("tran_step_ns")), tran_stop_ns = Number(value("tran_stop_ns"));
+  async function start() {
+    const { vdd_v, v_il_v, v_ih_v, tran_step_ns, tran_stop_ns } = setup;
+    if (vdd_v == null || tran_step_ns == null || tran_stop_ns == null) return;
     if ((v_il_v ?? .3 * vdd_v) >= (v_ih_v ?? .7 * vdd_v) || (v_ih_v ?? 0) > vdd_v)
       return fail("Use VIL < VIH ≤ VDD.");
     if (!(tran_stop_ns >= tran_step_ns && tran_step_ns > 0)) return fail("Use a positive step no larger than the stop time.");
@@ -37,12 +52,15 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
     busyChanged(true);
     running(true);
     try {
+      // The run request carries its setup at the top level.
+      const { cosim_setup: _, ...manifest } = project;
       const response = await client.runMixedSignalCosim({
-        project, digital_top: value("digital_top"), analog_netlist: value("analog_netlist"),
-        digital_sources: value("digital_sources").split(/\r?\n/).map(s => s.trim()).filter(Boolean),
+        project: manifest, digital_top: setup.digital_top?.trim() ?? "", analog_netlist: setup.analog_netlist?.trim() ?? "",
+        digital_sources: setup.digital_sources,
         bridges: pins.map(p => ({ ...p, name: p.name.trim(), analog_node: p.analog_node.trim() })),
-        vdd_v, v_il_v, v_ih_v, t_rise_ns: optional("t_rise_ns"), t_fall_ns: optional("t_fall_ns"),
-        tran_step_ns, tran_stop_ns, corner: value("corner") || null,
+        vdd_v, v_il_v: v_il_v ?? null, v_ih_v: v_ih_v ?? null,
+        t_rise_ns: setup.t_rise_ns ?? null, t_fall_ns: setup.t_fall_ns ?? null,
+        tran_step_ns, tran_stop_ns, corner: setup.corner?.trim() || null,
       });
       if (isCancelled(response)) setNotice({ status: "cancelled" });
       else finish(response);
@@ -62,27 +80,34 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
   }
 
   return <div className="ade lab-panel cosim">
-    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) void start(new FormData(e.currentTarget)); }}>
+    <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) void start(); }}>
       <h3>Mixed-Signal Co-Simulation <small>Verilator + ngspice</small></h3>
-      <fieldset className="ade-fields" disabled={busy}>
-        <label>Digital Top<input name="digital_top" required pattern=".*\S.*" defaultValue={project.domain === "mixed_signal" ? project.top_module : ""} /></label>
+      <fieldset className="ade-fields" disabled={locked || busy}>
+        <label>Digital Top<input name="digital_top" required pattern=".*\S.*" value={setup.digital_top ?? ""}
+          onChange={e => patch({ digital_top: e.target.value })} /></label>
         <label>Analog Netlist<input name="analog_netlist" required pattern=".*\S.*" placeholder="SPICE or Xschem path"
-          defaultValue={project.source_files.find(f => /\.(spice|sp|cir|sch)$/i.test(f))} /></label>
-        <label>Corner<input name="corner" placeholder="PDK default" /></label>
+          value={setup.analog_netlist ?? ""} onChange={e => patch({ analog_netlist: e.target.value })} /></label>
+        <label>Corner<input name="corner" placeholder="PDK default" value={setup.corner ?? ""}
+          onChange={e => patch({ corner: e.target.value || null })} /></label>
         <label className="ade-full">Digital Sources · one workspace path per line
           <textarea name="digital_sources" rows={2} placeholder="Leave blank to use project RTL"
-            defaultValue={project.source_files.filter(f => /\.s?v$/i.test(f)).join("\n")} /></label>
+            value={sources ?? setup.digital_sources.join("\n")} onBlur={() => editSources(undefined)}
+            onChange={e => {
+              editSources(e.target.value);
+              patch({ digital_sources: e.target.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean) });
+            }} /></label>
       </fieldset>
-      <fieldset className="ade-fields" disabled={busy}>
-        <label>VDD (V)<input name="vdd_v" type="number" required min="0" step="any" defaultValue={Number(project.config.vdd_v ?? 1.8)} /></label>
-        <label>VIL (V)<input name="v_il_v" type="number" min="0" step="any" placeholder="0.3 × VDD" /></label>
-        <label>VIH (V)<input name="v_ih_v" type="number" min="0" step="any" placeholder="0.7 × VDD" /></label>
-        <label>Rise (ns)<input name="t_rise_ns" type="number" min="0" step="any" placeholder="Default" /></label>
-        <label>Fall (ns)<input name="t_fall_ns" type="number" min="0" step="any" placeholder="Default" /></label>
-        <label>Tran Step (ns)<input name="tran_step_ns" type="number" required min="0" step="any" defaultValue={tran?.step_ns} /></label>
-        <label>Tran Stop (ns)<input name="tran_stop_ns" type="number" required min="0" step="any" defaultValue={tran?.stop_ns} /></label>
+      <fieldset className="ade-fields" disabled={locked || busy}>
+        {([
+          ["vdd_v", "VDD (V)"], ["v_il_v", "VIL (V)", "0.3 × VDD"], ["v_ih_v", "VIH (V)", "0.7 × VDD"],
+          ["t_rise_ns", "Rise (ns)", "Default"], ["t_fall_ns", "Fall (ns)", "Default"],
+          ["tran_step_ns", "Tran Step (ns)"], ["tran_stop_ns", "Tran Stop (ns)"],
+        ] as const).map(([key, label, placeholder]) =>
+          <label key={key}>{label}<input name={key} type="number" min="0" step="any" required={!placeholder}
+            placeholder={placeholder} value={setup[key] ?? ""}
+            onChange={e => patch({ [key]: e.target.value === "" ? null : e.target.valueAsNumber })} /></label>)}
       </fieldset>
-      <fieldset disabled={busy}>
+      <fieldset disabled={locked || busy}>
         <div className="ade-row"><h3>A/D &amp; D/A Bridge Pin Mapping</h3>
           <button type="button" className="push" onClick={() => setPins([...pins, blankPin()])}><Plus />Add Bridge</button>
         </div>
@@ -97,7 +122,10 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
                 onChange={e => patch({ direction: e.target.value as MixedSignalBridgePin["direction"] })}>
                 <option value="analog_to_digital">A→D</option><option value="digital_to_analog">D→A</option>
               </select></td>
-              <td data-label="Width"><input type="number" min={1} required aria-label="Width" value={pin.bit_width || ""} onChange={e => patch({ bit_width: +e.target.value })} /></td>
+              <td data-label="Width"><input type="number" min={1} max={1024} required aria-label="Width"
+                value={(pin.bit_width ?? 1) || ""} onChange={e => {
+                  if (!e.target.value || e.target.validity.valid) patch({ bit_width: +e.target.value });
+                }} /></td>
               <td><button type="button" aria-label="Remove bridge" onClick={() => setPins(pins.filter(p => p !== pin))}><X /></button></td>
             </tr>;
           })}</tbody>

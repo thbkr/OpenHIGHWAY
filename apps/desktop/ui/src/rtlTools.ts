@@ -1,3 +1,4 @@
+import type { OpenHighwayClient } from "./transport/client";
 import type { DeepScanResponse, ProjectManifest, RtlScanReport } from "./contracts/protocol";
 
 export function sdcKey(project: ProjectManifest) {
@@ -23,4 +24,12 @@ export function applyDeepScan(project: ProjectManifest, report: RtlScanReport, p
     else config.verilog_top_params = values.join(" ");
   }
   return { ...project, config, top_module: report.suggested_top_module || project.top_module };
+}
+
+export async function scanProjectTop(client: OpenHighwayClient, project: ProjectManifest, refresh = false) {
+  if (!project.source_files.length) throw new Error("Add RTL sources to the project first.");
+  const { report } = await client.deepScanRtl({ project, force_refresh: refresh });
+  if (report.suggested_top_module && report.suggested_top_module !== project.top_module)
+    throw new Error("RTL scan found " + report.suggested_top_module + " instead of " + project.top_module + ". Check the project top.");
+  return report;
 }

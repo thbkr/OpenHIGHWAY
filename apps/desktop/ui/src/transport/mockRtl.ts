@@ -2,7 +2,7 @@ import { extraSettings } from "../signoffModel";
 import { needsSdc } from "../rtlTools";
 import type {
   InspectTestbenchesRequest, TestbenchInfo,
-  ImportFilelistResponse, PreflightIssue, ProjectManifest, RtlScanReport, WorkspaceEntry,
+  ImportFilelistResponse, PreflightIssue, ProjectManifest, RtlPortInfo, RtlScanReport, WorkspaceEntry,
 } from "../contracts/protocol";
 import { inside, parentDir, workspacePath } from "./workspace";
 
@@ -20,7 +20,7 @@ function moduleInfo(name: string, body: string) {
     m => ({ name: m[1], default_value: m[2].trim() }));
   const inputs: string[] = [];
   const clocks: string[] = [];
-  let pins = 0;
+  const ports: RtlPortInfo[] = [];
   for (const m of body.matchAll(/\b(input|output|inout)\b([^;)]*?)(?=\b(?:input|output|inout)\b|[;)])/g)) {
     const width = m[2].match(/\[\s*(\w+)\s*(?:-\s*(\d+))?\s*:\s*(\d+)\s*\]/);
     const high = width && Number(params.find(p => p.name === width[1])?.default_value ?? width[1]) - Number(width[2] ?? 0);
@@ -31,16 +31,22 @@ function moduleInfo(name: string, body: string) {
       if (m[1] === "input") inputs.push(port);
       if (m[1] === "input" && !width && /^(?:[a-z0-9_]*clk|clock)(?:_i)?$/i.test(port)
           && !/(?:^|_)(?:en|enable|rst|reset|sel|select)_/i.test(port)) clocks.push(port);
-      pins += bits;
+      ports.push({ name: port, direction: m[1], width: bits });
     }
   }
-  return { name, body, params, inputs, pins, clocks: clocks.sort((a,b) => clockRank(a) - clockRank(b)) };
+  // Match direct instantiations after the module header, including parameter overrides.
+  const instances = Array.from(body.slice(body.indexOf(";") + 1).matchAll(
+    /(?:^|;|\b(?:begin|end)\b)\s*([a-zA-Z_]\w*)(?:\s*#\s*\([^;]*?\)\s*|\s+)([a-zA-Z_]\w*)\s*\(/g),
+    ([, module_name, instance_name]) => ({ module_name, instance_name }))
+    .filter(m => !["if", "for", "always_comb", "assert", "else", "assign"].includes(m.module_name));
+  const pins = ports.reduce((total, p) => total + (p.width ?? 1), 0);
+  return { name, params, inputs, pins, ports, instances, clocks: clocks.sort((a,b) => clockRank(a) - clockRank(b)) };
 }
 
 function analyze(files: Files, paths: string[], target?: string) {
   const report: RtlScanReport = {
     rtl_files: [], package_files: [], testbench_files: [], sim_helper_files: [],
-    detected_modules: [], top_parameters: [],
+    detected_modules: [], top_parameters: [], top_ports: [], macro_instances: [],
   };
   const modules: ReturnType<typeof moduleInfo>[] = [];
   const roots = paths.map(path => workspacePath(path, true));
@@ -62,13 +68,14 @@ function analyze(files: Files, paths: string[], target?: string) {
   }
   report.rtl_files.unshift(...report.package_files);
   report.detected_modules = [...new Set(modules.map(m => m.name))];
-  const instantiated = new Set(modules.flatMap(m =>
-    Array.from(m.body.matchAll(/\b(\w+)(?=(?:\s*#\s*\([^;]*?\)\s*|\s+)\w+\s*\()/g), match => match[1])));
+  const instantiated = new Set(modules.flatMap(m => m.instances.map(i => i.module_name)));
   const top = modules.find(m => m.name === target) ?? modules.find(m => !instantiated.has(m.name));
   if (top) {
     report.suggested_top_module = top.name;
     report.detected_clocks = top.clocks;
     report.suggested_clock_port = top.clocks[0];
+    report.top_ports = top.ports;
+    report.macro_instances = top.instances;
     report.estimated_io_pins = top.pins;
     report.top_parameters = top.params;
   }
