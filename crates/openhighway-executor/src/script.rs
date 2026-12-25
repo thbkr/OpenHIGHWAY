@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::live_log::{LiveLog, Output};
 use crate::manager::new_id;
+use crate::script_file;
 
 /// Images with simulators, linters, and tools for signoff. `openroad/orfs` has none of them.
 pub(crate) const IMAGES: &[DockerImageFamily] = &[DockerImageFamily::IicOsicTools];
@@ -210,7 +211,7 @@ impl Script<'_> {
             finished.output = output.text();
             (finished, began[0], before)
         };
-        let run = async { tokio::join!(runtime.exec(request, tx), collect) };
+        let run = async { tokio::join!(script_file::exec(runtime, request, tx), collect) };
         let Ok((exit, (mut finished, began, before))) =
             tokio::time::timeout(self.timeout, run).await
         else {

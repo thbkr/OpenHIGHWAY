@@ -30,6 +30,7 @@ use crate::live_log::{LiveLog, Output};
 use crate::manager::lock;
 use crate::pdk;
 use crate::script::{self, IMAGES};
+use crate::script_file;
 
 /// Testbenches without `$finish` never end by themselves.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -386,7 +387,7 @@ impl Simulation {
         let finished = {
             let run = async {
                 let record = record(rx, &mark, &mut report, &mut outcome.result, log);
-                tokio::join!(runtime.exec(request, tx), record).0
+                tokio::join!(script_file::exec(runtime, request, tx), record).0
             };
             tokio::pin!(run);
             // The script limits the simulation itself. This is for compilers that hang.

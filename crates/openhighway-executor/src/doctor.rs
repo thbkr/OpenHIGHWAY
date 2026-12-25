@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+use crate::script_file;
 use crate::{ExecutableBackend, ToolCheck};
 
 /// Enough to start a container and ask a few tools for their version. A job scheduler may keep
@@ -317,7 +318,7 @@ async fn run_checks(
         std::future::pending::<()>().await
     };
     let (output, (results, last_error)) = tokio::select! {
-        done = async { tokio::join!(runtime.exec(request, tx), collect) } => done,
+        done = async { tokio::join!(script_file::exec(runtime, request, tx), collect) } => done,
         _ = expire => unreachable!("waits forever"),
     };
     match output {

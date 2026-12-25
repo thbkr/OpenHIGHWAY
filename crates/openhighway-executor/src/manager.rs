@@ -39,6 +39,7 @@ use crate::regression::{ActiveRegressions, Regression, saved_regressions};
 use crate::rtl_sim::{self, Simulation};
 use crate::run::{Run, blocking, plan_waves};
 use crate::schematic::Preview;
+use crate::script_file::remove_stale_scripts;
 use crate::slurm;
 use crate::sweep::{ActiveSweep, ActiveSweeps, Sweep, saved_sweeps};
 use crate::tapeout::Tapeout;
@@ -178,6 +179,7 @@ impl RunManager {
         workspace_root: PathBuf,
         backends: impl IntoIterator<Item = Arc<dyn ExecutableBackend>>,
     ) -> Self {
+        remove_stale_scripts(&workspace_root);
         Self {
             workspace_root: RwLock::new(workspace_root),
             backends: backends.into_iter().map(|b| (b.info().id, b)).collect(),
@@ -208,6 +210,7 @@ impl RunManager {
 
     /// Changes the project directory for future runs. Active ones keep theirs.
     pub fn set_workspace_root(&self, workspace_root: PathBuf) {
+        remove_stale_scripts(&workspace_root);
         let root = self.workspace_root.write();
         *root.unwrap_or_else(PoisonError::into_inner) = workspace_root;
     }
@@ -1083,7 +1086,11 @@ impl RunManager {
         };
         let root = self.workspace_root();
         // Goes on if the client disconnects, and so does the claim.
-        blocking(move || clean_work_dir(&root, &claim.project_id, keep_history)).await
+        blocking(move || {
+            remove_stale_scripts(&root);
+            clean_work_dir(&root, &claim.project_id, keep_history)
+        })
+        .await
     }
 
     /// Cancels everything that runs, refuses new requests, and waits until every process has been

@@ -245,6 +245,10 @@ impl ExecutionRuntime for DockerRuntime {
         "docker"
     }
 
+    fn local_root(&self) -> Option<&Path> {
+        Some(&self.workspace)
+    }
+
     async fn health_check(&self) -> Result<String> {
         let version = self.server_version().await?;
         let image = self.resolve_image().await?;

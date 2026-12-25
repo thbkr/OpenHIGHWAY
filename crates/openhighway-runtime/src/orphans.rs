@@ -2,9 +2,10 @@
 //! would go on for hours. The next application that starts removes them.
 
 use openhighway_core::{CoreError, Result};
+use std::fmt;
 use std::path::Path;
 use std::sync::LazyLock;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::docker::{docker, has_started_containers};
 use crate::locate;
@@ -49,6 +50,71 @@ pub(crate) async fn remove_orphans(docker_bin: &Path) -> Result<usize> {
         removed += usize::from(result.is_ok());
     }
     Ok(removed)
+}
+
+/// Tells in the name of a temporary file which process looks after it: `<computer>-<pid>-<start>`, without
+/// any characters that are special to a shell. What is left behind by processes that were killed can be
+/// found with it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProcessTag {
+    /// Hash of [`HOST`], because a workspace can be shared between computers.
+    host: String,
+    pid: u32,
+    /// Tells processes with the same pid apart.
+    start: String,
+}
+
+impl ProcessTag {
+    /// The one of this process.
+    pub fn current() -> &'static Self {
+        static CURRENT: LazyLock<ProcessTag> = LazyLock::new(|| {
+            // FNV-1a, stable across builds.
+            let hash = HOST.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |h, b| {
+                (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+            });
+            let now = SystemTime::now().duration_since(UNIX_EPOCH);
+            ProcessTag {
+                host: format!("{hash:016x}"),
+                pid: std::process::id(),
+                start: format!("{:x}", now.map_or(0, |time| time.as_nanos())),
+            }
+        });
+        &CURRENT
+    }
+
+    /// Reads the start of a name such as `<tag>-1.sh`.
+    pub fn parse(name: &str) -> Option<Self> {
+        let mut parts = name.splitn(4, '-');
+        let (host, pid, start) = (parts.next()?, parts.next()?, parts.next()?);
+        parts.next()?;
+        let is_hex = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit());
+        let pid = pid.parse().ok().filter(|pid| *pid > 0)?;
+        (host.len() == 16 && is_hex(host) && is_hex(start)).then(|| Self {
+            host: host.into(),
+            pid,
+            start: start.into(),
+        })
+    }
+
+    /// Whether the process has ended. `None` if it belongs to another computer, where nobody here can
+    /// look.
+    pub fn is_gone(&self) -> Option<bool> {
+        let current = Self::current();
+        if self.host != current.host {
+            return None;
+        }
+        // Another process with this pid cannot run as well.
+        Some(match self.pid == current.pid {
+            true => self.start != current.start,
+            false => !is_alive(self.pid),
+        })
+    }
+}
+
+impl fmt::Display for ProcessTag {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}-{}-{}", self.host, self.pid, self.start)
+    }
 }
 
 /// Whether nobody looks after the containers of a process.
@@ -159,6 +225,31 @@ mod tests {
             ]
         );
         assert!(orphans("", "here", |_| true).is_empty());
+    }
+
+    #[test]
+    fn files_of_dead_processes_are_known_by_their_names() {
+        let own = ProcessTag::current();
+        assert_eq!(ProcessTag::parse(&format!("{own}-1.sh")).as_ref(), Some(own));
+        assert_eq!(own.is_gone(), Some(false));
+        let earlier = ProcessTag {
+            start: "1".into(),
+            ..own.clone()
+        };
+        assert_eq!(earlier.is_gone(), Some(true));
+        let dead = ProcessTag {
+            pid: i32::MAX as u32,
+            ..own.clone()
+        };
+        assert_eq!(dead.is_gone(), Some(true));
+        let elsewhere = ProcessTag {
+            host: "0123456789abcdef".into(),
+            ..dead
+        };
+        assert_eq!(elsewhere.is_gone(), None);
+        for name in ["", "a.sh", "x-1-1-1.sh", "0123456789abcdef-0-1-1.sh"] {
+            assert_eq!(ProcessTag::parse(name), None, "{name}");
+        }
     }
 
     #[test]

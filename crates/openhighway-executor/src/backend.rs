@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 use crate::macro_stubs::{MacroModule, macro_modules};
 use crate::run::blocking;
 use crate::script::tool_root;
+use crate::script_file;
 
 /// Result of a node that ran to completion. Failures are reported as `Err` instead, unless they leave results.
 #[derive(Debug, Default)]
@@ -285,7 +286,7 @@ impl ExecContext {
         env: BTreeMap<String, String>,
     ) -> Result<ExecOutput> {
         let req = self.request(program, args, env);
-        self.runtime.exec(req, self.log_tx.clone()).await
+        script_file::exec(&*self.runtime, req, self.log_tx.clone()).await
     }
 
     /// Runs a command and returns its stdout lines instead of logging them.
@@ -305,7 +306,7 @@ impl ExecContext {
             lines
         };
         let req = self.request(program, args, BTreeMap::new());
-        let (output, lines) = tokio::join!(self.runtime.exec(req, tx), collect);
+        let (output, lines) = tokio::join!(script_file::exec(&*self.runtime, req, tx), collect);
         Ok((output?, lines))
     }
 
