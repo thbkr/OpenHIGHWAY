@@ -13,6 +13,7 @@
 
 mod bode;
 mod columns;
+mod cosim;
 mod csv;
 mod demo;
 mod digital;

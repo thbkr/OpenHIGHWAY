@@ -6,7 +6,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 use wellen::{Hierarchy, LoadOptions, SignalRef, SignalSource, Var, VarType, viewers};
 
-use crate::trace::DigitalTrace;
+use crate::trace::Recorded;
 use crate::units::{scale, time_unit};
 
 pub(crate) struct DigitalFile {
@@ -74,11 +74,11 @@ impl DigitalFile {
         [start, self.times.last().copied().unwrap_or(start)]
     }
 
-    pub(crate) fn trace(&mut self, signal: SignalRef) -> Result<DigitalTrace> {
+    pub(crate) fn trace(&mut self, signal: SignalRef) -> Result<Recorded> {
         let loaded = guarded(|| Ok(self.source.load_signals(&[signal], &self.hierarchy, false)))?;
         let signal = loaded.into_iter().next();
         let signal = signal.ok_or_else(|| CoreError::Runtime("the signal has no data".into()))?;
-        Ok(DigitalTrace::new(signal, Arc::clone(&self.times)))
+        Ok(Recorded::new(signal, Arc::clone(&self.times)))
     }
 }
 

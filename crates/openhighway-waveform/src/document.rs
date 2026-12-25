@@ -13,7 +13,7 @@ use wellen::SignalRef;
 
 use crate::columns::{Column, Columns};
 use crate::digital::DigitalFile;
-use crate::trace::{AnalogTrace, DigitalTrace, Viewport};
+use crate::trace::{AnalogTrace, DigitalTrace, Trace, Viewport};
 use crate::{csv, demo, spice};
 
 const MIN_BUCKETS: u32 = 64;
@@ -24,11 +24,6 @@ const MAX_QUERY_SIGNALS: usize = 1024;
 enum Source {
     Recorded(SignalRef),
     Column(Column),
-}
-
-enum Trace {
-    Digital(DigitalTrace),
-    Analog(AnalogTrace),
 }
 
 /// Fails unless something is visible between two positions.
@@ -199,12 +194,12 @@ impl Document {
             return Ok(Arc::clone(trace));
         }
         let trace = match &self.sources[i] {
-            Source::Column(column) => Trace::Analog(column.trace()),
+            Source::Column(column) => column.trace(),
             Source::Recorded(signal) => {
                 let file = self.digital.as_ref().expect("signals come from a file");
                 let changes = lock(file).trace(*signal)?;
                 match self.info.signals[i].domain {
-                    WaveformDomain::Digital => Trace::Digital(changes),
+                    WaveformDomain::Digital => Trace::Digital(DigitalTrace::Recorded(changes)),
                     WaveformDomain::Analog => {
                         let (x, y) = changes.steps();
                         Trace::Analog(AnalogTrace::new(Arc::new(x), y))
