@@ -91,7 +91,7 @@ mod tests {
         let opened = ok("create_project", json!({ "req": req }));
         let project = &opened["project"];
         assert_eq!(project["top_module"], "counter");
-        assert_eq!(project["source_files"], json!(["sources/counter.v"]));
+        assert_eq!(project["source_files"], json!(["sources/rtl/counter.v"]));
         assert_eq!(project["sim_files"], json!(["sim/tb_counter.v"]));
 
         // Everything after that takes place in the new workspace.
@@ -102,7 +102,7 @@ mod tests {
         );
         let bench = &inspected["testbenches"][0];
         assert_eq!(bench["target_dut"], "counter", "{inspected}");
-        assert_eq!(bench["recommended_sources"], json!(["sources/counter.v"]));
+        assert_eq!(bench["recommended_sources"], json!(["sources/rtl/counter.v"]));
         let summary = ok("get_netlist_summary", json!({ "projectId": id }));
         assert_eq!(summary["total_instances"], 0);
         let logs = json!({ "projectId": id, "runId": "run-1" });

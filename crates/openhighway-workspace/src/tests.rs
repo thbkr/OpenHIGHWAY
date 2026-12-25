@@ -435,7 +435,7 @@ fn projects_elsewhere_change_the_workspace() {
     let path = elsewhere.join("counter.ohw");
     assert_eq!(Path::new(&created.path), path);
     assert_eq!(store.workspace_root(), elsewhere);
-    assert_eq!(created.project.source_files, ["rtl/counter.v"]);
+    assert_eq!(created.project.source_files, ["sources/rtl/counter.v"]);
 
     // Sources may be relative to a directory further up.
     let inner = fixture.root.join("designs/a.ohw");
@@ -480,7 +480,7 @@ fn templates_never_replace_files() {
             .unwrap();
         assert_ne!(other.project.id, created.project.id);
     }
-    fixture.put("own/rtl/counter.v", "// mine");
+    fixture.put("own/sources/rtl/counter.v", "// mine");
     let refused = store.create_from_template("counter_sky130_orfs", "own", "x");
     assert!(matches!(refused, Err(CoreError::Conflict(_))));
     assert!(!fixture.root.join("own/x.ohw").exists());
@@ -1200,7 +1200,7 @@ fn circuits_become_projects_that_keep_their_workspace() {
     assert!(matches!(created, Err(CoreError::Config(_))));
     assert!(!destination.exists());
     let opened = store.create_project_outside(&request, &scan, &[]).unwrap();
-    assert_eq!(opened.project.source_files, ["sources/amp.spice"]);
+    assert_eq!(opened.project.source_files, ["sources/analog/amp.spice"]);
     assert_eq!(opened.project.top_module, "amp");
     assert_eq!(
         matches!(opened.project.target, ExecutionTargetConfig::Local { .. }),

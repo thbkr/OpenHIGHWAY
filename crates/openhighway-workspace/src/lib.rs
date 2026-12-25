@@ -54,8 +54,8 @@ pub use maps::{map_setting, parse_map};
 pub use monte_carlo::{load_monte_carlo, save_monte_carlo};
 pub use outputs::{OUTPUTS_DIR, save_outputs};
 pub use paths::{
-    is_circuit, is_legacy, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
-    portable as portable_path, project_slug, work_dir,
+    include_dirs, is_circuit, is_legacy, is_plain_path, is_systemverilog, is_verilog,
+    is_verilog_header, portable as portable_path, project_slug, work_dir,
 };
 pub use project_dirs::ProjectDirs;
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};

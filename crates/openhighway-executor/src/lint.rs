@@ -6,7 +6,9 @@ use openhighway_core::{
 };
 use openhighway_rtl::{defines_module, packages_first};
 use openhighway_runtime::{CONTAINER_WORKSPACE, ExecutionRuntime, build_runtime};
-use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header, work_dir};
+use openhighway_workspace::{
+    Workspace, include_dirs, is_plain_path, is_verilog, is_verilog_header, work_dir,
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -129,9 +131,11 @@ impl Lint {
     pub(crate) async fn run(&self, cancel: &CancellationToken) -> Result<RtlLintResponse> {
         let start = Instant::now();
         let mut includes: Vec<String> = Vec::new();
-        for file in &self.files {
-            let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
-            let option = format!("-I{parent}");
+        let files = self.files.iter();
+        let parents = files.map(|file| file.rsplit_once('/').map_or(".", |(parent, _)| parent));
+        let around = include_dirs(&self.files);
+        for dir in parents.chain(around.iter().map(String::as_str)) {
+            let option = format!("-I{dir}");
             if !includes.contains(&option) {
                 includes.push(option);
             }

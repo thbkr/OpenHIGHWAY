@@ -16,7 +16,8 @@ use openhighway_rtl::{gate_level_sources, testbench_top};
 use openhighway_runtime::agent_protocol::check_relative_path;
 use openhighway_runtime::{ExecRequest, ExecutionRuntime, build_runtime};
 use openhighway_workspace::{
-    Workspace, is_plain_path, is_systemverilog, is_verilog, is_verilog_header, work_dir,
+    Workspace, include_dirs, is_plain_path, is_systemverilog, is_verilog, is_verilog_header,
+    work_dir,
 };
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -558,10 +559,13 @@ impl Simulation {
             self.files.clone()
         };
         let mut includes: Vec<String> = Vec::new();
-        for file in &self.files {
-            let parent = file.rsplit_once('/').map_or(".", |(parent, _)| parent);
-            let option = format!("-I{parent}");
-            if (is_verilog_header(file) || is_verilog(file)) && !includes.contains(&option) {
+        let rtl = self.files.iter();
+        let rtl = rtl.filter(|file| is_verilog_header(file) || is_verilog(file));
+        let parents = rtl.map(|file| file.rsplit_once('/').map_or(".", |(parent, _)| parent));
+        let around = include_dirs(&self.files);
+        for dir in parents.chain(around.iter().map(String::as_str)) {
+            let option = format!("-I{dir}");
+            if !includes.contains(&option) {
                 includes.push(option);
             }
         }

@@ -139,11 +139,11 @@ fn created_projects_have_a_directory_of_their_own() {
     assert_eq!(
         project.source_files,
         [
-            "defs.svh",
-            "core_pkg.sv",
-            "a_top.sv",
-            "core_fifo.sv",
-            "frontend_core.sv"
+            "include/defs.svh",
+            "rtl/pkg/core_pkg.sv",
+            "rtl/a_top.sv",
+            "rtl/core_fifo.sv",
+            "rtl/frontend_core.sv"
         ]
         .map(|name| format!("designs/mychip/sources/{name}"))
     );
@@ -163,8 +163,8 @@ fn created_projects_have_a_directory_of_their_own() {
     }
     assert!(dir.join("logs").is_dir() && dir.join("outputs").is_dir());
     // An old version of a module that is there again would only break the synthesis.
-    assert!(dir.join("sources/legacy/a_stub.sv").is_file());
-    assert!(!dir.join("sources/notes.txt").exists());
+    assert!(dir.join("sources/rtl/legacy/a_stub.sv").is_file());
+    assert!(!dir.join("sources/rtl/notes.txt").exists());
 
     // Another one there would replace the first.
     let again = fixture.create(&request("designs/mychip", &[]));
@@ -207,32 +207,211 @@ fn files_with_the_same_name_keep_their_directories() {
     assert_eq!(
         sources,
         [
-            "p/sources/inc/z.vh",
-            "p/sources/one/cell.v",
-            "p/sources/top.v",
-            "p/sources/two/Cell.v",
-            "p/sources/y/one/cell.v",
-            "p/sources/z.v"
+            "p/sources/rtl/inc/z.vh",
+            "p/sources/rtl/one/cell.v",
+            "p/sources/rtl/top.v",
+            "p/sources/rtl/two/Cell.v",
+            "p/sources/rtl/y/one/cell.v",
+            "p/sources/rtl/z.v"
         ]
     );
-    let copied = std::fs::read_to_string(fixture.root().join("p/sources/one/cell.v"));
+    let copied = std::fs::read_to_string(fixture.root().join("p/sources/rtl/one/cell.v"));
     assert_eq!(copied.unwrap(), a);
+}
+
+/// The files of a project directory, without the project file.
+fn files_in(fixture: &Fixture, dir: &str) -> Vec<String> {
+    fn collect(root: &Path, dir: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            match path.is_dir() {
+                true => collect(root, &path, found),
+                false => found.push(path.strip_prefix(root).unwrap().to_str().unwrap().into()),
+            }
+        }
+    }
+    let (root, mut found) = (fixture.root().join(dir), Vec::new());
+    collect(&root, &root, &mut found);
+    found.retain(|path| !path.ends_with(".ohw"));
+    found.sort();
+    found
+}
+
+#[test]
+fn imported_directories_keep_their_structure() {
+    let module = |name: &str| format!("module {name} (input clk); endmodule\n");
+    let (foo, bar) = (module("foo"), module("bar"));
+    let bus = format!("`include \"../bus/defs.vh\"\n{}", module("bus"));
+    let files = [
+        ("plain/A/foo.sv", &foo[..]),
+        ("plain/B/bar.sv", &bar),
+        ("plain/B/size.svh", "`define SIZE 1\n"),
+        (
+            "plain/tb/tb_foo.sv",
+            "module tb_foo; foo dut (); initial $finish; endmodule\n",
+        ),
+        (
+            "plain/my core/baz.sv",
+            "module baz (input clk); endmodule\n",
+        ),
+        ("nested/rtl/bus.v", &bus),
+        ("nested/bus/defs.vh", "`include \"more.vh\"\n"),
+        ("nested/bus/more.vh", "\n"),
+        (
+            "twins/a/a.v",
+            "`include \"twin.vh\"\nmodule a (input clk); endmodule\n",
+        ),
+        ("twins/a/twin.vh", "`define TWIN 1\n"),
+        (
+            "twins/b/b.v",
+            "`include \"twin.vh\"\nmodule b (input clk); endmodule\n",
+        ),
+        ("twins/b/twin.vh", "`define TWIN 2\n"),
+        ("more/foo.sv", "module more_foo (input clk); endmodule\n"),
+        ("more/B/x.v", "module x (input clk); endmodule\n"),
+    ];
+    let fixture = Fixture::new(&files);
+    let created = |dir: &str, imports: &[&str]| {
+        let opened = fixture.create(&request(dir, imports)).unwrap();
+        let project = &opened.project;
+        for file in project.source_files.iter().chain(&project.sim_files) {
+            assert!(fixture.root().join(file).is_file(), "{file}");
+        }
+        files_in(&fixture, dir)
+    };
+    assert_eq!(
+        created("p", &["plain"]),
+        [
+            "sim/tb_foo.sv",
+            "sources/include/size.svh",
+            "sources/rtl/A/foo.sv",
+            "sources/rtl/B/bar.sv",
+            // The tools do not support spaces.
+            "sources/rtl/my_core/baz.sv",
+        ]
+    );
+    // `include "../bus/defs.vh"` still finds it.
+    assert_eq!(
+        created("q", &["nested"]),
+        [
+            "sources/rtl/bus/defs.vh",
+            "sources/rtl/bus/more.vh",
+            "sources/rtl/rtl/bus.v",
+        ]
+    );
+    // Each file gets the header next to it.
+    assert_eq!(
+        created("r", &["twins"]),
+        [
+            "sources/rtl/a/a.v",
+            "sources/rtl/a/twin.vh",
+            "sources/rtl/b/b.v",
+            "sources/rtl/b/twin.vh",
+        ]
+    );
+    // A directory moves as a whole if one of its files would replace another.
+    assert_eq!(
+        created("s", &["plain/A", "more"]),
+        [
+            "sources/rtl/foo.sv",
+            "sources/rtl/more/B/x.v",
+            "sources/rtl/more/foo.sv",
+        ]
+    );
+}
+
+#[test]
+fn single_files_are_sorted_by_their_role() {
+    let files = [
+        (
+            "a/top.v",
+            "`include \"bus/defs.vh\"\nmodule top (input clk); cell_a u (); endmodule\n",
+        ),
+        ("a/bus/defs.vh", "\n"),
+        ("a/size.svh", "\n"),
+        ("a/cell.v", "module cell_a (); endmodule\n"),
+        ("b/Cell.v", "module cell_b (); endmodule\n"),
+        (
+            "b/tb.v",
+            "module tb; top dut (); initial $finish; endmodule\n",
+        ),
+        (
+            "b/amp.spice",
+            ".include \"bias.inc\"\n.subckt amp a b\n.ends\n",
+        ),
+        ("b/bias.inc", "* bias\n"),
+        ("b/amp.sym", "v {xschem version=3.4.4}\n"),
+        ("b/top.sdc", "create_clock [get_ports clk]\n"),
+        ("b/rom.hex", "00\n"),
+    ];
+    let fixture = Fixture::new(&files);
+    let mut request = request("p", &files.map(|(path, _)| path));
+    request.domain = DesignDomain::MixedSignal;
+    let project = fixture.create(&request).unwrap().project;
+    let found = files_in(&fixture, "p");
+    assert_eq!(
+        found,
+        [
+            "constraints/top.sdc",
+            "sim/tb.v",
+            "sources/analog/amp.spice",
+            "sources/analog/amp.sym",
+            "sources/analog/bias.inc",
+            // `include "bus/defs.vh"` finds it in `sources/include`.
+            "sources/include/bus/defs.vh",
+            "sources/include/size.svh",
+            "sources/rom.hex",
+            "sources/rtl/a/cell.v",
+            "sources/rtl/b/Cell.v",
+            "sources/rtl/top.v",
+        ]
+    );
+    let headers = openhighway_workspace::include_dirs(&project.source_files);
+    let wanted = ["p/sources/include/bus", "p/sources/include"];
+    assert!(
+        wanted.iter().all(|dir| headers.iter().any(|h| h == dir)),
+        "{headers:?}"
+    );
+    let dir = fixture.root().join("p");
+    for part in ["sources/rtl", "sources/analog", "macros", "logs", "outputs"] {
+        assert!(dir.join(part).is_dir(), "{part}");
+    }
+}
+
+#[test]
+fn names_in_other_scripts_do_not_collide() {
+    let fixture = Fixture::new(&[]);
+    let mut paths = Vec::new();
+    for name in ["내 칩", "다른 칩", "칩 v2", "침 v2", "🚀", "My Chip"] {
+        let mut request = request("p", &[]);
+        request.name = name.into();
+        let opened = fixture.create(&request).unwrap();
+        assert_eq!(opened.project.name, name);
+        assert!(opened.path.is_ascii(), "{}", opened.path);
+        paths.push(opened.path);
+        // The same one is still refused.
+        let again = fixture.create(&request);
+        assert!(matches!(again, Err(CoreError::Conflict(_))), "{name}");
+    }
+    assert!(paths[0].starts_with("p/project-"), "{paths:?}");
+    assert!(paths[2].starts_with("p/v2-"), "{paths:?}");
+    assert_eq!(paths[5], "p/my_chip.ohw");
 }
 
 #[test]
 fn projects_never_replace_files() {
     let fixture = Fixture::new(&[
         ("rtl/a.v", "module a; endmodule"),
-        ("p/sources/a.v", "module mine; endmodule"),
+        ("p/sources/rtl/a.v", "module mine; endmodule"),
     ]);
     let created = fixture.create(&request("p", &["rtl"]));
     assert!(matches!(created, Err(CoreError::Conflict(_))));
     assert!(!fixture.root().join("p/my_chip.ohw").exists());
-    let kept = std::fs::read_to_string(fixture.root().join("p/sources/a.v"));
+    let kept = std::fs::read_to_string(fixture.root().join("p/sources/rtl/a.v"));
     assert_eq!(kept.unwrap(), "module mine; endmodule");
     // Files that are in the project already stay where they are.
     let opened = fixture.create(&request("p", &["p/sources"])).unwrap();
-    assert_eq!(opened.project.source_files, ["p/sources/a.v"]);
+    assert_eq!(opened.project.source_files, ["p/sources/rtl/a.v"]);
 }
 
 #[test]
@@ -246,7 +425,7 @@ fn sources_can_stay_where_they_are() {
         ["rtl/pkg/core_pkg.sv", "rtl/core_fifo.sv"]
     );
     assert_eq!(project.sim_files, ["tb/tb_soc_top.sv"]);
-    assert!(!fixture.root().join("p/sources/core_fifo.sv").exists());
+    assert!(!fixture.root().join("p/sources/rtl/core_fifo.sv").exists());
 }
 
 const RAM: &str = "sky130_sram_1kbyte_1rw1r_32x256_8";
@@ -286,7 +465,7 @@ fn memories_come_with_all_their_files() {
         .unwrap()
         .project;
     assert_eq!(project.top_module, "top");
-    assert_eq!(project.source_files, ["p/sources/top.v"]);
+    assert_eq!(project.source_files, ["p/sources/rtl/top.v"]);
     assert_eq!(project.sim_files, [format!("p/sim/{RAM}.v")]);
     let [ram] = &project.macros[..] else {
         panic!("{:?}", project.macros);
@@ -350,11 +529,11 @@ fn mixed_signal_projects_have_rtl_and_circuits() {
     request.domain = DesignDomain::MixedSignal;
     let project = fixture.create(&request).unwrap().project;
     let mut sources = project.source_files.clone();
-    assert_eq!(sources.remove(0), "p/sources/top.v");
+    assert_eq!(sources.remove(0), "p/sources/rtl/top.v");
     sources.sort();
     assert_eq!(
         sources,
-        ["amp.sch", "amp.spice", "bias.cir"].map(|name| format!("p/sources/{name}"))
+        ["amp.sch", "amp.spice", "bias.cir"].map(|name| format!("p/sources/analog/{name}"))
     );
     assert_eq!(project.sim_files, ["p/sim/tb_top.v"]);
     assert_eq!(project.top_module, "top");
@@ -365,12 +544,12 @@ fn mixed_signal_projects_have_rtl_and_circuits() {
     request.domain = DesignDomain::Digital;
     request.destination_dir = "q".into();
     let project = fixture.create(&request).unwrap().project;
-    assert_eq!(project.source_files, ["q/sources/top.v"]);
+    assert_eq!(project.source_files, ["q/sources/rtl/top.v"]);
     request.domain = DesignDomain::MixedSignal;
     request.destination_dir = "r".into();
     request.import_paths = vec!["a/amp.spice".into()];
     let project = fixture.create(&request).unwrap().project;
-    assert_eq!(project.source_files, ["r/sources/amp.spice"]);
+    assert_eq!(project.source_files, ["r/sources/analog/amp.spice"]);
     assert_eq!(project.top_module, "amp");
 }
 
@@ -409,7 +588,7 @@ fn applications_create_projects_anywhere() {
     let opened = create_project(&store, &request(shown, &imports)).unwrap();
     assert_eq!(Path::new(&opened.path), destination.join("my_chip.ohw"));
     assert_eq!(store.workspace_root(), destination);
-    assert_eq!(opened.project.source_files[0], "sources/defs.svh");
+    assert_eq!(opened.project.source_files[0], "sources/include/defs.svh");
     assert_eq!(opened.project.sim_files, ["sim/tb_soc_top.sv"]);
     assert_eq!(store.recent()[0].path, opened.path);
 
@@ -429,7 +608,7 @@ fn applications_create_projects_anywhere() {
         mounts: vec![],
     });
     let opened = create_project(&store, &linked).unwrap();
-    assert_eq!(opened.project.source_files[0], "sources/defs.svh");
+    assert_eq!(opened.project.source_files[0], "sources/include/defs.svh");
 
     let temporary = std::env::temp_dir().join("mychip");
     for wrong in [

@@ -12,7 +12,8 @@ use crate::projects::{LEGACY_EXTENSION, parse_project};
 const MAX_BYTES: u64 = 1024 * 1024;
 
 /// Names of directories that designs are divided into, as opposed to those of designs.
-const PARTS: [&str; 24] = [
+const PARTS: [&str; 25] = [
+    "analog",
     "bench",
     "constraints",
     "hdl",

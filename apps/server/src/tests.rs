@@ -808,7 +808,7 @@ async fn a_project_is_created_and_inspected() {
     let (status, opened) = post_json(&app, create, request.clone()).await;
     assert_eq!(status, StatusCode::OK, "{opened}");
     let project = &opened["project"];
-    let source = "projects/one/sources/counter.v";
+    let source = "projects/one/sources/rtl/counter.v";
     assert_eq!(project["source_files"], json!([source]));
     assert!(root.join(source).exists());
     let (status, _) = post_json(&app, create, request.clone()).await;
