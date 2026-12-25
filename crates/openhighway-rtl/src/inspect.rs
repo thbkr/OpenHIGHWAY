@@ -3,7 +3,7 @@
 use openhighway_core::{
     InspectTestbenchesRequest, InspectTestbenchesResponse, Result, TestbenchInfo,
 };
-use openhighway_workspace::{Workspace, is_legacy, is_verilog, is_verilog_header};
+use openhighway_workspace::{ProjectDirs, Workspace, is_legacy, is_verilog, is_verilog_header};
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -42,6 +42,12 @@ struct Files<'a> {
     packages: HashMap<&'a str, Vec<usize>>,
     /// Only files that have nothing but macros, and are compiled before the others.
     macros: HashMap<&'a str, Vec<usize>>,
+}
+
+/// How many directories two paths have in common.
+fn common_dirs(a: &str, b: &str) -> usize {
+    let pairs = a.split('/').zip(b.split('/'));
+    pairs.take_while(|(a, b)| a == b).count()
 }
 
 /// Files needed for something. Each module comes from one file only.
@@ -105,8 +111,7 @@ impl<'a> Files<'a> {
             let path = self.files[file].path;
             let is_known = |name: &str| closure.modules.contains(name);
             let conflicts = source.modules.iter().filter(|m| is_known(m.name)).count();
-            let shared = path.split('/').zip(user.split('/'));
-            let shared = shared.take_while(|(a, b)| a == b).count();
+            let shared = common_dirs(path, user);
             let kind = match self.kinds[file] {
                 Kind::Rtl => 0,
                 Kind::Helper => 1,
@@ -122,6 +127,20 @@ impl<'a> Files<'a> {
             )
         };
         candidates.iter().min_by_key(rank).copied()
+    }
+
+    /// Whether a testbench needs files that the project lists. Another design may have modules with the
+    /// same names. A testbench that is closer to those is for that one.
+    fn is_for_listed(&self, testbench: usize, dut: Option<&str>, closure: &Closure) -> bool {
+        let is_listed = |file: &usize| self.is_listed[*file];
+        let versions = dut.and_then(|dut| self.modules.get(dut));
+        let versions = versions.map_or(&[][..], Vec::as_slice);
+        let path = self.files[testbench].path;
+        let closeness = |file: &usize| common_dirs(self.files[*file].path, path);
+        let own = versions.iter().filter(|file| is_listed(file));
+        let own = own.map(closeness).max();
+        let is_closer = own.is_some() && versions.iter().map(closeness).max() > own;
+        closure.files.iter().chain(&closure.included).any(is_listed) && !is_closer
     }
 
     /// Whether the file of a module is part of the design.
@@ -333,7 +352,8 @@ fn find_dut<'a>(
     }
 }
 
-/// Finds the testbenches of a project and in its workspace. For each one, tells the module that it
+/// Finds the testbenches of a project: those that it lists, and those in its directory. Testbenches of
+/// other projects in the same workspace are left out. For each one, tells the module that it
 /// tests, and the files to compile it with: every module once, even if the workspace has several
 /// versions of it.
 pub fn inspect_testbenches(
@@ -373,10 +393,13 @@ pub fn inspect_testbenches(
             false => extra_files.push(workspace.relative_path(path)?),
         }
     }
-    sources.iter().cloned().for_each(&mut add);
-    sim_files.iter().cloned().for_each(&mut add);
+    let listed: Vec<String> = sources.iter().chain(&sim_files).cloned().collect();
+    let dirs = ProjectDirs::find(workspace, &project.id, &listed)?;
+    listed.iter().cloned().for_each(&mut add);
     extra_files.iter().cloned().for_each(&mut add);
-    below("")?.into_iter().for_each(&mut add);
+    // Designs may share files, but not those of another project.
+    let others = below("")?.into_iter().filter(|path| !dirs.is_foreign(path));
+    others.for_each(&mut add);
 
     let mut texts = Vec::new();
     for path in &paths {
@@ -403,13 +426,30 @@ pub fn inspect_testbenches(
         .map(|p| sources.contains(p) || sim_files.contains(p));
     let files = Files::new(files, kinds, is_listed.collect());
 
+    // Other designs, which may have no project yet, can be next to that of the project, unless it has a
+    // directory of its own.
+    let is_alone = dirs.is_exclusive() && !dirs.dir().is_empty();
+    let has_rtl = sources.iter().any(|path| is_verilog(path));
     let mut testbenches: Vec<TestbenchInfo> = Vec::new();
     for (i, path) in paths.iter().enumerate() {
-        if is_testbench(&files, i, &sim_files, &extra_files, &dependencies) {
-            let info = inspect(&files, i, &texts[i], request, &dependencies);
+        debug_assert_eq!(path, files.files[i].path);
+        let is_given = listed.contains(path) || extra_files.contains(path);
+        let is_near = dirs.has(path);
+        if !(is_given || is_near || !is_alone)
+            || !is_testbench(&files, i, &sim_files, &extra_files, &dependencies)
+        {
+            continue;
+        }
+        let (info, closure) = inspect(&files, i, &texts[i], request, &dependencies);
+        let is_own = match (is_near, is_alone) {
+            (true, true) => true,
+            // Without a known design, only the place can tell.
+            (true, false) if !has_rtl || info.target_dut.is_none() => true,
+            _ => files.is_for_listed(i, info.target_dut.as_deref(), &closure),
+        };
+        if is_given || is_own {
             testbenches.push(info);
         }
-        debug_assert_eq!(path, files.files[i].path);
     }
     testbenches.sort_by_cached_key(|info| {
         let is_for_top = info.target_dut.as_deref() == Some(project.top_module.as_str());
@@ -450,13 +490,14 @@ fn is_testbench(
         && modules.any(|m| m.ports.is_empty() && !m.instances.is_empty())
 }
 
-fn inspect(
-    files: &Files,
+/// Also returns the files that a testbench needs.
+fn inspect<'a>(
+    files: &Files<'a>,
     testbench: usize,
     code: &str,
     request: &InspectTestbenchesRequest,
     dependencies: &[Vec<usize>],
-) -> TestbenchInfo {
+) -> (TestbenchInfo, Closure<'a>) {
     let project = &request.project;
     let file = &files.files[testbench];
     let top_module = testbench_top(code);
@@ -497,7 +538,7 @@ fn inspect(
             .collect();
     }
     let tokens = tokens(code);
-    TestbenchInfo {
+    let info = TestbenchInfo {
         path: file.path.into(),
         top_module,
         target_dut: dut.map(String::from),
@@ -509,7 +550,8 @@ fn inspect(
             .iter()
             .any(|token| ["$dumpfile", "$dumpvars"].contains(token)),
         detected_plusargs: plusargs(&tokens),
-    }
+    };
+    (info, closure)
 }
 
 /// The module of a testbench that no other one in the file uses. Among several, one without ports

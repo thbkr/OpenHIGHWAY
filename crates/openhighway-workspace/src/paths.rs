@@ -4,6 +4,11 @@ use std::path::Path;
 
 /// Run directory of a project, relative to the workspace root.
 pub fn work_dir(project_id: &str) -> String {
+    format!(".openhighway-work/{}", project_slug(project_id))
+}
+
+/// The id of a project as a part of file names. Different for every project.
+pub fn project_slug(project_id: &str) -> String {
     let mut slug: String = project_id
         .chars()
         .map(|c| match c {
@@ -18,7 +23,7 @@ pub fn work_dir(project_id: &str) -> String {
         });
         slug = format!("{slug}-{hash:016x}");
     }
-    format!(".openhighway-work/{slug}")
+    slug
 }
 
 /// Rejects characters that are special to make, Tcl, the shell, or file name patterns. Make

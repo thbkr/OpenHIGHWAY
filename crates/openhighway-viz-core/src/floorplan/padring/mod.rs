@@ -14,7 +14,7 @@ use openhighway_core::{
     ProjectManifest, Result,
 };
 use openhighway_rtl::module_ports;
-use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header};
+use openhighway_workspace::{ProjectDirs, Workspace, is_plain_path, is_verilog, is_verilog_header};
 use std::collections::BTreeMap;
 
 use super::validate::Issues;
@@ -57,7 +57,9 @@ pub fn generate_padring(
             let parent = file.rsplit_once('/').map(|(parent, _)| parent.to_string());
             parent.unwrap_or_default()
         }
-        None => DEFAULT_DIR.into(),
+        // No two projects have the same one, also if their chips have the same name.
+        None => ProjectDirs::find(workspace, &project.id, &project.source_files)?
+            .generated_dir(DEFAULT_DIR),
     };
     if !dir.is_empty() && !is_plain_path(&dir) {
         return invalid(format!(

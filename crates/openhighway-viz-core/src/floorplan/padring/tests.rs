@@ -92,7 +92,7 @@ fn request(pdk: &str, pads: Vec<PadPlacement>) -> PadringGenerateRequest {
             corner_cell: None,
             pads,
         }),
-        output_dir: None,
+        output_dir: Some("padring".into()),
         write_files: false,
     }
 }
@@ -664,6 +664,21 @@ fn files_are_written_into_the_workspace() {
         dir.read("chip/ring/core_chip.v")
             .contains("module core_chip")
     );
+
+    // Two projects with the same chip.
+    request.output_dir = None;
+    let id = request.project.id.clone();
+    let mut other = request.clone();
+    other.project.id = "other".into();
+    let default = format!(".openhighway-work/{id}/padring/core_chip.v");
+    assert_eq!(dir.generate(&request).wrapper_verilog_path, default);
+    let default = ".openhighway-work/other/padring/core_chip.v";
+    assert_eq!(dir.generate(&other).wrapper_verilog_path, default);
+    let workspace = Workspace::open(&dir.0).unwrap();
+    let project = serde_json::to_string(&request.project).unwrap();
+    workspace.write("one/chip.json", &project, true).unwrap();
+    let default = "one/padring/core_chip.v";
+    assert_eq!(dir.generate(&request).wrapper_verilog_path, default);
 
     for path in ["../elsewhere", "/etc", "a b"] {
         request.output_dir = Some(path.into());

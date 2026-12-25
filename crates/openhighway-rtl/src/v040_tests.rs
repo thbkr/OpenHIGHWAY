@@ -135,7 +135,7 @@ fn starter_constraints_have_every_clock() {
     let workspace = dir.workspace();
     let project = project("orfs", "chip", json!({ "clock_period_ns": "4" }));
     let response = generate_starter_sdc(&workspace, &request(project.clone())).unwrap();
-    assert_eq!(response.path, "constraints/chip.sdc");
+    assert_eq!(response.path, "constraints/p_chip.sdc");
     assert_eq!(response.clock_ports, CLOCKS);
     let written = std::fs::read_to_string(dir.0.join(&response.path)).unwrap();
     assert_eq!(written, response.content);
@@ -153,15 +153,68 @@ fn starter_constraints_have_every_clock() {
     // Changes of the engineer are kept, and nothing is written if nothing changes.
     generate_starter_sdc(&workspace, &request(project.clone())).unwrap();
     let path = |name: &str| dir.0.join("constraints").join(name);
-    assert!(!path("chip.sdc.bak").exists());
+    assert!(!path("p_chip.sdc.bak").exists());
     for edited in ["# mine 1", "# mine 2"] {
-        std::fs::write(path("chip.sdc"), edited).unwrap();
+        std::fs::write(path("p_chip.sdc"), edited).unwrap();
         generate_starter_sdc(&workspace, &request(project.clone())).unwrap();
-        assert_eq!(std::fs::read_to_string(path("chip.sdc")).unwrap(), written);
+        assert_eq!(
+            std::fs::read_to_string(path("p_chip.sdc")).unwrap(),
+            written
+        );
     }
     let kept = |name| std::fs::read_to_string(path(name)).unwrap();
-    assert_eq!(kept("chip.sdc.bak"), "# mine 1");
-    assert_eq!(kept("chip.sdc.bak2"), "# mine 2");
+    assert_eq!(kept("p_chip.sdc.bak"), "# mine 1");
+    assert_eq!(kept("p_chip.sdc.bak2"), "# mine 2");
+}
+
+/// Two projects with the same top module.
+#[test]
+fn starter_constraints_are_not_shared() {
+    let dir = Dir::new("sdc-projects");
+    let workspace = dir.workspace();
+    let of = |id: &str, period: &str| {
+        let config = json!({ "clock_period_ns": period });
+        let project = project("orfs", "chip", config);
+        ProjectManifest {
+            id: id.into(),
+            ..project
+        }
+    };
+    let generate = |project: &ProjectManifest| {
+        generate_starter_sdc(&workspace, &request(project.clone())).unwrap()
+    };
+    let save = |path: &str, project: &ProjectManifest| {
+        let text = serde_json::to_string(project).unwrap();
+        workspace.write(path, &text, true).unwrap();
+    };
+    let (mut first, second) = (of("first", "4"), of("second", "8"));
+    let paths = [generate(&first).path, generate(&second).path];
+    assert_eq!(
+        paths,
+        ["constraints/first_chip.sdc", "constraints/second_chip.sdc"]
+    );
+    assert!(
+        workspace
+            .read_lossy(&paths[0])
+            .unwrap()
+            .contains("-period 4 ")
+    );
+
+    save("one/first.json", &first);
+    save("two/second.json", &second);
+    let paths = [generate(&first).path, generate(&second).path];
+    assert_eq!(
+        paths,
+        ["one/constraints/chip.sdc", "two/constraints/chip.sdc"]
+    );
+
+    // A project of an earlier version keeps its file, unless another one uses it as well.
+    first.source_files.push("constraints/chip.sdc".into());
+    assert_eq!(generate(&first).path, "constraints/chip.sdc");
+    let mut third = of("third", "2");
+    third.source_files.push("constraints/chip.sdc".into());
+    save("three/third.json", &third);
+    assert_eq!(generate(&first).path, "one/constraints/chip.sdc");
 }
 
 #[test]

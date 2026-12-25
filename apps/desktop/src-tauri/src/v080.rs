@@ -170,9 +170,11 @@ mod tests {
         let plan = request(json!({ "padring": padring, "write_files": false }));
         let plan = ok("generate_padring", plan);
         assert_eq!(plan["valid"], true, "{plan}");
-        assert_eq!(plan["wrapper_verilog_path"], "padring/ctrl_chip.v");
+        // This project has no file, so no directory is known to be its own.
+        let wrapper = ".openhighway-work/p1/padring/ctrl_chip.v";
+        assert_eq!(plan["wrapper_verilog_path"], wrapper);
         assert_eq!(plan["core_bounds_um"], json!([250.0, 250.0, 750.0, 750.0]));
-        assert!(!root.join("padring").exists());
+        assert!(!root.join(wrapper).exists() && !root.join("padring").exists());
 
         // --- Slurm
         let status = ok("get_slurm_status", json!({ "req": { "target": docker } }));

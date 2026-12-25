@@ -3,7 +3,7 @@
 use openhighway_core::{
     CoreError, GenerateSdcRequest, GenerateSdcResponse, ProjectManifest, Result,
 };
-use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header};
+use openhighway_workspace::{ProjectDirs, Workspace, is_plain_path, is_verilog, is_verilog_header};
 
 use crate::classify::File;
 use crate::preflight::text;
@@ -34,7 +34,7 @@ pub fn generate_starter_sdc(
     let given = request.output_path.as_deref().map(str::trim);
     let path = match given.filter(|path| !path.is_empty()) {
         Some(path) => workspace.relative_path(path)?,
-        None => format!("constraints/{top}.sdc"),
+        None => default_path(workspace, project, top)?,
     };
     let extension = path.rsplit_once('.').map_or("", |(_, extension)| extension);
     if !extension.eq_ignore_ascii_case("sdc") || !is_plain_path(&path) {
@@ -88,6 +88,17 @@ pub fn generate_starter_sdc(
         content,
         clock_ports: clocks,
     })
+}
+
+/// No two projects have the same one, also if their designs have the same name.
+fn default_path(workspace: &Workspace, project: &ProjectManifest, top: &str) -> Result<String> {
+    let dirs = ProjectDirs::find(workspace, &project.id, &project.source_files)?;
+    // Where earlier versions put it. The project would have two of them otherwise.
+    let earlier = format!("constraints/{top}.sdc");
+    if project.source_files.contains(&earlier) && !dirs.is_listed_elsewhere(&earlier) {
+        return Ok(earlier);
+    }
+    Ok(dirs.generated_file("constraints", &format!("{top}.sdc")))
 }
 
 fn invalid<T>(message: String) -> Result<T> {

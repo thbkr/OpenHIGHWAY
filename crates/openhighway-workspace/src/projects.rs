@@ -16,7 +16,7 @@ use crate::recent::RecentProjects;
 use crate::{atomic, load_runs, templates};
 
 /// Extension of project files before `.ohw`. They hold a bare `ProjectManifest`.
-const LEGACY_EXTENSION: &str = "json";
+pub(crate) const LEGACY_EXTENSION: &str = "json";
 /// Far more than any project needs. Protects against opening something else by mistake.
 const MAX_PROJECT_BYTES: u64 = 16 * 1024 * 1024;
 

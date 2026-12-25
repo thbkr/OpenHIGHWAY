@@ -947,9 +947,13 @@ async fn floorplans_constraints_scans_and_viewers_are_served() {
     let uri = "/api/rtl/generate-sdc";
     let (status, sdc) = post_json(&app, uri, json!({ "project": project })).await;
     assert_eq!(status, StatusCode::OK, "{sdc}");
-    assert_eq!(sdc["path"], "constraints/counter.sdc");
+    let path = format!(
+        "constraints/{}_counter.sdc",
+        project["id"].as_str().unwrap()
+    );
+    assert_eq!(sdc["path"], json!(path));
     assert_eq!(sdc["clock_ports"], json!(["clk", "spi_clk"]));
-    let written = std::fs::read_to_string(root.join("constraints/counter.sdc")).unwrap();
+    let written = std::fs::read_to_string(root.join(path)).unwrap();
     assert_eq!(sdc["content"], written);
     let request = json!({ "project": project, "output_path": "../counter.sdc" });
     let (status, _) = post_json(&app, uri, request).await;

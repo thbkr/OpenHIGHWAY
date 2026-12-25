@@ -415,6 +415,74 @@ fn testbenches_without_a_known_design() {
     assert_eq!(of("include").target_dut.as_deref(), Some("a"));
 }
 
+/// Two designs with the same names in one workspace, and one without a project.
+#[test]
+fn testbenches_of_other_projects_are_left_out() {
+    let tb = |name: &str, dut: &str| {
+        let text = format!("module {name}; {dut} u_dut(); helper u_helper(); endmodule");
+        text.replace(
+            "helper u_helper(); ",
+            if dut == "top" {
+                "helper u_helper(); "
+            } else {
+                ""
+            },
+        )
+    };
+    let (top, helper) = (
+        "module top(input clk); endmodule",
+        "module helper; endmodule",
+    );
+    let fixture = Fixture::new(&[
+        ("a/rtl/top.v", top),
+        ("a/tb/tb_top.v", &tb("tb_top", "top")),
+        ("a/tb/tb_other.v", &tb("tb_other", "unknown_ip")),
+        ("b/rtl/top.v", top),
+        ("b/tb/tb_top.v", &tb("tb_top", "top")),
+        ("b/tb/helper.v", helper),
+        ("c/other.v", "module other(input clk); endmodule"),
+        ("c/tb_other.v", &tb("tb_c", "other")),
+        ("lib/sim/helper.v", helper),
+    ]);
+    let found = |project: &ProjectManifest| {
+        let found = fixture.inspect(project).into_iter();
+        found.map(|info| info.path).collect::<Vec<_>>()
+    };
+    let mut a = project(&["a/rtl/top.v"], "top");
+    a.id = "a".into();
+    let mut b = project(&["b/rtl/top.v"], "top");
+    b.id = "b".into();
+    let save = |path: &str, project: &ProjectManifest| {
+        fixture.put(path, &serde_json::to_string(project).unwrap());
+    };
+    // Without a file, the project is where its sources are.
+    assert_eq!(found(&a), ["a/tb/tb_top.v", "a/tb/tb_other.v"]);
+    save("a/a.json", &a);
+    save("b/b.json", &b);
+    assert_eq!(found(&a), ["a/tb/tb_top.v", "a/tb/tb_other.v"]);
+    assert_eq!(found(&b), ["b/tb/tb_top.v"]);
+    // Files that no project has can be used by all of them.
+    let info = &fixture.inspect(&a)[0];
+    assert_eq!(info.recommended_sources, ["a/rtl/top.v"]);
+    assert_eq!(info.recommended_helpers, ["lib/sim/helper.v"]);
+
+    // What the user names is always shown.
+    a.sim_files = vec!["b/tb/tb_top.v".into()];
+    assert_eq!(found(&a)[0], "b/tb/tb_top.v");
+
+    // Both in the workspace itself, where only the design tells which testbench is for whom.
+    for file in ["a/a.json", "b/b.json"] {
+        std::fs::remove_file(fixture.root().join(file)).unwrap();
+    }
+    let mut c = project(&["c/other.v"], "other");
+    c.id = "c".into();
+    a.sim_files.clear();
+    save("a.json", &a);
+    save("c.json", &c);
+    assert_eq!(found(&c), ["c/tb_other.v", "a/tb/tb_other.v"]);
+    assert_eq!(found(&a), ["a/tb/tb_top.v", "a/tb/tb_other.v"]);
+}
+
 #[test]
 fn designs_are_found_inside_of_helpers_and_interfaces_are_added() {
     let fixture = Fixture::new(&[
