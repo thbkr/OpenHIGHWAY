@@ -33,6 +33,7 @@ mod preprocess;
 mod scan;
 mod sdc;
 mod selection;
+mod small_design;
 mod source;
 mod structure;
 mod top;
@@ -64,3 +65,5 @@ mod v051_tests;
 mod v082_tests;
 #[cfg(test)]
 mod v083_tests;
+#[cfg(test)]
+mod v086_tests;

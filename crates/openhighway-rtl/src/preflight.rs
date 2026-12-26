@@ -17,6 +17,7 @@ use crate::macro_checks::{
 use crate::macro_origins::place_origins;
 use crate::macro_pins::{given_parameters, listed};
 use crate::selection::defines_module;
+use crate::small_design;
 use crate::top::{self, Top};
 
 /// With this many pins, an area that is calculated from the cells is often too small for them.
@@ -335,6 +336,13 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
                 "Many pins without a die area",
                 detail,
             );
+        }
+        if is_complete
+            && let Some((detail, fix)) = small_design::problem(project, found, &design, &overrides)
+        {
+            let title = "Core may be too small for its power grid";
+            let issue = checks.add(Warning, "small_design_utilization", title, detail);
+            issue.quick_fix = Some(fix);
         }
     }
     Ok(finish(checks))

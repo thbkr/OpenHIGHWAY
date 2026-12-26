@@ -48,7 +48,7 @@ const TEMPLATES: [Template; 3] = [
             json!({
                 "clock_port": "clk",
                 "clock_period_ns": 10.0,
-                "core_utilization": 30,
+                "core_utilization": 25,
                 "place_density": 0.6,
             })
         },
