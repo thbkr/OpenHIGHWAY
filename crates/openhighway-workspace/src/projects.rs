@@ -6,8 +6,11 @@ use openhighway_core::{
     OpenedProject, ProjectFileEnvelope, ProjectManifest, RecentProjectEntry, Result,
     SaveProjectResponse,
 };
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::sync::{PoisonError, RwLock};
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use crate::create::is_project_dir;
 use crate::files::{Workspace, failed};
@@ -36,6 +39,24 @@ pub struct ProjectStore {
     pub(crate) scope: ProjectScope,
     root: RwLock<PathBuf>,
     recent: RecentProjects,
+    /// Held from the check of a file until it is written, so that of two windows that save the same version
+    /// of a project, only one can succeed.
+    saving: Mutex<()>,
+}
+
+/// Which file may be replaced when a project is written.
+#[derive(Clone, Copy)]
+enum Replaceable<'a> {
+    Any,
+    /// Only one that is a project.
+    Project,
+    /// Only the one with this SHA-256.
+    Version(&'a str),
+}
+
+/// SHA-256 of a project file in lowercase hex, which tells clients whether it has changed.
+pub(crate) fn content_hash(content: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(content))
 }
 
 /// Reads the text of an `.ohw` envelope or a bare manifest.
@@ -55,6 +76,11 @@ pub fn parse_project(text: &str) -> Result<ProjectManifest> {
 
 /// Reads a project file at any location.
 pub fn read_project(path: &Path) -> Result<ProjectManifest> {
+    read_with_hash(path).map(|(project, _)| project)
+}
+
+/// A project file, and the hash of exactly the content that was read.
+fn read_with_hash(path: &Path) -> Result<(ProjectManifest, String)> {
     let shown = path.display().to_string();
     let metadata = std::fs::metadata(path).map_err(failed(&shown))?;
     if !metadata.is_file() || metadata.len() > MAX_PROJECT_BYTES {
@@ -63,9 +89,11 @@ pub fn read_project(path: &Path) -> Result<ProjectManifest> {
         )));
     }
     let bytes = std::fs::read(path).map_err(failed(&shown))?;
+    let hash = content_hash(&bytes);
     let text = String::from_utf8(bytes)
         .map_err(|_| CoreError::Config(format!("'{shown}' is not a project file")))?;
-    parse_project(&text).map_err(|e| CoreError::Config(format!("'{shown}': {e}")))
+    let project = parse_project(&text).map_err(|e| CoreError::Config(format!("'{shown}': {e}")))?;
+    Ok((project, hash))
 }
 
 fn serialize(path: &Path, project: ProjectManifest) -> Result<String> {
@@ -101,6 +129,7 @@ impl ProjectStore {
             scope,
             root: RwLock::new(workspace_root),
             recent: RecentProjects::new(recent_file),
+            saving: Mutex::new(()),
         }
     }
 
@@ -128,28 +157,44 @@ impl ProjectStore {
     /// the [`ProjectScope`].
     pub fn open(&self, path: &str) -> Result<OpenedProject> {
         require_project_extension(path)?;
-        let (path, project) = match self.scope {
+        let (path, project, hash) = match self.scope {
             ProjectScope::Workspace => {
                 let workspace = self.workspace()?;
                 let file = workspace.read(path)?;
                 let project = parse_project(&file.content)
                     .map_err(|e| CoreError::Config(format!("'{path}': {e}")))?;
-                (file.path, project)
+                (file.path, project, content_hash(file.content.as_bytes()))
             }
             ProjectScope::AnyLocation => {
                 let file = self.absolute(path)?;
-                let project = read_project(&file)?;
+                let (project, hash) = read_with_hash(&file)?;
                 let path = file.to_string_lossy().into_owned();
                 self.enter(self.workspace_for(&file, &path, &project));
-                (path, project)
+                (path, project, hash)
             }
         };
-        self.opened(path, project)
+        self.opened(path, project, hash)
     }
 
     /// Writes a project to the file it was opened from.
-    pub fn save(&self, path: &str, project: ProjectManifest) -> Result<SaveProjectResponse> {
-        self.write(path, project).map(|(response, _)| response)
+    ///
+    /// With the `file_hash` that the client got when it opened or last saved the project, the file is only
+    /// replaced if nobody else has changed or deleted it since. Without one, it is replaced in any case.
+    pub fn save(
+        &self,
+        path: &str,
+        project: ProjectManifest,
+        expected_file_hash: Option<&str>,
+    ) -> Result<SaveProjectResponse> {
+        let replaceable = match expected_file_hash {
+            Some(hash) => Replaceable::Version(hash),
+            // Even one that somebody has damaged, for example with the conflict markers of Git.
+            None if has_extension(Path::new(path), OHW_EXTENSION) => Replaceable::Any,
+            // Other programs have files with this extension, too.
+            None => Replaceable::Project,
+        };
+        self.write(path, project, replaceable)
+            .map(|(response, _)| response)
     }
 
     /// Writes a project to another file, by default an `.ohw` one. Creates missing directories.
@@ -158,7 +203,7 @@ impl ProjectStore {
         if require_project_extension(&path).is_err() && !path.ends_with(['/', '\\']) {
             path = format!("{path}.{OHW_EXTENSION}");
         }
-        let (response, project) = self.write(&path, project)?;
+        let (response, project) = self.write(&path, project, Replaceable::Project)?;
         self.remember(&response.path, &project);
         Ok(response)
     }
@@ -167,50 +212,91 @@ impl ProjectStore {
         &self,
         path: &str,
         mut project: ProjectManifest,
+        replaceable: Replaceable,
     ) -> Result<(SaveProjectResponse, ProjectManifest)> {
         require_project_extension(path)?;
         project.updated_at = Utc::now();
         let text = serialize(Path::new(path), project.clone())?;
-        let foreign = |existing: &str| {
-            let is_project = existing.trim().is_empty() || parse_project(existing).is_ok();
-            (!is_project).then(|| {
-                CoreError::Conflict(format!(
-                    "'{path}' exists and is not an OpenHIGHWAY project, so it is not replaced"
-                ))
-            })
-        };
+
+        let _saving = self.saving.lock().unwrap_or_else(PoisonError::into_inner);
+        match replaceable {
+            Replaceable::Any => {}
+            Replaceable::Project => self.require_project(path)?,
+            Replaceable::Version(hash) => self.require_version(path, hash)?,
+        }
         let path = match self.scope {
-            ProjectScope::Workspace => {
-                let workspace = self.workspace()?;
-                match workspace.read(path) {
-                    Ok(existing) => foreign(&existing.content).map_or(Ok(()), Err)?,
-                    Err(CoreError::NotFound(_)) => {}
-                    Err(e) => return Err(e),
-                }
-                workspace.write(path, &text, true)?.path
-            }
+            ProjectScope::Workspace => self.workspace()?.write(path, &text, true)?.path,
             ProjectScope::AnyLocation => {
-                let mut file = self.absolute(path)?;
-                match std::fs::read(&file) {
-                    Ok(existing) => {
-                        let existing = String::from_utf8_lossy(&existing);
-                        foreign(&existing).map_or(Ok(()), Err)?;
-                        // Write to the target of a link instead of replacing the link.
-                        file = file.canonicalize().map_err(failed(path))?;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(failed(path)(e)),
-                }
-                atomic::write_path(&file, text.as_bytes()).map_err(failed(path))?;
-                self.absolute(path)?.to_string_lossy().into_owned()
+                let file = self.absolute(path)?;
+                // Write to the target of a link instead of replacing the link.
+                let target = match file.canonicalize() {
+                    Err(e) if e.kind() == ErrorKind::NotFound => file.clone(),
+                    target => target.map_err(failed(path))?,
+                };
+                atomic::write_path(&target, text.as_bytes()).map_err(failed(path))?;
+                file.to_string_lossy().into_owned()
             }
         };
         let response = SaveProjectResponse {
             path,
             updated_at: project.updated_at,
-            file_hash: None,
+            file_hash: Some(content_hash(text.as_bytes())),
         };
         Ok((response, project))
+    }
+
+    /// Fails if there is a file that is not a project.
+    fn require_project(&self, path: &str) -> Result<()> {
+        let existing = match self.scope {
+            ProjectScope::Workspace => self.workspace()?.read(path).map(|file| file.content),
+            ProjectScope::AnyLocation => std::fs::read(self.absolute(path)?)
+                .map(|content| String::from_utf8_lossy(&content).into_owned())
+                .map_err(failed(path)),
+        };
+        let existing = match existing {
+            Err(CoreError::NotFound(_)) => return Ok(()),
+            existing => existing?,
+        };
+        if existing.trim().is_empty() || parse_project(&existing).is_ok() {
+            return Ok(());
+        }
+        Err(CoreError::Conflict(format!(
+            "'{path}' exists and is not an OpenHIGHWAY project, so it is not replaced"
+        )))
+    }
+
+    /// Fails if a file has another content than the one with this hash, or is gone. Clients recognize the
+    /// error by `PROJECT_CONFLICT:`.
+    fn require_version(&self, path: &str, expected_hash: &str) -> Result<()> {
+        let file = match self.scope {
+            ProjectScope::Workspace => self.workspace()?.open_file(path),
+            ProjectScope::AnyLocation => {
+                let file = self.absolute(path)?;
+                match std::fs::metadata(&file) {
+                    // Opening a pipe could block forever.
+                    Ok(metadata) if !metadata.is_file() => {
+                        Err(CoreError::Config(format!("'{path}' is not a file")))
+                    }
+                    Ok(_) => File::open(&file).map_err(failed(path)),
+                    Err(e) => Err(failed(path)(e)),
+                }
+            }
+        };
+        let hash = match file {
+            Ok(mut file) => {
+                let mut hasher = Sha256::new();
+                std::io::copy(&mut file, &mut hasher).map_err(failed(path))?;
+                Some(format!("{:x}", hasher.finalize()))
+            }
+            Err(CoreError::NotFound(_)) => None,
+            Err(e) => return Err(e),
+        };
+        if hash.is_some_and(|hash| hash.eq_ignore_ascii_case(expected_hash)) {
+            return Ok(());
+        }
+        Err(CoreError::Conflict(
+            "PROJECT_CONFLICT: project file changed on disk since it was loaded".into(),
+        ))
     }
 
     /// Recently opened projects that still exist, the latest one first.
@@ -240,18 +326,25 @@ impl ProjectStore {
             destination = "";
         }
         let workspace = Workspace::open(&root)?;
-        let (path, project) = templates::create(template, &workspace, destination, project_name)?;
+        let (path, project, hash) =
+            templates::create(template, &workspace, destination, project_name)?;
         match self.scope {
-            ProjectScope::Workspace => self.opened(path, project),
+            ProjectScope::Workspace => self.opened(path, project, hash),
             ProjectScope::AnyLocation => {
                 let file = std::path::absolute(root.join(path))?;
                 self.enter(root);
-                self.opened(file.to_string_lossy().into_owned(), project)
+                self.opened(file.to_string_lossy().into_owned(), project, hash)
             }
         }
     }
 
-    pub(crate) fn opened(&self, path: String, project: ProjectManifest) -> Result<OpenedProject> {
+    /// `file_hash` is the [`content_hash`] of the project file.
+    pub(crate) fn opened(
+        &self,
+        path: String,
+        project: ProjectManifest,
+        file_hash: String,
+    ) -> Result<OpenedProject> {
         self.remember(&path, &project);
         Ok(OpenedProject {
             // A damaged history must not keep anyone from working on the project. `append_run`
@@ -259,7 +352,7 @@ impl ProjectStore {
             runs: load_runs(&self.workspace_root(), &project.id).unwrap_or_default(),
             path,
             project,
-            file_hash: None,
+            file_hash: Some(file_hash),
         })
     }
 

@@ -39,6 +39,11 @@ const COUNTED: [&str; 32] = [
     "warnings",
 ];
 
+/// What is counted by counters such as `FAIL_COUNT = 3`.
+const COUNTED_FAILURES: [&str; 7] = [
+    "error", "errors", "fail", "failed", "fails", "failure", "failures",
+];
+
 /// Words after which a failure is not one.
 const NEGATIONS: [&str; 11] = [
     "any", "if", "never", "no", "not", "unless", "when", "whether", "without", "zero", "0",
@@ -91,6 +96,8 @@ fn words(line: &str) -> Vec<Word<'_>> {
 ///   of what prints it.
 /// - `[FAIL] ...`, `*** FAIL ***`, or nothing but `FAIL`.
 /// - `TEST FAILED`, `Test 3 failed`, `ASSERTION FAILED` and the like.
+/// - `Errors: 3`, `Error count: 2` or `FAIL_COUNT = 3` at the start of the line.
+/// - What UVM prints for `UVM_ERROR` and `UVM_FATAL`, and its summary if it counts any.
 ///
 /// Summaries that count no failures, such as `FAILED: 0` and `0 tests failed`, are none.
 pub(crate) fn is_reported_error(line: &str) -> bool {
@@ -102,7 +109,7 @@ pub(crate) fn is_reported_error(line: &str) -> bool {
     if !has(b"fail") && !has(b"error") && !has(b"fatal") {
         return false;
     }
-    if is_severity_task(line) {
+    if is_severity_task(line) || is_counter(line) || is_uvm_report(line) {
         return true;
     }
     let words = words(line);
@@ -142,6 +149,93 @@ fn is_severity_task(line: &str) -> bool {
     (is_verilog(file) || is_verilog_header(file))
         && parts.next().is_some_and(is_number)
         && parts.next().is_some()
+}
+
+/// `Errors: 3`, `Error count: 2`, `FAIL_COUNT = 3`. The name has to be the first thing in the line, since a
+/// word in front of it changes what is counted: `Expected errors: 3`, `Injected errors: 3`, `Bit errors: 3`.
+fn is_counter(line: &str) -> bool {
+    let Some((name, count)) = line.split_once([':', '=']) else {
+        return false;
+    };
+    // `ERROR_COUNT`, `error count` and `errorCount` are the same.
+    let mut name = name.trim().to_ascii_lowercase();
+    name.retain(|c| !matches!(c, ' ' | '\t' | '_' | '-'));
+    let is_counter = match ["count", "counts", "cnt"]
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix))
+    {
+        Some(counted) => COUNTED_FAILURES.contains(&counted),
+        // `error = 1` can be a signal.
+        None => ["errors", "fails", "failures"].contains(&name.as_str()),
+    };
+    is_counter && counts_some(count)
+}
+
+/// `UVM_ERROR @ 120: ...`, `UVM_ERROR tb.sv(12) @ 120: ...`, and `UVM_ERROR :    3` in the summary, all of
+/// them at the start of the line. The same for `UVM_FATAL`. Since it ends the simulation, it also counts in
+/// any other form that does not say `0`.
+fn is_uvm_report(line: &str) -> bool {
+    let line = line.trim_start();
+    let error = line.strip_prefix("UVM_ERROR");
+    let Some(rest) = error.or_else(|| line.strip_prefix("UVM_FATAL")) else {
+        return false;
+    };
+    // `UVM_ERROR_COUNT` is something else.
+    if rest.starts_with(|c: char| c.is_alphanumeric() || c == '_') {
+        return false;
+    }
+    let rest = rest.trim_start();
+    let is_location = |(at, _)| {
+        let (file, line) = (&rest[..at], &rest[at + 1..]);
+        let number = line.split_once(')').map_or("", |(number, _)| number);
+        (is_verilog(file) || is_verilog_header(file)) && number.parse::<u32>().is_ok()
+    };
+    if rest.starts_with('@') || rest.match_indices('(').any(is_location) {
+        return true;
+    }
+    if error.is_some() {
+        return rest.strip_prefix([':', '=']).is_some_and(counts_some);
+    }
+    let count = match rest.split_once([':', '=']) {
+        Some((name, count)) if !name.contains(|c: char| !c.is_ascii_alphabetic()) => count,
+        _ => rest,
+    };
+    let end = |c: char| !c.is_ascii_digit();
+    let count = count.trim_start().split(end).next().unwrap_or_default();
+    let is_zero = !count.is_empty() && count.chars().all(|c| c == '0');
+    !is_zero && !counts_none(rest)
+}
+
+/// Whether what comes after the name of a counter is a whole number above 0, such as `3` and `3 of 12`, but
+/// not `3.5 mV` or `3 expected`.
+fn counts_some(rest: &str) -> bool {
+    let rest = rest.trim_start();
+    let end = rest.find(|c: char| !c.is_ascii_digit());
+    let (count, rest) = rest.split_at(end.unwrap_or(rest.len()));
+    if count.trim_start_matches('0').is_empty() {
+        return false;
+    }
+    let mut after = rest.chars();
+    let is_whole = match after.next() {
+        Some('.') => !after.next().is_some_and(|c| c.is_ascii_digit()),
+        Some(c) => !c.is_alphabetic() && !"_%'".contains(c),
+        None => true,
+    };
+    // `3 expected` and `3 (expected 3)`, but not `3 (expected 0)` or `3, none expected`
+    let words = words(rest);
+    let is_wanted = words.iter().any(|word| is_deliberate(word))
+        && words.iter().all(|word| {
+            let is_other = word.is_number() && word.text != count;
+            !is_other && !word.is(&NEGATIONS) && word.lower != "none"
+        });
+    is_whole && !is_wanted
+}
+
+/// `expected`, `expecting`, `injected`, ...
+fn is_deliberate(word: &Word) -> bool {
+    ["expect", "inject"]
+        .iter()
+        .any(|start| word.lower.starts_with(start))
 }
 
 /// The word in front of another one, if there is nothing but space between them.
@@ -226,11 +320,7 @@ fn is_label(line: &str, words: &[Word], i: usize) -> bool {
     if previous.is_number() || previous.is(&TIME) {
         return true;
     }
-    if previous.is(&NEGATIONS)
-        || ["expect", "inject"]
-            .iter()
-            .any(|w| previous.lower.starts_with(w))
-    {
+    if previous.is(&NEGATIONS) || is_deliberate(previous) {
         return false;
     }
     // `Bit error: ...` and `MAX ERROR: 3` measure something.
@@ -380,6 +470,39 @@ mod tests {
             "SIMULATION FAILED",
             "ASSERTION FAILED: q",
             "Assertion failed in tb_a: q",
+            "Errors: 3",
+            "  Errors: 3",
+            "\tERRORS : 12",
+            "errors=1",
+            "Errors: 10",
+            "Errors:          3",
+            "Errors: 00000003",
+            "Errors: 3.",
+            "Errors: 3 of 12",
+            "Errors: 3, Warnings: 0",
+            "Errors: 3 (expected 0)",
+            "Errors: 3, none expected",
+            "Error count: 2",
+            "error count = 2",
+            "FAIL_COUNT = 3",
+            "fail_count: 3",
+            "Failure count: 1",
+            "error_cnt=4",
+            "errorCount: 4",
+            "Failures: 2",
+            "UVM_ERROR :    3",
+            "UVM_ERROR : 10",
+            "UVM_ERROR: 1",
+            "  UVM_ERROR :    3",
+            "UVM_FATAL :    1",
+            "UVM_ERROR @ 0: reporter [ID] wrong",
+            "UVM_ERROR @120ns: uvm_test_top [ID] wrong",
+            "UVM_ERROR tb/tb_a.sv(12) @ 120: uvm_test_top [ID] wrong",
+            "UVM_ERROR /a/my (1) tb/seq.svh(7) @ 0: reporter [ID] wrong",
+            "UVM_FATAL @ 0: reporter [NOCOMP] No components instantiated.",
+            "UVM_FATAL /uvm/base/uvm_root.svh(1042) @ 0: reporter [BUILDERR] stopping",
+            "UVM_FATAL: got 0 replies",
+            "UVM_FATAL [TIMEOUT] no reply",
         ] {
             assert!(is_reported_error(error), "{error}");
         }
@@ -446,6 +569,49 @@ mod tests {
             "[10] -Info: tb.v:9: Assertion failed in top.tb: hello",
             "[10] %Warning: tb.v:9: Assertion failed in top.tb: hello",
             "a failed attempt, ä",
+            "Errors: 0",
+            "  Errors: 0",
+            "Errors: 0, Warnings: 3",
+            "Errors: 0 of 12",
+            "Errors: 000",
+            "Errors: 0.5",
+            "Errors: 3.5 mV",
+            "Errors: 3%",
+            "Errors: 3e-6",
+            "Errors: x",
+            "Errors: none",
+            "Errors:",
+            "Errors: 3 expected",
+            "Errors: 3 (expected 3)",
+            "Error count: 0",
+            "FAIL_COUNT = 0",
+            "FAIL_COUNT == 3 ends the test",
+            "error_cnt=0",
+            "Expected errors: 3",
+            "Expected error count: 3",
+            "expected_errors = 3",
+            "Injected errors: 3",
+            "Bit errors: 3",
+            "bit_error_count = 3",
+            "[120] Errors: 3",
+            "Corrected errors: 3",
+            "Errors corrected: 3",
+            "Max errors: 3",
+            "error = 1",
+            "error_rate: 3",
+            "error_code = 3",
+            "PASS, errors: 3",
+            "UVM_ERROR :    0",
+            "UVM_FATAL :    0",
+            "UVM_FATAL :    0, UVM_ERROR :    0",
+            "UVM_FATAL count: 0",
+            "UVM_FATAL 0",
+            "UVM_ERROR_COUNT = 3",
+            "UVM_WARNING :    3",
+            "UVM_INFO tb.sv(3) @ 0: reporter [ID] UVM_ERROR @ 0 is printed next",
+            "Number of caught UVM_ERROR reports  :    3",
+            "** UVM_ERROR and UVM_FATAL are counted",
+            "UVM_ERROR handling is tested",
         ] {
             assert!(!is_reported_error(other), "{other}");
         }

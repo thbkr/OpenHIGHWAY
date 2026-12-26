@@ -58,6 +58,15 @@ pub(crate) struct PathArgument {
 struct SaveRequest {
     path: String,
     project: ProjectManifest,
+    /// The `file_hash` of the version that the client has, to not replace a newer one.
+    #[serde(default, alias = "expectedFileHash")]
+    expected_file_hash: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct SaveAsRequest {
+    path: String,
+    project: ProjectManifest,
 }
 
 async fn open_project(State(state): Shared, Json(req): Json<PathArgument>) -> Response {
@@ -65,10 +74,13 @@ async fn open_project(State(state): Shared, Json(req): Json<PathArgument>) -> Re
 }
 
 async fn save_project(State(state): Shared, Json(req): Json<SaveRequest>) -> Response {
-    with_projects(state, move |p| p.save(&req.path, req.project)).await
+    with_projects(state, move |p| {
+        p.save(&req.path, req.project, req.expected_file_hash.as_deref())
+    })
+    .await
 }
 
-async fn save_project_as(State(state): Shared, Json(req): Json<SaveRequest>) -> Response {
+async fn save_project_as(State(state): Shared, Json(req): Json<SaveAsRequest>) -> Response {
     with_projects(state, move |p| p.save_as(&req.path, req.project)).await
 }
 
