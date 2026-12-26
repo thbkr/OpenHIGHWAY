@@ -41,9 +41,11 @@ export type Action =
   | { type: "runLvs" | "cancelLvs" }
   | { type: "clear" | "unclear" | "unfilter" };
 
+type Acknowledgements = Record<string, number>;
 type Message = { id: string; owner?: string } & (
-  { type: "hello" } | { type: "context"; value: Context } |
-  { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } | { type: "action"; action: Action } |
+  { type: "hello" } | { type: "context"; value: Context; revision: number; acknowledged: Acknowledgements } |
+  { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } |
+  { type: "action"; action: Action; request?: { window: string; sequence: number } } |
   { type: "file_saved"; path: string; content: string } |
   { type: "project_saved"; projectPath: string; project: ProjectManifest; fileHash?: string | null } |
   { type: "draft"; window: string; path?: string } |
@@ -66,6 +68,26 @@ export function logOffset(previous: LogLine[], lines: LogLine[]) {
 
 const uuid = () => crypto.randomUUID?.() ?? String(Math.random());
 
+/** One detached window follows one owner's revisions, even across project switches. */
+export function createPanelOrder() {
+  let sequence = 0;
+  let pendingProject: string | undefined;
+  let lastRevision = 0;
+  return {
+    sent(id: string) {
+      pendingProject = id;
+      return ++sequence;
+    },
+    accept(id: string, revision: number, acknowledged = 0) {
+      if (revision <= lastRevision) return false;
+      lastRevision = revision;
+      if (pendingProject === id && acknowledged < sequence) return false;
+      pendingProject = undefined;
+      return true;
+    },
+  };
+}
+
 // A detached window follows one main window, even across project switches.
 // The native/WS subscription remains active when no opener is available.
 export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean, cleared: boolean,
@@ -76,9 +98,19 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
   // Unsaved source files in the other windows of this project, by window.
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const self = useRef("");
+  const [order] = useState(createPanelOrder);
+  const earlyEdit = useRef<ProjectManifest | undefined>(undefined);
+  const revision = useRef(0);
+  // Batch acknowledgements with dispatch. A hello before React commits must still see the old pair.
+  const [acknowledged, acknowledge] = useState<Acknowledgements>({});
   const replies = useRef(new Map<string, (window: string, error?: string) => void>());
-  const state = useRef({ context, logs, verification, cleared, receive, dispatch, draft, peer });
-  useLayoutEffect(() => { state.current = { context, logs, verification, cleared, receive, dispatch, draft, peer }; });
+  const state = useRef({ context, acknowledged, logs, verification, cleared, receive, dispatch, draft, peer });
+  useLayoutEffect(() => { state.current = { context, acknowledged, logs, verification, cleared, receive, dispatch, draft, peer }; });
+  function postContext() {
+    const { context, acknowledged } = state.current;
+    channel.current?.postMessage({ id: context.project.id, owner: owner.current, type: "context", value: context,
+      revision: ++revision.current, acknowledged });
+  }
   useEffect(() => {
     if (typeof BroadcastChannel === "undefined") return;
     const port = new BroadcastChannel(channelName);
@@ -120,6 +152,12 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
       if (detached) {
         if (data.type === "context") {
           owner.current = data.owner;
+          if (earlyEdit.current) {
+            const project = earlyEdit.current;
+            earlyEdit.current = undefined;
+            if (project.id === data.id) send({ type: "edit", project });
+          }
+          if (!order.accept(data.id, data.revision, data.acknowledged[self.current])) return;
           current.receive(data.value);
         } else if (data.type === "logs") {
           setRemote(prev => ({
@@ -128,10 +166,17 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
           }));
         }
       } else if (data.type === "hello") {
-        port.postMessage({ id, owner: owner.current, type: "context", value: current.context });
+        postContext();
         port.postMessage({ id, owner: owner.current, type: "logs", lines: current.logs, verification: current.verification,
           cleared: current.cleared, offset: 0 });
-      } else if (data.type === "action" && data.id === id) current.dispatch(data.action);
+      } else if (data.type === "action" && data.id === id) {
+        current.dispatch(data.action);
+        const request = data.request;
+        // Even a locked main window must answer with its authoritative settings.
+        if (request) acknowledge(prev => ({
+          ...prev, [request.window]: Math.max(prev[request.window] ?? 0, request.sequence),
+        }));
+      }
     };
     const leave = () => { if (state.current.draft) postDraft(""); };
     window.addEventListener("pagehide", leave);
@@ -145,8 +190,8 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
 
   const id = context.project.id;
   useEffect(() => {
-    if (!detached) channel.current?.postMessage({ id, owner: owner.current, type: "context", value: context });
-  }, [detached, id, context]);
+    if (!detached) postContext();
+  }, [detached, context, acknowledged]);
   useEffect(() => {
     channel.current?.postMessage({ type: "draft", id, owner: owner.current, window: self.current, path: draft });
   }, [id, draft]);
@@ -158,7 +203,15 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     previous.current = logs;
   }, [detached, id, logs, verification, cleared]);
   function send(action: Action) {
-    channel.current?.postMessage({ id, owner: owner.current, type: "action", action });
+    // The event stream can connect before hello identifies the main window.
+    if (action.type === "edit" && !owner.current) {
+      earlyEdit.current = action.project;
+      return;
+    }
+    const projectId = action.type === "edit" ? action.project.id : id;
+    const request = action.type === "edit" || action.type === "saved" || action.type === "reloaded"
+      ? { window: self.current, sequence: order.sent(projectId) } : undefined;
+    channel.current?.postMessage({ id: projectId, owner: owner.current, type: "action", action, request });
   }
   function fileSaved(path: string, content: string) {
     channel.current?.postMessage({ type: "file_saved", id, path, content });

@@ -1,0 +1,49 @@
+import { after, test } from "node:test";
+import assert from "node:assert/strict";
+import { createServer } from "vite";
+
+const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true },
+  server: { middlewareMode: true, hmr: false, watch: null } });
+after(() => vite.close());
+const { createPanelOrder } = await vite.ssrLoadModule("/src/panelSync.ts");
+
+test("a delayed context cannot undo a detached edit before or after its echo", () => {
+  const order = createPanelOrder();
+  assert.equal(order.accept("chip", 1), true);
+  const edit = order.sent("chip");
+  assert.equal(order.accept("chip", 3), false);
+  assert.equal(order.accept("previous", 2), false);
+  assert.equal(order.accept("chip", 5, edit), true);
+  assert.equal(order.accept("chip", 4), false);
+  assert.equal(order.accept("chip", 5, edit), false);
+});
+
+test("typing twice requires the latest acknowledgement, even when React batches edits", () => {
+  const order = createPanelOrder();
+  const first = order.sent("chip");
+  const second = order.sent("chip");
+  assert.equal(order.accept("chip", 1, first), false);
+  assert.equal(order.accept("chip", 2, second), true);
+  order.sent("chip");
+  const last = order.sent("chip");
+  assert.equal(order.accept("chip", 3, last), true);
+});
+
+test("main-window changes apply immediately after acknowledgement or in place of an older echo", () => {
+  const order = createPanelOrder();
+  const edit = order.sent("chip");
+  assert.equal(order.accept("chip", 2, edit), true);
+  assert.equal(order.accept("chip", 3, edit), true);
+  const reload = order.sent("chip");
+  assert.equal(order.accept("chip", 4, edit), false);
+  assert.equal(order.accept("chip", 6, reload), true);
+  assert.equal(order.accept("chip", 5, reload), false);
+});
+
+test("a project switch supersedes a pending edit and a late echo cannot switch back", () => {
+  const order = createPanelOrder();
+  const edit = order.sent("chip");
+  assert.equal(order.accept("copy", 3), true);
+  assert.equal(order.accept("chip", 2, edit), false);
+  assert.equal(order.accept("chip", 4), true);
+});

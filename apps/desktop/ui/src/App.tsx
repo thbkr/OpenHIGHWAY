@@ -732,7 +732,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (next !== manifest) {
       setSimEdits(undefined);
       change(next, false);
-      if (detached && remote) link.send({ type: "edit", project: next });
+      if (detached) link.send({ type: "edit", project: next });
     }
     if (saved === snapshot || !isProjectFile(path)) return;
     const stale = (to ? "Renamed" : "Deleted") + " on disk, but the project file still lists the old path. ";
@@ -930,7 +930,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   async function saveProfiles(sim_profiles: SimProfile[]) {
     const { manifest, snapshot, projectPath } = live.current;
     setSimEdits(prev => ({ ...prev, sim_profiles, updated_at: manifest.updated_at }));
-    if (detached && remote) link.send({ type: "edit", project: { ...manifest, sim_profiles } });
+    if (detached) link.send({ type: "edit", project: { ...manifest, sim_profiles } });
     if (!isProjectFile(projectPath) || JSON.stringify(snapshot.sim_profiles) === JSON.stringify(sim_profiles)) return;
     // Autosave just this profile change, leaving unsaved project edits in memory.
     await persist({ value: { ...snapshot, sim_profiles } });
@@ -1022,7 +1022,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     }
     if (project.source_files !== next.source_files) setScan(undefined);
     setProject(next);
-    if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
+    if (publish && detached && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
   }
   // Takes over a set of settings. Unsaved edits are only replaced after a confirmation.
   function applySettings(source: string, pdk: string, config: ProjectManifest["config"]) {
@@ -1474,7 +1474,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   project={manifest} projectPath={projectPath} client={client} locked={locked} jobsActive={jobsActive} stream={flow.simStream}
                   updateCosim={cosim_setup => {
                     setSimEdits(prev => ({ ...prev, cosim_setup, updated_at: manifest.updated_at }));
-                    if (detached && remote) link.send({ type: "edit", project: { ...manifest, cosim_setup } });
+                    if (detached) link.send({ type: "edit", project: { ...manifest, cosim_setup } });
                   }}
                   jump={jump} save={saveProfiles} busyChanged={setSimBusy} />
               </Suspense>
