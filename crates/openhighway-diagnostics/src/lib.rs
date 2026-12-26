@@ -22,27 +22,27 @@ pub use ssh::{SshProblem, explain_ssh};
 /// Diagnostics in the order in which they should be solved: problems of the environment first,
 /// then those of the sources, then those of the layout.
 pub fn analyze(request: &AnalyzeDiagnosticsRequest) -> AnalyzeDiagnosticsResponse {
-    analyze_with(request, &|_| None)
+    analyze_with(None, request)
 }
 
-/// Like [`analyze`], but also looks into the sources of the project if the log names a module and not
-/// its file.
+/// Like [`analyze`], but also looks into the files of the project: into its sources if the log names a module
+/// and not its file, and into the LEF files of its macros if they do not fit.
 pub fn analyze_in(
     workspace: Option<&Workspace>,
     request: &AnalyzeDiagnosticsRequest,
 ) -> AnalyzeDiagnosticsResponse {
-    analyze_with(request, &|path| workspace?.read_lossy(path).ok())
+    analyze_with(workspace, request)
 }
 
 fn analyze_with(
+    workspace: Option<&Workspace>,
     request: &AnalyzeDiagnosticsRequest,
-    read: &dyn Fn(&str) -> Option<String>,
 ) -> AnalyzeDiagnosticsResponse {
     let found = scan::scan(&request.logs);
     let context = rules::Context {
         request,
         found,
-        read,
+        workspace,
     };
     let mut diagnostics: Vec<FlowDiagnostic> = [
         rules::connection,

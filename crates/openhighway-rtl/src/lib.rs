@@ -13,6 +13,7 @@
 //! - [`module_ports`]: the ports of a module with their widths.
 //! - [`output_widths`]: the outputs of a module that wires can be connected to.
 //! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
+//! - [`MacroRoom`]: how large the die has to be for the hard macros of a project.
 //! - [`macro_pins::macro_stub`]: the empty module that stands for a hard macro.
 //!
 //! This is no compiler. Code that it does not understand is skipped, and never an error.
@@ -30,6 +31,7 @@ pub mod lexer;
 mod macro_checks;
 mod macro_origins;
 pub mod macro_pins;
+mod macro_room;
 mod preflight;
 mod preprocess;
 mod scan;
@@ -50,6 +52,7 @@ pub use macro_checks::{
     MacroProblem, UsedMacros, has_own_connections, placement_problems, used_macros,
 };
 pub use macro_origins::place_origins;
+pub use macro_room::MacroRoom;
 pub use preflight::{is_simulated_circuit, padring_problem, preflight};
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
@@ -73,3 +76,5 @@ mod v083_tests;
 mod v086_tests;
 #[cfg(test)]
 mod v087_tests;
+#[cfg(test)]
+mod v088_tests;

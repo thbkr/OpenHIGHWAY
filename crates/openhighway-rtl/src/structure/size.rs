@@ -42,6 +42,7 @@ struct Signal {
 struct Count<'w, 's, 't, 'a> {
     structure: &'w Structure<'s, 'a>,
     parsed: &'w Parsed<'t, 'a>,
+    macros: &'w [&'w str],
     gates: u64,
     limit: u64,
     visited: usize,
@@ -53,14 +54,17 @@ type Signals<'a> = HashMap<&'a str, Signal>;
 
 impl<'s, 'a> Structure<'s, 'a> {
     /// About how many NAND gates with two inputs have the size of a design. None if they are more than
-    /// `limit`, or if the design has something whose size cannot be told, such as a black box.
+    /// `limit`, or if the design has something whose size cannot be told, such as a black box. Those of
+    /// `macros` do not count.
     pub(crate) fn gates(
         &self,
         top: Top<'s, 'a>,
         parameters: &HashMap<String, i64>,
+        macros: &[&str],
         limit: u64,
     ) -> Option<u64> {
-        let bodies = self.bodies(top);
+        let mut bodies = self.bodies(top);
+        bodies.retain(|name, _| !macros.contains(name));
         let mut words = bodies.values().flatten();
         if words.any(|word| ["`", "function", "task"].contains(word)) {
             return None;
@@ -69,6 +73,7 @@ impl<'s, 'a> Structure<'s, 'a> {
         let mut count = Count {
             structure: self,
             parsed: &parsed,
+            macros,
             gates: 0,
             limit,
             visited: 0,
@@ -202,6 +207,9 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
     }
 
     fn instance(&mut self, instance: &Instance<'_, 'a>, place: &Place<'_, 's, 'a>) -> Option<()> {
+        if self.macros.contains(&instance.module) {
+            return Some(());
+        }
         let structure = self.structure;
         let evaluate = |tokens| structure.scope(place).evaluate(tokens);
         let count = match split(instance.range, ":")[..] {
@@ -414,7 +422,7 @@ mod tests {
         let file = File::new("top.v", &code);
         let files = [&file];
         let top = find_module(&files, "top").unwrap();
-        Structure::new(&files).gates(top, &HashMap::new(), limit)
+        Structure::new(&files).gates(top, &HashMap::new(), &[], limit)
     }
 
     /// With what Yosys makes of them for sky130hd in ORFS, in NAND gates of 3.75 um2.
@@ -483,7 +491,7 @@ mod tests {
         let files = [&file];
         let size = |name: &str| {
             let top = find_module(&files, name).unwrap();
-            let gates = Structure::new(&files).gates(top, &HashMap::new(), 100_000);
+            let gates = Structure::new(&files).gates(top, &HashMap::new(), &[], 100_000);
             gates.unwrap_or_else(|| panic!("{name}"))
         };
         for (name, real) in [
