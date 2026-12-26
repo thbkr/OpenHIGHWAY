@@ -57,16 +57,20 @@ function scale(values: number[], start: number, end: number) {
   return { pos, ticks: Array.from({ length: 5 }, (_, i) => min - pad + range * i / 4) };
 }
 
-function Scatter({ points, x, y, best, selected, choose }: {
-  points: SweepPoint[]; x: Objective; y: Objective; best: Set<number>; selected?: SweepPoint;
+function Scatter({ sweep, x, y, best, selected, choose }: {
+  sweep: SweepRecord; x: Objective; y: Objective; best: Set<number>; selected?: SweepPoint;
   choose: (index: number) => void;
 }) {
-  const data = points.flatMap(p => {
+  const data = sweep.points.flatMap(p => {
     if (!p.metrics || p.status !== "succeeded") return [];
     const a = x.value(p.metrics), b = y.value(p.metrics);
     return a == null || b == null ? [] : [{ p, a, b }];
   });
-  if (!data.length) return <div className="layout-message">Waiting for successful points with both metrics.</div>;
+  if (!data.length) return <div className="layout-message">
+    {sweep.completed || sweep.cancelled
+      ? "No successful points have both metrics." + (sweep.backend_id === "spice" ? "" : " For synthesis, try Synth Area and Instances.")
+      : "Waiting for successful points with both metrics."}
+  </div>;
   const xs = scale(data.map(d => d.a), 78, 500);
   const ys = scale(data.map(d => d.b), 216, 18);
   const line = data.filter(d => best.has(d.p.index)).sort((l, r) => l.a - r.a);
@@ -110,7 +114,7 @@ function Results({ sweep, apply, locked }: {
           </option>)}
         </select></label>)}
       </div>
-      <Scatter {...{ points, x, y, best, selected, choose }} />
+      <Scatter {...{ sweep, x, y, best, selected, choose }} />
       <small><span className="green">● {best.size} optimal for X/Y</span> · DRC violations excluded · ★ Default objectives</small>
     </section>
     <section>

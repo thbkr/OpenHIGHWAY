@@ -182,7 +182,12 @@ def verification(page, url):
     expect(modal.locator(".sim-console")).not_to_contain_text("cancelled")
     hold = False
     sim.update(succeeded=False, stderr="%Error: /work/sources/frontend_core.sv:44:2: syntax error")
-    click("Run simulation")
+    with page.expect_response("**/api/waveform/info*"):
+        click("Run simulation")
+    expect(modal).to_have_count(0)
+    expect(bar).to_contain_text("Failed · 320 ms")
+    # The error console and editor links remain available after the waveform opens.
+    click("Configure")
     modal.locator(".sim-console button").click()
     expect(page.locator(".cm-activeLine")).to_have_text("// line 44")
     print("Verification UI passed: lint and LVS, profile restore, scope filters, scroll, re-run camera, edges, streaming, cancellation and editor jumps")

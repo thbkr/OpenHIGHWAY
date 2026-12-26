@@ -69,6 +69,14 @@ function areaKeys(backend: string) {
   return backend === "librelane" ? ["DIE_AREA", "CORE_AREA"] : ["die_area", "core_area"];
 }
 
+/** Show inherited die bounds without writing an override into the project. */
+export function configValue(project: ProjectManifest, key: string) {
+  const value = project.config[key];
+  if (key === areaKeys(project.backend_id)[0] && !String(value ?? "").trim())
+    return parseRect(project.floorplan?.die_area_um)?.join(" ") ?? value;
+  return value;
+}
+
 export function projectBounds({ floorplan, config, backend_id }: ProjectManifest) {
   const [dieKey, coreKey] = areaKeys(backend_id);
   return {

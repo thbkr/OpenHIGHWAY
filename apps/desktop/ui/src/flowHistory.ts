@@ -80,6 +80,10 @@ export function runOutcome(run: RunRecord & { cancelled?: boolean }, logs: LogLi
   return { failed, cancelled, stopped: !run.succeeded && stopped };
 }
 
+export function runTarget(run: RunRecord) {
+  return run.target_node_id || run.label.match(/\(to (.+)\)$/)?.[1];
+}
+
 // Checkpoints belong to the current workspace, never to an older run.
 export function hydrateStages(nodes: FlowNode[], checkpoints: StageCheckpoint[], run?: RunRecord, latest = true,
   outcome = run && runOutcome(run)) {
@@ -98,7 +102,7 @@ export function hydrateStages(nodes: FlowNode[], checkpoints: StageCheckpoint[],
     completed.add(id);
     return true;
   }
-  const target = run?.target_node_id || run?.label.match(/\(to (.+)\)$/)?.[1];
+  const target = run && runTarget(run);
   if (run?.succeeded) {
     if (target) complete(target);
     else nodes.forEach(n => complete(n.id));
@@ -107,10 +111,17 @@ export function hydrateStages(nodes: FlowNode[], checkpoints: StageCheckpoint[],
     // An executor error or cancellation during a stage implies its prerequisites ran.
     interrupted.forEach(id => byId.get(id)?.depends_on?.forEach(complete));
   }
+  // A SPICE process can exit successfully while a specification fails.
+  const warnings = new Set((run?.metrics?.analog_corners ?? [])
+    .filter(c => !c.passed || c.warnings?.length).map(c => c.corner_name));
   return nodes.map(n => {
-    if (n.status !== "pending") return n;
+    if (n.status !== "pending" && n.status !== "succeeded") return n;
     if (!run?.succeeded && outcome?.cancelled.has(n.id)) return { ...n, status: "cancelled" as const };
     if (!run?.succeeded && outcome?.failed.has(n.id)) return { ...n, status: "failed" as const };
+    const corner = /^(?:sim|corner)_(.+)$/.exec(n.id)?.[1];
+    const summary = n.id === "summarize" && (completed.has(n.id) || n.status === "succeeded");
+    if (warnings.size && (summary || (corner && warnings.has(corner))))
+      return { ...n, status: "succeeded_with_warnings" as const };
     return completed.has(n.id) ? { ...n, status: "succeeded" as const } : n;
   });
 }

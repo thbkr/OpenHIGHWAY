@@ -1,8 +1,12 @@
 import type { WaveformInfo, WaveformSignalInfo as Signal } from "./contracts/protocol";
 import type { Camera } from "./waveformCanvas";
 
+const digital = (s: Signal) => s.domain === "digital" || /^(?:v\()?dig\d*_/i.test(s.name);
+const voltage = (s: Signal) => s.kind === "voltage" || /^v\(/i.test(s.name);
+const current = (s: Signal) => s.kind === "current" || /^i\(/i.test(s.name);
+
 export function constant(signal: Signal) {
-  if (signal.domain === "digital" || /^dig_/i.test(signal.name)) return false;
+  if (digital(signal)) return false;
   return signal.kind === "other" || /_pkg(?:\.|$)/i.test(signal.scope);
 }
 
@@ -28,6 +32,22 @@ export function initialSignals(signals: Signal[], top: string) {
   // "count[7:0]" in the testbench and "count" in the design are the same net.
   const leaf = (signal: Signal) => signal.name.replace(/\s*\[\d+:\d+\]$/, "").toLowerCase();
   const primary = dut ?? scopes.find(s => /(^|\.)tb[_\w]*$/i.test(s)) ?? scopes[0] ?? "";
+  // Co-simulation raw files often list every internal branch current before the ports.
+  const mixed = eligible.some(s => digital(s) || s.scope === "cosim" || /^(?:v\()?(?:dac_|(?:result|done|clk)\b)/i.test(s.name));
+  if (mixed && eligible.some(s => current(s) || voltage(s))) {
+    const priority = (s: Signal) => {
+      const name = leaf(s).replace(/^v\((.*)\)$/, "$1").replace(/^dig\d*_/, "");
+      if (current(s)) return 5;
+      if (/^(clk|clock|done|result)$/.test(name)) return 0;
+      if (/^dac(?:$|_|\[)/.test(name)) return 1;
+      return digital(s) ? 2 : voltage(s) ? 3 : 4;
+    };
+    const traces = eligible.sort((a, b) => priority(a) - priority(b)).slice(0, 6);
+    // Reserve one trace for an analog voltage even when the bridge is a wide bus.
+    const analog = eligible.find(s => voltage(s) && !digital(s));
+    if (analog && !traces.includes(analog)) traces[traces.length - 1] = analog;
+    return { primary, ids: traces.map(s => s.id) };
+  }
   const outside = new Set(eligible.filter(s => primary.startsWith(s.scope + ".")).map(leaf));
   // Waveforms do not record port directions. A register that is also visible outside drives an output.
   const output = (signal: Signal) => signal.domain !== "analog" && signal.scope === primary &&

@@ -61,7 +61,7 @@ import { useSignoff, type ExtractedView } from "./useSignoff";
 import { useFlow } from "./useFlow";
 import { PanelBar } from "./PanelBar";
 import { Splitter, resetLayout } from "./Splitter";
-import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, runOutcome, sameTarget } from "./flowHistory";
+import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { circuitSetting, runFailure } from "./runFailure";
 import { useCosimResult } from "./cosimResult";
 import { channelName, usePanelLink, type Context, type Action } from "./panelSync";
@@ -367,7 +367,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }
   const invalidMeasurement = project.backend_id === "spice" && project.analog_setup?.measurements?.some(
     m => !m.name.trim() || !m.expression.trim());
-  const topError = topModuleError(project.top_module);
+  const missingDcSource = project.backend_id === "spice" && project.analog_setup?.analyses?.some(
+    a => a.kind === "dc" && !a.source.trim());
+  const topError = topModuleError(project.top_module, project);
   const current = plan?.project === project;
   const lec = useLec(client, manifest, opened + ":" + cleanRevision);
   const lecState = remote?.lec ?? lec.state;
@@ -413,7 +415,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const checkpoints = useMemo(() => checkpointsFor(allCheckpoints, flow.projectRuns, project, openedTarget),
     [allCheckpoints, flow.projectRuns, openedTarget, project.backend_id, project.pdk]);
   const freshness = useOutdated(client, manifest, flow.latest, opened);
-  const documentId = ((!remote?.active || remote.review) && flow.selected?.layout_snapshot_path) || layoutDocument(metrics, sample && !!sampleSession);
+  const historical = flow.reviewing && flow.selected !== flow.latest ? flow.selected : undefined;
+  // A failed or partial run cannot claim the current workspace's later stages.
+  const limited = historical && (!historical.succeeded || runTarget(historical)) ? historical : undefined;
+  const documentId = ((!remote?.active || remote.review) && flow.selected?.layout_snapshot_path) ||
+    (limited ? "" : layoutDocument(metrics, sample && !!sampleSession));
   // Keep the dashboard preview tied to its run. The full viewer may also show
   // an earlier layout when the latest run ended before producing one.
   const layouts = useMemo(() => flow.runs.flatMap(run => {
@@ -424,8 +430,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const checkpoint = checkpoints.filter(cp => cp.gds_path || cp.def_path).at(-1);
   const checkpointFile = checkpoint?.gds_path || checkpoint?.def_path || "";
   // Legacy unscoped checkpoints remain opt-in on initial open.
-  const layoutResult = documentId || existing?.path || (fallback !== undefined || pathPdk(checkpointFile) ? checkpointFile : "");
-  const artifact = manual ?? (layoutResult ? undefined : fallback || layouts[0]?.path);
+  const layoutResult = historical ? documentId :
+    documentId || existing?.path || (fallback !== undefined || pathPdk(checkpointFile) ? checkpointFile : "");
+  const artifact = manual ?? (historical || layoutResult ? undefined : fallback || layouts[0]?.path);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
   // Cleaning can leave history and snapshots without the working files needed by signoff.
@@ -780,7 +787,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (flow.review !== value.review || (value.project.id !== project.id && value.review)) flow.selectRun(value.review);
     setStage(value.stage);
     const switched = value.project.id !== project.id || !sameTarget(value.project, project);
-    if (switched || (value.artifact !== artifact && !synced && remote?.artifact !== value.artifact)) {
+    if (switched || flow.review !== value.review || (value.artifact !== artifact && !synced && remote?.artifact !== value.artifact)) {
       setLayoutTarget({ artifact: value.artifact });
       setLayoutRevision(n => n + 1);
     }
@@ -886,7 +893,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   function probe(marker: SignoffOverlayMarker) {
     if (detached) return link.send({ type: "probe", marker });
     const latest = layoutDocument(flow.latest?.metrics);
-    const path = latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
+    const path = historical ? documentId : latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
     if (!path) return setProjectError("No physical layout is available for this marker.");
     viewArtifact(path, true, marker);
   }
@@ -988,7 +995,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }, [client, project.backend_id, retry]);
 
   useEffect(() => {
-    if (topError || !schema || schema.backend_id !== project.backend_id) return;
+    if (topError || missingDcSource || !schema || schema.backend_id !== project.backend_id) return;
     let active = true;
     const timer = setTimeout(async () => {
       try {
@@ -1011,7 +1018,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       active = false;
       clearTimeout(timer);
     };
-  }, [client, project, schema, retry, topError]);
+  }, [client, project, schema, retry, topError, missingDcSource]);
 
   function change(next: ProjectManifest, publish = true) {
     fail("");
@@ -1186,6 +1193,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
 
   function status() {
     if (topError) return project.source_files.length ? "Invalid Top Module" : "Add sources";
+    if (missingDcSource) return "Enter DC sweep source";
     if (error) return !project.source_files.length ? "Add sources" : "Plan error";
     if (!current) return "Planning…";
     if (flow.disconnected) return "Server disconnected";
@@ -1205,7 +1213,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const overlayPdk = useMemo(() => artifactTarget(allCheckpoints.flatMap(checkpointPaths), flow.projectRuns)?.pdk,
     [allCheckpoints, flow.projectRuns]);
   const layoutProps = {
-    client, project, update: applyEdit, locked, documentId: layoutResult, checkpoints: allCheckpoints, checkpointError,
+    client, project, update: applyEdit, locked, documentId: layoutResult, checkpoints: limited ? [] : allCheckpoints, checkpointError,
     metrics: layoutResult === documentId ? metrics : existing?.run.metrics,
     refresh: () => reloadCheckpoints(n => n + 1),
     runs: flow.runs,
@@ -1337,7 +1345,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           <Navigator outdated={freshness.outdated} run={navigatorRun} pdk={project.pdk} live={flow.running}
             action={runName} cancelled={outcome?.stopped}
             collapse={() => hideNav(true)} lint={lint} locked={locked}
-            {...selection} start={run} disabled={runDisabled} checkpoints={checkpoints} open={viewArtifact} />
+            reviewNumber={limited && limited === navigatorRun && limited.backend_id !== "spice" ? flow.runs.indexOf(limited) + 1 : undefined}
+            {...selection} start={run} disabled={runDisabled} checkpoints={limited ? [] : checkpoints} open={viewArtifact} />
           <Splitter pane="navigator" />
         </>}
       {!collapsed && !maximized && <Splitter pane="dock" />}
@@ -1504,7 +1513,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             />
           </Pane>}
           {comparing && <div className="workspace" data-pane="Layout comparison" style={{ gridColumn: 3 }}>
-            <Layout {...layoutProps} key={opened + ":" + cleanRevision + ":" + project.pdk}
+            <Layout {...layoutProps} key={opened + ":" + cleanRevision + ":" + project.pdk + ":" + historical?.run_id}
               view={{ projectId: project.id, overlayPdk, synced: compareSync, setSynced: setCompareSync }}
               artifact={artifact} onDocument={() => {}} />
           </div>}
@@ -1548,9 +1557,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               topError={topError}
               updateTop={(top_module) => change({ ...project, top_module })}
               updateSetup={analog_setup => change({ ...project, analog_setup })}
-              pending={!current && !error && !topError}
+              pending={!current && !error && !topError && !missingDcSource}
               bundle={
-                !error && !topError && plan?.project.backend_id === project.backend_id &&
+                !error && !topError && !missingDcSource && plan?.project.backend_id === project.backend_id &&
                 plan.project.id === project.id && plan.project.top_module === project.top_module
                   ? plan.bundle
                   : null

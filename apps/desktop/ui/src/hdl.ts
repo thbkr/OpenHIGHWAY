@@ -1,7 +1,11 @@
 import type { ProjectManifest, RtlSimulator, RtlSimRequest, TestbenchInfo } from "./contracts/protocol";
 
-export function topModuleError(name: string) {
-  if (!name.trim()) return "Top Module is required.";
+export function requiresTopModule(project: Pick<ProjectManifest, "domain" | "backend_id">) {
+  return project.domain !== "analog" && project.backend_id !== "spice";
+}
+
+export function topModuleError(name: string, project?: ProjectManifest) {
+  if (!name.trim()) return project && !requiresTopModule(project) ? "" : "Top Module is required.";
   if (!/^[a-z_][a-z0-9_]*$/i.test(name))
     return "Start with a letter or underscore. Use only A–Z, a–z, digits and underscores.";
   return "";

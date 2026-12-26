@@ -49,7 +49,8 @@
 .sch-view img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transform-origin: 0 0; pointer-events: none }
 
 /* Wide tables become labelled groups when a pane is narrower than the columns. */
-.ade .table-wrap, .dashboard.analog .comparison .table-wrap { container-type: inline-size }
+/* Co-Sim uses the workspace container. A nested container in its fieldset can collapse the bridge table in Chromium. */
+.ade:not(.cosim) .table-wrap, .dashboard.analog .comparison .table-wrap { container-type: inline-size }
 .ade table, .dashboard.analog .comparison table { white-space: normal; overflow-wrap: anywhere; table-layout: fixed }
 .ade-op .table-wrap button, .ade-mc .table-wrap button { white-space: normal; overflow-wrap: anywhere }
 .ade-op th:nth-child(2) { width: 11% }
