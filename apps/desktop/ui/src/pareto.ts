@@ -24,6 +24,7 @@ export const digitalAxes = [
   digital("total_power_mw", "Power (mW)"), digital("fmax_mhz", "Fmax (MHz)", true),
   digital("die_area_um2", "Die area (µm²)"), digital("wns_ns", "WNS (ns)", true),
   digital("total_wirelength_um", "Wire length (µm)"), digital("drc_violations", "DRC"),
+  digital("synth_area_um2", "Synth Area (µm²)"), digital("instance_count", "Instances"),
 ];
 export const analogAxes = [
   worst("power_mw", "Max power (mW)", false), worst("dc_gain_db", "Min gain (dB)"),

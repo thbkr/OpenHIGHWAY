@@ -319,6 +319,7 @@ export function Dashboard({
   const result = latest ? lvs?.result : undefined;
   const data = metrics?.digital ?? {};
   const corners = metrics?.analog_corners ?? [];
+  const hasSpecs = !!String((selected?.config_snapshot ?? project.config).specs ?? "").trim();
   const signoff = metrics?.extra.signoff as Signoff | undefined;
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
   const cosimulation = project.domain === "mixed_signal" && cosim && <CosimSummary result={cosim} open={openCosim} />;
@@ -406,7 +407,7 @@ export function Dashboard({
           {digital && <FormalLec enabled={synthReady} {...{ lec, locked, progress, command, openReport }} />}
           {cosimulation}
           {audits}
-          {summary && <CornerOverview {...{ summary, corners, unitFor }} />}
+          {summary && <CornerOverview {...{ summary, corners, unitFor, hasSpecs }} />}
         </>
       ) : (
         <>
@@ -472,7 +473,7 @@ export function Dashboard({
             : sta ? <StaCorners corners={sta} /> : <p role="status">Reading STA corners…</p>}
         </> : <div className="table-wrap">
           {pvt ? (
-            <CornerMatrix corners={corners} unitFor={unitFor} />
+            <CornerMatrix {...{ corners, unitFor, hasSpecs }} />
           ) : (
             <table>
               <thead>

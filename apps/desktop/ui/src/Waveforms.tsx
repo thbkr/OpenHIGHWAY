@@ -79,13 +79,16 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
     setPath(id === demo ? "" : id);
     setDocument({ id, bench });
   }
+  const cosimFile = document.id === props.savedCosim.result?.waveform_path || /(?:^|[\\/])cosim\.raw$/i.test(document.id);
   return <div className="waveforms" data-cosim={cosim} data-overlay={overlay} data-suite={suite}>
     {project.domain !== "digital" && <>
       <div className="ade ade-row wave-modes">
         <button aria-pressed={!cosim} onClick={() => showCosim(false)}>Waveform Viewer</button>
         <button aria-pressed={cosim} onClick={() => showCosim(true)}>Co-Simulation</button>
       </div>
-      <Cosim {...props} visible={active && cosim} open={id => { open(id); refresh(n => n + 1); }} />
+      <Cosim {...props} visible={active && cosim}
+        waveform={active && !overlay && !suite && cosimFile ? info : undefined}
+        open={id => { open(id); refresh(n => n + 1); }} />
     </>}
     {project.domain !== "analog" && <SimulationRunner {...props} suite={suite} toggle={() => showSuite(!suite)} open={(id, bench) => { open(id, bench); refresh(n => n + 1); }} />}
     {!suite && corners.length > 0 && <div className="strip ade">

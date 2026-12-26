@@ -107,6 +107,12 @@ export function ambiguousTops(files: CircuitFile[], analyses: boolean) {
   return top.length > 1 ? top : [];
 }
 
+/** Independent sources that a DC or noise analysis can address at the top level. */
+export function circuitSources(files: CircuitFile[]) {
+  return unique(files.flatMap(file => schematic.test(file.path) ? [] : parse(file.text).devices
+    .filter(words => words.length >= 3 && /^[vi]/i.test(words[0])).map(words => words[0])));
+}
+
 export type AnalogNode = { name: string; detail: string };
 
 /**

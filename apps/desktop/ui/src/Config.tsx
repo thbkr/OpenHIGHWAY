@@ -6,6 +6,8 @@ import { AnalogSetup } from "./AnalogSetup";
 import { AnalogTopCell, hasAnalogTop } from "./AnalogTopCell";
 import { SpecNames } from "./SpecNames";
 import { useCircuits } from "./useCircuits";
+import { requiresTopModule } from "./hdl";
+import { configValue } from "./floorplan";
 import { BoundsSync } from "./BoundsSync";
 import { Splitter } from "./Splitter";
 import { useState, useLayoutEffect, useRef } from "react";
@@ -254,8 +256,8 @@ export function Config({
               {blank != null && <small className="red" role="alert">Enter a project name.</small>}
             </div>
             <div className="field">
-              <label htmlFor="design-top">Top Module <b aria-hidden="true">*</b></label>
-              <input id="design-top" autoFocus={focusField?.key === "top_module"} list="detected-modules" required spellCheck={false} autoComplete="off"
+              <label htmlFor="design-top">Top Module {requiresTopModule(project) && <b aria-hidden="true">*</b>}</label>
+              <input id="design-top" autoFocus={focusField?.key === "top_module"} list="detected-modules" required={requiresTopModule(project)} spellCheck={false} autoComplete="off"
                 value={project.top_module} aria-invalid={!!topError}
                 aria-describedby={topError ? "design-top-error" : undefined}
                 onChange={e => updateTop(e.target.value)} />
@@ -266,7 +268,7 @@ export function Config({
             {topError && <small id="design-top-error" className="red" role="alert">{topError}</small>}
             {spice && analogTop.current && <AnalogTopCell {...{ project, circuits }} update={updateSetup} />}
           </section>
-          {spice && <AnalogSetup {...{ project, schema }} update={updateSetup} />}
+          {spice && <AnalogSetup files={circuits?.files} {...{ project, schema }} update={updateSetup} />}
           {schema.sections.filter(s => advanced || s.fields.some(f => !f.advanced)).map((section) => (
             <section key={section.id}>
               <h3>{section.title}</h3>
@@ -281,7 +283,7 @@ export function Config({
                     </span>
                     <Field client={client}
                       field={f}
-                      value={project.config[f.key] ?? f.default_value}
+                      value={configValue(project, f.key) ?? f.default_value}
                       update={(v) => {
                         const next = { ...project.config, [f.key]: v };
                         if (v === undefined) delete next[f.key];

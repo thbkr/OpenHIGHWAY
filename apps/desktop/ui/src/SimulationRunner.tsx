@@ -158,7 +158,7 @@ export function SimulationRunner({ client, project, projectPath, locked, jobsAct
         !response.waveform_path ? "No waveform generated. Check $dumpfile and $dumpvars." : "");
       const output = [reason, response.stderr, response.stdout].filter(Boolean).join("\n");
       if (output) setLogs(prev => [prev.trimEnd(), output].filter(Boolean).join("\n"));
-      if (response.succeeded && response.waveform_path) {
+      if (response.waveform_path && (response.succeeded || /\.(vcd|fst)$/i.test(response.waveform_path))) {
         configure(false);
         open(response.waveform_path, request.testbench_file);
       } else configure(true);
@@ -201,7 +201,8 @@ export function SimulationRunner({ client, project, projectPath, locked, jobsAct
   const plusargs = <input aria-label="Plusargs" placeholder="Plusargs · +TRACE" disabled={running} value={args}
     aria-invalid={!!argsError} onChange={e => patch({ args: e.target.value })} />;
   const status = result && <small className={result.succeeded ? "green" : "red"}>
-    {modes[result.sim_mode_used ?? request.sim_mode]} · {result.simulator_used} · {result.cache_hit && "Cached build · "}{result.duration_ms} ms
+    {modes[result.sim_mode_used ?? request.sim_mode]} · {result.simulator_used} · {result.cache_hit && "Cached build · "}
+    {!result.succeeded && "Failed · "}{result.duration_ms} ms
   </small>;
 
   function checklist(paths: string[], group: "design" | "extras") {

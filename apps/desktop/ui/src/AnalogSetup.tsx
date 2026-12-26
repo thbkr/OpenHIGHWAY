@@ -1,5 +1,6 @@
 import { SimulationView } from "./PhysicalFields";
-import { useState } from "react";
+import { useId, useMemo, useState } from "react";
+import { analogNodes, circuitSources, type CircuitFile } from "./netlistNodes";
 import type { AnalogAnalysisSpec, AnalogSetupConfig, ConfigSchema, MonteCarloConfig, ProjectManifest } from "./contracts/protocol";
 
 const labels = { op: "OP", ac: "AC", tran: "Tran", dc: "DC", noise: "Noise" };
@@ -53,7 +54,7 @@ export function MonteCarloFields({ value, corners, update }: {
   </div>;
 }
 
-function AnalysisFields({ a, update }: { a: AnalogAnalysisSpec; update: (v: AnalogAnalysisSpec) => void }) {
+function AnalysisFields({ a, list, update }: { list: string; a: AnalogAnalysisSpec; update: (v: AnalogAnalysisSpec) => void }) {
   if (a.kind === "op") return <label><input type="checkbox" checked={a.include_device_table ?? true}
     onChange={e => update({ ...a, include_device_table: e.target.checked })} /> Include device table</label>;
   if (a.kind === "tran") return <>
@@ -63,11 +64,11 @@ function AnalysisFields({ a, update }: { a: AnalogAnalysisSpec; update: (v: Anal
     <Numeric label="Max step (ns)" min={Number.MIN_VALUE} value={a.max_step_ns} set={max_step_ns => update({ ...a, max_step_ns })} optional={() => update({ ...a, max_step_ns: null })} />
   </>;
   if (a.kind === "dc") return <>
-    <label>Source<input required value={a.source} onChange={e => update({ ...a, source: e.target.value })} /></label>
+    <label>Source<input list={list + "-sources"} required placeholder="Enter voltage/current source" value={a.source} onChange={e => update({ ...a, source: e.target.value })} /></label>
     <Numeric label="Start" value={a.start} set={start => update({ ...a, start })} />
     <Numeric label="Stop" value={a.stop} set={stop => update({ ...a, stop })} />
     <Numeric label="Step" value={a.step} set={step => update({ ...a, step })} />
-    <label>Second source<input placeholder="Optional" value={a.second_source ?? ""} onChange={e => update(e.target.value ?
+    <label>Second source<input list={list + "-sources"} placeholder="Optional" value={a.second_source ?? ""} onChange={e => update(e.target.value ?
       { ...a, second_source: e.target.value } : { ...a, second_source: null, second_start: null, second_stop: null, second_step: null })} /></label>
     {a.second_source && <>
       <Numeric label="Second start" value={a.second_start} set={second_start => update({ ...a, second_start })} />
@@ -82,34 +83,41 @@ function AnalysisFields({ a, update }: { a: AnalogAnalysisSpec; update: (v: Anal
     <Numeric label="Points" integer min={1} value={a.points} set={points => update({ ...a, points })} />
     <Numeric label="Start (Hz)" min={Number.MIN_VALUE} value={a.start_hz} set={start_hz => update({ ...a, start_hz })} />
     <Numeric label="Stop (Hz)" min={Number.MIN_VALUE} value={a.stop_hz} set={stop_hz => update({ ...a, stop_hz })} />
-    <label>Output node<input required={a.kind === "noise"} placeholder={a.kind === "ac" ? "Optional" : ""}
+    <label>Output node<input list={list + "-nodes"} required={a.kind === "noise"} placeholder={a.kind === "ac" ? "Optional" : ""}
       value={a.output_node ?? ""} onChange={e => update(a.kind === "ac" ?
         { ...a, output_node: e.target.value || null } : { ...a, output_node: e.target.value })} /></label>
     {a.kind === "noise" && <>
       <label>Reference node<input placeholder="Optional" value={a.reference_node ?? ""}
         onChange={e => update({ ...a, reference_node: e.target.value || null })} /></label>
-      <label>Input source<input required value={a.input_source} onChange={e => update({ ...a, input_source: e.target.value })} /></label>
+      <label>Input source<input list={list + "-sources"} required value={a.input_source} onChange={e => update({ ...a, input_source: e.target.value })} /></label>
     </>}
   </>;
 }
 
-export function AnalogSetup({ project, schema, update }: {
+export function AnalogSetup({ project, schema, update, files }: {
+  files?: CircuitFile[];
   project: ProjectManifest; schema: ConfigSchema; update: (s: AnalogSetupConfig) => void;
 }) {
+  const list = useId();
+  const sources = useMemo(() => circuitSources(files ?? []), [files]);
+  const nodes = useMemo(() => analogNodes(files ?? []).nodes, [files]);
   const setup = project.analog_setup ?? {};
   const { analyses = [], measurements = [], monte_carlo } = setup;
   const corners = cornerOptions(project, schema);
   return <section className="ade ade-setup">
+    <datalist id={list + "-sources"}>{sources.map(name => <option key={name} value={name} />)}</datalist>
+    <datalist id={list + "-nodes"}>{nodes.map(n => <option key={n.name} value={n.name} />)}</datalist>
     <SimulationView setup={setup} update={update} />
     <h3>Analyses &amp; measurements</h3>
     <small>{analyses.length ? "An existing .control block takes precedence." : "No overrides. The netlist controls the analysis."}</small>
     {defaults.map(d => {
+      const initial = d.kind === "dc" ? { ...d, source: sources.find(s => /^v/i.test(s)) ?? "" } : d;
       const enabled = analyses.filter(a => a.kind === d.kind);
       return <div className="ade-card" key={d.kind}>
         <label><input type="checkbox" checked={!!enabled.length} onChange={e => update({ ...setup,
-          analyses: e.target.checked ? [...analyses, d] : analyses.filter(a => a.kind !== d.kind) })} />{labels[d.kind]}</label>
+          analyses: e.target.checked ? [...analyses, initial] : analyses.filter(a => a.kind !== d.kind) })} />{labels[d.kind]}</label>
         {enabled.map((a, i) => <div className="ade-fields" key={i}>
-          <AnalysisFields a={a} update={value => update({ ...setup, analyses: analyses.map(x => x === a ? value : x) })} />
+          <AnalysisFields list={list} a={a} update={value => update({ ...setup, analyses: analyses.map(x => x === a ? value : x) })} />
         </div>)}
       </div>;
     })}

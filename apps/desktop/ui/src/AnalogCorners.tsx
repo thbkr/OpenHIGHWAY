@@ -1,6 +1,6 @@
 import { CircleCheck, CircleX, TriangleAlert } from "lucide-react";
 import type { AnalogCornerMetrics } from "./contracts/protocol";
-import { cornerWarnings, failedSpec, warningLabel } from "./cornerStatus";
+import { cornerWarnings, failedSpec, hasMeasurements, measuredCorners, warningLabel } from "./cornerStatus";
 import { engineering as measurement, type measurementUnits } from "./engineering";
 
 export type CornerSummary = {
@@ -29,13 +29,15 @@ function CornerWarning({ warnings }: { warnings: string[] }) {
 }
 
 /** The result of one corner: which specification failed and by how much, and what makes a pass doubtful. */
-function CornerStatus({ corner }: { corner: AnalogCornerMetrics }) {
+function CornerStatus({ corner, hasSpecs }: { corner: AnalogCornerMetrics; hasSpecs: boolean }) {
   const failed = corner.passed ? [] : corner.failed_specs ?? [];
   const warnings = corner.warnings ?? [];
   const [first, ...rest] = failed;
   return <div className="corner-status">
     {!corner.passed && <span title={failed.join("\n") || undefined}><Status pass={false} /></span>}
-    {warnings.length > 0 ? <CornerWarning warnings={warnings} /> : corner.passed && <Status pass />}
+    {warnings.length > 0 && <CornerWarning warnings={warnings} />}
+    {corner.passed && (!hasMeasurements(corner) ? <span className="muted">No data</span>
+      : !hasSpecs ? <span className="muted">N/A · No specs</span> : !warnings.length && <Status pass />)}
     {first && <code className="red" title={first}>{first}</code>}
     {rest.length > 0 && <details>
       <summary title={rest.join("\n")}>{rest.length} more failed</summary>
@@ -52,38 +54,60 @@ const measurements = [
   ["power_mw", "Power", "mW"],
 ] as const;
 
-export function CornerOverview({ summary, corners, unitFor }: {
+function metric(key: string, unitFor: Units): [string, string] {
+  switch (key.toLowerCase()) {
+    case "onoise_total": return ["Output Noise (RMS)", "Vrms"];
+    case "inoise_total": return ["Input Noise (RMS)", "Vrms"];
+    case "integrated_noise_uvrms": return ["Integrated Noise (RMS)", "µVrms"];
+    case "gain_margin_db": return ["Gain margin", "dB"];
+    case "non_sat_mosfets": return ["Non-saturated MOSFETs", ""];
+    default: return [key, unitFor(key)];
+  }
+}
+
+function formatMetric(value: number | undefined, unit: string) {
+  return measurement(value != null && unit.endsWith("Vrms") ? +value.toPrecision(3) : value, unit);
+}
+
+export function CornerOverview({ summary, corners, unitFor, hasSpecs }: {
+  hasSpecs: boolean;
   summary: CornerSummary;
   corners: AnalogCornerMetrics[];
   unitFor: Units;
 }) {
   const { corners: count, passed, failed_corners, ranges } = summary;
+  const measured = corners.filter(hasMeasurements);
+  const evaluated = hasSpecs && measured.length === count && count > 0;
   const { warnings, affected } = cornerWarnings(corners);
   const custom = Object.keys(ranges).filter((key) => !measurements.some(([name]) => name === key));
   const fields = [
     ...measurements.filter(([key]) => ranges[key]),
-    ...custom.map((key) => [key, key, unitFor(key)] as const),
+    ...custom.map(key => [key, ...metric(key, unitFor)] as const),
   ];
   return (
     <section className="corner-summary">
       <h3>
         Corner summary
-        {(!passed || !affected) && <Status pass={passed} />}
+        {(!passed || (evaluated && !affected)) && <Status pass={passed} />}
         {affected > 0 && <CornerWarning warnings={warnings} />}
-        <small>{count - failed_corners.length} of {count} passed</small>
+        {!hasSpecs ? <small>N/A · No specs</small> : !measured.length ? <small>No data</small>
+          : <small>{measured.filter(c => c.passed).length} of {count} passed</small>}
         {affected > 0 && <small className="amber">{affected} with warnings</small>}
         {failed_corners.length > 0 && <small className="red">Failed · {failed_corners.join(", ")}</small>}
       </h3>
       <div className="ranges">
         {fields.map(([key, label, unit]) => {
           const range = ranges[key];
+          const coverage = measuredCorners(corners, key);
+          const bounds = coverage === 1 ? ["min"] as const : ["min", "max"] as const;
           return (
             <div key={key} className="panel range">
               <h3>{label}</h3>
-              {(["min", "max"] as const).map((bound) => (
+              {coverage < count && <p className="amber">{coverage}/{count} corners · {count - coverage} unmeasured</p>}
+              {bounds.map((bound) => (
                 <div key={bound}>
-                  <small>{bound}</small>
-                  <strong>{measurement(range[bound], unit)}</strong>
+                  <small>{coverage === 1 ? "" : bound}</small>
+                  <strong>{formatMetric(range[bound], unit)}</strong>
                   <code>{range[`${bound}_corner`]}</code>
                 </div>
               ))}
@@ -95,13 +119,14 @@ export function CornerOverview({ summary, corners, unitFor }: {
   );
 }
 
-export function CornerMatrix({ corners, unitFor }: { corners: AnalogCornerMetrics[]; unitFor: Units }) {
+export function CornerMatrix({ corners, unitFor, hasSpecs }: { corners: AnalogCornerMetrics[]; unitFor: Units; hasSpecs: boolean }) {
   const optional = [
     ["gain_margin_db", "Gain Margin (dB)", ""], ["integrated_noise_uvrms", "Noise (µVrms)", "µVrms"],
     ["non_sat_mosfets", "Non-Sat", ""],
   ] as const;
   const visible = [...measurements, ...optional.filter(([key]) => corners.some(c => c[key] != null))];
-  const custom = [...new Set(corners.flatMap((c) => Object.keys(c.custom_specs)))].sort();
+  const custom = [...new Set(corners.flatMap((c) => Object.keys(c.custom_specs ?? {})))].sort()
+    .map(key => [key, ...metric(key, unitFor)]);
   const cell = (c: AnalogCornerMetrics, key: string, label: string, value: string) => {
     const failed = failedSpec(c, key);
     return <td key={key} data-label={label} className={failed && "red"} title={failed}>{value}</td>;
@@ -116,19 +141,19 @@ export function CornerMatrix({ corners, unitFor }: { corners: AnalogCornerMetric
           <th>Voltage</th>
           <th>Temp.</th>
           {visible.map(([key, label]) => <th key={key}>{label}</th>)}
-          {custom.map((key) => <th key={key}>{key}</th>)}
+          {custom.map(([key, label]) => <th key={key}>{label}</th>)}
         </tr>
       </thead>
       <tbody>
         {corners.map((c) => (
           <tr key={c.corner_name}>
             <td data-label="Corner">{c.corner_name}</td>
-            <td data-label="Status"><CornerStatus corner={c} /></td>
+            <td data-label="Status"><CornerStatus corner={c} hasSpecs={hasSpecs} /></td>
             <td data-label="Process">{c.process}</td>
             <td data-label="Voltage">{measurement(c.voltage_v, "V")}</td>
             <td data-label="Temp.">{measurement(c.temperature_c, "°C")}</td>
-            {visible.map(([key, label, unit]) => cell(c, key, label, measurement(c[key], unit)))}
-            {custom.map((key) => cell(c, key, key, measurement(c.custom_specs[key], unitFor(key))))}
+            {visible.map(([key, label, unit]) => cell(c, key, label, formatMetric(c[key] ?? undefined, unit)))}
+            {custom.map(([key, label, unit]) => cell(c, key, label, formatMetric(c.custom_specs?.[key], unit)))}
           </tr>
         ))}
       </tbody>

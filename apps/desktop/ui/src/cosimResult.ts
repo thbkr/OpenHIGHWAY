@@ -1,9 +1,20 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MixedSignalCosimResult, ProjectManifest } from "./contracts/protocol";
+import type { MixedSignalCosimResult, ProjectManifest, RtlPortInfo } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 /** A port that drives no node, or a node that the circuit does not have. The results then say nothing about it. */
 const unconnected = (warning: string) => /drives nothing|has no node/i.test(warning);
+
+/** ngspice can expose a port as a bus, individual bits or a voltage on a dig_ node. */
+export function missingOutputs(ports: RtlPortInfo[], signals: string[]) {
+  const names = new Set<string>();
+  for (const signal of signals) {
+    const name = signal.toLowerCase().replace(/^v\((.*)\)$/, "$1").replace(/^dig\d*_/, "");
+    names.add(name);
+    names.add(name.replace(/(?:_\d+|\[\d+(?::\d+)?\])$/, ""));
+  }
+  return ports.filter(p => p.direction === "output" && !names.has(p.name.toLowerCase())).map(p => p.name);
+}
 
 export function cosimOutcome(result: MixedSignalCosimResult) {
   const all = result.warnings ?? [];

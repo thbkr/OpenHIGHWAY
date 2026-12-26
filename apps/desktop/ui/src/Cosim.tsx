@@ -5,8 +5,8 @@ import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { scanProjectTop } from "./rtlTools";
 import { useId, useEffect, useMemo, useRef, useState } from "react";
 import { Play, Plus, TriangleAlert, X } from "lucide-react";
-import type { RtlPortInfo, LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
-import { cosimOutcome, type SavedCosim } from "./cosimResult";
+import type { RtlPortInfo, LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup, WaveformInfo } from "./contracts/protocol";
+import { cosimOutcome, missingOutputs, type SavedCosim } from "./cosimResult";
 import { analogNodes, bridgeNodes, missingNodes } from "./netlistNodes";
 import { useCircuits } from "./useCircuits";
 import type { RunnerProps } from "./SimulationRunner";
@@ -22,8 +22,8 @@ export type CosimStream = {
 };
 const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
 
-export function Cosim({ visible, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, savedCosim, sourceSaves, open }: CosimStream &
-  Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { visible: boolean; open: (path: string) => void }) {
+export function Cosim({ visible, waveform, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, savedCosim, sourceSaves, open }: CosimStream &
+  Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { visible: boolean; waveform?: WaveformInfo; open: (path: string) => void }) {
   const guard = useRunGuard();
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
   const setup = {
@@ -39,8 +39,9 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
   const list = useId();
   const [ports, setPorts] = useState<RtlPortInfo[]>([]);
   const paths = setup.digital_sources.join("\n");
+  const scan = visible || !!waveform;
   useEffect(() => {
-    if (!visible) return;
+    if (!scan) return;
     setPorts([]);
     let current = true;
     const timer = setTimeout(() => {
@@ -48,7 +49,7 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
         .then(report => { if (current) setPorts(report.top_ports ?? []); }, () => { /* Manual entry remains available. */ });
     }, 250);
     return () => { current = false; clearTimeout(timer); };
-  }, [visible, client, paths, setup.digital_top, project.id]);
+  }, [scan, client, paths, setup.digital_top, project.id, sourceSaves]);
   const netlist = setup.analog_netlist?.trim() ?? "";
   const circuit = useCircuits(client, [netlist], sourceSaves, visible);
   const analog = useMemo(() => analogNodes(circuit?.files ?? []), [circuit]);
@@ -108,7 +109,15 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
     } catch (e) { fail(friendlyError(e)); stop(false); }
   }
 
-  return <div className="ade lab-panel cosim">
+  const missing = useMemo(() => {
+    const signals = waveform?.signals.map(s => s.name) ?? result?.digital_signals;
+    return signals && missingOutputs(ports, signals);
+  }, [waveform, result, ports]);
+  const outputNotice = missing?.length ? <small className="amber ade-warning" role="status">
+    Digital outputs missing from waveform · {missing.join(", ")}
+  </small> : null;
+
+  const panel = <div className="ade lab-panel cosim">
     <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !busy && !stopping) guard("The co-simulation", () => void start()); }}>
       <h3>Mixed-Signal Co-Simulation <small>Verilator + ngspice</small></h3>
       <fieldset className="ade-fields" disabled={locked || busy}>
@@ -197,8 +206,9 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
     <JobNotice {...notice} job="Co-simulation" stopping={stopping} cancel={cancel} />
     {error && <div className="red" role="alert">{error}</div>}
     {!!cosimLogs.length && <pre ref={log} role="log">{cosimLogs.map(l => l.text).join("\n")}</pre>}
-    {result && !busy && <Result {...{ result, open, jump }} />}
+    {result && !busy && <Result {...{ result, open, jump }} missing={visible && outputNotice} />}
   </div>;
+  return <>{panel}{waveform && !visible && outputNotice}</>;
 }
 
 /** The nodes that a bus connects, and those that are not in the netlist. */
@@ -214,7 +224,9 @@ function NodeHint({ pin, circuit }: { pin: MixedSignalBridgePin; circuit: Return
   </>;
 }
 
-function Result({ result, open, jump }: { result: MixedSignalCosimResult; open: (path: string) => void; jump: RunnerProps["jump"] }) {
+function Result({ result, open, jump, missing }: {
+  missing: React.ReactNode; result: MixedSignalCosimResult; open: (path: string) => void; jump: RunnerProps["jump"];
+}) {
   const { tone, text, warnings } = cosimOutcome(result);
   return <section className="ade-card" aria-label="Co-simulation result">
       <div className="ade-row">
@@ -223,6 +235,7 @@ function Result({ result, open, jump }: { result: MixedSignalCosimResult; open: 
         {result.waveform_path && <button className="purple" onClick={() => open(result.waveform_path!)}>Open Synchronized Waveform</button>}
         {result.bridge_spice_path && <button onClick={() => jump({ path: result.bridge_spice_path!, generated: true })}>Open Wrapper Deck</button>}
       </div>
+      {missing}
       {result.error && <span className="red">{result.error}</span>}
       {!!warnings.length && <div className="ade-warning cosim-warnings" role="alert">
         {warnings.map(({ text, unconnected }, i) => <div key={i}>

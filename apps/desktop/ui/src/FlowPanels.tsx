@@ -59,7 +59,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
-  outdated, lint, locked, collapse, run, cancelled, pdk, action, live,
+  outdated, lint, locked, collapse, run, cancelled, pdk, action, live, reviewNumber,
   nodes,
   selected,
   select,
@@ -70,6 +70,7 @@ export function Navigator({
 }: Selection & Pick<Verification, "lint"> & {
   outdated: boolean;
   run?: RunRecord;
+  reviewNumber?: number;
   pdk: string;
   action: string;
   live: boolean;
@@ -115,7 +116,8 @@ export function Navigator({
                   <button
                     className="stage"
                     aria-pressed={selected?.id === n.id}
-                    title={n.label + " · " + n.status}
+                    disabled={!!reviewNumber && n.status === "pending"}
+                    title={reviewNumber && n.status === "pending" ? "Not reached in Run #" + reviewNumber : n.label + " · " + n.status}
                     onClick={() => select(selected?.id === n.id ? undefined : n.id)}
                   >
                     <NodeIcon status={n.status} />
@@ -148,6 +150,7 @@ export function Navigator({
       </div>
       <div className="progress">
         {!live && outdated && <small className="amber">Outdated · inputs changed since latest run</small>}
+        {reviewNumber && <small>Workspace checkpoints hidden for Run #{reviewNumber}</small>}
         {run?.target_node_id && <small className="purple">Partial ({run.target_node_id})</small>}
         {!run && !live && <p className="run-hint amber">No {pdk} run yet — click {action}</p>}
         <div>

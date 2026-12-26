@@ -206,7 +206,7 @@ export class MockTransport extends MockLab implements OpenHighwayClient {
 
   async previewConfig(project: ProjectManifest): Promise<GeneratedConfigBundle> {
     const { top_module, backend_id } = project;
-    const error = topModuleError(top_module);
+    const error = topModuleError(top_module, project);
     if (error) throw new Error(error);
     const schema = await this.getConfigSchema(backend_id);
     const defaults = Object.fromEntries(
