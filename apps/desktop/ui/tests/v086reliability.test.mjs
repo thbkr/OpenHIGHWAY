@@ -66,7 +66,7 @@ test("Co-Sim selects ports and voltages before internal currents and recognizes 
     ...["clk", "result", "done", "dac_0", "dac_1", "dac_2"].map(name => signal(name, "digital", "wire")),
     signal("v(out)", "analog", "voltage"),
   ];
-  assert.deepEqual(initialSignals(signals, "cosim").ids, ["clk", "result", "done", "dac_0", "dac_1", "v(out)"]);
+  assert.deepEqual(initialSignals(signals, "cosim").ids, ["clk", "dac_0", "dac_1", "dac_2", "result", "done", "v(out)"]);
   const ports = ["dac", "result", "done", "missing"].map(name => ({ name, direction: "output" }));
   ports.push({ name: "clk", direction: "input" });
   assert.deepEqual(missingOutputs(ports, ["v(dig2_dac_0)", "dig_result[7:0]", "done"]), ["missing"]);

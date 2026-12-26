@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent, useMemo, useReducer, useRef, useState } from "react";
-import type { ProjectManifest, RunRecord } from "./contracts/protocol";
+import type { AnalogVerifyResult, FingerprintResponse, MixedSignalCosimResult, ProjectManifest, RunRecord } from "./contracts/protocol";
+import { cosimInputs } from "./cosimResult";
 import type { OpenHighwayClient } from "./transport/client";
 
 export function signature(value: unknown) {
@@ -14,15 +15,36 @@ export function runInputs(project: ProjectManifest) {
   return { backend_id, pdk, source_files, top_module, macros, floorplan, analog_setup, config };
 }
 
-export function useOutdated(client: OpenHighwayClient, project: ProjectManifest, latest: RunRecord | undefined,
-  opened: number) {
+type Fingerprints = { run?: string | null; verify?: string | null; cosim?: string | null };
+
+/** Which results come from other inputs than the current ones. Results without a fingerprint say nothing. */
+export function staleResults(from: Fingerprints, now: FingerprintResponse) {
+  const differs = (was: string | null | undefined, is: string) => !!was && was !== is;
+  return {
+    run: differs(from.run, now.sources_fingerprint),
+    // Servers before v0.8.7 have one fingerprint for everything.
+    verify: differs(from.verify, now.analog_verify_fingerprint ?? now.sources_fingerprint),
+    cosim: differs(from.cosim, now.cosim_fingerprint ?? now.sources_fingerprint),
+  };
+}
+
+/** Compares the latest run, analog verification and co-simulation with the inputs that each of them depends on. */
+export function useOutdated(client: OpenHighwayClient, project: ProjectManifest, opened: number, latest: {
+  run?: RunRecord; verify?: AnalogVerifyResult; cosim?: MixedSignalCosimResult;
+}) {
   const [revision, refresh] = useReducer((n: number) => n + 1, 0);
-  const [result, setResult] = useState<{ key: string; fingerprint: string }>();
-  const key = JSON.stringify([opened, project.id, project.backend_id, project.pdk, latest?.run_id]);
-  const expected = latest?.sources_fingerprint;
-  const settings = useMemo(() => signature(runInputs(project)), [project]);
+  const [result, setResult] = useState<{ scope: string; run?: string; from: Fingerprints; now: FingerprintResponse }>();
+  const run = latest.run?.sources_fingerprint, verify = latest.verify?.sources_fingerprint, cosim = latest.cosim?.sources_fingerprint;
+  const scope = JSON.stringify([opened, project.id, project.backend_id, project.pdk]);
+  const key = JSON.stringify([scope, latest.run?.run_id, verify, cosim]);
+  const expected = !!(run || verify || cosim);
+  // A co-simulation without edits of its own runs with the defaults that the panel shows.
+  const asked = useMemo(() => project.domain === "digital" ? project : { ...project, cosim_setup: cosimInputs(project) }, [project]);
+  const settings = useMemo(() => signature([runInputs(asked), asked.cosim_setup]), [asked]);
   const previous = useRef<string>(undefined);
-  const read = useEffectEvent(() => client.fingerprintProject({ project }));
+  const read = useEffectEvent(() => client.fingerprintProject({ project: asked }));
+  const keep = useEffectEvent((now: FingerprintResponse) =>
+    setResult({ scope, run: latest.run?.run_id, from: { run, verify, cosim }, now }));
   useEffect(() => {
     if (!expected) return;
     window.addEventListener("focus", refresh);
@@ -37,14 +59,18 @@ export function useOutdated(client: OpenHighwayClient, project: ProjectManifest,
     // Saving can write a source and its project together. Hash once after both
     // writes and ignore responses superseded by another run or workspace.
     const timer = setTimeout(() => {
-      read().then(({ sources_fingerprint }) => {
-        if (active) setResult({ key, fingerprint: sources_fingerprint });
-      }, () => { if (active) setResult(undefined); });
+      read().then(now => { if (active) keep(now); }, () => { if (active) setResult(undefined); });
     }, editing ? 750 : 80);
     return () => { active = false; clearTimeout(timer); };
   }, [client, key, expected, settings, revision]);
-  const outdated = !!expected && result?.key === key && result.fingerprint !== expected;
-  return { outdated, refresh };
+  // A new result waits for its own answer, while the others keep theirs.
+  const stale = result?.scope === scope ? staleResults(result.from, result.now) : undefined;
+  return {
+    outdated: !!stale?.run && result?.run === latest.run?.run_id && result?.from.run === run,
+    verify: !!stale?.verify && result?.from.verify === verify,
+    cosim: !!stale?.cosim && result?.from.cosim === cosim,
+    refresh,
+  };
 }
 
 /**

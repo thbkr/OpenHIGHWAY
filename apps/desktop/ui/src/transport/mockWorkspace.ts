@@ -567,11 +567,22 @@ END ram_pdn`);
 
   async fingerprintProject({ project }: FingerprintRequest): Promise<FingerprintResponse> {
     // Mock runs and comparisons both read the offline workspace, never editor drafts.
-    const paths = [...project.source_files, ...project.macros.flatMap(m => [m.lef_path, m.gds_path, m.lib_path]),
-      ...Object.values(project.config).flat()];
-    const files = Object.fromEntries(paths.filter((p): p is string => typeof p === "string")
-      .map(path => [path, this.entries.get(path)?.content]));
-    return { sources_fingerprint: await sha256(signature({ inputs: runInputs(project), files })) };
+    const hash = (inputs: unknown, paths: unknown[]) => sha256(signature({ inputs,
+      files: Object.fromEntries(paths.filter(p => typeof p === "string").map(path => [path, this.entries.get(path)?.content])) }));
+    const { source_files, macros, pdk, analog_setup, cosim_setup } = project;
+    const circuits = source_files.filter(path => !/\.s?vh?$/i.test(path));
+    const rtl = source_files.filter(path => !/\.(spice|sp|cir|sch)$/i.test(path));
+    const { analog_setup: _, floorplan, ...shared } = runInputs(project);
+    const settings = Object.values(project.config).flat();
+    // Each result depends on its own half of a mixed-signal project.
+    const [sources_fingerprint, analog_verify_fingerprint, cosim_fingerprint] = await Promise.all([
+      project.backend_id === "spice" ? hash({ ...shared, source_files: circuits, analog_setup }, [...circuits, ...settings])
+        : hash({ ...shared, source_files: rtl, floorplan },
+          [...rtl, ...macros.flatMap(m => [m.lef_path, m.gds_path, m.lib_path]), ...settings]),
+      hash([pdk, circuits, analog_setup?.layout_path, analog_setup?.top_cell], [...circuits, analog_setup?.layout_path]),
+      hash([pdk, cosim_setup], [...source_files, ...cosim_setup?.digital_sources ?? [], cosim_setup?.analog_netlist]),
+    ]);
+    return { sources_fingerprint, analog_verify_fingerprint, cosim_fingerprint };
   }
 
   async runDoctor(target: ExecutionTargetConfig, backendId = "orfs") {

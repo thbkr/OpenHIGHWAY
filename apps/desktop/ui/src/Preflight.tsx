@@ -5,21 +5,24 @@ import { extraSettings } from "./signoffModel";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
 import { needsSdc } from "./rtlTools";
 import { useEffect, useState } from "react";
-import type { PreflightResponse, ProjectManifest, QuickFixAction } from "./contracts/protocol";
+import type { PreflightResponse, ProjectManifest, QuickFix, QuickFixAction } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { Modal } from "./Modal";
 
-export function Preflight({ client, project, target, auto, disabled, generate, clocks, close, run, apply, edit }: {
+export function Preflight({ client, project, target, auto, applied, disabled, generate, clocks, close, run, apply, edit }: {
   client: OpenHighwayClient;
   project: ProjectManifest;
   target?: string;
   auto: boolean;
+  /** The fix that led to this check. */
+  applied?: string;
   generate: GenerateSdc;
   clocks: string[];
   disabled: boolean;
   close: () => void;
   run: () => void;
-  apply: (action: QuickFixAction) => void;
+  /** Applies a fix. One that changes the project also starts the next check. */
+  apply: (action: QuickFixAction, label: string) => void;
   edit: (key: string) => void;
 }) {
   const [result, setResult] = useState<PreflightResponse>();
@@ -43,7 +46,7 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
     if (auto && !multiClock && !disabled && result?.ready && !result.issues.length) run();
   }, [auto, disabled, result, run, multiClock]);
 
-  function fix(action: QuickFixAction) {
+  function fix({ action, label }: QuickFix) {
     if (action.kind === "set_config" && action.key === "extra_json" && project.backend_id === "librelane") {
       // The streamout fix can carry serialized JSON. The schema field stores an object.
       try {
@@ -58,10 +61,11 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
         () => report("Copy the command manually."));
     } else {
       close();
-      apply(action);
+      apply(action, label);
     }
   }
   return <Modal title="Preflight" close={close}>
+    {applied && <p role="status" className="green">Applied · {applied}</p>}
     {!result && !error && <p role="status">Checking project…</p>}
     {error && <div role="alert" className="error">Preflight unavailable · {error}</div>}
     {result && <strong className={result.ready ? warnings ? "amber" : "green" : "red"}>
@@ -73,7 +77,7 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
         <h3><small className={severity === "error" ? "red" : severity === "warning" ? "amber" : "blue"}>{severity}</small>{title}</h3>
         <p>{detail}</p>
         {quick?.action.kind === "run_command_hint" && <code>{quick.action.command}</code>}
-        {quick && <button className="purple" title={quick.description} onClick={() => fix(quick.action)}>{quick.label}</button>}
+        {quick && <button className="purple" title={quick.description} onClick={() => fix(quick)}>{quick.label}</button>}
         {orfsMissing(project, code, title, detail) &&
           <button onClick={() => { close(); edit(orfsLocation); }}>Open ORFS Location setting</button>}
         {circuit && <button onClick={() => { close(); edit(circuit.key); }}>{circuit.label}</button>}

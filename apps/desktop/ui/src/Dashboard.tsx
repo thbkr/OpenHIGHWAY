@@ -6,7 +6,7 @@ import { useOverlays } from "./LayoutSignoff";
 import { timingMarker } from "./signoffCanvas";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
 import { measurementUnits, power as formatPower } from "./engineering";
-import { runOutcome } from "./flowHistory";
+import { clockWarning, runOutcome } from "./flowHistory";
 import { Badge, DigitalTable } from "./DigitalTable";
 import { FormalLec, SignoffTables, StaCorners, Tapeout, tapeoutRisks, type DigitalProps } from "./DigitalSignoff";
 import { CornerMatrix, CornerOverview, Status, type CornerSummary } from "./AnalogCorners";
@@ -61,7 +61,11 @@ export function powerBasis(backend: string, corners?: DesignReport["sta_corners"
   return backend === "librelane" ? "Single STA corner · default or fallback" : "Stage power report";
 }
 
-function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
+function Summary({ data, backend, unclocked }: {
+  data: DigitalMetrics; backend: string;
+  /** Why the timing says nothing, if the run has no clock. */
+  unclocked?: string;
+}) {
   const [power, powerUnit = "mW"] = formatPower(data.total_power_mw).split(" ");
   const cards = [
     [Box, "Synth Cell Area (µm²)", fmt(data.synth_area_um2), "", "purple"],
@@ -74,9 +78,9 @@ function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
       "WNS / TNS",
       fmt(data.wns_ns, 2, true) + " / " + fmt(data.tns_ns),
       "ns",
-      data.wns_ns == null || data.tns_ns == null ? "" : data.wns_ns < 0 || data.tns_ns < 0 ? "red" : "green",
+      unclocked ? "amber" : data.wns_ns == null || data.tns_ns == null ? "" : data.wns_ns < 0 || data.tns_ns < 0 ? "red" : "green",
     ],
-    [Gauge, "Fmax", fmt(data.fmax_mhz, 1), "MHz", "cyan"],
+    [Gauge, "Fmax", fmt(data.fmax_mhz, 1), "MHz", unclocked ? "amber" : "cyan"],
     [Zap, "Total power", power, powerUnit, "amber"],
   ] as const;
   const synthOnly = hasSynthesis(data) && [data.die_area_um2, data.utilization_pct, data.wns_ns,
@@ -89,14 +93,17 @@ function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
             <Icon className={color} />
             {label}
           </span>
-          <strong className={label === "WNS / TNS" ? color : ""}>
+          <strong className={label === "WNS / TNS" || (unclocked && label === "Fmax") ? color : ""}>
             {value} <small>{unit}</small>
           </strong>
+          {unclocked && (label === "WNS / TNS" || label === "Fmax") &&
+            <small className="stale-badge" title={unclocked}><TriangleAlert />Clock missing · Unconstrained</small>}
           {label === "Total power" && <small className="power-basis">
             {backend === "librelane" ? "Worst STA corner" : "Latest reporting stage"}
           </small>}
         </div>
       ))}
+      {unclocked && <p className="unclocked amber" role="status"><TriangleAlert />{unclocked}</p>}
     </div>
   );
 }
@@ -243,7 +250,7 @@ function SignoffChecks({ data }: { data: Signoff }) {
 
 export function Dashboard({
   synthReady, gdsReady, restore, outdated, sources, run, runDisabled,
-  physical, jump, generate, probe, cosim, openCosim,
+  physical, jump, generate, probe, cosim, cosimOutdated, openCosim, unclocked,
   lvs, lvsEnabled, lvsProgress,
   client,
   open,
@@ -260,6 +267,9 @@ export function Dashboard({
   probe: (marker: SignoffOverlayMarker) => void;
   physical?: React.ReactNode;
   cosim?: MixedSignalCosimResult;
+  cosimOutdated: boolean;
+  /** The clock warning of the run in view. */
+  unclocked?: string;
   openCosim: () => void;
   synthReady: boolean;
   gdsReady: boolean;
@@ -322,7 +332,7 @@ export function Dashboard({
   const hasSpecs = !!String((selected?.config_snapshot ?? project.config).specs ?? "").trim();
   const signoff = metrics?.extra.signoff as Signoff | undefined;
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
-  const cosimulation = project.domain === "mixed_signal" && cosim && <CosimSummary result={cosim} open={openCosim} />;
+  const cosimulation = project.domain === "mixed_signal" && cosim && <CosimSummary result={cosim} outdated={cosimOutdated} open={openCosim} />;
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
   const rows = comparisonRows(runs, filter, sort);
@@ -423,7 +433,7 @@ export function Dashboard({
               <h3>Start your first run</h3>
               <button onClick={sources}>Add sources in Sources</button>
               <button className="primary" aria-label="Start first flow" disabled={runDisabled} onClick={run}>Run to GDSII</button>
-            </section> : <Summary data={data} backend={project.backend_id} />}
+            </section> : <Summary data={data} backend={project.backend_id} unclocked={unclocked} />}
             {signoff && <SignoffChecks data={signoff} />}
           </div>
           {compact ? <button className="panel inspect-link" onClick={() => open("1_synth")}>
@@ -501,7 +511,8 @@ export function Dashboard({
                     const { run_id, label, metrics, succeeded } = run;
                     const cancelled = (outcomes.get(run_id) ?? runOutcome(run)).stopped;
                     const d = metrics.digital ?? {};
-                    const violations = checks.some(([, key]) => (d[key] ?? 0) > 0) ||
+                    const timed = !clockWarning(metrics);
+                    const violations = !timed || checks.some(([, key]) => (d[key] ?? 0) > 0) ||
                       (d.wns_ns ?? 0) < 0 || (d.hold_wns_ns ?? 0) < 0;
                     return (
                       <tr key={run_id} className={index === i ? "current" : ""} aria-current={index === i || undefined}
@@ -530,7 +541,8 @@ export function Dashboard({
                           {fmt(d.utilization_pct, 1)}
                           {d.utilization_pct != null && "%"}
                         </td>
-                        <td className={d.wns_ns == null ? "" : d.wns_ns < 0 ? "red" : "green"}>
+                        <td className={!timed ? "amber" : d.wns_ns == null ? "" : d.wns_ns < 0 ? "red" : "green"}
+                          title={timed ? undefined : "Clock missing · Unconstrained"}>
                           {fmt(d.wns_ns, 2, true)}
                         </td>
                         <td>{fmt(d.tns_ns)}</td>

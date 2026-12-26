@@ -112,6 +112,11 @@ def verification(page, url):
     expect(bar).to_contain_text("Post-Synth · verilator · 320 ms")
     req = bodies("sim/rtl")[-1]
     assert req["clean_build"] and req["sim_mode"] == "post_synth" and req["build_profile"] == "fast_run"
+    # The profile is saved while the simulation runs, and the stub can answer the simulation first.
+    for _ in range(50):
+        if bodies("project/save"):
+            break
+        page.wait_for_timeout(20)
     saved = bodies("project/save")[-1]["project"]
     assert saved["sim_profiles"] == req["project"]["sim_profiles"]
     assert saved["sim_profiles"][0]["extra_sources"] == [helper]

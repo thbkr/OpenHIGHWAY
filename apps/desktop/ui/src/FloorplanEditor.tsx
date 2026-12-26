@@ -3,13 +3,14 @@ import { FileBrowse } from "./FileBrowse";
 import { fileSlots } from "./filePick";
 import { PackageMacro } from "./PackageMacro";
 import { BoundsSync } from "./BoundsSync";
+import { CoreNotice } from "./CoreNotice";
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
   FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest, RtlMacroInstance,
 } from "./contracts/protocol";
 import {
-  applyBounds, availableInstances, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations, ownLayout,
+  applyBounds, availableInstances, coreFor, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations, ownLayout,
   parseRect, patchPlan, projectBounds, reorder, seedPower, snap, transform, type Rect,
 } from "./floorplan";
 import { scanProjectTop } from "./rtlTools";
@@ -94,10 +95,14 @@ function Bounds({ plan, client, documents, suggested, locked, patch, apply }: Pi
   const [error, fail] = useState("");
   const path = chosen ?? suggested;
   const listId = useId();
-  const d = parseRect(die ?? plan.die_area_um), c = parseRect(core ?? plan.core_area_um);
+  const current = { die: plan.die_area_um, core: plan.core_area_um };
+  const [before, setBefore] = useState(current);
+  const d = parseRect(die ?? current.die);
+  const c = core === undefined ? d ? coreFor(d, current) : current.core : parseRect(core);
   const valid = d && c && d[0] <= c[0] && d[1] <= c[1] && d[2] >= c[2] && d[3] >= c[3];
 
   function commit(outer: Rect, inner: Rect) {
+    setBefore(current);
     apply(outer, inner);
     setDie(undefined);
     setCore(undefined);
@@ -133,7 +138,8 @@ function Bounds({ plan, client, documents, suggested, locked, patch, apply }: Pi
     {error && <small className="red" role="alert">{error}</small>}
     <small>Import sets the die and a 5% core inset. Coordinates are in µm (X₀ Y₀ X₁ Y₁).</small>
     <label>Die area<input disabled={!!request} value={die ?? plan.die_area_um.join(" ")} onChange={e => setDie(e.target.value)} /></label>
-    <label>Core area<input disabled={!!request} value={core ?? plan.core_area_um.join(" ")} onChange={e => setCore(e.target.value)} /></label>
+    <label>Core area<input disabled={!!request} value={core ?? c?.join(" ") ?? ""} onChange={e => setCore(e.target.value)} /></label>
+    <CoreNotice before={die === undefined ? before : current} now={{ die: d, core: c }} />
     {!valid && <small className="red">Use positive dimensions with the core inside the die.</small>}
     <button disabled={!valid || !!request}>Apply bounds</button>
     <NumberField name="Snap grid (µm)" min={0.000001} value={plan.snap_grid_um} change={snap_grid_um => patch({ snap_grid_um })} />

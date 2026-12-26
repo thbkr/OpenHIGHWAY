@@ -3,6 +3,7 @@ import { friendlyError } from "./friendlyError";
 import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { updateConfig } from "./floorplan";
+import { useCornerWaveform } from "./cornerWaveform";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
 import {
@@ -61,9 +62,10 @@ import { useSignoff, type ExtractedView } from "./useSignoff";
 import { useFlow } from "./useFlow";
 import { PanelBar } from "./PanelBar";
 import { Splitter, resetLayout } from "./Splitter";
-import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
+import { artifactTarget, checkpointPaths, checkpointsFor, clockWarning, hydrateStages, markUnclocked, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { circuitSetting, runFailure } from "./runFailure";
 import { useCosimResult } from "./cosimResult";
+import { useRtlPorts } from "./rtlPorts";
 import { channelName, claimOwner, openingOwner, usePanelLink, type Context, type Action } from "./panelSync";
 import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
@@ -269,7 +271,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [sourceDoc, setSourceDoc] = useState<string>();
   const [scan, setScan] = useState<RtlScanReport>();
   // Unsaved means the user already chose to run without saving.
-  const [preflight, check] = useState<{ target?: string; auto: boolean; unsaved?: boolean }>();
+  const [preflight, check] = useState<{ target?: string; auto: boolean; unsaved?: boolean; applied?: string }>();
   const [waiting, ask] = useState<{ label: string; run: (unsaved: boolean) => void; scope: "all" | "sources" }>();
   const [notice, notify] = useState<{ text: string }>();
   const [dismissed, dismissRun] = useState<string>();
@@ -288,6 +290,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   });
   const [cosimShown, showCosim] = useState(false);
   const [sourceSaves, countSave] = useReducer((n: number) => n + 1, 0);
+  const [cornerWave, showCorner] = useState<{ path: string }>();
   const [waveform, setWaveform] = useState(detached === "waveforms" ? route?.doc : undefined);
   const [remote, setRemote] = useState<Context>();
   const [synced, setSynced] = useState(false);
@@ -354,7 +357,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [externalSave, setExternalSave] = useState<{ path: string; project: ProjectManifest; fileHash?: string | null }>();
   const [imported, markImported] = useState(false);
   const [copyOf, setCopyOf] = useState<string>();
-  // Settings from before Restore Settings or Apply Config, for one step back.
+  // Settings from before Restore Settings, Apply Config or a Preflight fix, for one step back.
   const [replaced, undoSettings] = useState<{
     source: string; before: Pick<ProjectManifest, "id" | "backend_id" | "pdk" | "config">; after: string;
   }>();
@@ -379,6 +382,12 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const lecState = remote?.lec ?? lec.state;
   const physical = useSignoff(client, project, opened + ":" + cleanRevision, view => void saveView(view));
   const cosim = useCosimResult(client, project, opened + ":" + cleanRevision);
+  const rtl = useRtlPorts(client, manifest, {
+    enabled: (!detached || detached === "waveforms") && (project.domain === "mixed_signal" ||
+      (project.domain === "analog" && visible("Waveforms"))),
+    viewed: cosimShown && visible("Waveforms"),
+    revision: opened + ":" + sourceSaves,
+  });
   const signoff = remote?.physical ?? physical.state;
   const sameDesign = plan?.project.id === project.id && plan.project.backend_id === project.backend_id && plan.project.pdk === project.pdk;
   const sampleSession = demo?.projects[0].id === project.id && !projectPath &&
@@ -390,6 +399,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     sample && !flow.runId);
   const reviewed = flow.selected;
   const stopped = !!reviewed && !!(flow.outcomes.get(reviewed.run_id) ?? runOutcome(reviewed)).stopped;
+  const macroNames = useMemo(() => project.macros.map(m => m.name), [project.macros]);
   const failure = useMemo(() => runFailure(reviewed, stopped, flow.metrics, flow.logs), [reviewed, stopped, flow.metrics, flow.logs]);
   function jump(location: SourceLocation) {
     if (detached && detached !== "sources") return link.send({ type: "show", name: "Sources", location });
@@ -418,7 +428,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const metrics = remote?.active ? remote.metrics : flow.metrics;
   const checkpoints = useMemo(() => checkpointsFor(allCheckpoints, flow.projectRuns, project, openedTarget),
     [allCheckpoints, flow.projectRuns, openedTarget, project.backend_id, project.pdk]);
-  const freshness = useOutdated(client, manifest, flow.latest, opened);
+  const freshness = useOutdated(client, manifest, opened, { run: flow.latest, verify: signoff.verify, cosim: cosim.result });
+  useCornerWaveform(client, project, flow.result?.run, waveform, path => {
+    setWaveform(path);
+    showCorner({ path });
+    // A Co-Simulation page that is in view stays in front.
+    if (!visible("Waveforms")) showCosim(false);
+  });
   const historical = flow.reviewing && flow.selected !== flow.latest ? flow.selected : undefined;
   // A failed or partial run cannot claim the current workspace's later stages.
   const limited = historical && (!historical.succeeded || runTarget(historical)) ? historical : undefined;
@@ -446,7 +462,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const synthReady = checkpoints.length > 0 || (built && !!flow.latest?.succeeded && project.backend_id !== "spice");
   const navigatorRun = flow.navigatorRun;
   const outcome = navigatorRun && flow.outcomes.get(navigatorRun.run_id);
-  const nodes = useMemo(() => {
+  const unclocked = project.backend_id === "spice" ? undefined
+    : clockWarning(metrics, diagnostics.demo ? [] : diagnostics.items, String(project.config.clock_port ?? project.config.CLOCK_PORT ?? "clk"));
+  // The run in the navigator is another one while a run of a different PDK is in review.
+  const navigatorUnclocked = navigatorRun && navigatorRun !== flow.selected ? clockWarning(navigatorRun.metrics) : unclocked;
+  const stages = useMemo(() => {
     if (remote?.active) return remote.nodes;
     if (sameDesign && !flow.reviewing && (flow.running || flow.runId || sampleSession)) return flow.nodes;
     const planned = plan?.project.id === project.id && plan.project.backend_id === project.backend_id ? plan.graph.nodes : [];
@@ -456,6 +476,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     });
   }, [remote, project.id, project.backend_id, sameDesign, plan, flow.nodes, checkpoints, navigatorRun, flow.latest,
     flow.running, flow.reviewing, flow.runId, sampleSession, outcome]);
+  const nodes = useMemo(() => navigatorUnclocked ? markUnclocked(stages) : stages, [stages, navigatorUnclocked]);
   const selected = nodes.find(n => n.id === stage);
   const lastStage = flow.latest?.target_node_id;
   // A run to the last stage is complete.
@@ -1042,10 +1063,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       !same(project.config[key], snapshot.config[key]) && !same(project.config[key], config[key]));
     if (project.pdk !== snapshot.pdk && project.pdk !== pdk) lost.unshift("PDK");
     if (lost.length && !window.confirm(source + " overwrites unsaved settings: " + lost.join(", ") + ". Continue?")) return false;
-    const { id, backend_id } = project;
-    undoSettings({ source, before: { id, backend_id, pdk: project.pdk, config: project.config }, after: signature([pdk, config]) });
+    offerUndo(source, pdk, config);
     change({ ...project, pdk, config });
     return true;
+  }
+  function offerUndo(source: string, pdk: string, config: ProjectManifest["config"]) {
+    const { id, backend_id } = project;
+    undoSettings({ source, before: { id, backend_id, pdk: project.pdk, config: project.config }, after: signature([pdk, config]) });
   }
   const undoable = replaced?.before.id === project.id && replaced.before.backend_id === project.backend_id ? replaced : undefined;
   // A request that a hidden tab sent earlier can end after the project was edited elsewhere.
@@ -1140,7 +1164,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (window.confirm("Cancel the running flow? Work in the current stage is lost.")) void flow.cancel();
   }
   // A fix that Preflight offered continues with the same check and run.
-  async function continueCheck(next: ProjectManifest) {
+  async function continueCheck(next: ProjectManifest, applied: string) {
     const pending = preflight;
     const clean = !unsavedWork("all").length;
     change(next);
@@ -1159,8 +1183,20 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       }
     }
     // The fix was this window's own edit, so it needs no second question about unsaved changes.
-    check({ target: pending.target, auto: pending.auto && saved, unsaved: pending.unsaved || (clean && saved) });
+    check({ target: pending.target, auto: pending.auto && saved, unsaved: pending.unsaved || (clean && saved), applied });
   }
+  function fixPreflight(action: QuickFixAction, label: string) {
+    if (action.kind === "set_config") {
+      const next = configured(action);
+      offerUndo(label, next.pdk, next.config);
+      void continueCheck(next, label);
+    } else if (action.kind === "switch_target") {
+      setTargets({ ...targets, [target.kind]: target });
+      void continueCheck({ ...project, target: action.target }, label);
+    } else fix(action);
+  }
+  const configured = (action: QuickFixAction & { kind: "set_config" }) =>
+    updateConfig(project, { ...project.config, [action.key]: action.value });
   // What the user asked for in the run that these diagnostics are about. Undefined means the full flow.
   const requested = flow.selected?.target_node_id ?? undefined;
   function fix(action: QuickFixAction, rerun = false) {
@@ -1168,11 +1204,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       jump({ path: action.path, line: action.line });
     } else if (action.kind === "switch_target") {
       setTargets({ ...targets, [target.kind]: target });
-      void continueCheck({ ...project, target: action.target });
+      change({ ...project, target: action.target });
     } else if (action.kind === "set_config") {
-      const manifest = { ...project, config: { ...project.config, [action.key]: action.value } };
-      // Another spelling of a metric needs no review in Flow Config.
-      if (preflight && action.key === "specs") return void continueCheck(manifest);
+      const manifest = configured(action);
       change(manifest);
       if (rerun) queueRun({ manifest, target: requested });
       editConfig(action.key);
@@ -1332,7 +1366,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         </div>
       </header>
       {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={runDisabled}
-        close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} edit={editConfig} />}
+        close={() => check(undefined)} run={() => launch(preflight.target)} apply={fixPreflight} edit={editConfig} />}
       {editing && !flow.running && (
         <TargetSettings client={client} backendId={project.backend_id}
           target={editing}
@@ -1451,7 +1485,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               openReport={path => jump({ path, generated: true })}
               physical={project.backend_id === "spice" && <Suspense fallback="Loading signoff…">
                 <AnalogSignoff client={client} project={project} update={applyEdit} locked={locked}
-                  saveView={saveView} runs={remote?.runs ?? flow.runs} state={signoff} open={path => jump({ path, generated: true })}
+                  saveView={saveView} runs={remote?.runs ?? flow.runs} state={signoff} outdated={freshness.verify} open={path => jump({ path, generated: true })}
                   run={command => {
                     const start = () => detached && remote ? link.send({ type: "physical", command }) : void physical.run(command);
                     if (command.kind === "cancel") start();
@@ -1463,7 +1497,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               key={opened + project.id + project.backend_id + project.pdk}
               documentId={documentId}
               reportRevision={cleanRevision}
-              cosim={cosim.result} openCosim={openCosim}
+              cosim={cosim.result} cosimOutdated={freshness.cosim} unclocked={unclocked} openCosim={openCosim}
               runs={flow.runs} outcomes={flow.outcomes} activeRun={flow.latest}
               metrics={metrics}
               selected={remote?.active && !remote.review ? undefined : flow.selected}
@@ -1478,9 +1512,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             <Pane {...pane("Waveforms")} live>
               <Suspense fallback="Opening waveforms…">
                 <Waveforms cosimLogs={flow.cosimLogs} clearCosim={flow.clearCosim} regressions={flow.regressions} merge={flow.mergeRegressionRuns} connected={flow.connected}
-                  cosim={cosimShown} showCosim={showCosim} savedCosim={{ result: cosim.result, record: recordCosim }} sourceSaves={sourceSaves}
+                  cosim={cosimShown} showCosim={showCosim} savedCosim={{ result: cosim.result, record: recordCosim, outdated: freshness.cosim }} sourceSaves={sourceSaves} rtl={rtl}
                   sample={sample} key={opened + ":" + cleanRevision} active={visible("Waveforms")}
-                  doc={waveform} onDocument={doc => {
+                  result={cornerWave} doc={waveform} onDocument={doc => {
                     setWaveform(doc);
                     if (detached) link.send({ type: "waveforms", doc });
                   }}
@@ -1568,7 +1602,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   ? plan.bundle
                   : null
               }
-              update={(config) => change(updateConfig(project, config))}
+              update={(config, before) => change(updateConfig(project, config, before))}
               sync={change}
               disabled={locked}
             />
@@ -1582,10 +1616,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         diagnostics={<Diagnostics edit={editConfig} key={opened} {...diagnostics} locked={locked} apply={fix} failure={failure}
           open={what => {
             if (what === "corners") return detached ? link.send({ type: "show", name: "PPA & Timing" }) : setTab("PPA & Timing");
-            openDockTab(what === "errors" ? 2 : 0);
+            openDockTab(what === "errors" ? 2 : what === "warnings" ? 1 : 0);
           }}
-          project={project} runLabel={requested ? "run to " + requested : runName.replace("Run", "run")} />}
-        count={diagnostics.items.length}
+          project={project} logs={flow.logs} stopped={stopped} runLabel={requested ? "run to " + requested : runName.replace("Run", "run")} />}
+        count={diagnostics.items.length} macros={macroNames}
         fresh={!liveVerification && !remote?.active && flow.fresh}
         cleared={link.remote ? link.remote.cleared : flow.logsCleared} restore={restoreLogs}
         request={dockTab} handled={() => openDockTab(undefined)}

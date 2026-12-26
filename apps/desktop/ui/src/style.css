@@ -796,6 +796,22 @@ footer > .activity.error { color: var(--red); background: none; padding: 0 }
 .onboarding button, .snapshot button { padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px }
 .comparison .panel-title :is(input,select), .netlist .panel-title :is(input,select) { min-width: 0; max-width: 130px; padding: 4px; font-size: 12px }
 .dash-head .pdk-pill.amber { color: #ffc970; background: #412d1e }
+.stale-badge { padding: 3px 9px; border: 1px solid #8a6330; border-radius: 5px; background: #412d1e; color: #ffc970; font-size: 12px; font-weight: 600; white-space: nowrap }
+.stale-badge svg { width: 12px; height: 12px; margin-right: 4px; vertical-align: -2px }
+.metric .stale-badge { display: inline-block; margin-top: 6px; padding: 2px 6px; font-size: 11px; white-space: normal }
+.metrics > .unclocked { grid-column: 1 / -1; margin: 0; font-size: 12px; overflow-wrap: anywhere }
+.unclocked svg, .sim-warnings svg { width: 13px; height: 13px; margin-right: 6px; vertical-align: -2px }
+.sim-warnings { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; flex: 1 1 100%; min-width: 0 }
+.sim-warnings small { min-width: 0; font-size: 12px; font-weight: 400; overflow-wrap: anywhere }
+.warning-kinds { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; flex: none; padding: 6px 14px; border-bottom: 1px solid var(--line); font-size: 12px }
+.warning-kinds button { padding: 3px 9px; border: 1px solid var(--line); border-radius: 5px; font-size: 12px }
+.warning-kinds button[aria-pressed=true] { border-color: var(--accent); background: #322b4d }
+.warning-kinds small { color: var(--muted) }
+.fix-list article :is(p,code) { white-space: pre-line; overflow-wrap: anywhere }
+.warning-summary p b { font-weight: 600 }
+.warning-summary summary { margin-top: 6px; color: var(--muted); cursor: pointer }
+.field > .core-notice { grid-column: 1 / -1; margin-top: 6px }
+.core-notice { display: block; font-size: 12px; font-weight: 400; overflow-wrap: anywhere }
 .snapshot time, .snapshot code { display: block; font-size: 11px; color: var(--muted); margin-block: 3px }
 .snapshot code { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; white-space: normal }
 .snapshot button { font-size: 11px; white-space: normal; color: #c9beff; max-width: 100% }

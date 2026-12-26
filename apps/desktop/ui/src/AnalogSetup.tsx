@@ -1,6 +1,6 @@
 import { SimulationView } from "./PhysicalFields";
-import { useId, useMemo, useState } from "react";
-import { analogNodes, circuitSources, type CircuitFile } from "./netlistNodes";
+import { useEffect, useId, useMemo, useRef, useState } from "react";
+import { analogNodes, circuitSources, sweepSource, type CircuitFile } from "./netlistNodes";
 import type { AnalogAnalysisSpec, AnalogSetupConfig, ConfigSchema, MonteCarloConfig, ProjectManifest } from "./contracts/protocol";
 
 const labels = { op: "OP", ac: "AC", tran: "Tran", dc: "DC", noise: "Noise" };
@@ -100,10 +100,19 @@ export function AnalogSetup({ project, schema, update, files }: {
 }) {
   const list = useId();
   const sources = useMemo(() => circuitSources(files ?? []), [files]);
+  const swept = useMemo(() => sweepSource(files ?? []), [files]);
   const nodes = useMemo(() => analogNodes(files ?? []).nodes, [files]);
   const setup = project.analog_setup ?? {};
   const { analyses = [], measurements = [], monte_carlo } = setup;
   const corners = cornerOptions(project, schema);
+  // The sweep can be switched on before the netlists have been read.
+  const awaiting = useRef(false);
+  useEffect(() => {
+    if (!files || !awaiting.current) return;
+    awaiting.current = false;
+    if (swept && analyses.some(a => a.kind === "dc" && !a.source))
+      update({ ...setup, analyses: analyses.map(a => a.kind === "dc" && !a.source ? { ...a, source: swept } : a) });
+  }, [files]);
   return <section className="ade ade-setup">
     <datalist id={list + "-sources"}>{sources.map(name => <option key={name} value={name} />)}</datalist>
     <datalist id={list + "-nodes"}>{nodes.map(n => <option key={n.name} value={n.name} />)}</datalist>
@@ -111,11 +120,13 @@ export function AnalogSetup({ project, schema, update, files }: {
     <h3>Analyses &amp; measurements</h3>
     <small>{analyses.length ? "An existing .control block takes precedence." : "No overrides. The netlist controls the analysis."}</small>
     {defaults.map(d => {
-      const initial = d.kind === "dc" ? { ...d, source: sources.find(s => /^v/i.test(s)) ?? "" } : d;
+      const initial = d.kind === "dc" ? { ...d, source: swept } : d;
       const enabled = analyses.filter(a => a.kind === d.kind);
       return <div className="ade-card" key={d.kind}>
-        <label><input type="checkbox" checked={!!enabled.length} onChange={e => update({ ...setup,
-          analyses: e.target.checked ? [...analyses, initial] : analyses.filter(a => a.kind !== d.kind) })} />{labels[d.kind]}</label>
+        <label><input type="checkbox" checked={!!enabled.length} onChange={e => {
+          if (d.kind === "dc") awaiting.current = e.target.checked && !files;
+          update({ ...setup, analyses: e.target.checked ? [...analyses, initial] : analyses.filter(a => a.kind !== d.kind) });
+        }} />{labels[d.kind]}</label>
         {enabled.map((a, i) => <div className="ade-fields" key={i}>
           <AnalysisFields list={list} a={a} update={value => update({ ...setup, analyses: analyses.map(x => x === a ? value : x) })} />
         </div>)}

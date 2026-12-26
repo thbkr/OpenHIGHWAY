@@ -4,6 +4,7 @@ import type {
 } from "../contracts/protocol";
 import { corners } from "../demo";
 import { analogTop } from "../signoffModel";
+import type { OpenHighwayClient } from "./client";
 import { workspacePath, type WorkspaceClient } from "./workspace";
 
 export function simulationMetrics(sim_view: AnalogSimView = "schematic", succeeded = true): RunMetrics {
@@ -27,7 +28,7 @@ const supported = (pdk: string) => /^(sky130|gf180mcu|ihp-sg13g2)/i.test(pdk);
 
 export class MockPhysical {
   private jobs = new Map<string, { kind: Job; abort: () => void }>();
-  constructor(private workspace: WorkspaceClient, private emit: (event: AppEvent) => void) {}
+  constructor(private workspace: WorkspaceClient & Pick<OpenHighwayClient, "fingerprintProject">, private emit: (event: AppEvent) => void) {}
 
   private async layout(path: string) {
     if (!/\.(gds|mag)$/i.test(path)) throw new Error("Choose a .gds or .mag layout.");
@@ -76,9 +77,11 @@ export class MockPhysical {
     if (!base.supported) return { ...base, passed: false, detail: "Unsupported PDK", duration_ms: 0 };
     const steps = ["Magic · Loading " + layout_path, ...(run_drc ? ["Magic · Checking design rules"] : []),
       ...(run_lvs ? ["Magic · Extracting devices", "Netgen · Comparing schematic and layout"] : [])];
+    const inputs = this.workspace.fingerprintProject({ project });
     return this.execute(id, "verify", layout_path, steps, async () => {
       const dir = ".openhighway-work/" + id + "/analog-verify/";
       const mismatch = /missing_pin/i.test(layout_path);
+      const { analog_verify_fingerprint } = await inputs;
       const rules = mismatch ? [{ rule: "Metal1 spacing", count: 2 }, { rule: "Contact enclosure", count: 1 }] : [];
       const drc = run_drc ? { passed: !mismatch, rules, violation_count: mismatch ? 3 : 0, duration_ms: 312,
         report_path: dir + "drc.rpt", detail: "Magic design rule check" } : null;
@@ -91,6 +94,7 @@ export class MockPhysical {
       if (lvs) await this.workspace.writeWorkspaceFile(lvs.report_path,
         ["Netgen LVS", lvs.detail, ...lvs.mismatches.map(m => m.summary)].join("\n"), true);
       const result = { ...base, drc, lvs, pdk_mapped: pdk, passed: !mismatch, duration_ms: steps.length * 280,
+        sources_fingerprint: analog_verify_fingerprint,
         detail: mismatch ? "Review the layout reports." : "Requested checks passed." };
       await this.workspace.writeWorkspaceFile(verifyFile(id), JSON.stringify(result), true);
       return result;

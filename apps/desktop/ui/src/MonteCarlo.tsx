@@ -4,6 +4,7 @@ import { cornerOptions, mcDefaults, MonteCarloFields } from "./AnalogSetup";
 import type { ConfigSchema, MonteCarloConfig, MonteCarloRecord, MonteCarloSpecStats, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { useRunGuard } from "./SaveGuard";
+import { histogramScale, tick, type EdgeLimit } from "./yieldHistogram";
 
 const percent = (n: number) => n.toFixed(1) + "%";
 
@@ -16,6 +17,12 @@ export function overallYield(run: MonteCarloRecord) {
   return { partial, value };
 }
 
+/** Names a limit outside of the chart, with an arrow to the side where it lies. */
+function LimitEdge({ kind, limit, side, margin, unit }: EdgeLimit & { unit: string }) {
+  const text = `Spec ${kind === "min" ? "≥" : "≤"} ${engineering(limit, unit)} (${margin < 0 ? "−" : "+"}${engineering(Math.abs(+margin.toPrecision(3)), unit)} margin)`;
+  return <span className={"amber limit-" + side}>{side === "left" ? "← " + text : text + " →"}</span>;
+}
+
 function Histogram({ stat, unit }: { stat: MonteCarloSpecStats; unit: string }) {
   const fmt = (n: number) => engineering(n, unit);
   const [index, select] = useState<number>();
@@ -25,14 +32,15 @@ function Histogram({ stat, unit }: { stat: MonteCarloSpecStats; unit: string }) 
     ? `${bin.pass_count} pass / ${bin.count - bin.pass_count} fail` : `${bin.count} samples`;
   if (!bins.length) return <small>No distribution yet.</small>;
   const peak = Math.max(1, ...bins.map(b => b.count));
-  const min = Math.min(bins[0].low, sigma3_low, limit_min ?? Infinity, limit_max ?? Infinity);
-  const max = Math.max(bins.at(-1)!.high, sigma3_high, limit_min ?? -Infinity, limit_max ?? -Infinity);
-  const x = (n: number) => 45 + (n - min) / (max - min || 1) * 510;
+  const { min, max, lines, edges } = histogramScale(stat);
+  const x = (n: number) => 45 + (n - min) / (max - min) * 510;
   const height = (n: number) => n / peak * 132;
   const selected = index == null ? null : bins[index];
-  const markers = [["μ", mean], ["−3σ", sigma3_low], ["+3σ", sigma3_high], ["LSL", limit_min], ["USL", limit_max]] as const;
+  // The mean has a row of its own, and the ±3σ labels point away from each other, so none can overlap.
+  const markers = [["μ", mean, "middle", 11], ["−3σ", sigma3_low, "end", 25], ["+3σ", sigma3_high, "start", 25]] as const;
   return <div>
-    <svg viewBox="0 0 600 205" className="ade-hist" aria-label="Yield histogram">
+    {edges.length > 0 && <div className="ade-row limit-edges">{edges.map(edge => <LimitEdge key={edge.kind} {...edge} unit={unit} />)}</div>}
+    <svg viewBox="0 -8 600 203" className="ade-hist" aria-label="Yield histogram">
       {[0, .5, 1].map(f => <g key={f} transform={`translate(0,${166 - height(peak * f)})`}>
         <line x1="40" x2="560" stroke="var(--line)" /><text textAnchor="end" x="33" y="4">{peak * f}</text>
       </g>)}
@@ -50,17 +58,17 @@ function Histogram({ stat, unit }: { stat: MonteCarloSpecStats; unit: string }) 
           </> : <rect width={width} height={height(b.count)} y={-height(b.count)} fill="var(--accent)" />}
         </g>;
       })}
-      {markers.map(([label, value], i) => value != null && <g key={label} pointerEvents="none">
-        <line x1={x(value)} x2={x(value)} y1="27" y2="170" stroke={i < 3 ? "var(--accent)" : "var(--amber)"}
-          strokeWidth="2" strokeDasharray={i < 3 ? "4 3" : undefined} />
-        {i < 3 && (i === 0 || stat.std_dev > 0) && <text x={x(value)} y="19" textAnchor="middle">{label}</text>}
+      {markers.map(([label, value, anchor, y], i) => (i === 0 || stat.std_dev > 0) && <g key={label} pointerEvents="none">
+        <line x1={x(value)} x2={x(value)} y1={y + 5} y2="170" stroke="var(--accent)" strokeWidth="2" strokeDasharray="4 3" />
+        <text x={x(value)} y={y} textAnchor={anchor}>{label}</text>
       </g>)}
-      {[0, .25, .5, .75, 1].map(f => <text key={f} x={45 + 510 * f} y="190" textAnchor="middle">{fmt(min + f * (max - min))}</text>)}
+      {lines.map((value, i) => <line key={i} x1={x(value)} x2={x(value)} y1="30" y2="170" stroke="var(--amber)" strokeWidth="2" pointerEvents="none" />)}
+      {[0, .25, .5, .75, 1].map(f => <text key={f} x={45 + 510 * f} y="190" textAnchor="middle">{fmt(tick(min + f * (max - min), max - min))}</text>)}
     </svg>
     <div className="ade-row">
       {limited && <><span className="green">● Pass</span><span className="red">● Fail</span></>}
-      {limit_min != null && <span className="amber">Min ≥ {fmt(limit_min)}</span>}
-      {limit_max != null && <span className="amber">Max ≤ {fmt(limit_max)}</span>}
+      {limit_min != null && lines.includes(limit_min) && <span className="amber">Min ≥ {fmt(limit_min)}</span>}
+      {limit_max != null && lines.includes(limit_max) && <span className="amber">Max ≤ {fmt(limit_max)}</span>}
       <small>{selected ? `${fmt(selected.low)} – ${fmt(selected.high)} · ${counts(selected)}` : "Hover a bin for counts"}</small>
     </div>
   </div>;

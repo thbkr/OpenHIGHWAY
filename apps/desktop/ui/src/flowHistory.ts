@@ -1,4 +1,4 @@
-import type { FlowNode, LogLine, RunRecord, StageCheckpoint } from "./contracts/protocol";
+import type { FlowDiagnostic, FlowNode, LogLine, RunMetrics, RunRecord, StageCheckpoint } from "./contracts/protocol";
 
 type Scope = Pick<RunRecord, "backend_id" | "pdk">;
 
@@ -78,6 +78,26 @@ export function runOutcome(run: RunRecord & { cancelled?: boolean }, logs: LogLi
     } else if (line.severity === "error" && line.node_id) failed.add(line.node_id);
   }
   return { failed, cancelled, stopped: !run.succeeded && stopped };
+}
+
+const clockMissing = /\bunconstrained\b|\bno clocks?\b|\b(?:missing|undefined|unknown)[ _.-]clock|\bclock(?:[ _]port)?\b[^.]*\b(?:missing|not[ _]found|not defined|undefined)\b/i;
+
+/** Why the timing of a digital run says nothing: no clock constrains it. `port` is the clock port of the project. */
+export function clockWarning(metrics?: Pick<RunMetrics, "extra">, diagnostics: FlowDiagnostic[] = [], port = "") {
+  const text = metrics?.extra?.clock_warning;
+  if (typeof text === "string" && text.trim()) return text.trim();
+  if (text === true) return "The clock is missing, so the timing is unconstrained.";
+  const found = diagnostics.find(d => clockMissing.test(d.title) || clockMissing.test(d.rule_id.replaceAll("_", " ")));
+  if (found) return found.summary || found.title;
+  // OpenSTA only names the port that the constraints were looking for.
+  if (port && diagnostics.some(d => /\bport '([^']+)' not found/i.exec(d.evidence ?? "")?.[1] === port))
+    return `Clock port '${port}' was not found, so the timing is unconstrained.`;
+}
+
+/** Without a clock, a signoff that has finished did not check any timing. */
+export function markUnclocked(nodes: FlowNode[]) {
+  return nodes.map(node => node.status === "succeeded" && (node.kind === "finishing" || /sign-?off|\bSTA\b/i.test(node.group + " " + node.label))
+    ? { ...node, status: "succeeded_with_warnings" as const } : node);
 }
 
 export function runTarget(run: RunRecord) {

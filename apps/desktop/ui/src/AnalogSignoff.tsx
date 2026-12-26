@@ -1,6 +1,7 @@
 import { useMemo, useState } from "react";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, RunRecord } from "./contracts/protocol";
 import { PackageMacro, type PackageProps } from "./PackageMacro";
+import { Outdated } from "./Outdated";
 import { LayoutPath, layoutFile, SchematicPath, SimulationView } from "./PhysicalFields";
 import { engineering, measurementUnits } from "./engineering";
 import { compareCorners, layoutCell, pinDifferences, runView, simViews } from "./signoffModel";
@@ -11,17 +12,21 @@ type Props = PackageProps & {
   runs: RunRecord[];
   /** Changes the simulated view, and keeps it in the project file. */
   saveView: (view: ExtractedView) => void;
+  /** The inputs of the DRC and LVS result have changed since. */
+  outdated: boolean;
   run: (command: PhysicalCommand) => void;
   open: (path: string) => void;
 };
 
-function Checks({ result, open }: { result: AnalogVerifyResult; open: Props["open"] }) {
+function Checks({ result, outdated, open }: Pick<Props, "open" | "outdated"> & { result: AnalogVerifyResult }) {
   const { drc, lvs } = result;
   return <>
-    <small className={result.passed ? "green" : "amber"}>{result.detail} · {result.duration_ms} ms</small>
+    {outdated && <div className="ade-row stale-note"><Outdated />
+      <small className="amber">Sources, layout or settings changed since these checks. Run Verify again.</small></div>}
+    <small className={result.passed && !outdated ? "green" : "amber"}>{result.detail} · {result.duration_ms} ms</small>
     {drc && <div className="signoff-result">
       <div className="ade-row">
-        <b className={drc.passed ? "green" : "amber"}>DRC · {drc.violation_count} violation{drc.violation_count !== 1 && "s"}</b>
+        <b className={drc.passed && !outdated ? "green" : "amber"}>DRC · {drc.violation_count} violation{drc.violation_count !== 1 && "s"}</b>
         {drc.report_path && <button onClick={() => open(drc.report_path!)}>Open DRC Report</button>}
       </div>
       {drc.rules.map(({ rule, count }) => <div className="ade-row" key={rule}><span>{rule}</span><code>{count}</code></div>)}
@@ -29,7 +34,7 @@ function Checks({ result, open }: { result: AnalogVerifyResult; open: Props["ope
     </div>}
     {lvs && <div className="signoff-result">
       <div className="ade-row">
-        <b className={lvs.passed ? "green" : "amber"}>LVS · {!lvs.supported ? "Unsupported" : lvs.passed ? "Matched" : "Mismatch"}</b>
+        <b className={lvs.passed && !outdated ? "green" : "amber"}>LVS · {!lvs.supported ? "Unsupported" : lvs.passed ? "Matched" : "Mismatch"}</b>
         {lvs.report_path && <button onClick={() => open(lvs.report_path!)}>Open LVS Report</button>}
       </div>
       <small>{lvs.detail}</small>
@@ -110,7 +115,7 @@ function DeltaTable({ runs, project }: Pick<Props, "runs" | "project">) {
 }
 
 export default function AnalogSignoff(props: Props) {
-  const { project, client, locked, update, saveView, runs, state, run, open } = props;
+  const { project, client, locked, update, saveView, runs, state, outdated, run, open } = props;
   const setup = project.analog_setup ?? {};
   const path = setup.layout_path ?? "";
   const [cell, setCell] = useState("");
@@ -158,7 +163,7 @@ export default function AnalogSignoff(props: Props) {
         </div>
         {state.active === "verify" && progress("verify")}
         {state.cancelled === "verify" && <span className="muted" role="status">Cancelled</span>}
-        {state.verify && <Checks result={state.verify} open={open} />}
+        {state.verify && <Checks result={state.verify} {...{ open, outdated }} />}
       </div>
       <div className="ade-card">
         <h3>Post-Layout PEX</h3>

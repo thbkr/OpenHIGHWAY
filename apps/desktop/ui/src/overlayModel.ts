@@ -1,5 +1,6 @@
 import type { ProjectManifest, OverlayTraceSeries, WaveformArtifact, WaveformOverlayResponse } from "./contracts/protocol";
 import type { Camera } from "./waveformCanvas";
+import { outputNodes } from "./nodeNames";
 
 export function cornerArtifacts(files: WaveformArtifact[]) {
   return files.flatMap(({ path }) => {
@@ -122,10 +123,7 @@ export function drawOverlay(canvas: HTMLCanvasElement, data: WaveformOverlayResp
 }
 
 export function bodeDefault(project: ProjectManifest, ids: string[]) {
-  const ac = project.analog_setup?.analyses?.find(a => a.kind === "ac" && a.output_node?.trim());
-  for (const name of [ac?.kind === "ac" && ac.output_node, project.config.output_node]) {
-    if (typeof name !== "string" || !name.trim()) continue;
-    const node = name.trim().toLowerCase().replace(/^v\((.*)\)$/, "$1");
+  for (const node of outputNodes(project)) {
     const match = ids.find(id => id.toLowerCase().endsWith(".db(v(" + node + "))"));
     if (match) return match;
   }

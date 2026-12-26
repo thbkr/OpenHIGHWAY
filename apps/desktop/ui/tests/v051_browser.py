@@ -135,6 +135,10 @@ def mixed(page, url):
     click(page, "Preflight")
     label = "Use KLayout as Primary GDSII Streamout"
     click(page, label)
+    # The fix checks again in the same dialog.
+    expect(page.locator(".modal")).to_contain_text("Applied · " + label)
+    expect(page.locator(".modal").get_by_role("button", name=label, exact=True)).to_have_count(0)
+    page.locator(".modal .actions .cancel").click()
     expect(page.locator(".preview")).to_contain_text("sense.bb.v")
     expect(page.locator(".preview")).to_contain_text("PRIMARY_GDSII_STREAMOUT_TOOL")
     assert json.loads(extra.input_value()) == {"KEEP": "test", "PRIMARY_GDSII_STREAMOUT_TOOL": "klayout"}

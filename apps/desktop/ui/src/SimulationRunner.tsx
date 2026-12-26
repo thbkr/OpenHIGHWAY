@@ -8,6 +8,7 @@ import type { SourceLocation } from "./Sources";
 import { isPackageOrHeader, pathKey, simSettings, simulationErrors, simulationRequest, sourceLinks, withProfile } from "./hdl";
 import { Modal } from "./Modal";
 import { useRunGuard } from "./SaveGuard";
+import { SimWarnings, simWarnings } from "./Verification";
 import { projectScope } from "./projectFile";
 
 export type RunnerProps = {
@@ -200,10 +201,12 @@ export function SimulationRunner({ client, project, projectPath, locked, jobsAct
   </select>;
   const plusargs = <input aria-label="Plusargs" placeholder="Plusargs · +TRACE" disabled={running} value={args}
     aria-invalid={!!argsError} onChange={e => patch({ args: e.target.value })} />;
-  const status = result && <small className={result.succeeded ? "green" : "red"}>
+  const warned = !!result && simWarnings(result).texts.length > 0;
+  const status = result && <small className={!result.succeeded ? "red" : warned ? "amber" : "green"}>
     {modes[result.sim_mode_used ?? request.sim_mode]} · {result.simulator_used} · {result.cache_hit && "Cached build · "}
-    {!result.succeeded && "Failed · "}{result.duration_ms} ms
+    {!result.succeeded ? "Failed · " : warned && "Passed with warnings · "}{result.duration_ms} ms
   </small>;
+  const warnings = result && <SimWarnings result={result} />;
 
   function checklist(paths: string[], group: "design" | "extras") {
     const selected = group === "design" ? checkedDesign : checkedExtras;
@@ -226,6 +229,7 @@ export function SimulationRunner({ client, project, projectPath, locked, jobsAct
       <button aria-pressed={suite} className="purple" onClick={toggle}>Regression &amp; Coverage</button>
       {status}
       {running && <small className="sim-progress" role="status">{logs.trim().split("\n").at(-1) || "Running simulation…"}</small>}
+      {!config && warnings}
       {!config && feedback}
       {!config && (error || invalid) && <small className="red" role="alert">{error || invalid}</small>}
     </div>
@@ -279,6 +283,7 @@ export function SimulationRunner({ client, project, projectPath, locked, jobsAct
           {(error || invalid) && <div className="error" role="alert">{error || invalid}</div>}
         </section>
       </div>
+      {warnings}
       {feedback}
       <div className="actions">{status}{action(false)}</div>
     </Modal>}

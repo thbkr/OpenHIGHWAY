@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { MixedSignalCosimResult, ProjectManifest, RtlPortInfo } from "./contracts/protocol";
+import type { MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup, ProjectManifest, RtlPortInfo } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 /** A port that drives no node, or a node that the circuit does not have. The results then say nothing about it. */
@@ -28,7 +28,39 @@ export function cosimOutcome(result: MixedSignalCosimResult) {
   };
 }
 
+/** The setup of the project, with defaults for what it leaves open. */
+export function cosimSetup(project: ProjectManifest) {
+  const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
+  return {
+    digital_top: project.domain === "mixed_signal" ? project.top_module : "",
+    digital_sources: project.source_files.filter(f => /\.s?v$/i.test(f)),
+    analog_netlist: project.source_files.find(f => /\.(spice|sp|cir|sch)$/i.test(f)) ?? "",
+    bridges: [blankPin()],
+    vdd_v: Number(project.config.vdd_v ?? 1.8),
+    tran_step_ns: tran?.step_ns,
+    tran_stop_ns: tran?.stop_ns,
+    ...project.cosim_setup,
+  };
+}
+
+export const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
+
+/** What a co-simulation of the project runs with. */
+export function cosimInputs(project: ProjectManifest) {
+  const setup = cosimSetup(project);
+  return {
+    digital_top: setup.digital_top?.trim() ?? "", analog_netlist: setup.analog_netlist?.trim() ?? "",
+    digital_sources: setup.digital_sources,
+    bridges: setup.bridges.map(p => ({ ...p, name: p.name.trim(), analog_node: p.analog_node.trim() })),
+    vdd_v: setup.vdd_v, v_il_v: setup.v_il_v ?? null, v_ih_v: setup.v_ih_v ?? null,
+    t_rise_ns: setup.t_rise_ns ?? null, t_fall_ns: setup.t_fall_ns ?? null,
+    tran_step_ns: setup.tran_step_ns ?? null, tran_stop_ns: setup.tran_stop_ns ?? null, corner: setup.corner?.trim() || null,
+  } satisfies MixedSignalCosimSetup;
+}
+
 export type SavedCosim = {
+  /** Its inputs have changed since. */
+  outdated?: boolean;
   result?: MixedSignalCosimResult;
   record: (result?: MixedSignalCosimResult) => void;
 };

@@ -1,4 +1,5 @@
 import { trialNumber } from "./autoTuneModel";
+import { clockWarning } from "./flowHistory";
 import type {
   AppEvent, AutoTuneRecord, MonteCarloRecord, RegressionRecord, RunRecord, SweepRecord,
 } from "./contracts/protocol";
@@ -38,6 +39,7 @@ export function runResult(run: RunRecord, stopped = false): RunResult {
   // A run up to one stage says nothing about the stages after it.
   const done = run.target_node_id ? `Stage finished (${run.target_node_id})` : job + " finished";
   if (!run.succeeded) return stopped ? { level: "cancelled", text: "Run cancelled" } : { level: "error", text: "Run failed" };
+  if (run.backend_id !== "spice" && clockWarning(run.metrics)) return { level: "warning", text: `${done} · Clock missing, timing is unconstrained` };
   const wns = run.metrics.digital?.wns_ns;
   if (wns != null && wns < 0)
     return { level: "warning", text: `${done} · Timing violation (WNS ${+wns.toFixed(3)} ns)` };

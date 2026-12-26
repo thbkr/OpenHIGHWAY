@@ -35,6 +35,8 @@
 .ade-stats { padding-block: 5px; grid-template-columns: repeat(auto-fit, minmax(min(94px,100%),1fr)) }
 .ade-stats code { color: var(--text) }
 .ade-hist { width: 100%; max-height: 260px; display: block; fill: #b6c2d6; font: 12px var(--mono) }
+.limit-edges { font-size: 12px }
+.limit-right { margin-left: auto; text-align: right }
 .ade-hist g[role=button], .ade-mc tbody tr { cursor: pointer }
 .ade-mc tbody tr.current { background: #28253d }
 .ade-mc .ade-card select { align-self: start }

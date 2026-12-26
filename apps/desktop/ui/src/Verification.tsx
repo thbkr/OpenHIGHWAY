@@ -1,8 +1,8 @@
 import { friendlyError } from "./friendlyError";
 import { useEffect, useState } from "react";
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
-import { ChevronDown } from "lucide-react";
-import type { LvsResult, ProjectManifest, RtlLintResponse, StageCheckpoint } from "./contracts/protocol";
+import { ChevronDown, TriangleAlert } from "lucide-react";
+import type { LvsResult, ProjectManifest, RtlLintResponse, RtlSimResult, StageCheckpoint } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import type { SourceLocation } from "./Sources";
 
@@ -77,6 +77,25 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
 }
 
 export type Verification = ReturnType<typeof useVerification>;
+
+const staleText = "RTL sources changed after this netlist was generated. Run synthesis or PnR again before trusting this result.";
+
+/** What a simulation passed or failed with that the simulator itself did not report. */
+export function simWarnings({ stale_netlist, warnings, sim_mode_used }: RtlSimResult) {
+  const texts = (warnings ?? []).map(text => text.trim()).filter(Boolean);
+  const stale = !!stale_netlist || ((sim_mode_used ?? "rtl") !== "rtl" && texts.some(text => /\b(stale|outdated)\b/i.test(text)));
+  return { stale, texts: stale && !texts.length ? [staleText] : texts };
+}
+
+/** Qualifies a simulation result, because a passing run on an old netlist proves nothing about the RTL. */
+export function SimWarnings({ result }: { result: RtlSimResult }) {
+  const { stale, texts } = simWarnings(result);
+  if (!texts.length) return null;
+  return <div className="sim-warnings" role="status" aria-label="Simulation warnings">
+    <strong className="stale-badge">{stale ? "Outdated netlist" : "Warnings"}</strong>
+    {texts.map((text, i) => <small className="amber" key={i}><TriangleAlert />{text}</small>)}
+  </div>;
+}
 
 export function LintPanel({ lint }: Pick<Verification, "lint">) {
   if (!lint) return null;
