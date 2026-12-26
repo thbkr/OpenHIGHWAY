@@ -208,6 +208,7 @@ impl ProjectStore {
         let response = SaveProjectResponse {
             path,
             updated_at: project.updated_at,
+            file_hash: None,
         };
         Ok((response, project))
     }
@@ -258,6 +259,7 @@ impl ProjectStore {
             runs: load_runs(&self.workspace_root(), &project.id).unwrap_or_default(),
             path,
             project,
+            file_hash: None,
         })
     }
 

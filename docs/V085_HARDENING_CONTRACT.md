@@ -203,3 +203,38 @@ What section 1 does not tell, and where the tools needed something else than pla
 - **Rules:** `spice.missing_subcircuit`, `spice.subcircuit_ports`, `spice.unbalanced_subcircuit`, `spice.syntax_error`, `spice.convergence_or_model`, `spice.nothing_to_simulate`, `spice.unmeasured_spec` and `spice.spec_not_met`.
 - **`sim_view`** is empty for runs without a SPICE simulation.
 - **Latest DRC, LVS and co-simulation:** both endpoints return `null` as long as there is no result. Failed co-simulations are kept, too. Cancelled ones, and requests that were refused, leave the previous result as it is. If a file of a result was deleted, its path is `null`.
+
+---
+
+## 6. Addendum: External `.ohw` Optimistic Concurrency (`#66`) & Counter/UVM Sim Failure Detection (`#73`)
+
+### 6.1 Shared Contract Extensions (Locked on `origin/main`)
+1. `OpenedProject` (`crates/openhighway-core/src/workspace.rs` & `protocol.ts`):
+   - `file_hash: Option<String>` — lowercase hex SHA-256 of the `.ohw` file bytes on disk when opened or created (`open_project`, `create_project`, `create_from_template`).
+2. `SaveProjectResponse` (`crates/openhighway-core/src/workspace.rs` & `protocol.ts`):
+   - `file_hash: Option<String>` — lowercase hex SHA-256 of the `.ohw` file bytes written by `save_project` / `save_project_as`, so consecutive saves never self-conflict.
+3. Optional optimistic concurrency parameter on `save_project`:
+   - HTTP `POST /api/project/save`: optional `expected_file_hash?: string | null` alongside `path` and `project`.
+   - Tauri `invoke("save_project", { path, project, expectedFileHash? })` (also accepting `expected_file_hash` if deserialized via alias/request).
+   - Behavior:
+     - When `expected_file_hash` is `Some(expected)`, the backend reads the current `.ohw` file bytes on disk (whether inside OR outside the workspace!) and computes its lowercase hex SHA-256 before writing. If the file exists and its SHA-256 differs from `expected` (or if the file was deleted externally when a hash was expected), abort without writing and return `CoreError::Conflict("PROJECT_CONFLICT: project file changed on disk since it was loaded")`.
+     - HTTP returns `409 Conflict` with `"PROJECT_CONFLICT: ..."` in the error payload; Tauri returns `Err("conflict: PROJECT_CONFLICT: ...")` so BOTH transports identify the conflict identically via the `PROJECT_CONFLICT:` token.
+     - When `expected_file_hash` is `None` / omitted, write unconditionally (this is how the UI's **Overwrite disk** action forces a save).
+
+### 6.2 Backend Addendum (`feat/v085-addendum-backend` — Claude)
+- **`#66` — Content-Hash `.ohw` Optimistic Concurrency:**
+  - Populate `OpenedProject.file_hash` on `open_project`, `create_project`, and `create_from_template`, and `SaveProjectResponse.file_hash` on `save_project` and `save_project_as`.
+  - Enforce `expected_file_hash` check in `ProjectStore::save` (works for both in-workspace and outside-workspace `AnyLocation` `.ohw` files!) returning `CoreError::Conflict("PROJECT_CONFLICT: ...")` on mismatch.
+  - Add unit + server + Tauri tests covering: matching hash succeeds & returns new hash for consecutive saves; external modification causes conflict without clobbering disk; omitting `expected_file_hash` overwrites unconditionally; outside-workspace `.ohw` conflict works in `AnyLocation` mode.
+- **`#73` — Safe Start-of-Line Counter & UVM Failure Detection (`testbench_output.rs`):**
+  - Extend `testbench_output.rs` to detect non-zero (`> 0`) counter lines ONLY when anchored at the **start of a line** (ignoring leading whitespace), such as `Errors: 3`, `Error count: 2`, `FAIL_COUNT = 3` (case-insensitive), AND UVM failure lines (`UVM_ERROR : <N>0`, `UVM_FATAL : <N>0`, or line-start `UVM_ERROR @` / `UVM_ERROR <file>(<line>)` / `UVM_FATAL`).
+  - Explicitly add regression tests asserting that `Errors: 0`, `FAIL_COUNT = 0`, `UVM_ERROR :    0`, `Expected errors: 3`, `Injected errors: 3`, and `Bit errors: 3` ALL pass with zero false positives.
+- **`#75` — Live Verification:**
+  - Verify against the merged UI + real server that running twice and selecting Run #1 displays Run #1's archived `DesignReport` via `?run_id=`.
+
+### 6.3 Frontend Addendum (`feat/v085-addendum-ui` — UI Only)
+- **`#66` — Wire `file_hash` & `PROJECT_CONFLICT:` Across HTTP, Tauri & Mock (`client.ts`, `App.tsx`, `panelSync.ts`, `ProjectConflict.tsx`):**
+  - Store the active project's `file_hash` from `OpenedProject` / `SaveProjectResponse` (and sync it via `BroadcastChannel` `{ type: "project_saved", projectPath, project, fileHash }`).
+  - Pass `expected_file_hash` (`expectedFileHash` on Tauri, `expected_file_hash` on HTTP) on normal `saveProject` calls (including auto-saves of `.ohw`); omit it ONLY when the user explicitly chooses **Overwrite disk** in `ProjectConflict`.
+  - Detect `PROJECT_CONFLICT:` errors from BOTH HTTP (`409`) and Tauri so external `.ohw` edits outside the workspace trigger the exact same **Overwrite disk / Reload from disk / Cancel** modal!
+

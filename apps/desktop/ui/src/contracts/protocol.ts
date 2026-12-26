@@ -313,11 +313,13 @@ export interface OpenedProject {
   path: string;
   project: ProjectManifest;
   runs: RunRecord[];
+  file_hash?: string | null;
 }
 
 export interface SaveProjectResponse {
   path: string;
   updated_at: string;
+  file_hash?: string | null;
 }
 
 export interface RecentProjectEntry {

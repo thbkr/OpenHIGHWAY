@@ -43,12 +43,18 @@ pub struct OpenedProject {
     pub project: ProjectManifest,
     /// Restored persistent run history from `.openhighway-work/<project_id>/runs.json`.
     pub runs: Vec<RunRecord>,
+    /// Lowercase hex SHA-256 of the `.ohw` file bytes on disk when opened/created (for `#66` optimistic concurrency).
+    #[serde(default)]
+    pub file_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SaveProjectResponse {
     pub path: String,
     pub updated_at: DateTime<Utc>,
+    /// Lowercase hex SHA-256 of the `.ohw` file bytes written to disk (so consecutive saves never self-conflict).
+    #[serde(default)]
+    pub file_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
