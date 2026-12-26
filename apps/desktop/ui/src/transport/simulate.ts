@@ -113,6 +113,8 @@ export function simulate(
       record: {
         run_id,
         project_id: project.id,
+        target_node_id: target,
+        config_snapshot: structuredClone(project.config),
         backend_id: project.backend_id,
         pdk: project.pdk,
         label: project.name + (target ? " (to " + target + ")" : " (simulated)"),

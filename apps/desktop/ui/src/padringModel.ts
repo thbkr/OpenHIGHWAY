@@ -1,13 +1,13 @@
 import type { PadPlacement, PadRole, PadringPlan, PinEdge, ProjectManifest, RtlPortInfo } from "./contracts/protocol";
-import { edges, projectBounds } from "./floorplan";
+import { edges, editorPlan } from "./floorplan";
 
 export function initialRing(project: ProjectManifest): PadringPlan {
   if (project.floorplan?.padring) return project.floorplan.padring;
-  const { die, core } = projectBounds(project);
+  const { die_area_um: die, core_area_um: core } = editorPlan(project);
   return {
-    enabled: false, die_width_um: die ? die[2] - die[0] : 0, die_height_um: die ? die[3] - die[1] : 0,
-    pad_ring_margin_um: die && core ? Math.max(0, Math.min(core[0] - die[0], core[1] - die[1],
-      die[2] - core[2], die[3] - core[3])) : 0,
+    enabled: false, die_width_um: die[2] - die[0], die_height_um: die[3] - die[1],
+    pad_ring_margin_um: Math.max(0, Math.min(core[0] - die[0], core[1] - die[1],
+      die[2] - core[2], die[3] - core[3])),
     pads: [],
   };
 }

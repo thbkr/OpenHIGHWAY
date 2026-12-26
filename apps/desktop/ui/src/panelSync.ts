@@ -26,7 +26,7 @@ export type Action =
   | { type: "lec"; stage: LecTargetStage | "cancel" }
   | { type: "physical"; command: PhysicalCommand }
   | { type: "dock"; panel: DetachedPanelKind }
-  | { type: "show"; name: string; location?: SourceLocation }
+  | { type: "show"; name: string; location?: SourceLocation; configKey?: string }
   | { type: "edit"; project: ProjectManifest }
   | { type: "saved"; project: ProjectManifest; path: string }
   | { type: "probe"; marker: SignoffOverlayMarker }

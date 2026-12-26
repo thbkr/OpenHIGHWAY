@@ -1,7 +1,11 @@
+import { friendlyError } from "./friendlyError";
+import { FileBrowse } from "./FileBrowse";
+import { appendFiles, fileSlots } from "./filePick";
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
-import { useEffect, useRef, useState } from "react";
+import { scanProjectTop } from "./rtlTools";
+import { useId, useEffect, useRef, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
-import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
+import type { RtlPortInfo, LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
 import type { RunnerProps } from "./SimulationRunner";
 import { useRunGuard } from "./SaveGuard";
 
@@ -12,8 +16,8 @@ export type CosimStream = {
 };
 const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
 
-export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, open }: CosimStream &
-  Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { open: (path: string) => void }) {
+export function Cosim({ visible, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, open }: CosimStream &
+  Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { visible: boolean; open: (path: string) => void }) {
   const guard = useRunGuard();
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
   const setup = {
@@ -26,6 +30,19 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
     tran_stop_ns: tran?.stop_ns,
     ...project.cosim_setup,
   };
+  const list = useId();
+  const [ports, setPorts] = useState<RtlPortInfo[]>([]);
+  const paths = setup.digital_sources.join("\n");
+  useEffect(() => {
+    if (!visible) return;
+    setPorts([]);
+    let current = true;
+    const timer = setTimeout(() => {
+      void scanProjectTop(client, { ...project, top_module: setup.digital_top || project.top_module, source_files: paths.split("\n").filter(Boolean) })
+        .then(report => { if (current) setPorts(report.top_ports ?? []); }, () => { /* Manual entry remains available. */ });
+    }, 250);
+    return () => { current = false; clearTimeout(timer); };
+  }, [visible, client, paths, setup.digital_top, project.id]);
   const pins = setup.bridges;
   const patch = (fields: MixedSignalCosimSetup) => updateCosim({ ...setup, ...fields });
   const setPins = (bridges: MixedSignalBridgePin[]) => patch({ bridges });
@@ -78,7 +95,7 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
     }
     try {
       if (!(await client.cancelMixedSignalCosim(project.id)).cancelled) stop(false);
-    } catch (e) { fail(String(e)); stop(false); }
+    } catch (e) { fail(friendlyError(e)); stop(false); }
   }
 
   return <div className="ade lab-panel cosim">
@@ -87,17 +104,22 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
       <fieldset className="ade-fields" disabled={locked || busy}>
         <label>Digital Top<input name="digital_top" required pattern=".*\S.*" value={setup.digital_top ?? ""}
           onChange={e => patch({ digital_top: e.target.value })} /></label>
-        <label>Analog Netlist<input name="analog_netlist" required pattern=".*\S.*" placeholder="SPICE or Xschem path"
+        <div><label>Analog Netlist<input name="analog_netlist" required pattern=".*\S.*" placeholder="SPICE or Xschem path"
           value={setup.analog_netlist ?? ""} onChange={e => patch({ analog_netlist: e.target.value })} /></label>
+          <FileBrowse client={client} slot={fileSlots.netlist} apply={([analog_netlist]) => patch({ analog_netlist })} />
+        </div>
         <label>Corner<input name="corner" placeholder="PDK default" value={setup.corner ?? ""}
           onChange={e => patch({ corner: e.target.value || null })} /></label>
-        <label className="ade-full">Digital Sources · one workspace path per line
+        <div className="ade-full"><label>Digital Sources · one workspace path per line
           <textarea name="digital_sources" rows={2} placeholder="Leave blank to use project RTL"
             value={sources ?? setup.digital_sources.join("\n")} onBlur={() => editSources(undefined)}
             onChange={e => {
               editSources(e.target.value);
               patch({ digital_sources: e.target.value.split(/\r?\n/).map(s => s.trim()).filter(Boolean) });
             }} /></label>
+          <FileBrowse client={client} slot={fileSlots.rtl}
+            apply={paths => patch({ digital_sources: appendFiles(setup.digital_sources, paths) })} />
+        </div>
       </fieldset>
       <fieldset className="ade-fields" disabled={locked || busy}>
         {([
@@ -113,12 +135,18 @@ export function Cosim({ client, project, locked, jump, busyChanged, cosimLogs, c
         <div className="ade-row"><h3>A/D &amp; D/A Bridge Pin Mapping</h3>
           <button type="button" className="push" onClick={() => setPins([...pins, blankPin()])}><Plus />Add Bridge</button>
         </div>
+        <datalist id={list}>{ports.map(p => <option key={p.name} value={p.name}>{p.direction} · {p.width ?? 1} bit</option>)}</datalist>
         <div className="table-wrap"><table aria-label="Bridge Pin Mapping">
           <thead><tr><th>Port</th><th>Analog Node</th><th>Direction</th><th>Width</th><th /></tr></thead>
           <tbody>{pins.map((pin, i) => {
             const patch = (fields: Partial<MixedSignalBridgePin>) => setPins(pins.map(p => p === pin ? { ...p, ...fields } : p));
             return <tr key={i}>
-              <td data-label="Port"><input aria-label="Port" required pattern=".*\S.*" value={pin.name} onChange={e => patch({ name: e.target.value })} /></td>
+              <td data-label="Port"><input aria-label="Port" required pattern=".*\S.*" list={list} value={pin.name} onChange={e => {
+                const name = e.target.value;
+                const port = ports.find(p => p.name === name);
+                patch(port ? { name, bit_width: port.width || 1, direction: port.direction === "input" ? "analog_to_digital"
+                  : port.direction === "output" ? "digital_to_analog" : pin.direction } : { name });
+              }} /></td>
               <td data-label="Analog Node"><input aria-label="Analog Node" required pattern=".*\S.*" value={pin.analog_node} onChange={e => patch({ analog_node: e.target.value })} /></td>
               <td data-label="Direction"><select aria-label="Direction" value={pin.direction}
                 onChange={e => patch({ direction: e.target.value as MixedSignalBridgePin["direction"] })}>

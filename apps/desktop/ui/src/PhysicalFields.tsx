@@ -1,3 +1,5 @@
+import { FileBrowse } from "./FileBrowse";
+import { fileSlots } from "./filePick";
 import { useEffect, useId, useState } from "react";
 import type { AnalogSetupConfig } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -10,7 +12,6 @@ export function LayoutPath({ client, value, update, disabled }: {
   const list = useId();
   const [paths, setPaths] = useState<string[]>([]);
   const [error, fail] = useState("");
-  const [picking, pick] = useState(false);
   const [revision, reload] = useState(0);
   useEffect(() => {
     let active = true;
@@ -20,35 +21,33 @@ export function LayoutPath({ client, value, update, disabled }: {
     return () => { active = false; };
   }, [client, revision]);
 
-  async function browse() {
-    pick(true);
-    fail("");
-    try {
-      const selected = await client.pickImportPaths!(false);
-      if (!selected.length) return;
-      if (selected.length !== 1 || !layoutFile.test(selected[0])) throw new Error("Choose one .gds or .mag file.");
-      const { imported_paths, skipped } = await client.importFilesToWorkspace({ source_paths: selected, target_dir: "layouts" });
-      if (!imported_paths.length) throw new Error(skipped.join(" ") || "Unable to import the layout.");
-      update(imported_paths[0]);
-      reload(n => n + 1);
-    } catch (e) { fail(String(e)); }
-    finally { pick(false); }
-  }
-
   return <div className="physical-path">
     <div className="ade-row">
-      <label htmlFor={list + "-file"}>Layout file</label>
-      <input id={list + "-file"} list={list} placeholder="Workspace .gds or .mag" spellCheck={false}
-        value={value} disabled={disabled || picking} required aria-invalid={!!value && !layoutFile.test(value)}
+      <label htmlFor={list + "-file"}>Layout file <b aria-hidden="true">*</b></label>
+      <input id={list + "-file"} list={list} placeholder="Workspace layout path" spellCheck={false}
+        value={value} disabled={disabled} required aria-invalid={!!value && !layoutFile.test(value)}
         onChange={e => update(e.target.value)} />
       <datalist id={list}>{paths.map(path => <option value={path} key={path} />)}</datalist>
-      <button type="button" disabled={disabled || picking} title="Refresh layout files"
+      <button type="button" disabled={disabled} title="Refresh layout files"
         onClick={() => { fail(""); reload(n => n + 1); }}>Refresh files</button>
-      {client.pickImportPaths && <button type="button" title="Import a layout into the workspace layouts folder"
-        disabled={disabled || picking} onClick={browse}>Browse &amp; import…</button>}
+      <FileBrowse client={client} slot={fileSlots.physical} label="Browse & import…" disabled={disabled}
+        apply={([path]) => { fail(""); update(path); reload(n => n + 1); }} />
     </div>
     {error && <small role="alert" className="red">{error}</small>}
     {value && !layoutFile.test(value) && <small className="amber">Choose a .gds or .mag file.</small>}
+  </div>;
+}
+
+export function SchematicPath({ client, value, update, disabled }: {
+  client: OpenHighwayClient; value: string; update: (path: string) => void; disabled: boolean;
+}) {
+  const id = useId();
+  return <div className="physical-path ade-row">
+    <label htmlFor={id}>Schematic</label>
+    <input id={id} value={value} placeholder="Use project schematic" disabled={disabled}
+      spellCheck={false} onChange={e => update(e.target.value)} />
+    <FileBrowse client={client} slot={fileSlots.schematic} label="Browse & import…" disabled={disabled}
+      apply={([path]) => update(path)} />
   </div>;
 }
 

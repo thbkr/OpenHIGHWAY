@@ -1,3 +1,5 @@
+import { friendlyError } from "./friendlyError";
+import { comparisonRows } from "./runSnapshots";
 import { Audits, type AuditProps } from "./Audits";
 import { TrrReport } from "./TrrReport";
 import { useOverlays } from "./LayoutSignoff";
@@ -336,6 +338,7 @@ function CornerMatrix({ corners, unitFor }: { corners: AnalogCornerMetrics[]; un
 }
 
 export function Dashboard({
+  synthReady, gdsReady, restore, outdated, sources, run, runDisabled,
   physical, jump, generate, probe,
   lvs, lvsEnabled, lvsProgress,
   client,
@@ -352,6 +355,13 @@ export function Dashboard({
 }: Pick<Verification, "lvs"> & DigitalProps & AuditProps & {
   probe: (marker: SignoffOverlayMarker) => void;
   physical?: React.ReactNode;
+  synthReady: boolean;
+  gdsReady: boolean;
+  outdated: boolean;
+  restore: (record: RunRecord) => void;
+  sources: () => void;
+  run: () => void;
+  runDisabled: boolean;
   lvsEnabled: boolean;
   lvsProgress?: string;
   client: OpenHighwayClient;
@@ -369,6 +379,8 @@ export function Dashboard({
 }) {
   const { name: projectName, id: projectId } = project;
   const digital = project.domain !== "analog";
+  const [filter, setFilter] = useState("");
+  const [sort, setSort] = useState("newest");
   const [pvt, setPvt] = useState(analog);
   const [details, showReport] = useState(false);
   const unitFor = measurementUnits(project.analog_setup);
@@ -381,7 +393,7 @@ export function Dashboard({
     failReport("");
     client.getDesignReport(projectId).then(
       report => { if (active) setSta(report.sta_corners ?? []); },
-      e => { if (active) failReport(String(e)); },
+      e => { if (active) failReport(friendlyError(e)); },
     );
     return () => { active = false; };
   }, [client, projectId, pvt, analog, live, reportRevision]);
@@ -392,6 +404,8 @@ export function Dashboard({
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const latest = selected === activeRun;
   const missing = !live && !activeRun;
+  const lastGood = activeRun && !activeRun.succeeded && !live && latest && !outcomes.get(activeRun.run_id)?.stopped ?
+    runs.map((r, i) => ({ r, i })).filter(({ r }) => r.pdk === activeRun.pdk && r.succeeded).at(-1) : undefined;
   const reviewingOther = selected && selected.pdk !== project.pdk;
   const result = latest ? lvs?.result : undefined;
   const data = metrics?.digital ?? {};
@@ -400,11 +414,16 @@ export function Dashboard({
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
+  const rows = comparisonRows(runs, filter, sort);
   const count = !pvt ? runs.length : analog ? corners.length : sta?.length ?? 0;
   return (
     <div className={analog ? "dashboard analog" : compact ? "dashboard compact" : "dashboard"}>
       <div className="dash-head">
         <h2>Run overview</h2>
+        {outdated && latest && !live && <span className="pdk-pill amber" title="Inputs changed since the latest run">Outdated</span>}
+        {selected?.target_node_id && <span className="purple">Partial ({selected.target_node_id})</span>}
+        {lastGood && <div className="amber">Latest run failed · <button onClick={() => select(lastGood.i)}>
+          View last successful run (#{lastGood.i + 1})</button></div>}
         <span className="pdk-pill">{selected?.pdk ?? project.pdk}</span>
         <label className="selector">
           <Activity />
@@ -430,7 +449,7 @@ export function Dashboard({
         {digital && <button className="report-link" onClick={() => showReport(true)}>
           <FileChartColumn />Design Report
         </button>}
-        {digital && <Tapeout {...{ project, client, locked }} />}
+        {digital && <Tapeout enabled={gdsReady} {...{ project, client, locked }} />}
         <TrrReport {...{ project, client, locked }} />
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
@@ -455,13 +474,13 @@ export function Dashboard({
         {reviewingOther ? <div className="pdk-notice amber" role="status">
           Viewing {selected.pdk} run (active PDK: {project.pdk})
           <button className="purple" onClick={() => selectRun(undefined)}>Return to {project.pdk}</button>
-        </div> : missing && <div className="pdk-notice amber" role="status">
+        </div> : missing && (!!runs.length || analog) && <div className="pdk-notice amber" role="status">
           No runs for {project.pdk} yet — click {analog ? "Run PVT" : "Run to GDSII"}{runs.length ? ", or pick a previous run below" : ""}
         </div>}
       </div>
       {analog ? (
         <>
-          {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
+          {digital && <FormalLec enabled={synthReady} {...{ lec, locked, progress, command, openReport }} />}
           {audits}
           {summary && <CornerOverview summary={summary} unitFor={unitFor} />}
         </>
@@ -472,9 +491,13 @@ export function Dashboard({
               <progress aria-label="LVS in progress" /> {lvsProgress || "Starting LVS…"}
             </div>}
             {latest && <LvsPanel lvs={lvs} />}
-            {digital && <FormalLec {...{ lec, locked, progress, command, openReport }} />}
+            {digital && <FormalLec enabled={synthReady} {...{ lec, locked, progress, command, openReport }} />}
             {audits}
-            <Summary data={data} backend={project.backend_id} />
+            {missing && !selected ? <section className="panel onboarding">
+              <h3>Start your first run</h3>
+              <button onClick={sources}>Add sources in Sources</button>
+              <button className="primary" aria-label="Start first flow" disabled={runDisabled} onClick={run}>Run to GDSII</button>
+            </section> : <Summary data={data} backend={project.backend_id} />}
             {signoff && <SignoffChecks data={signoff} />}
           </div>
           {compact ? <button className="panel inspect-link" onClick={() => open("1_synth")}>
@@ -504,6 +527,14 @@ export function Dashboard({
               </button>
             </>
           )}
+          {!pvt && !!runs.length && <>
+            <input type="search" aria-label="Filter runs" placeholder="Filter runs…" value={filter}
+              onChange={e => setFilter(e.target.value)} />
+            <select aria-label="Sort runs" value={sort} onChange={e => setSort(e.target.value)}>
+              <option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+              <option value="pdk">PDK</option><option value="wns">Best WNS</option>
+            </select>
+          </>}
           <small className="push">
             {projectName} · {count} {pvt ? "corner" : "run"}
             {count !== 1 && "s"}
@@ -539,8 +570,7 @@ export function Dashboard({
                 </tr>
               </thead>
               <tbody>
-                {runs
-                  .map((run, i) => {
+                {rows.map(({ run, i }) => {
                     const { run_id, label, metrics, succeeded } = run;
                     const cancelled = (outcomes.get(run_id) ?? runOutcome(run)).stopped;
                     const d = metrics.digital ?? {};
@@ -553,7 +583,16 @@ export function Dashboard({
                             #{i + 1}
                           </button>
                         </td>
-                        <td><span className="pdk-pill">{run.pdk}</span> <span>{label}</span></td>
+                        <td className="snapshot">
+                          <span className="pdk-pill">{run.pdk}</span> <span>{label}</span>
+                          {run.target_node_id && <strong className="purple"> Partial ({run.target_node_id})</strong>}
+                          <time dateTime={run.started_at} title={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
+                          {run.config_snapshot && <>
+                            <code title={JSON.stringify(run.config_snapshot)}>{Object.entries(run.config_snapshot)
+                              .map(([k, v]) => k + " = " + JSON.stringify(v)).join(" · ") || "Backend defaults"}</code>
+                            <button disabled={locked} onClick={e => { e.stopPropagation(); restore(run); }}>Restore Settings</button>
+                          </>}
+                        </td>
                         <td>{fmt(d.instance_count, 0)}</td>
                         <td>{fmt(d.sequential_count, 0)}</td>
                         <td>{fmt(d.synth_area_um2)}</td>
@@ -577,11 +616,11 @@ export function Dashboard({
                         </td>
                       </tr>
                     );
-                  })
-                  .reverse()}
+                  })}
               </tbody>
             </table>
           )}
+          {!pvt && !!count && !rows.length && <p className="empty">No matching runs.</p>}
           {!count && <p className="empty">{pvt ? "No corner data." : "Completed runs will appear here."}</p>}
         </div>}
       </div>
@@ -610,7 +649,7 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
     setReport(undefined);
     client.getDesignReport(projectId).then(
       data => { if (active) setReport(data); },
-      e => { if (active) fail(String(e)); },
+      e => { if (active) fail(friendlyError(e)); },
     );
     return () => { active = false; };
   }, [client, projectId, revision, live, retry]);

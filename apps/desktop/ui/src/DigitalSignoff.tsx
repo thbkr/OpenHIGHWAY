@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useState } from "react";
 import { FileArchive, FolderOpen, Play, ShieldCheck, Square } from "lucide-react";
 import type { DesignReport, LecTargetStage, ProjectManifest, TapeoutExportResponse } from "./contracts/protocol";
@@ -18,7 +19,7 @@ export type DigitalProps = {
 
 const stages = { post_synth: "Post-Synthesis", post_pnr: "Post-PnR" };
 
-export function FormalLec({ lec, progress, locked, command, openReport }: Omit<DigitalProps, "project">) {
+export function FormalLec({ enabled, lec, progress, locked, command, openReport }: Omit<DigitalProps, "project"> & { enabled: boolean }) {
   const { result, active, cancelling, error } = lec;
   const [target, select] = useState<LecTargetStage>();
   const stage = active ?? target ?? result?.target_stage ?? "post_synth";
@@ -32,7 +33,7 @@ export function FormalLec({ lec, progress, locked, command, openReport }: Omit<D
       </select>
       {active ? <button className="cancel" disabled={cancelling} onClick={() => command("cancel")}>
         <Square />{cancelling ? "Cancelling…" : "Cancel"}
-      </button> : <button className="report-link" disabled={locked || cancelling} onClick={() => command(stage)}><Play />Run LEC</button>}
+      </button> : <button className="report-link" disabled={!enabled || locked || cancelling} title={enabled ? undefined : "Run synthesis to generate the gate netlist first."} onClick={() => command(stage)}><Play />Run LEC</button>}
     </div>
     {active && <div className="digital-row" role="status"><progress aria-label="LEC in progress" />{progress || "Starting LEC…"}</div>}
     <JobNotice job="Formal LEC" status={lec.status} error={error} stopping={cancelling} cancel={() => command("cancel")} />
@@ -93,7 +94,7 @@ function digest(hash: string) {
   return <code title={hash}>{hash.slice(0, 12)}…</code>;
 }
 
-export function Tapeout({ project, client, locked }: Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
+export function Tapeout({ project, client, locked, enabled }: { enabled: boolean } & Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
   const [shown, show] = useState(false);
   const [result, setResult] = useState<TapeoutExportResponse>();
   const [busy, setBusy] = useState(false);
@@ -113,7 +114,7 @@ export function Tapeout({ project, client, locked }: Pick<DigitalProps, "project
       if (output_path && !output_path.endsWith(".zip")) throw new Error("Output path must end in .zip.");
       setResult(await client.exportTapeoutPackage({ project, output_path, include_netlists: form.has("include_netlists"),
         include_reports: form.has("include_reports"), include_sources: form.has("include_sources") }));
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
     finally { setBusy(false); }
   }
   async function reveal(path: string) {
@@ -121,10 +122,10 @@ export function Tapeout({ project, client, locked }: Pick<DigitalProps, "project
     try {
       if (!(await client.revealInFileManager(path)).revealed) throw new Error("Could not reveal the archive.");
       setRevealed(true);
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
   }
   return <>
-    <button className="report-link" disabled={locked} onClick={() => show(true)}><FileArchive />Export Tapeout ZIP</button>
+    <button className="report-link" disabled={!enabled || locked} title={enabled ? undefined : "Run to GDSII before exporting a tapeout package."} onClick={() => show(true)}><FileArchive />Export Tapeout ZIP</button>
     {shown && <Modal title="Tapeout package" close={close} busy={busy}>
       <div className="tapeout">
         {!result ? <form onSubmit={e => { e.preventDefault(); void submit(new FormData(e.currentTarget)); }}>

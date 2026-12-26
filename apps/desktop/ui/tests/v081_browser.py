@@ -115,6 +115,7 @@ def analog(page, url):
 
 def recovery(page, url):
     chip = dict(project, domain="mixed_signal")
+    responses["/api/rtl/deep-scan"] = dict(report=dict(top_ports=[]))
     responses["/api/project/mychip/checkpoints"] = [dict(node_id="finish", label="Final", gds_path="6_final.gds")]
     errors = [dict(timestamp=stamp, seq=i, severity=kind, text=text) for i, (kind, text) in enumerate([
         ("stderr", "Elapsed time: 2s"), ("stderr", "Sourcing xschemrc"), ("error", "Netlist unavailable")])]

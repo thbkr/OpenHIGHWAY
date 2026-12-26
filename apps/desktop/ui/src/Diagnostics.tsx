@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useEffect, useState } from "react";
 import type { FlowDiagnostic, LogLine, ProjectManifest, QuickFixAction, RunMetrics } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -18,14 +19,14 @@ export function useDiagnostics(client: OpenHighwayClient, project: ProjectManife
     ]).map((text, i) => ({ text, severity: "error", seq: logs.length + i + 1, timestamp: project.created_at })) : [];
     client.analyzeDiagnostics({ project, logs: demo ? logs.concat(examples) : logs, metrics, failed_node_id: failed })
       .then(result => { if (active) setItems(result.diagnostics); },
-        e => { if (active) fail(String(e)); });
+        e => { if (active) fail(friendlyError(e)); });
     return () => { active = false; };
   }, [client, project, logs, metrics, failed, running, demo]);
   return { items, error, demo, running };
 }
 
-export function Diagnostics({ items, error, demo, running, locked, apply }: ReturnType<typeof useDiagnostics> & {
-  locked: boolean; apply: (action: QuickFixAction, rerun?: boolean) => void;
+export function Diagnostics({ items, error, demo, running, locked, apply, edit }: ReturnType<typeof useDiagnostics> & {
+  locked: boolean; edit: (key: string) => void; apply: (action: QuickFixAction, rerun?: boolean) => void;
 }) {
   const [copy, report] = useState("");
   async function copyCommand(command: string) {
@@ -41,10 +42,13 @@ export function Diagnostics({ items, error, demo, running, locked, apply }: Retu
     {copy && <small role="status">{copy}</small>}
     {error ? <div className="error" role="alert">{error}</div> : !items.length &&
       <p>{running ? "Diagnostics will update when the run finishes." : "No diagnostics for this run."}</p>}
-    {items.map(d => <article key={d.id}>
+    {items.map(d => {
+      const config = d.quick_fixes.find(f => f.action.kind === "set_config")?.action;
+      return <article key={d.id}>
       <div>
         <strong className={d.severity === "error" ? "red" : d.severity === "warning" ? "amber" : "blue"}>{d.severity}</strong>
-        <b>{d.title}</b> <small>{d.node_id && d.node_id + " · "}{d.rule_id}</small>
+        {config?.kind === "set_config" ?
+          <button className="purple" onClick={() => edit(config.key)}>{d.title}</button> : <b>{d.title}</b>} <small>{d.node_id && d.node_id + " · "}{d.rule_id}</small>
         <p>{d.summary}</p>
         {d.file_path && <code className="purple">{d.file_path}{d.line_number != null && ":" + d.line_number}</code>}
         {d.evidence && <code>{d.evidence}</code>}
@@ -58,11 +62,13 @@ export function Diagnostics({ items, error, demo, running, locked, apply }: Retu
             <button disabled={locked} onClick={() => apply(action)}>
               {label}{action.kind === "set_config" && " · " + action.key + " = " + JSON.stringify(action.value)}
             </button>
+            {action.kind === "set_config" && <button onClick={() => edit(action.key)}>Edit {action.key}</button>}
             {action.kind === "set_config" && action.rerun_from_node &&
               <button disabled={locked} onClick={() => apply(action, true)}>Apply &amp; run to {action.rerun_from_node}</button>}
           </>}
         </div>)}
       </div>
-    </article>)}
+    </article>;
+    })}
   </div>;
 }

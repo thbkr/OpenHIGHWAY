@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useState } from "react";
 import type { MacroPinRole, MacroPinSpec, PackageAnalogMacroResponse } from "./contracts/protocol";
 import { Modal } from "./Modal";
@@ -22,7 +23,7 @@ function OutputFiles({ result, client }: { result: PackageAnalogMacroResponse; c
         const response = await client.openExternalViewer("k_layout", path);
         report(response.launched ? "Opened in KLayout" : "KLayout is unavailable");
       } else read((await client.readWorkspaceFile(path)).content);
-    } catch (e) { report(String(e)); }
+    } catch (e) { report(friendlyError(e)); }
   }
   return <>
     {[result.lef_path, result.gds_path, result.blackbox_verilog_path, result.lib_path].map(path =>
@@ -67,7 +68,7 @@ export default function MacroDialog({ client, project, locked, update, close }: 
         output_dir: workspacePath(directory), pins: pins.map(p => ({ ...p, name: p.name.trim() })),
         add_obstructions: obs, leakage_power_mw: +leakage });
       display(data);
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
     finally { wait(false); }
   }
 
@@ -97,6 +98,7 @@ export default function MacroDialog({ client, project, locked, update, close }: 
       </> : <form onSubmit={e => { e.preventDefault(); void submit(); }}>
         <fieldset disabled={busy || locked}>
           <LayoutPath client={client} value={layout} update={setLayout} disabled={busy || locked} />
+          {!layout.trim() && <small className="amber">Choose a layout file to enable Package Hard Macro.</small>}
           <div className="ade-fields">
             <label>Macro name<input value={name} required pattern="[a-zA-Z_][a-zA-Z0-9_]*" onChange={e => rename(e.target.value)} /></label>
             <label>Output folder<input value={directory} required onChange={e => setFolder(e.target.value)} /></label>

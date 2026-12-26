@@ -1,3 +1,5 @@
+import { FileBrowse } from "./FileBrowse";
+import { fileSlots } from "./filePick";
 import { Cosim, type CosimStream } from "./Cosim";
 import type { RegressionProps } from "./Regression";
 import { lazy, Suspense, useEffect, useMemo, useState } from "react";
@@ -67,7 +69,7 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
         <button aria-pressed={!cosim} onClick={() => showCosim(false)}>Waveform Viewer</button>
         <button aria-pressed={cosim} onClick={() => showCosim(true)}>Co-Simulation</button>
       </div>
-      <Cosim {...props} open={id => { open(id); refresh(n => n + 1); }} />
+      <Cosim {...props} visible={active && cosim} open={id => { open(id); refresh(n => n + 1); }} />
     </>}
     {project.domain !== "analog" && <SimulationRunner {...props} suite={suite} toggle={() => showSuite(!suite)} open={(id, bench) => { open(id, bench); refresh(n => n + 1); }} />}
     {!suite && corners.length > 0 && <div className="strip ade">
@@ -84,6 +86,7 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
       </select>
       <button type="button" title="Refresh waveforms" onClick={() => refresh(n => n + 1)}><RefreshCw /></button>
       <input aria-label="Waveform path" placeholder="Open .vcd / .fst / .raw / .csv path" value={path} onChange={e => setPath(e.target.value)} />
+      <FileBrowse client={client} slot={fileSlots.waveform} apply={([file]) => open(file)} />
       <button disabled={!path.trim()}>Open</button>
     </form>
     {(listError || (!overlay && error)) && <div className="error" role="alert">{listError || error}</div>}

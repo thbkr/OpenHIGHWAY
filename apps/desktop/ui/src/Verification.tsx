@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useEffect, useState } from "react";
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { ChevronDown } from "lucide-react";
@@ -32,7 +33,7 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
     setLint(undefined);
     lintFailed("");
     try { setLint(await client.lintRtlProject({ project })); }
-    catch (e) { lintFailed(String(e)); }
+    catch (e) { lintFailed(friendlyError(e)); }
     finally { setBusy(undefined); }
   }
   const [cancelling, setCancelling] = useState(false);
@@ -48,7 +49,7 @@ export function useVerification(client: OpenHighwayClient, project: ProjectManif
     try {
       const response = await client.cancelPostLvs(project.id);
       if (!response.cancelled) setCancelling(false);
-    } catch (e) { setNotice({ error: String(e) }); setCancelling(false); }
+    } catch (e) { setNotice({ error: friendlyError(e) }); setCancelling(false); }
   }
 
   async function runLvs() {

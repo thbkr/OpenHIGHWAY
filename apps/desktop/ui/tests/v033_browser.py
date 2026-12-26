@@ -221,6 +221,11 @@ def exercise(page, url):
     page.locator('.stage-files button[title="1_synth.odb"]').click()
     for text in ["Synthesis Netlist Inspector", "dfxtp_1", "u_core", "data"]:
         expect(page.locator(".netlist")).to_contain_text(text)
+    expect(page.locator(".netlist")).to_contain_text("3.97%")
+    page.get_by_label("Sort cells").select_option("name")
+    page.get_by_label("Search cells").fill("missing")
+    expect(page.locator(".netlist")).not_to_contain_text("dfxtp_1")
+    page.get_by_label("Search cells").fill("")
     check_width(page)
     picker = page.get_by_label("Stage checkpoint")
     picker.select_option("3_place.odb")

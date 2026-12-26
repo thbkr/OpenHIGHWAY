@@ -1,3 +1,4 @@
+import { nativeFilters, type PickOptions } from "../filePick";
 import { browserTitle, popup } from "../windows";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
@@ -38,6 +39,7 @@ import type {
   RtlSimRequest, RtlSimResult, SweepRecord, SweepRequest,
   AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse,
   DesignReport, RtlScanRequest, RtlScanReport, ImportFilelistRequest, ImportFilelistResponse,
+  FingerprintRequest, FingerprintResponse,
   ImportFilesRequest, ImportFilesResponse, PreflightRequest, PreflightResponse, CleanWorkResponse, RevealPathResponse,
 } from "../contracts/protocol";
 
@@ -48,7 +50,7 @@ export interface OpenHighwayClient extends WorkspaceClient {
   mode: "tauri" | "http" | "mock";
   takeLaunchProject?(): Promise<string | null>;
   onLaunchProject?(notify: () => void): Promise<() => void>;
-  pickImportPaths?(directory: boolean): Promise<string[]>;
+  pickImportPaths?(directory: boolean, options?: PickOptions): Promise<string[]>;
   pickProjectFile?(): Promise<string | null>;
   pickSaveProjectPath?(defaultPath?: string): Promise<string | null>;
   pickDirectory?(defaultPath?: string): Promise<string | null>;
@@ -94,6 +96,7 @@ export interface OpenHighwayClient extends WorkspaceClient {
   scanRtlProject(req: RtlScanRequest): Promise<RtlScanReport>;
   importFilelist(req: ImportFilelistRequest): Promise<ImportFilelistResponse>;
   importFilesToWorkspace(req: ImportFilesRequest): Promise<ImportFilesResponse>;
+  fingerprintProject(req: FingerprintRequest): Promise<FingerprintResponse>;
   preflightProject(req: PreflightRequest): Promise<PreflightResponse>;
   cleanProjectWork(projectId: string, keepHistory?: boolean): Promise<CleanWorkResponse>;
   revealInFileManager(path: string): Promise<RevealPathResponse>;
@@ -137,9 +140,14 @@ class TauriTransport implements OpenHighwayClient {
   onLaunchProject(notify: () => void) {
     return listen("launch-project", notify);
   }
-  async pickImportPaths(directory: boolean) {
-    const selected = await openDialog({ title: directory ? "Import Folder" : "Import Files", directory, multiple: true });
-    return selected ?? [];
+  async pickImportPaths(directory: boolean, options?: PickOptions) {
+    const selected = await openDialog({
+      title: options?.title ?? (directory ? "Import Folder" : "Import Files"),
+      directory,
+      multiple: options?.multiple ?? true,
+      filters: options?.filters && nativeFilters(options.filters),
+    });
+    return typeof selected === "string" ? [selected] : selected ?? [];
   }
   async pickProjectFile() {
     const selected = await openDialog({
@@ -358,6 +366,9 @@ class TauriTransport implements OpenHighwayClient {
   }
   importFilesToWorkspace(req: ImportFilesRequest) {
     return invoke<ImportFilesResponse>("import_files_to_workspace", { req });
+  }
+  fingerprintProject(req: FingerprintRequest) {
+    return invoke<FingerprintResponse>("fingerprint_project", { req });
   }
   preflightProject(req: PreflightRequest) {
     return invoke<PreflightResponse>("preflight_project", { req });
@@ -710,6 +721,9 @@ export class HttpTransport implements OpenHighwayClient {
   }
   importFilesToWorkspace(req: ImportFilesRequest) {
     return this.json<ImportFilesResponse>("/api/files/import", "POST", req);
+  }
+  fingerprintProject(req: FingerprintRequest) {
+    return this.json<FingerprintResponse>("/api/project/fingerprint", "POST", req);
   }
   preflightProject(req: PreflightRequest) {
     return this.json<PreflightResponse>("/api/project/preflight", "POST", req);

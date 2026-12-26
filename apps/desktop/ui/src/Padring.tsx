@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useContext, useEffect, useState } from "react";
 import { ArrowDown, ArrowLeft, ArrowUp, Plus, X } from "lucide-react";
 import type { PadPlacement, PadRole, PadringPlan, PadringGenerateResponse, PinEdge, ProjectManifest } from "./contracts/protocol";
@@ -105,7 +106,7 @@ export function Padring({ project, client, undo, save, close, locked }: {
         if (count > 256 && !window.confirm("Add " + count + " pads from RTL? Existing pads will be kept.")) return;
         if (count) patch({ pads: next });
         report(count ? "Added " + count + " pads. Existing pads kept." : "All RTL signals are already mapped.");
-      } catch (e) { if (active) fail(String(e)); }
+      } catch (e) { if (active) fail(friendlyError(e)); }
       finally { if (active) setScanRequest(undefined); }
     }
     void importPorts();
@@ -119,7 +120,7 @@ export function Padring({ project, client, undo, save, close, locked }: {
     try {
       const data = await client.generatePadring({ project, padring: plan, write_files });
       show({ project, data, write: write_files });
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
     finally { pending(false); }
   }
   return <div className="floorplan ade padring">
@@ -133,6 +134,7 @@ export function Padring({ project, client, undo, save, close, locked }: {
       <label className="push"><input type="checkbox" checked={!!plan.enabled} disabled={locked || busy}
         onChange={e => patch({ enabled: e.target.checked })} />Enable Full-Chip Padring</label>
     </div>
+    {!plan.enabled && <small>Enable Full-Chip Padring above to edit pads and generate files.</small>}
     {scanning && <small role="status">Scanning RTL ports…</small>}
     {summary && <small role="status">{summary}</small>}
     {error && <div role="alert" className="red">{error}</div>}

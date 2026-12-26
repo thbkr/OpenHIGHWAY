@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useLayoutEffect, useState } from "react";
 import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
 import type { BackendInfo, CreateProjectRequest, DesignDomain, ExecutionTargetConfig } from "./contracts/protocol";
@@ -46,7 +47,7 @@ export function CreateProject({ client, backends, busy, close, create, changed }
     const path = dir.trim() || "<destination>";
     const parent = client.mode === "tauri" ? path : workspacePath(path, true) || ".";
     destination = location(effectiveDestination(parent, name, subdirectory));
-  } catch (e) { pathError = String(e); }
+  } catch (e) { pathError = friendlyError(e); }
 
   async function browse(what: "destination" | "files" | "folder") {
     setPicking(true);
@@ -59,7 +60,7 @@ export function CreateProject({ client, backends, busy, close, create, changed }
         const files = await client.pickImportPaths!(what === "folder");
         setPaths(previous => [previous, ...files].filter(Boolean).join("\n"));
       }
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
     finally { setPicking(false); }
   }
 
@@ -71,15 +72,16 @@ export function CreateProject({ client, backends, busy, close, create, changed }
       : kind === "docker" ? { kind, image: "", mounts: [] } : { kind };
     try {
       fail("");
-      if (pathError || !dir.trim()) return;
+      if (!name.trim() || pathError || !dir.trim()) return;
       const files = paths.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(location);
       create({ name: name.trim(), destination_dir: destination, domain, backend_id: backend.id,
         pdk: selected, target, import_paths: [...new Set(files)], copy_sources: copy });
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
   }
 
   return <form className="create-project" onSubmit={e => { e.preventDefault(); submit(e.currentTarget); }}>
-    <label>Project name<input required placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
+    {name && !name.trim() && <small className="red">Enter a project name.</small>}
+    <label>Project name<input required pattern=".*\S.*" placeholder="My design" value={name} onChange={e => setName(e.target.value)} /></label>
     <label>{directoryLabel}
       <span className="input-row">
         <input required aria-label={directoryLabel} value={dir} onChange={e => setDir(e.target.value)}

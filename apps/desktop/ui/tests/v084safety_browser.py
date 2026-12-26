@@ -125,6 +125,12 @@ def undo(page):
     page.keyboard.press("Control+y")
     expect(x).to_have_value("60")
 
+    placed.click()
+    expect(page.locator(".fp-canvas")).to_be_focused()
+    page.keyboard.press("ArrowRight")
+    expect(x).to_have_value("61")
+    page.keyboard.press("Shift+ArrowLeft")
+    expect(x).to_have_value("51")
     click(page, "Remove instance")
     expect(placed).to_have_count(0)
     notice = controls.get_by_role("status")
@@ -148,6 +154,7 @@ def undo(page):
 
     click(page, "I/O Padring")
     ring = page.locator(".padring")
+    expect(ring).to_contain_text("Enable Full-Chip Padring above")
     ring.get_by_label("Enable Full-Chip Padring").check()
     click(ring, "Add Pad")
     click(ring, "Add Pad")

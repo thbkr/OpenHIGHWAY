@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { extraSettings } from "./signoffModel";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
 import { needsSdc } from "./rtlTools";
@@ -25,7 +26,7 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
     let active = true;
     client.preflightProject({ project }).then(check => {
       if (active) setResult(check);
-    }, e => { if (active) fail(String(e)); });
+    }, e => { if (active) fail(friendlyError(e)); });
     return () => { active = false; };
   }, [client, project]);
 

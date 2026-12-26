@@ -26,6 +26,8 @@ export function proControls(orfs: boolean): ConfigSection {
       field(orfs ? "max_routing_layer" : "RT_MAX_LAYER", "Max Routing Layer"),
       number(orfs ? "routing_layer_adjustment" : "GRT_ADJUSTMENT", "Routing Adjustment", 0, 0.95),
       ...(orfs ? [
+        field("PDN_TCL", "PDN Script", { type: "file_path", extensions: ["tcl"] }),
+        field("FOOTPRINT_TCL", "Footprint Script", { type: "file_path", extensions: ["tcl"] }),
         field("verilog_top_params", "Top Parameters"),
         number("core_margin", "Core Margin", 0, 500, "µm"),
         field("tns_end_percent", "TNS End", { type: "integer", min: 0, max: 100 }, null, "%"),
@@ -89,6 +91,9 @@ export function orfsSettings(config: Settings, pdk: string, absolute: boolean) {
     if (!/^[A-Z_][A-Z0-9_]*$/.test(key) || !["number", "string", "boolean"].includes(typeof value)
       || /[\r\n`$;&|<>]/.test(String(value))) throw new Error("Unsafe Make setting: " + key);
     lines.push("export " + key + " = " + value);
+  }
+  for (const key of ["PDN_TCL", "FOOTPRINT_TCL"]) {
+    if (config[key]) emit(key, workspacePath(String(config[key])));
   }
   emit("VERILOG_TOP_PARAMS", words(config.verilog_top_params, true).join(" "));
   emit("VERILOG_DEFINES", words(config.verilog_defines).map(d => "-D" + d).join(" "));

@@ -220,7 +220,7 @@ tr:has(button) { cursor: pointer }
 .search input { width: 100%; background: transparent; border: 0; font-size: 12px; padding: 5px 0 }
 .search svg { width: 14px }
 .dock-head .filter { color: var(--accent); font: 11px var(--mono) }
-.logs { overflow: auto; flex: 1; margin: 5px 0; color: #c3cadd }
+.logs { overflow: auto; overflow-anchor: none; will-change: scroll-position; flex: 1; margin: 5px 0; color: #c3cadd }
 .logs > div { position: relative }
 .logs p { padding-left: 20px }
 .log { position: absolute; display: flex; width: 100%; top: 0; left: 0; min-height: 23px; line-height: 23px; padding: 0 22px; white-space: normal; overflow-wrap: anywhere; gap: 0; align-items: flex-start }
@@ -282,6 +282,12 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
 .config p { margin: 5px 0 20px; font-size: 12px; line-height: 1.5 }
 .field { display: grid; grid-template-columns: 38% 62%; align-items: center; margin-top: 14px; font-size: 12px }
 .field b { color: var(--accent) }
+.file-field { display: flex; flex-wrap: wrap; align-items: center; min-width: 0; gap: 6px }
+.file-field :is(input,textarea) { flex: 1 1 135px; min-width: 0; max-width: 100% }
+.file-browse { flex: none; padding: 5px 8px; font-size: 12px; color: #c9beff; border: 1px solid #494563; border-radius: 5px }
+.file-pick-error { display: block; flex-basis: 100%; min-width: 0; white-space: normal; overflow-wrap: anywhere }
+.fp-body .file-browse, .cosim .file-browse { margin-top: 5px }
+.cosim .ade-fields > div { min-width: 0 }
 .numeric { display: flex; align-items: center; gap: 8px }
 .numeric input[type=range] { flex: 1; padding: 0; height: 4px }
 .numeric input[type=number] { width: 80px }
@@ -768,3 +774,26 @@ footer > .activity.error { color: var(--red); background: none; padding: 0 }
 .scan-choices dt { font-weight: 600 }
 .scan-choices dd { margin: 0; color: var(--muted); overflow-wrap: anywhere }
 .scan-choices dd code { display: inline }
+
+/* Project and run review controls */
+.manager .example-link { color: var(--muted); font-size: 12px; margin-top: 12px }
+.config .numeric { flex-wrap: wrap; min-width: 0 }
+.numeric .range-error { flex-basis: 100%; font-size: 12px }
+.sources .file-filter { margin-block: 8px; width: 100%; min-width: 0 }
+.cm-content .source-error { text-decoration: underline wavy #ff7886; text-underline-offset: 3px; background: #f0607018 }
+.tab-pair[data-side] { position: relative; background: #252d3f; box-shadow: inset 0 -2px #7eaeeb }
+.tab-pair[data-side]::after { content: attr(data-side); position: absolute; top: 0; right: 0; font: bold 10px var(--mono); color: #131826; background: #a9cafa; padding: 0 3px; border-radius: 2px; pointer-events: none }
+.onboarding, .comparison .panel-title, .netlist .panel-title { display: flex; flex-wrap: wrap; align-items: center; height: auto; gap: 8px; padding: 9px 12px }
+.onboarding h3 { margin: 0 auto 0 0 }
+.onboarding button, .snapshot button { padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px }
+.comparison .panel-title :is(input,select), .netlist .panel-title :is(input,select) { min-width: 0; max-width: 130px; padding: 4px; font-size: 12px }
+.dash-head .pdk-pill.amber { color: #ffc970; background: #412d1e }
+.snapshot time, .snapshot code { display: block; font-size: 11px; color: var(--muted); margin-block: 3px }
+.snapshot code { display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; white-space: normal }
+.snapshot button { font-size: 11px; white-space: normal; color: #c9beff; max-width: 100% }
+@media (min-width: 1120px) {
+  header .picker:has(select[aria-label="PDK"]) { min-width: 150px; padding-inline: 8px }
+}
+@media (max-height: 820px) {
+  .dashboard:not(.analog,.compact) { grid-template-rows: auto auto minmax(218px, auto) minmax(180px, 1fr); overflow: auto }
+}
