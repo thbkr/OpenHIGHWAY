@@ -4,6 +4,7 @@ import { Play, Plus, X } from "lucide-react";
 import type { AutoTuneKnob, AutoTuneObjective, AutoTuneRecord, ConfigField, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { useRunGuard } from "./SaveGuard";
+import { power } from "./engineering";
 import { knobFor, trialNumber, validKnobs } from "./autoTuneModel";
 
 const objectives: Record<AutoTuneObjective, string> = {
@@ -11,7 +12,6 @@ const objectives: Record<AutoTuneObjective, string> = {
   min_power: "Min Power", balanced_ppa: "Balanced PPA",
 };
 const fmt = (value?: number | null) => value == null ? "—" : String(+value.toPrecision(5));
-const settings = (values: Record<string, unknown>) => Object.entries(values).map(([k, v]) => k + " = " + v).join(" · ");
 
 export type TuneProps = {
   tunes: AutoTuneRecord[];
@@ -35,6 +35,9 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   const [error, fail] = useState("");
   const [listError, report] = useState("");
   const [lockClock, lock] = useState(false);
+  const label = (key: string) => fields.find(f => f.key === key)?.label ?? key;
+  const settings = (values: Record<string, unknown>) =>
+    Object.entries(values).map(([key, value]) => label(key) + " = " + value).join(" · ");
   const clock = (key: string) => key === "clock_period_ns" || key === "CLOCK_PERIOD";
   const numeric = fields.filter(f => (!lockClock || !clock(f.key)) && ["float", "integer"].includes(f.field_type.type));
   const unused = numeric.filter(f => !knobs.some(k => k.key === f.key));
@@ -96,7 +99,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
         const replace = (next: AutoTuneKnob) => edit(knobs.map(v => v === k ? next : v));
         return <div className="ade-fields knob" key={k.key}>
           <label>Key<select aria-label="Key" value={k.key} onChange={e => replace(knobFor(numeric.find(f => f.key === e.target.value)!, project.config))}>
-            {[field, ...unused].map(f => <option key={f.key}>{f.key}</option>)}
+            {[field, ...unused].map(f => <option key={f.key} value={f.key}>{f.label}</option>)}
           </select></label>
           {(["min", "max", "step"] as const).map(key => <label key={key}>{key[0].toUpperCase() + key.slice(1)}
             <input type="number" required step={type.type === "integer" ? 1 : "any"}
@@ -104,7 +107,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
               max={key !== "step" && "max" in type ? type.max ?? undefined : undefined}
               value={Number.isFinite(k[key]) ? k[key] : ""} onChange={e => replace({ ...k, [key]: e.target.valueAsNumber })} />
           </label>)}
-          <button type="button" aria-label={"Remove " + k.key} onClick={() => edit(knobs.filter(v => v !== k))}><X /></button>
+          <button type="button" aria-label={"Remove " + field.label} onClick={() => edit(knobs.filter(v => v !== k))}><X /></button>
         </div>;
       })}
       {active && runningTrial && <div className="active-trial">
@@ -138,7 +141,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
       </div>
       {!compatible && <small>Switch to {run.backend_id} · {run.pdk} to apply these settings.</small>}
       <div className="table-wrap"><table aria-label="Trial Trajectory">
-        <thead><tr>{["Trial", "Overrides", "Rationale", "Score", "Constraints Met", "WNS (ns)", "Fmax (MHz)", "Area (µm²)", "DRC", "Power (mW)"].map(s => <th key={s}>{s}</th>)}</tr></thead>
+        <thead><tr>{["Trial", "Overrides", "Rationale", "Score", "Constraints Met", "WNS (ns)", "Fmax (MHz)", "Area (µm²)", "DRC", "Power"].map(s => <th key={s}>{s}</th>)}</tr></thead>
         <tbody>{run.trials.map(t => {
           const m = t.metrics?.digital;
           return <tr key={t.index} className={t === runningTrial ? "running-trial" : t.index === run.best_trial_index ? "current" : ""}>
@@ -149,7 +152,7 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
             <td data-label="Constraints Met" className={t.constraints_met ? "green" : "muted"}>{t.status === "succeeded" ? t.constraints_met ? "Yes" : "No" : "—"}</td>
             <td data-label="WNS (ns)">{fmt(m?.wns_ns)}</td><td data-label="Fmax (MHz)">{fmt(m?.fmax_mhz)}</td>
             <td data-label="Area (µm²)">{fmt(m?.die_area_um2)}</td><td data-label="DRC">{fmt(m?.drc_violations)}</td>
-            <td data-label="Power (mW)">{fmt(m?.total_power_mw)}</td>
+            <td data-label="Power">{power(m?.total_power_mw)}</td>
           </tr>;
         })}</tbody>
       </table></div>

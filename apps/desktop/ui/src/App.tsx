@@ -1,7 +1,8 @@
-import { useOutdated } from "./runSnapshots";
+import { signature, useOutdated } from "./runSnapshots";
 import { friendlyError } from "./friendlyError";
 import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
+import { updateConfig } from "./floorplan";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
@@ -49,7 +50,10 @@ import { Slurm } from "./Slurm";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
 import { Brand, ProjectTools } from "./ProjectTools";
-import { isProjectFile, parseProject, saveDestination, suggestedSavePath } from "./projectFile";
+import {
+  changedOnDisk, diskBaseline, isProjectFile, newProjectId, parseProject, sameProject, saveDestination, suggestedSavePath, type DiskBaseline,
+} from "./projectFile";
+import { ProjectConflict, ProjectNotice, SettingsUndo, type DiskChoice } from "./ProjectConflict";
 import { useLec } from "./useLec";
 import { useSignoff } from "./useSignoff";
 import { useFlow } from "./useFlow";
@@ -72,6 +76,7 @@ const AnalogSignoff = lazy(() => import("./AnalogSignoff"));
 
 const route = readWindow(window.location.search);
 const detached = route?.panel;
+const fileName = (path: string) => path.split(/[\\/]/).pop()!;
 const panelFor = (name: string) => (Object.keys(panelNames) as DetachedPanelKind[]).find(k => panelNames[k] === name)!;
 
 const Sources = lazy(() => import("./Sources"));
@@ -265,7 +270,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const sources = useRef<SourcesHandle>(null);
   const [cleanRevision, bumpCleanRevision] = useState(0);
   const [cleanedRuns, setCleanedRuns] = useState(new Set<string>());
-  const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
+  const [rerun, queueRun] = useState<{ manifest: ProjectManifest; target?: string }>();
   const [openedTarget, setOpenedTarget] = useState(first);
   const [allCheckpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
@@ -330,7 +335,18 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [simEdits, setSimEdits] = useState<Pick<ProjectManifest, "sim_profiles" | "cosim_setup" | "updated_at">>();
   const [simBusy, setSimBusy] = useState(false);
   const manifest = useMemo(() => simEdits ? { ...project, ...simEdits } : project, [project, simEdits]);
-  const dirty = JSON.stringify(snapshot) !== JSON.stringify(manifest);
+  const dirty = useMemo(() => signature(snapshot) !== signature(manifest), [snapshot, manifest]);
+  // The project file as this window last read or wrote it, to notice changes made elsewhere.
+  const disk = useRef<{ path: string; baseline: Promise<DiskBaseline> } | undefined>(undefined);
+  const saves = useRef<Promise<unknown>>(Promise.resolve());
+  const [diskConflict, askDisk] = useState<{ path: string; settle: (choice: DiskChoice) => void }>();
+  const [externalSave, setExternalSave] = useState<{ path: string; project: ProjectManifest }>();
+  const [imported, markImported] = useState(false);
+  const [copyOf, setCopyOf] = useState<string>();
+  // Settings from before Restore Settings or Apply Config, for one step back.
+  const [replaced, undoSettings] = useState<{
+    source: string; before: Pick<ProjectManifest, "id" | "backend_id" | "pdk" | "config">; after: string;
+  }>();
   // Saves can follow one another before the next render. Always start from the latest state.
   const live = useRef({ project, manifest, snapshot, projectPath });
   useLayoutEffect(() => { live.current = { project, manifest, snapshot, projectPath }; }, [project, manifest, snapshot, projectPath]);
@@ -419,15 +435,18 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }, [remote, project.id, project.backend_id, sameDesign, plan, flow.nodes, checkpoints, navigatorRun, flow.latest,
     flow.running, flow.reviewing, flow.runId, sampleSession, outcome]);
   const selected = nodes.find(n => n.id === stage);
+  const lastStage = flow.latest?.target_node_id;
+  // A run to the last stage is complete.
+  const partial = lastStage && nodes.at(-1)?.id !== lastStage ? lastStage : undefined;
   const lvsBusy = !!verification.lvs?.busy;
   const verificationMode = !!flow.verificationLogs;
   const dockLogs = flow.dockLogs;
   const context = useMemo<Context>(() => ({
-    project: manifest, path: projectPath, saved: snapshot, runs: flow.runs, review: flow.review, stage,
+    project: manifest, path: projectPath, saved: snapshot, copyOf, imported, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
     lec: lec.state, physical: physical.state, lvs: verification.lvs?.result,
     lvsNotice: verification.lvs?.notice, lvsCancelling: verification.lvs?.cancelling,
-  }), [manifest, projectPath, snapshot, flow.runs, flow.review, stage, artifact, waveform, flow.running,
+  }), [manifest, projectPath, snapshot, copyOf, imported, flow.runs, flow.review, stage, artifact, waveform, flow.running,
     nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.notice, verification.lvs?.cancelling]);
   const link = usePanelLink(!!detached, context, dockLogs, verificationMode, flow.logsCleared, receive, dispatch,
     sourceDirty ? sourceDoc ?? "a source file" : undefined, {
@@ -435,6 +454,19 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         freshness.refresh();
         client.mirrorWorkspaceFile?.(path, content);
         sources.current?.fileSaved(path, content);
+      },
+      projectSaved(path, saved) {
+        client.mirrorWorkspaceFile?.(path, JSON.stringify({ format_version: 1, project: saved }, null, 2) + "\n");
+        const { manifest, snapshot, projectPath } = live.current;
+        if (path !== projectPath) return;
+        // The main window sends its detached windows the new state itself.
+        if (detached && remote) return trackDisk(path, saved.updated_at);
+        // Keep the project object when the content is the same, as after a save in one of the detached windows.
+        if (sameProject(saved, manifest)) commit({ ...manifest, updated_at: saved.updated_at }, path);
+        else if (saved.id === manifest.id && sameProject(snapshot, manifest) && !locked) {
+          follow(saved);
+          notify({ text: "Reloaded " + fileName(path) + ", which was saved in another window." });
+        } else setExternalSave({ path, project: saved });
       },
       saveDraft: () => new Promise((resolve, reject) => {
         const conflict = () => reject(new Error((sourceDoc ?? "A file") + " changed on disk. Resolve it in its window, then run again."));
@@ -472,22 +504,102 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   useLayoutEffect(() => { latestGuard.current = guard; });
   const guardRun = useCallback<Guard>((label, run, scope) => latestGuard.current(label, run, scope), []);
 
+  function trackDisk(path: string, updated_at: string) {
+    disk.current = isProjectFile(path) ? { path, baseline: client.readWorkspaceFile(path)
+      .then(file => diskBaseline(updated_at, file.content)).catch(() => diskBaseline(updated_at)) } : undefined;
+  }
+  useEffect(() => trackDisk(initial.path, first.updated_at), []);
+
   // Keep the project object itself. Replacing it would plan the flow again and reconnect the events.
   function commit(saved: ProjectManifest, path: string) {
+    const copied = saved.id !== live.current.project.id;
     freshness.refresh();
     live.current = { ...live.current, snapshot: saved, projectPath: path };
     setSnapshot(saved);
     setSimEdits(prev => ({ ...prev, updated_at: saved.updated_at }));
     remember(saved, path);
+    trackDisk(path, saved.updated_at);
+    setExternalSave(undefined);
+    markImported(false);
+    if (copied) continueAs(saved);
   }
 
-  async function persist({ path = live.current.projectPath, value = live.current.manifest, as = false } = {}) {
+  // Save As continues in the copy. Its history starts empty, while the source editor keeps its file and edits.
+  function continueAs(saved: ProjectManifest) {
+    const { project, manifest } = live.current;
+    const next = { ...project, id: saved.id };
+    live.current = { ...live.current, project: next, manifest: { ...manifest, id: saved.id } };
+    // An imported project without a file is gone once it is saved. A file can still be opened again.
+    setCatalog(prev => prev.filter(item => item.project.id !== project.id || item.path));
+    setCopyOf(project.id);
+    setProject(next);
+    setOpenedTarget(saved);
+    setCleanedRuns(new Set());
+    setLayoutTarget({});
+    setWaveform(undefined);
+    setStage(undefined);
+    dismissRun(undefined);
+    flow.restoreRuns(saved.id, []);
+    bumpCleanRevision(n => n + 1);
+  }
+
+  // Take over the project file without closing tabs or source files.
+  function follow(saved: ProjectManifest) {
+    if (!sameTarget(saved, live.current.project)) setLayoutTarget({});
+    adopt(saved);
+    live.current = { ...live.current, project: saved, manifest: saved, snapshot: saved };
+    setSnapshot(saved);
+    remember(saved, live.current.projectPath);
+    trackDisk(live.current.projectPath, saved.updated_at);
+    setExternalSave(undefined);
+    undoSettings(undefined);
+    freshness.refresh();
+  }
+
+  async function reloadProject() {
+    const opened = await client.openProject(live.current.projectPath);
+    if (opened.project.id === live.current.project.id && backends.some(b => b.id === opened.project.backend_id)) follow(opened.project);
+    else if (!sourceDirty || window.confirm("The project file now holds another project. Discard unsaved source changes and open it?"))
+      loadProject(opened);
+  }
+
+  // Another window or a git pull may have changed the project file since it was read.
+  async function settleDisk(path: string): Promise<DiskChoice> {
+    if (disk.current?.path !== path) return "overwrite";
+    let text;
+    // A missing file is written again. The save itself reports a file that cannot be reached.
+    try { text = (await client.readWorkspaceFile(path)).content; }
+    catch { return "overwrite"; }
+    if (!changedOnDisk(await disk.current.baseline, text)) return "overwrite";
+    const choice = await new Promise<DiskChoice>(settle => askDisk({ path, settle }));
+    askDisk(undefined);
+    if (choice === "reload") await reloadProject();
+    return choice;
+  }
+
+  type Save = { path?: string; value?: ProjectManifest; as?: boolean };
+  // One save at a time. The next one compares the file with what this one wrote.
+  function persist(options: Save = {}) {
+    const result = saves.current.then(() => write(options));
+    saves.current = result.catch(() => {});
+    return result;
+  }
+  async function write({ path = live.current.projectPath, value = live.current.manifest, as = false }: Save) {
+    const bound = live.current.projectPath;
+    if (path === bound) as = false;
+    const choice = as ? "overwrite" : await settleDisk(path);
+    if (choice !== "overwrite") return choice;
+    // The first save of a new project is not a copy, so it keeps the runs made so far.
+    const copy = as && (!!bound || imported);
+    if (copy) value = { ...value, id: newProjectId(value.name) };
     let response;
     try { response = await (as ? client.saveProjectAs(path, value) : client.saveProject(path, value)); }
     catch (e) { throw new Error(saveFailure(e)); }
     const saved = { ...value, updated_at: response.updated_at };
     commit(saved, response.path);
     if (detached && remote) link.send({ type: "saved", project: saved, path: response.path });
+    link.projectSaved(response.path, saved);
+    return copy ? "copied" : "saved";
   }
 
   // Resolves to false when the user cancels a conflict or the file picker.
@@ -497,14 +609,21 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (!dirty || waiting?.scope === "sources") return true;
     setProjectBusy(true);
     try {
-      if (isProjectFile(projectPath)) await persist();
+      let result;
+      if (isProjectFile(projectPath)) result = await persist();
       else {
         const picked = client.pickSaveProjectPath
           ? await client.pickSaveProjectPath(suggestedSavePath(projectPath, project)) : path ?? "";
         if (picked === null || (client.pickSaveProjectPath && !picked)) return false;
-        await persist({ path: saveDestination(picked, client.mode === "tauri"), as: true });
+        result = await persist({ path: saveDestination(picked, client.mode === "tauri"), as: true });
       }
-      return true;
+      if (result === "saved") return true;
+      // The waiting job was prepared for the settings that this replaced.
+      if (result !== "cancel") {
+        ask(undefined);
+        notify({ text: (result === "reload" ? "Reloaded the project from disk" : "Saved as a new project") + ". Check it and start the job again." });
+      }
+      return false;
     } finally {
       setProjectBusy(false);
     }
@@ -525,8 +644,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       notify({ text: "Save this project from the main window first." });
       return true;
     }
-    const fileName = (path: string) => path.split(/[\\/]/).pop()!;
     const saved: string[] = [];
+    let result;
     try {
       if (source) {
         if (!(await sources.current!.save())) return true;
@@ -534,13 +653,15 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       }
       if (dirty && bound) {
         setProjectBusy(true);
-        try { await persist(); }
+        try { result = await persist(); }
         finally { setProjectBusy(false); }
-        saved.push(fileName(projectPath));
+        if (result === "saved") saved.push(fileName(projectPath));
       }
       setProjectError("");
       notify({ text: [
-        saved.length ? "Saved " + saved.join(" and ") : "All changes are already saved",
+        saved.length ? "Saved " + saved.join(" and ") : result ? "" : "All changes are already saved",
+        result === "reload" ? "Reloaded " + fileName(projectPath) + " from disk" : "",
+        result === "cancel" ? fileName(projectPath) + " was not saved" : "",
         dirty && !bound ? "The project has no file yet. Use Save As" : "",
         draft && !source ? fileName(draft) + " still has unsaved edits" : "",
       ].filter(Boolean).join(". ") + "." });
@@ -579,11 +700,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       if (detached && remote) link.send({ type: "edit", project: next });
     }
     if (saved === snapshot || !isProjectFile(path)) return;
-    try { await persist({ path, value: saved }); }
-    catch (e) {
-      setProjectError((to ? "Renamed" : "Deleted") + " on disk, but the project file still lists the old path. " +
-        friendlyError(e));
-    }
+    const stale = (to ? "Renamed" : "Deleted") + " on disk, but the project file still lists the old path. ";
+    try { if (await persist({ path, value: saved }) !== "saved") setProjectError(stale + "Check the project and save it."); }
+    catch (e) { setProjectError(stale + friendlyError(e)); }
   }
   useEffect(() => {
     if (liveVerification) { setStage(undefined); collapse(false); }
@@ -591,6 +710,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
 
   // Simulation settings and the save time do not affect the plan.
   function adopt(next: ProjectManifest) {
+    const { project } = live.current;
     const unplanned = ["sim_profiles", "cosim_setup", "updated_at"];
     const planned = (value: ProjectManifest) => JSON.stringify(Object.entries(value).filter(([key]) => !unplanned.includes(key)));
     if (planned(next) === planned(project) && unplanned.every(key => key in next || !(key in project))) {
@@ -602,7 +722,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     }
   }
   function receive(value: Context) {
-    if (value.project.id !== project.id) {
+    if (value.project.id !== project.id && value.copyOf === project.id) commit(value.saved, value.path);
+    if (value.project.id !== live.current.project.id) {
       if (sourceDirty && !confirmSwitch()) return;
       loadProject(value);
     } else {
@@ -611,6 +732,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       if (JSON.stringify(value.runs) !== JSON.stringify(flow.runs)) flow.setHistory(value.runs);
     }
     setSnapshot(value.saved);
+    markImported(!!value.imported);
+    setCopyOf(value.copyOf);
     setRemote(value);
     if (flow.review !== value.review || (value.project.id !== project.id && value.review)) flow.selectRun(value.review);
     setStage(value.stage);
@@ -753,7 +876,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setFocusField(undefined);
     setSynced(false);
     setCompareSync(false);
+    live.current = { project: next, manifest: next, snapshot: next, projectPath: path };
     remember(next, path);
+    trackDisk(path, next.updated_at);
+    setExternalSave(undefined);
+    markImported(false);
+    setCopyOf(undefined);
+    undoSettings(undefined);
     setOpenedTarget(next);
     bumpCleanRevision(0);
     setCleanedRuns(new Set());
@@ -828,6 +957,19 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setProject(next);
     if (publish && detached && remote && project.id === next.id) link.send({ type: "edit", project: { ...next, ...simEdits } });
   }
+  // Takes over a set of settings. Unsaved edits are only replaced after a confirmation.
+  function applySettings(source: string, pdk: string, config: ProjectManifest["config"]) {
+    const same = (a: unknown, b: unknown) => signature(a) === signature(b);
+    const lost = [...new Set([...Object.keys(project.config), ...Object.keys(snapshot.config)])].filter(key =>
+      !same(project.config[key], snapshot.config[key]) && !same(project.config[key], config[key]));
+    if (project.pdk !== snapshot.pdk && project.pdk !== pdk) lost.unshift("PDK");
+    if (lost.length && !window.confirm(source + " overwrites unsaved settings: " + lost.join(", ") + ". Continue?")) return false;
+    const { id, backend_id } = project;
+    undoSettings({ source, before: { id, backend_id, pdk: project.pdk, config: project.config }, after: signature([pdk, config]) });
+    change({ ...project, pdk, config });
+    return true;
+  }
+  const undoable = replaced?.before.id === project.id && replaced.before.backend_id === project.backend_id ? replaced : undefined;
   // A request that a hidden tab sent earlier can end after the project was edited elsewhere.
   function applyEdit(next: ProjectManifest) {
     if (live.current.project === project) change(next);
@@ -858,6 +1000,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       // Check backend-specific settings before replacing the current project.
       await client.previewConfig(next);
       loadProject({ project: next, path: "", runs: await client.listRuns(next.id).catch(() => []) });
+      markImported(true);
     } catch (e) {
       setProjectError("Could not import project.json. " + friendlyError(e));
     } finally {
@@ -876,6 +1019,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     }
     const switched = switchSettings(project, next, message => window.confirm(message));
     if (!switched) return;
+    undoSettings(undefined);
     setLayoutTarget({});
     change(switched);
   }
@@ -917,16 +1061,40 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   function cancelFlow() {
     if (window.confirm("Cancel the running flow? Work in the current stage is lost.")) void flow.cancel();
   }
+  // A fix that Preflight offered for the target continues with the same check and run.
+  async function switchTarget(next: ProjectManifest) {
+    const pending = preflight;
+    const clean = !unsavedWork("all").length;
+    change(next);
+    if (!pending) return;
+    let saved = true;
+    if (clean && isProjectFile(projectPath)) {
+      setProjectBusy(true);
+      try {
+        const result = await persist({ value: { ...next, ...simEdits } });
+        if (result !== "saved") return;
+      } catch (e) {
+        saved = false;
+        setProjectError(friendlyError(e));
+      } finally {
+        setProjectBusy(false);
+      }
+    }
+    // The new target was this window's own edit, so it needs no second question about unsaved changes.
+    check({ target: pending.target, auto: pending.auto && saved, unsaved: pending.unsaved || (clean && saved) });
+  }
+  // What the user asked for in the run that these diagnostics are about. Undefined means the full flow.
+  const requested = flow.selected?.target_node_id ?? undefined;
   function fix(action: QuickFixAction, rerun = false) {
     if (action.kind === "open_file") {
       jump({ path: action.path, line: action.line });
     } else if (action.kind === "switch_target") {
       setTargets({ ...targets, [target.kind]: target });
-      change({ ...project, target: action.target });
+      void switchTarget({ ...project, target: action.target });
     } else if (action.kind === "set_config") {
       const manifest = { ...project, config: { ...project.config, [action.key]: action.value } };
       change(manifest);
-      if (rerun && action.rerun_from_node) queueRun({ manifest, node: action.rerun_from_node });
+      if (rerun) queueRun({ manifest, target: requested });
       editConfig(action.key);
     }
   }
@@ -943,7 +1111,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     }
     else if (!disabled) {
       queueRun(undefined);
-      run(rerun.node);
+      run(rerun.target);
     }
   }, [rerun, project, error, flow.error, disabled, jobsActive]);
 
@@ -1002,8 +1170,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           setBusy={setProjectBusy} confirmSwitch={confirmSwitch} opened={loadProject}
           save={save}
           saveAs={async path => {
-            await persist({ path, as: true });
+            const result = await persist({ path, as: true });
             setProjectError("");
+            if (result === "copied") notify({ text: "Saved as a new project with its own run history." });
           }}
           importFile={importProject} reportError={setProjectError}
         />
@@ -1081,7 +1250,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         </div>
       </header>
       {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={runDisabled}
-        close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} />}
+        close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} edit={editConfig} />}
       {editing && !flow.running && (
         <TargetSettings client={client} backendId={project.backend_id}
           target={editing}
@@ -1149,6 +1318,22 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             </button>
           </div>
         )}
+        {externalSave && <ProjectNotice path={externalSave.path} dirty={dirty} locked={!!locked}
+          reload={() => void reloadProject().catch(e => setProjectError(friendlyError(e)))}
+          keep={() => {
+            // The next save replaces this version, so it no longer counts as an unseen change.
+            live.current = { ...live.current, snapshot: externalSave.project };
+            setSnapshot(externalSave.project);
+            trackDisk(externalSave.path, externalSave.project.updated_at);
+            setExternalSave(undefined);
+          }} />}
+        {undoable && <SettingsUndo source={undoable.source} edited={signature([project.pdk, project.config]) !== undoable.after}
+          locked={!!locked} dismiss={() => undoSettings(undefined)}
+          undo={() => {
+            const { pdk, config } = undoable.before;
+            change({ ...project, pdk, config });
+            undoSettings(undefined);
+          }} />}
         {flow.error && (
           <div className="error" role="alert">
             {friendlyError(flow.error)}
@@ -1166,12 +1351,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           {visited.current.has("PPA & Timing") && <Pane {...pane("PPA & Timing")}>
             <Dashboard
               project={manifest} locked={locked} lec={lecState}
-              outdated={freshness.outdated}
+              outdated={freshness.outdated} partial={partial}
               sources={() => setTab("Sources")} run={() => run()} runDisabled={runDisabled}
               restore={record => {
-                if (!record.config_snapshot) return;
-                change({ ...project, pdk: record.pdk, config: { ...record.config_snapshot } });
-                selectRun(undefined);
+                if (record.config_snapshot && applySettings("Restore Settings", record.pdk, { ...record.config_snapshot })) selectRun(undefined);
               }}
               synthReady={synthReady} gdsReady={gdsReady}
               command={stage => {
@@ -1215,7 +1398,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                     setWaveform(doc);
                     if (detached) link.send({ type: "waveforms", doc });
                   }}
-                  project={manifest} client={client} locked={locked} jobsActive={jobsActive} stream={flow.simStream}
+                  project={manifest} projectPath={projectPath} client={client} locked={locked} jobsActive={jobsActive} stream={flow.simStream}
                   updateCosim={cosim_setup => {
                     setSimEdits(prev => ({ ...prev, cosim_setup, updated_at: manifest.updated_at }));
                     if (detached && remote) link.send({ type: "edit", project: { ...manifest, cosim_setup } });
@@ -1233,8 +1416,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
               </Suspense>}
               records={flow.sweeps} listError={flow.sweepError} nodes={flow.nodes} locked={disabled} jobsActive={jobsActive}
               apply={overrides => {
-                change({ ...project, config: { ...project.config, ...overrides } });
-                setTab("Flow Config");
+                if (applySettings("Apply Config", project.pdk, { ...project.config, ...overrides })) setTab("Flow Config");
               }} /></Suspense>
           </Pane>}
           {visited.current.has("Layout") && <Pane {...pane("Layout")}>
@@ -1265,7 +1447,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   locked={flow.running || projectBusy || simBusy || verification.busy}
                   dirtyChanged={setSourceDirty} busyChanged={setSourceBusy}
                   update={(source_files) => change({ ...project, source_files })}
-                  relocate={(path) => remember(snapshot, path)}
+                  relocate={(path) => {
+                    disk.current = disk.current && isProjectFile(path) ? { ...disk.current, path } : undefined;
+                    remember(snapshot, path);
+                  }}
                   openProject={async (path) => {
                     if (confirmSwitch()) loadProject(await client.openProject(path));
                   }}
@@ -1297,7 +1482,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   ? plan.bundle
                   : null
               }
-              update={(config) => change({ ...project, config })}
+              update={(config) => change(updateConfig(project, config))}
+              sync={change}
               disabled={locked}
             />
           </Pane>}
@@ -1307,7 +1493,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         pop={detached ? undefined : () => pop("logs")}
         maximized={maximized} maximize={() => { collapse(false); maximize(!maximized); }}
         {...selection}
-        diagnostics={<Diagnostics edit={editConfig} key={opened} {...diagnostics} locked={locked} apply={fix} />}
+        diagnostics={<Diagnostics edit={editConfig} key={opened} {...diagnostics} locked={locked} apply={fix}
+          project={project} runLabel={requested ? "run to " + requested : runName.replace("Run", "run")} />}
         count={diagnostics.items.length}
         fresh={!liveVerification && !remote?.active && flow.fresh}
         cleared={link.remote ? link.remote.cleared : flow.logsCleared} restore={restoreLogs}
@@ -1343,6 +1530,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         </span>
       </footer>}
       {notice && <div className="save-notice" role="status">{notice.text}</div>}
+      {diskConflict && <ProjectConflict {...diskConflict} />}
       {waiting && <SaveGuard label={waiting.label} items={unsavedWork(waiting.scope)}
         suggested={dirty && waiting.scope === "all" && !isProjectFile(projectPath) && !client.pickSaveProjectPath
           ? suggestedSavePath(projectPath, project) : undefined}

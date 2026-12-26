@@ -1,5 +1,6 @@
 import { friendlyError } from "./friendlyError";
 import { useState } from "react";
+import { power } from "./engineering";
 import { FileArchive, FolderOpen, Play, ShieldCheck, Square } from "lucide-react";
 import type { DesignReport, LecTargetStage, ProjectManifest, TapeoutExportResponse } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -58,10 +59,10 @@ const pair = (a?: number | null, b?: number | null) => num(a) + " / " + num(b);
 
 export function StaCorners({ corners }: { corners: DesignReport["sta_corners"] }) {
   return corners?.length ? <DigitalTable title="Multi-Corner STA"
-    columns={["Corner", "Status", "Setup WNS/TNS (ns)", "Hold WNS/TNS (ns)", "Max Slew/Cap violations", "Power (mW)"]}
+    columns={["Corner", "Status", "Setup WNS/TNS (ns)", "Hold WNS/TNS (ns)", "Max Slew/Cap violations", "Power"]}
     rows={corners.map(c => [c.corner_name, <Badge status={c.passed ? "Pass" : "Fail"} />,
       pair(c.setup_wns_ns, c.setup_tns_ns), pair(c.hold_wns_ns, c.hold_tns_ns),
-      pair(c.max_slew_violations, c.max_cap_violations), num(c.total_power_mw)])} />
+      pair(c.max_slew_violations, c.max_cap_violations), power(c.total_power_mw)])} />
     : <p>No timing corners reported.</p>;
 }
 
@@ -94,7 +95,15 @@ function digest(hash: string) {
   return <code title={hash}>{hash.slice(0, 12)}…</code>;
 }
 
-export function Tapeout({ project, client, locked, enabled }: { enabled: boolean } & Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
+/** Why the final GDSII in the project folder may not be the design on screen. */
+export function tapeoutRisks(outdated: boolean, stage?: string | null) {
+  return [
+    ...(stage ? [`The latest run stopped at ${stage}, so the GDSII comes from an older run.`] : []),
+    ...(outdated ? ["Inputs changed since the latest run, so the GDSII does not contain the current sources and settings."] : []),
+  ];
+}
+
+export function Tapeout({ project, client, locked, enabled, risks }: { enabled: boolean; risks: string[] } & Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
   const [shown, show] = useState(false);
   const [result, setResult] = useState<TapeoutExportResponse>();
   const [busy, setBusy] = useState(false);
@@ -107,6 +116,7 @@ export function Tapeout({ project, client, locked, enabled }: { enabled: boolean
     fail("");
   }
   async function submit(form: FormData) {
+    if (risks.length && !window.confirm(risks.join("\n") + "\n\nExport the tapeout package anyway?")) return;
     setBusy(true);
     fail("");
     try {
@@ -130,6 +140,7 @@ export function Tapeout({ project, client, locked, enabled }: { enabled: boolean
       <div className="tapeout">
         {!result ? <form onSubmit={e => { e.preventDefault(); void submit(new FormData(e.currentTarget)); }}>
           <small>{project.top_module} · {project.pdk} · Final GDSII required</small>
+          {risks.map(text => <p className="amber" key={text}>{text}</p>)}
           <fieldset disabled={busy}>
             {options.map(([name, label]) => <label className="inline-check" key={name}>
               <input type="checkbox" name={name} defaultChecked />{label}

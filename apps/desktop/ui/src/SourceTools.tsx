@@ -1,5 +1,5 @@
 import { DeepScan, SdcButton, type GenerateSdc } from "./RtlActions";
-import { mergeSources, needsSdc } from "./rtlTools";
+import { detectionPaths, mergeSources, needsSdc } from "./rtlTools";
 import type { Verification } from "./Verification";
 import { useState } from "react";
 import { FileInput, Files, FolderInput, FolderOpen, ScanSearch } from "lucide-react";
@@ -40,7 +40,7 @@ function ScanChoices({ scan, project }: { scan: RtlScanReport; project: ProjectM
   </dl>;
 }
 
-export function SourceTools({ lint, sourceDir, client, disabled, reading, selected, project, apply, generate, clocks, refresh }: Pick<Verification, "lint"> & {
+export function SourceTools({ lint, sourceDir, client, disabled, reading, selected, project, projectPath, apply, generate, clocks, refresh }: Pick<Verification, "lint"> & {
   generate: GenerateSdc;
   clocks: string[];
   sourceDir: string;
@@ -50,6 +50,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, reading, select
   reading: boolean;
   selected?: string;
   project: ProjectManifest;
+  projectPath: string;
   apply: (next: ProjectManifest, report?: RtlScanReport) => void;
   refresh: () => void;
 }) {
@@ -81,6 +82,14 @@ export function SourceTools({ lint, sourceDir, client, disabled, reading, select
     show("Auto-Detect RTL");
     setScan(undefined);
     setScan(await client.scanRtlProject({ paths }));
+  }
+
+  async function detectProject() {
+    show("Auto-Detect RTL");
+    setScan(undefined);
+    const paths = await detectionPaths(client, project, projectPath, imported?.imported_paths);
+    if (!paths) throw new Error("This project has no RTL files yet. Import or create them first. Files of other projects are not scanned.");
+    await detect(paths);
   }
 
   async function copy(source_paths: string[]) {
@@ -122,7 +131,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, reading, select
     setUseDefines(false);
     setRevealed("");
     void perform(async () => {
-      if (next === "Auto-Detect RTL") return detect([]);
+      if (next === "Auto-Detect RTL") return detectProject();
       if (next === "Import .f Filelist") {
         setFilelists([]);
         const files = await client.listWorkspaceTree();
@@ -261,7 +270,7 @@ export function SourceTools({ lint, sourceDir, client, disabled, reading, select
         <Paths title="Assertions & simulation helpers · excluded" paths={scan.sim_helper_files} />
         <ScanChoices {...{ scan, project }} />
         <div className="actions">
-          {imported && <button className="cancel" onClick={() => void perform(() => detect([]))}>Scan workspace</button>}
+          {imported && <button className="cancel" onClick={() => void perform(detectProject)}>Scan project folder</button>}
           <button className="danger" disabled={disabled || !scan.rtl_files.length} onClick={() => applyScan(scan)}>Replace all sources</button>
           <button className="primary" disabled={disabled || !changes(scan, project)} onClick={() => mergeScan(scan)}>Merge into existing sources</button>
         </div>

@@ -8,10 +8,12 @@ import type { SourceLocation } from "./Sources";
 import { isPackageOrHeader, pathKey, simSettings, simulationErrors, simulationRequest, sourceLinks, withProfile } from "./hdl";
 import { Modal } from "./Modal";
 import { useRunGuard } from "./SaveGuard";
+import { projectScope } from "./projectFile";
 
 export type RunnerProps = {
   client: OpenHighwayClient;
   project: ProjectManifest;
+  projectPath: string;
   locked: boolean;
   /** A sweep, tuning run, Monte Carlo analysis or regression is running. */
   jobsActive: boolean;
@@ -38,7 +40,7 @@ function Console({ text, files, jump }: Pick<RunnerProps, "jump"> & { text: stri
   return <pre className="sim-console" role="log" ref={element}>{parts}{text.slice(offset) || (!text && "Ready for simulation.")}</pre>;
 }
 
-export function SimulationRunner({ client, project, locked, jobsActive, busyChanged, stream, save, jump, open, active,
+export function SimulationRunner({ client, project, projectPath, locked, jobsActive, busyChanged, stream, save, jump, open, active,
   suite, toggle, regressions, merge, connected }: RunnerProps & RegressionProps & {
   suite: boolean;
   toggle: () => void;
@@ -77,10 +79,14 @@ export function SimulationRunner({ client, project, locked, jobsActive, busyChan
       });
     }, e => { if (active) fail(String(e)); }).finally(() => { if (active) setLoading(false); });
     client.listWorkspaceTree().then(entries => {
-      if (active) setFiles(entries.filter(e => !e.is_dir && /\.s?v$/i.test(e.path)).map(e => e.path));
+      if (!active) return;
+      // Files of another project in this workspace are not candidates, unless this project lists them.
+      const { has } = projectScope(projectPath, entries);
+      const listed = new Set([...project.source_files, ...(project.sim_files ?? [])]);
+      setFiles(entries.filter(e => !e.is_dir && /\.s?v$/i.test(e.path) && (has(e.path) || listed.has(e.path))).map(e => e.path));
     }, () => { /* Manual paths and inspector recommendations remain available. */ });
     return () => { active = false; };
-  }, [client, project.id, project.source_files, project.sim_files, project.top_module]);
+  }, [client, project.id, projectPath, project.source_files, project.sim_files, project.top_module]);
 
   function choose(file: string, chip?: string) {
     const next = file === path ? settings : simSettings(project, file, benches.find(t => t.path === file));

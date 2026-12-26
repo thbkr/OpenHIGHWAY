@@ -247,7 +247,7 @@ footer i { width: 7px; height: 7px; background: currentColor; border-radius: 50%
 .viewport strong, .document-id { overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
 .viewport small, .viewport code:first-of-type { white-space: nowrap; flex-shrink: 0 }
 .document-id { color: var(--muted) }
-.layer-list { max-height: 40vh; overflow: auto }
+.layer-list { overflow: auto }
 .layer-list label:hover { background: #ffffff09 }
 .layout, .config, .sources { display: grid; height: 100%; grid-template-columns: minmax(0,1fr) 224px; grid-template-rows: minmax(0,1fr) }
 .viewport, .editor { display: flex; flex-direction: column; overflow: hidden }
@@ -677,6 +677,7 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .comparison th:first-child { width: 6% }
 .comparison th:nth-child(2) { width: 14% }
 .comparison td span { flex-wrap: wrap; justify-content: end }
+.comparison tbody tr:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px }
 .viewer-actions [aria-pressed=true] { border-color: var(--accent); background: #2c2843 }
 .document-picker { flex-wrap: wrap }
 .document-picker input { min-width: 90px }
@@ -794,6 +795,34 @@ footer > .activity.error { color: var(--red); background: none; padding: 0 }
 @media (min-width: 1120px) {
   header .picker:has(select[aria-label="PDK"]) { min-width: 150px; padding-inline: 8px }
 }
+/* The longest backend and target names fit at common laptop widths. The project name takes what is left. */
+@media (min-width: 1120px) and (max-width: 1500px) {
+  header .picker { grid-template-columns: 0 1fr auto; column-gap: 2px; padding-inline: 8px }
+  header .picker svg:first-child { display: none }
+  header .picker:has(select[aria-label="PDK"]) { min-width: 116px }
+  header .picker:has(select[aria-label="Backend"]) { flex: none; width: 102px }
+  header .picker:has(select[aria-label="Target"]) { flex: none; width: 142px }
+}
+@media (min-width: 1501px) {
+  header .picker:has(select[aria-label="Target"]) { min-width: 188px }
+}
 @media (max-height: 820px) {
   .dashboard:not(.analog,.compact) { grid-template-rows: auto auto minmax(218px, auto) minmax(180px, 1fr); overflow: auto }
 }
+
+/* Settings that were replaced as a whole, and bounds that disagree */
+.settings-undo { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 6px; flex-shrink: 0; min-width: 0; padding: 6px 14px; font-size: 12px; background: #1b2a2a; color: var(--mint); overflow-wrap: anywhere }
+.settings-undo small { color: var(--muted); min-width: 0 }
+.settings-undo button:not(.push), .bounds-sync button { padding: 4px 9px; border: 1px solid #45415d; border-radius: 5px; font-size: 12px; white-space: normal; color: #cbbdff }
+.bounds-sync { display: flex; flex-wrap: wrap; align-items: center; gap: 5px 12px; min-width: 0; padding: 8px 12px; font-size: 12px; color: var(--amber); background: #2c251c; border-left: 3px solid; overflow-wrap: anywhere }
+.bounds-sync > span { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0 }
+.fp-legend .bounds-sync { flex-basis: 100% }
+
+/* The overlay controls and the layer list scroll on their own, so neither pushes the other out of the sidebar */
+.layers { display: flex; flex-direction: column }
+.layers > * { flex: none }
+.layers > .overlay-controls { max-height: 44%; overflow: auto }
+.layers > .layer-list { flex: 0 1 auto }
+.layers > .layer-list:has(> :nth-child(7)) { min-height: 184px }
+.layers .layer-list label { padding-block: 4px }
+.overlay-controls .diagnostics { max-height: none }

@@ -1,9 +1,11 @@
 import { runDuration, runOutcome } from "./flowHistory";
+import { logLevel, logText, logTime } from "./logText";
+import { download } from "./projectFile";
 import type { Verification } from "./Verification";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
-  ArrowDownToLine, Maximize2, Minimize2, ExternalLink, PanelLeftClose,
+  ArrowDownToLine, Copy, Download, Maximize2, Minimize2, ExternalLink, PanelLeftClose,
   Stethoscope,
   Ban,
   ChevronDown,
@@ -206,6 +208,26 @@ export function Dock({ fresh, cleared, restore, request, handled, pop, maximize,
   }, [logs, query, selected]);
   const artifacts = (selected ? [selected] : nodes).flatMap((n) => n.produced_artifacts);
   const rows = filtered[tab] ?? [];
+  const [report, setReport] = useState("");
+  useEffect(() => {
+    if (!report) return;
+    const timer = setTimeout(() => setReport(""), 2500);
+    return () => clearTimeout(timer);
+  }, [report]);
+  const amount = rows.length.toLocaleString() + (rows.length === 1 ? " line" : " lines");
+  async function copyLogs() {
+    try {
+      await navigator.clipboard.writeText(logText(rows));
+      setReport("Copied " + amount);
+    } catch {
+      setReport("Clipboard unavailable");
+    }
+  }
+  function saveLogs() {
+    const kind = ["", "-warnings", "-errors"][tab];
+    download((archivedId ?? "live") + kind + "-log.txt", logText(rows), "text/plain");
+    setReport("Saved " + amount);
+  }
   const virtual = useVirtualizer({
     count: rows.length,
     getScrollElement: () => parent.current,
@@ -268,6 +290,13 @@ export function Dock({ fresh, cleared, restore, request, handled, pop, maximize,
             <button title={follow ? "Follow latest" : "Follow latest · Paused"} aria-label="Follow latest" aria-pressed={follow} onClick={() => setFollow(!follow)}>
               <ArrowDownToLine />
             </button>
+            {report && <small role="status">{report}</small>}
+            <button title="Copy logs" aria-label="Copy logs" disabled={!rows.length} onClick={() => void copyLogs()}>
+              <Copy />
+            </button>
+            <button title="Save log (.txt)" aria-label="Save log (.txt)" disabled={!rows.length} onClick={saveLogs}>
+              <Download />
+            </button>
             <button title="Clear logs from view" aria-label="Clear logs" onClick={clear}>
               <Trash2 />
             </button>
@@ -311,8 +340,8 @@ export function Dock({ fresh, cleared, restore, request, handled, pop, maximize,
                     key={item.key}
                     style={{ transform: `translateY(${item.start}px)` }}
                   >
-                    <time>{line.timestamp.slice(11, 19)}</time>
-                    <b>{line.severity === "warning" ? "WARN" : line.severity.toUpperCase()}</b>
+                    <time dateTime={line.timestamp}>{logTime(line.timestamp)}</time>
+                    <b>{logLevel(line.severity)}</b>
                     <span>{line.node_id ?? "system"}</span>
                     <div>{line.text}</div>
                   </div>

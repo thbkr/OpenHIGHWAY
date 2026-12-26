@@ -34,14 +34,16 @@ const failingCorners = (run: RunRecord) => {
 
 /** The headline for a run that ended in this session. */
 export function runResult(run: RunRecord, stopped = false): RunResult {
-  const flow = run.backend_id === "spice" ? "PVT run" : "Flow";
+  const job = run.backend_id === "spice" ? "PVT run" : "Flow";
+  // A run up to one stage says nothing about the stages after it.
+  const done = run.target_node_id ? `Stage finished (${run.target_node_id})` : job + " finished";
   if (!run.succeeded) return stopped ? { level: "cancelled", text: "Run cancelled" } : { level: "error", text: "Run failed" };
   const wns = run.metrics.digital?.wns_ns;
   if (wns != null && wns < 0)
-    return { level: "warning", text: `${flow} finished · Timing violation (WNS ${+wns.toFixed(3)} ns)` };
+    return { level: "warning", text: `${done} · Timing violation (WNS ${+wns.toFixed(3)} ns)` };
   const corners = failingCorners(run);
-  if (corners) return { level: "warning", text: `${flow} finished · ${corners} failing ${corners === 1 ? "corner" : "corners"}` };
-  return { level: "success", text: flow + " finished" };
+  if (corners) return { level: "warning", text: `${done} · ${corners} failing ${corners === 1 ? "corner" : "corners"}` };
+  return { level: "success", text: done };
 }
 
 /**

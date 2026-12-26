@@ -1,4 +1,5 @@
 import { pathKey } from "./hdl";
+import { projectScope, savedProject } from "./projectFile";
 import type { OpenHighwayClient } from "./transport/client";
 import type { DeepScanResponse, ProjectManifest, RtlScanReport } from "./contracts/protocol";
 
@@ -45,6 +46,28 @@ export function mergeSources(project: ProjectManifest, sources: string[], simula
       next.config = { ...project.config, [project.backend_id === "librelane" ? "CLOCK_PORT" : "clock_port"]: report.suggested_clock_port };
   }
   return { project: next, design, simulation: sim };
+}
+
+/**
+ * The files and folders that Auto-Detect reads for this project, never those of another project in the same
+ * workspace. An empty list stands for the whole workspace. Undefined means that there is nothing to scan yet.
+ */
+export async function detectionPaths(client: Pick<OpenHighwayClient, "listWorkspaceTree" | "readWorkspaceFile">,
+  project: ProjectManifest, projectPath: string, imported: string[] = []) {
+  const entries = await client.listWorkspaceTree();
+  const { dir, nested, neighbors, has } = projectScope(projectPath, entries);
+  const listed = [...new Set([...project.source_files, ...(project.sim_files ?? []), ...imported])];
+  if (!nested && !neighbors.length) return dir ? [dir, ...listed.filter(path => !has(path))] : [];
+  // Loose files next to several project files belong to the project that lists them.
+  const foreign = new Set<string>();
+  for (const path of neighbors) {
+    const other = await client.readWorkspaceFile(path).then(file => savedProject(file.content), () => undefined);
+    if (other && other.id !== project.id)
+      for (const file of [...(other.source_files ?? []), ...(other.sim_files ?? [])]) foreign.add(pathKey(file));
+  }
+  const own = entries.filter(e => !e.is_dir && /\.s?vh?$/i.test(e.path) && has(e.path) && !foreign.has(pathKey(e.path)));
+  const paths = [...new Set([...listed, ...own.map(e => e.path)])];
+  return paths.length ? paths : undefined;
 }
 
 export async function scanProjectTop(client: OpenHighwayClient, project: ProjectManifest, refresh = false) {

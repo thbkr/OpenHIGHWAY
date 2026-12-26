@@ -11,12 +11,14 @@ const equivalents = [
   ["die_area", "DIE_AREA"], ["core_area", "CORE_AREA"],
 ];
 
-function equivalentConfig({ backend_id, config }: ProjectManifest, next: string) {
-  if (![backend_id, next].every(id => id === "orfs" || id === "librelane")) return {};
-  const result: ProjectManifest["config"] = {};
+// The backend being left was edited last, so its shared settings replace the ones from an earlier visit.
+function carryOver({ backend_id, config }: ProjectManifest, next: string, earlier: ProjectManifest["config"] = {}) {
+  const result = { ...earlier };
+  if (![backend_id, next].every(id => id === "orfs" || id === "librelane")) return result;
   for (const pair of equivalents) {
     const [from, to] = backend_id === "orfs" ? pair : [pair[1], pair[0]];
     if (Object.hasOwn(config, from)) result[to] = config[from];
+    else delete result[to];
   }
   return result;
 }
@@ -43,6 +45,6 @@ export function createBackendSwitcher() {
 
     cache.set(project.backend_id, { pdk: project.pdk, config: project.config });
     projects.set(project.id, cache);
-    return { ...project, backend_id: next.id, pdk, config: saved?.config ?? equivalentConfig(project, next.id) };
+    return { ...project, backend_id: next.id, pdk, config: carryOver(project, next.id, saved?.config) };
   };
 }

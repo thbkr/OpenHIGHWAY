@@ -47,6 +47,16 @@ export function useOutdated(client: OpenHighwayClient, project: ProjectManifest,
   return { outdated, refresh };
 }
 
+/**
+ * The design report to show for a run. The project folder holds the report of the newest run,
+ * while an earlier run needs its own archived copy.
+ */
+export function reportSource(runs: RunRecord[], selected: RunRecord | undefined, live: boolean): { runId?: string; missing?: number } {
+  const index = runs.findIndex(run => run.run_id === selected?.run_id);
+  if (index < 0 || (index === runs.length - 1 && !live)) return {};
+  return runs[index].report_snapshot_path ? { runId: runs[index].run_id } : { missing: index + 1 };
+}
+
 export function comparisonRows(runs: RunRecord[], query: string, sort: string) {
   const needle = query.trim().toLowerCase();
   return runs.map((run, i) => ({ run, i })).filter(({ run, i }) => !needle ||

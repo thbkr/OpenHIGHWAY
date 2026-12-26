@@ -1,14 +1,14 @@
 import { friendlyError } from "./friendlyError";
-import { comparisonRows } from "./runSnapshots";
+import { comparisonRows, reportSource } from "./runSnapshots";
 import { Audits, type AuditProps } from "./Audits";
 import { TrrReport } from "./TrrReport";
 import { useOverlays } from "./LayoutSignoff";
 import { timingMarker } from "./signoffCanvas";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
-import { engineering as measurement, measurementUnits } from "./engineering";
+import { engineering as measurement, measurementUnits, power as formatPower } from "./engineering";
 import { runOutcome } from "./flowHistory";
 import { Badge, DigitalTable } from "./DigitalTable";
-import { FormalLec, SignoffTables, StaCorners, Tapeout, type DigitalProps } from "./DigitalSignoff";
+import { FormalLec, SignoffTables, StaCorners, Tapeout, tapeoutRisks, type DigitalProps } from "./DigitalSignoff";
 import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
@@ -60,6 +60,7 @@ export function powerBasis(backend: string, corners?: DesignReport["sta_corners"
 }
 
 function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
+  const [power, powerUnit = "mW"] = formatPower(data.total_power_mw).split(" ");
   const cards = [
     [Box, "Synth Cell Area (µm²)", fmt(data.synth_area_um2), "", "purple"],
     [Cpu, "Instances", fmt(data.instance_count, 0), "", "blue"],
@@ -74,7 +75,7 @@ function Summary({ data, backend }: { data: DigitalMetrics; backend: string }) {
       data.wns_ns == null || data.tns_ns == null ? "" : data.wns_ns < 0 || data.tns_ns < 0 ? "red" : "green",
     ],
     [Gauge, "Fmax", fmt(data.fmax_mhz, 1), "MHz", "cyan"],
-    [Zap, "Total power", fmt(data.total_power_mw, 1), "mW", "amber"],
+    [Zap, "Total power", power, powerUnit, "amber"],
   ] as const;
   const synthOnly = hasSynthesis(data) && [data.die_area_um2, data.utilization_pct, data.wns_ns,
     data.tns_ns, data.fmax_mhz, data.total_power_mw].every(n => n == null);
@@ -346,7 +347,7 @@ export function Dashboard({
   analog,
   documentId,
   project, locked, lec, progress, command, openReport,
-  reportRevision,
+  reportRevision, partial,
   runs, outcomes, activeRun,
   metrics,
   selected,
@@ -358,6 +359,8 @@ export function Dashboard({
   synthReady: boolean;
   gdsReady: boolean;
   outdated: boolean;
+  /** The stage at which the latest run stopped, when it was not a full run. */
+  partial?: string;
   restore: (record: RunRecord) => void;
   sources: () => void;
   run: () => void;
@@ -384,6 +387,7 @@ export function Dashboard({
   const [pvt, setPvt] = useState(analog);
   const [details, showReport] = useState(false);
   const unitFor = measurementUnits(project.analog_setup);
+  const source = reportSource(runs, selected, live);
   const [sta, setSta] = useState<DesignReport["sta_corners"]>();
   const [reportError, failReport] = useState("");
   useEffect(() => {
@@ -391,16 +395,16 @@ export function Dashboard({
     let active = true;
     setSta(undefined);
     failReport("");
-    client.getDesignReport(projectId).then(
+    client.getDesignReport(projectId, source.runId).then(
       report => { if (active) setSta(report.sta_corners ?? []); },
       e => { if (active) failReport(friendlyError(e)); },
     );
     return () => { active = false; };
-  }, [client, projectId, pvt, analog, live, reportRevision]);
-  if (details && digital) return <ReportPanel client={client} projectId={projectId}
+  }, [client, projectId, source.runId, pvt, analog, live, reportRevision]);
+  const index = runs.findIndex((r) => r.run_id === selected?.run_id);
+  if (details && digital) return <ReportPanel client={client} projectId={projectId} source={source} run={index + 1}
     probe={probe} revision={reportRevision} live={live} back={() => showReport(false)} />;
   const audits = digital && <Audits key={reportRevision} {...{ project, client, locked, jump, generate }} />;
-  const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const latest = selected === activeRun;
   const missing = !live && !activeRun;
@@ -415,6 +419,18 @@ export function Dashboard({
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
   const rows = comparisonRows(runs, filter, sort);
+  function rowKey(e: React.KeyboardEvent<HTMLTableRowElement>, i: number) {
+    const row = e.currentTarget;
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      e.preventDefault();
+      const next = e.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+      (next as HTMLElement | null)?.focus();
+    } else if ((e.key === "Enter" || e.key === " ") && e.target === row) {
+      // The buttons inside the row handle these keys themselves.
+      e.preventDefault();
+      select(i);
+    }
+  }
   const count = !pvt ? runs.length : analog ? corners.length : sta?.length ?? 0;
   return (
     <div className={analog ? "dashboard analog" : compact ? "dashboard compact" : "dashboard"}>
@@ -449,7 +465,7 @@ export function Dashboard({
         {digital && <button className="report-link" onClick={() => showReport(true)}>
           <FileChartColumn />Design Report
         </button>}
-        {digital && <Tapeout enabled={gdsReady} {...{ project, client, locked }} />}
+        {digital && <Tapeout enabled={gdsReady} risks={tapeoutRisks(outdated, partial)} {...{ project, client, locked }} />}
         <TrrReport {...{ project, client, locked }} />
         {client.mode === "mock" && <small>Sample data</small>}
         {!analog && (
@@ -541,7 +557,8 @@ export function Dashboard({
           </small>
         </div>
         {pvt && !analog ? <>
-          <h3>Multi-Corner STA · Latest project artifacts</h3>
+          <h3>Multi-Corner STA · {source.runId ? "Run #" + (index + 1) : "Latest project artifacts"}</h3>
+          {source.missing && <ReportNotice run={source.missing} />}
           {reportError ? <p className="amber">STA corners unavailable · {reportError}</p>
             : sta ? <StaCorners corners={sta} /> : <p role="status">Reading STA corners…</p>}
         </> : <div className="table-wrap">
@@ -562,7 +579,7 @@ export function Dashboard({
                     "WNS (ns)",
                     "TNS (ns)",
                     "Fmax (MHz)",
-                    "Power (mW)",
+                    "Power",
                     "Status",
                   ].map((t) => (
                     <th key={t}>{t}</th>
@@ -577,9 +594,10 @@ export function Dashboard({
                     const violations = checks.some(([, key]) => (d[key] ?? 0) > 0) ||
                       (d.wns_ns ?? 0) < 0 || (d.hold_wns_ns ?? 0) < 0;
                     return (
-                      <tr key={run_id} className={index === i ? "current" : ""} onClick={() => select(i)}>
+                      <tr key={run_id} className={index === i ? "current" : ""} aria-current={index === i || undefined}
+                        tabIndex={0} onKeyDown={e => rowKey(e, i)} onClick={() => select(i)}>
                         <td>
-                          <button title={run_id}>
+                          <button title={run_id} tabIndex={-1}>
                             #{i + 1}
                           </button>
                         </td>
@@ -606,7 +624,7 @@ export function Dashboard({
                         </td>
                         <td>{fmt(d.tns_ns)}</td>
                         <td>{fmt(d.fmax_mhz, 1)}</td>
-                        <td>{fmt(d.total_power_mw, 1)}</td>
+                        <td>{formatPower(d.total_power_mw)}</td>
                         <td>
                           {cancelled ? <Badge status="Cancelled" /> : succeeded && violations ? (
                             <span className="amber"><TriangleAlert /> Warning</span>
@@ -631,7 +649,16 @@ export function Dashboard({
   );
 }
 
-function ReportPanel({ client, projectId, revision, live, back, probe }: {
+function ReportNotice({ run }: { run: number }) {
+  return <p className="pdk-notice amber" role="status">
+    <TriangleAlert />Showing latest project report — no archived report for Run #{run}
+  </p>;
+}
+
+function ReportPanel({ client, projectId, source, run, revision, live, back, probe }: {
+  source: ReturnType<typeof reportSource>;
+  /** The number of the run under review, from 1. */
+  run: number;
   probe: (marker: SignoffOverlayMarker) => void;
   client: OpenHighwayClient;
   projectId: string;
@@ -647,17 +674,19 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
     let active = true;
     fail("");
     setReport(undefined);
-    client.getDesignReport(projectId).then(
+    client.getDesignReport(projectId, source.runId).then(
       data => { if (active) setReport(data); },
       e => { if (active) fail(friendlyError(e)); },
     );
     return () => { active = false; };
-  }, [client, projectId, revision, live, retry]);
+  }, [client, projectId, source.runId, revision, live, retry]);
 
   const overlays = useOverlays(client, projectId, retry + revision);
   const paths = report?.critical_paths.slice(0, limit || undefined) ?? [];
-  const probes = paths.map(path => timingMarker(path, overlays.data?.markers ?? []));
-  const violations = overlays.data?.markers.filter(m => m.kind === "drc_violation" || m.kind === "antenna_violation");
+  // The markers belong to the latest layout, so an archived report must not point at them.
+  const markers = source.runId ? [] : overlays.data?.markers ?? [];
+  const probes = paths.map(path => timingMarker(path, markers));
+  const violations = markers.filter(m => m.kind === "drc_violation" || m.kind === "antenna_violation");
   const hasCorners = report?.critical_paths.some(p => !!p.corner);
   const power = report?.power;
   const parts = [
@@ -671,15 +700,16 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
     <div className="strip">
       <button onClick={back}><ArrowLeft />Run overview</button>
       <h2>Design Report</h2>
-      <small>Latest project artifacts{report && " · " + report.backend_id}{report?.stage && " / " + report.stage}</small>
+      <small>{source.runId ? "Run #" + run + " · Archived report" : "Latest project artifacts"}{report && " · " + report.backend_id}{report?.stage && " / " + report.stage}</small>
       {client.mode === "mock" && <small>Sample data</small>}
       <button className="push" title="Refresh report" onClick={() => refresh(n => n + 1)}><RefreshCw /></button>
     </div>
+    {source.missing && <ReportNotice run={source.missing} />}
     {error && <div className="error" role="alert">{error}</div>}
     {!report && !error && <p role="status">Reading reports…</p>}
     {report && <>
       <section className="panel power-report">
-        <h3>Power Breakdown <code className="push">{fmt(total, 3)} mW</code></h3>
+        <h3>Power Breakdown <code className="push">{formatPower(total)}</code></h3>
         {power ? <>
           <small className="power-basis">{powerBasis(report.backend_id, report.sta_corners, total)}</small>
           <div className="power-bar">
@@ -688,7 +718,7 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
           </div>
           <div className="power-labels">
             {parts.map(([label, value, color]) => <span key={label}>
-              <b style={{ color }}>{label}</b> {fmt(value, 3)} mW
+              <b style={{ color }}>{label}</b> {formatPower(value)}
               {value != null && sum > 0 && <small> · {fmt(100 * value / sum, 1)}%</small>}
             </span>)}
           </div>
@@ -715,8 +745,8 @@ function ReportPanel({ client, projectId, revision, live, back, probe }: {
             fmt(p.arrival_ns, 3), fmt(p.required_ns, 3), p.logic_levels,
           ])} /> : <p>No timing paths available.</p>}
       </section>
-      {overlays.error && <small className="amber">Layout markers unavailable · {overlays.error}</small>}
-      {!!violations?.length && <section className="panel">
+      {!source.runId && overlays.error && <small className="amber">Layout markers unavailable · {overlays.error}</small>}
+      {!!violations.length && <section className="panel">
         <h3 className="panel-title">Signoff Overlays</h3>
         <DigitalTable title="Signoff Overlays" columns={["Marker", "Severity", "Rule", "Details"]}
           onRowClick={i => probe(violations[i])} rows={violations.map(m => [

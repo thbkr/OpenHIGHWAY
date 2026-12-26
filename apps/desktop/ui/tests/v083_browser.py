@@ -98,6 +98,7 @@ def overlays(page):
       };
     }""", mock_asset)
     click(page, "Layout")
+    page.get_by_label("Timing Paths", exact=True).check()
     page.wait_for_function("draws > 0 && texts.includes('5')")
     page.wait_for_timeout(240)
     baseline = page.evaluate("framesSent.length")

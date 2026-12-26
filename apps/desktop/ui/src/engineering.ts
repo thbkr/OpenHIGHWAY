@@ -7,6 +7,11 @@ export function measurementUnits(setup?: AnalogSetupConfig | null) {
   return (name: string, fallback?: string | null) => units.get(name.toLowerCase()) || fallback || "";
 }
 
+/** Power with three significant digits, such as 61 µW, 850 nW or 1.24 mW. */
+export function power(mw?: number | null) {
+  return engineering(mw == null ? mw : +mw.toPrecision(3), "mW");
+}
+
 export function engineering(value?: number | null, unit = "") {
   if (value == null || !Number.isFinite(value)) return "—";
   // Convert prefixed inputs (such as power_mw) before choosing a display scale.

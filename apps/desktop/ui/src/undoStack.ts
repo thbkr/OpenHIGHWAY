@@ -28,23 +28,14 @@ export function undoKey(e: Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "
   if (key === "y" && !e.shiftKey) return "redo";
 }
 
-// Only the slices these editors change. Undo must never revert a source list or
-// an execution target edited elsewhere in the meantime.
-type Slice = Pick<ProjectManifest, "macros" | "floorplan"> & { bounds: Record<string, unknown> };
-const boundKeys = ["die_area", "core_area", "DIE_AREA", "CORE_AREA"];
+// Only the slices these editors own. Undo must never revert Flow Config, a source
+// list or an execution target edited elsewhere in the meantime.
+type Slice = Pick<ProjectManifest, "macros" | "floorplan">;
 
-function slice(project: ProjectManifest): Slice {
-  return { macros: project.macros, floorplan: project.floorplan,
-    bounds: Object.fromEntries(boundKeys.filter(k => k in project.config).map(k => [k, project.config[k]])) };
-}
+const slice = ({ macros, floorplan }: ProjectManifest): Slice => ({ macros, floorplan });
 
-export function restore(project: ProjectManifest, { macros, floorplan, bounds }: Slice): ProjectManifest {
-  const config = { ...project.config };
-  for (const key of boundKeys) {
-    if (key in bounds) config[key] = bounds[key];
-    else delete config[key];
-  }
-  return { ...project, macros, floorplan, config };
+export function restore(project: ProjectManifest, { macros, floorplan }: Slice): ProjectManifest {
+  return { ...project, macros, floorplan };
 }
 
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
@@ -66,14 +57,15 @@ export function useUndo(project: ProjectManifest, update: (project: ProjectManif
     notify("");
   }, [scope]);
 
-  /** Apply an edit. A removal passes a notice, which offers an immediate Undo. */
-  function edit(next: ProjectManifest, removed = "") {
+  /** Apply an edit. A removal passes a notice, which offers an immediate Undo. A held key continues the last step. */
+  function edit(next: ProjectManifest, removed = "", held = false) {
     const before = slice(project);
     if (!same(before, slice(next))) {
       const field = document.activeElement;
       const text = !removed && field?.matches("input:not([type=checkbox]),textarea") ? field : null;
       const now = Date.now();
-      const merge = !!text && typing.current.field === text && now - typing.current.at < 1000 && history.past.length > 0;
+      const merge = history.past.length > 0 &&
+        (held || (!!text && typing.current.field === text && now - typing.current.at < 1000));
       typing.current = { field: text, at: now };
       if (!merge) setHistory(prev => record(prev, before));
       else setHistory(prev => ({ ...prev, future: [] }));

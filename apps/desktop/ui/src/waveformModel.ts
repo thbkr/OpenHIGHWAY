@@ -6,19 +6,41 @@ export function constant(signal: Signal) {
   return signal.kind === "other" || /_pkg(?:\.|$)/i.test(signal.scope);
 }
 
+export const signalLabel = ({ scope, name }: Signal) => scope ? scope + "." + name : name;
+
+/** Signals of every module whose full name contains all words of the query. */
+export function findSignals(signals: Signal[], query: string, hide: boolean) {
+  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+  return signals.filter(signal => {
+    if (hide && constant(signal)) return false;
+    const label = signalLabel(signal).toLowerCase();
+    return words.every(word => label.includes(word));
+  });
+}
+
+const outputName = /(?:^|_)(?:o|out|output|dout|q|count|cnt|counter|sum|result|done)(?:_|\d|$)/;
+
 export function initialSignals(signals: Signal[], top: string) {
   const eligible = signals.filter(signal => !constant(signal));
   const scopes = [...new Set(eligible.map(s => s.scope))];
   const dut = scopes.find(scope => /(?:^|\.)(?:u_?)?dut(?:_|$)/i.test(scope.split(".").at(-1)!))
     ?? scopes.find(scope => scope.split(".").at(-1) === top);
+  // "count[7:0]" in the testbench and "count" in the design are the same net.
+  const leaf = (signal: Signal) => signal.name.replace(/\s*\[\d+:\d+\]$/, "").toLowerCase();
   const primary = dut ?? scopes.find(s => /(^|\.)tb[_\w]*$/i.test(s)) ?? scopes[0] ?? "";
+  const outside = new Set(eligible.filter(s => primary.startsWith(s.scope + ".")).map(leaf));
+  // Waveforms do not record port directions. A register that is also visible outside drives an output.
+  const output = (signal: Signal) => signal.domain !== "analog" && signal.scope === primary &&
+    (outputName.test(leaf(signal)) || (signal.kind === "reg" && outside.has(leaf(signal))));
   const rank = (signal: Signal) => {
     const preferred = signal.scope === primary ? 0 : primary.startsWith(signal.scope + ".") ? 1 : 2;
     const clock = /(?:^|_)(?:[phs]?clk|clock)(?:_|$)/i.test(signal.name);
     const reset = /(?:^|_)(?:rst|reset)n?(?:_|$)/i.test(signal.name);
-    return (clock ? 0 : reset ? 3 : 6) + preferred;
+    return clock ? preferred : reset ? 3 + preferred : output(signal) ? 6 : 7 + preferred;
   };
-  const ranked = eligible.sort((a, b) => rank(a) - rank(b));
+  const seen = new Set<string>();
+  const ranked = eligible.sort((a, b) => rank(a) - rank(b))
+    .filter(signal => !seen.has(leaf(signal)) && !!seen.add(leaf(signal)));
   // Reserve room for data when reset trees expose many copies of the same control.
   const resets = ranked.filter(s => rank(s) >= 3 && rank(s) < 6);
   const deferred = new Set(resets.slice(2));
