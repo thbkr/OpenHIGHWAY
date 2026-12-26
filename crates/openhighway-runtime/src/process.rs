@@ -14,6 +14,9 @@ use crate::{ExecOutput, ExecRequest, hide_console_window};
 
 /// How long a cancelled process tree gets to exit after SIGTERM before SIGKILL.
 const TERMINATE_GRACE: Duration = Duration::from_secs(5);
+/// How long to wait for the processes to end after SIGKILL, which takes them a moment.
+#[cfg(unix)]
+const KILL_GRACE: Duration = Duration::from_secs(1);
 
 /// A running child whose stdout/stderr are forwarded line by line to a log channel.
 ///
@@ -99,6 +102,7 @@ impl StreamedProcess {
         self.signal_group(true);
         let _ = self.child.start_kill();
         let _ = self.child.wait().await;
+        self.group_ended().await;
         self.pgid = None;
         // Forward whatever was already buffered, but never hang on an inherited pipe.
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
@@ -121,6 +125,26 @@ impl StreamedProcess {
 
     #[cfg(not(unix))]
     fn signal_group(&self, _force: bool) {}
+
+    /// Waits until no process of the group is left. Only the group leader is a child of ours, so there is
+    /// nothing else that tells when the others have ended.
+    #[cfg(unix)]
+    async fn group_ended(&self) {
+        let Some(pgid) = self.pgid.and_then(|p| i32::try_from(p).ok()) else {
+            return;
+        };
+        let ended = async {
+            // SAFETY: plain syscall without memory access, and signal 0 does nothing.
+            while unsafe { libc::kill(-pgid, 0) } == 0 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        };
+        // Zombies count as well. In a container without an init process, nobody may ever reap them.
+        let _ = tokio::time::timeout(KILL_GRACE, ended).await;
+    }
+
+    #[cfg(not(unix))]
+    async fn group_ended(&self) {}
 }
 
 impl Drop for StreamedProcess {
