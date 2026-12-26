@@ -199,6 +199,112 @@ fn the_active_backend_does_not_matter_to_the_other_checks() {
     assert_eq!(of("orfs"), of("spice"));
 }
 
+/// Chooses another backend like the UI, which keeps the settings of the one before.
+fn switch(project: &mut ProjectManifest, backend_id: &str, pdk: &str) {
+    let settings = project.backend_configs.remove(backend_id);
+    let before = std::mem::replace(&mut project.config, settings.unwrap_or_default());
+    let id = std::mem::replace(&mut project.backend_id, backend_id.into());
+    project.backend_configs.insert(id, before);
+    project.pdk = pdk.into();
+}
+
+#[test]
+fn settings_of_other_backends_do_not_matter() {
+    let fixture = Fixture::new();
+    for active in ["orfs", "spice", "librelane"] {
+        let project = converter(&fixture, active);
+        let kept = json!({
+            "orfs": {"core_utilization": 55, "custom_sdc_file": "other.sdc"},
+            "librelane": {"FP_CORE_UTIL": 45},
+        });
+        let keep = |project: &mut Value| project["backend_configs"] = kept.clone();
+        assert_eq!(changes(&fixture, &project, keep), [false; 3], "{active}");
+    }
+    // An old copy of the settings that are in use.
+    let project = converter(&fixture, "spice");
+    let keep = |project: &mut Value| {
+        project["cosim_setup"]["vdd_v"] = Value::Null;
+        project["backend_configs"] = json!({"spice": {"corners": "ss_125c", "vdd_v": 1.2}});
+    };
+    let unset = |project: &mut Value| project["cosim_setup"]["vdd_v"] = Value::Null;
+    assert_eq!(changes(&fixture, &project, keep), [false; 3]);
+    assert_eq!(changes(&fixture, &project, unset), [false; 3]);
+}
+
+#[test]
+fn choosing_another_backend_and_coming_back_changes_nothing() {
+    let fixture = Fixture::new();
+    let of = |project: &ProjectManifest| {
+        let project = project.clone();
+        fingerprint_now(&fixture.root, &FingerprintRequest { project }).unwrap()
+    };
+    let mut project = converter(&fixture, "orfs");
+    project.config.remove("corners");
+    // The supply is a setting of the analog backend then.
+    project.cosim_setup.as_mut().unwrap().vdd_v = None;
+    let analog = [("vdd_v", json!(1.2)), ("corners", json!("ss_125c"))];
+    let analog = analog.map(|(key, value)| (key.to_string(), value));
+    project
+        .backend_configs
+        .insert("spice".into(), analog.into());
+
+    let layout = of(&project);
+    switch(&mut project, "spice", "sky130A");
+    assert_eq!(project.config["vdd_v"], 1.2);
+    let simulation = of(&project);
+    assert_ne!(layout.sources_fingerprint, simulation.sources_fingerprint);
+    // They do not depend on the active backend.
+    let checks = |of: &FingerprintResponse| {
+        let (verify, cosim) = (&of.analog_verify_fingerprint, &of.cosim_fingerprint);
+        [verify.clone().unwrap(), cosim.clone().unwrap()]
+    };
+    assert_eq!(checks(&layout), checks(&simulation));
+
+    // Also after the project was saved and opened again in between.
+    let store = fixture.store(ProjectScope::Workspace);
+    let saved = store.save_as("soc.ohw", project).unwrap();
+    let mut project = store.open(&saved.path).unwrap().project;
+    switch(&mut project, "orfs", "sky130hd");
+    assert_eq!(project.config["core_utilization"], 30);
+    assert_eq!(of(&project), layout);
+    switch(&mut project, "spice", "sky130A");
+    assert_eq!(of(&project), simulation);
+    // The circuits of the co-simulation run with the supply of the analog backend.
+    let supply = project.config.insert("vdd_v".into(), json!(1.5));
+    assert_eq!(supply, Some(json!(1.2)));
+    assert_ne!(of(&project).cosim_fingerprint, simulation.cosim_fingerprint);
+}
+
+#[test]
+fn settings_of_other_backends_stay_in_the_project_file() {
+    let fixture = Fixture::new();
+    let store = fixture.store(ProjectScope::Workspace);
+    let created = store.create_from_template("counter_sky130_orfs", "chip", "Chip");
+    let created = created.unwrap();
+    let text = std::fs::read_to_string(fixture.root.join(&created.path)).unwrap();
+    assert!(!text.contains("backend_configs"), "{text}");
+
+    let mut project = created.project;
+    let digital = project.config.clone();
+    switch(&mut project, "spice", "sky130A");
+    project.config.insert("vdd_v".into(), json!(1.2));
+    switch(&mut project, "orfs", "sky130hd");
+    assert_eq!(project.config, digital);
+    let kept = project.backend_configs.clone();
+    assert_eq!(kept["spice"]["vdd_v"], 1.2);
+    // Over the same file, and as a copy.
+    let path = &created.path;
+    let hash = store.save(path, project.clone(), None).unwrap().file_hash;
+    let hash = hash.as_deref();
+    store.save(path, project.clone(), hash).unwrap();
+    let copy = store.save_as("copy/chip", project).unwrap();
+    for path in [path, &copy.path] {
+        let opened = store.open(path).unwrap().project;
+        assert_eq!(opened.backend_configs, kept, "{path}");
+        assert_eq!(opened.config, digital, "{path}");
+    }
+}
+
 #[test]
 fn projects_without_analog_circuits_have_one_fingerprint() {
     let fixture = Fixture::new();

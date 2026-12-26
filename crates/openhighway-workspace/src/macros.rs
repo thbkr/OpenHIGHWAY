@@ -61,12 +61,11 @@ fn preference(corner: &str) -> (bool, bool, std::cmp::Reverse<u32>) {
     (!is_typical, !is_warm, voltage)
 }
 
-/// Macros that have several supplies name the main one shortly, such as `VDD!` beside `VDDARRAY!`.
+/// The main supply is the first one, such as `VDD!` before `VDDARRAY!`.
 fn power(info: &MacroLefInfo) -> Option<MacroPowerConfig> {
-    let main = |pins: &[String]| pins.iter().min_by_key(|pin| pin.len()).cloned();
     Some(MacroPowerConfig {
-        vdd_pin: main(&info.power_pins)?,
-        gnd_pin: main(&info.ground_pins)?,
+        vdd_pin: info.power_pins.first()?.clone(),
+        gnd_pin: info.ground_pins.first()?.clone(),
         connect_pdn: true,
     })
 }

@@ -2,6 +2,10 @@
 //!
 //! Each kind of result has a fingerprint of its own, so that a change of the analog circuit says nothing
 //! about the layout of the digital design, and the other way round.
+//!
+//! Of the settings, only those of the active backend count (`config`). What the others had when they were
+//! active (`backend_configs`) is no input of its results, so choosing another backend and coming back does
+//! not make them outdated.
 
 use openhighway_core::{
     AnalogAnalysisSpec, AnalogSetupConfig, AnalogSimView, DesignDomain, ExecutionTargetConfig,
@@ -90,6 +94,8 @@ pub fn fingerprint_now(
 /// - Digital backends: the top module, the PDK, the backend, its settings, the sources except circuits, the
 ///   macros and the floorplan.
 /// - `spice`: the top cell, the PDK, the settings of the backend, the circuits, and the analyses.
+///
+/// Settings that are kept for the other backends make no difference.
 ///
 /// Files that cannot be read count as missing. Blocking: macros may be large.
 pub fn sources_fingerprint(workspace_root: &Path, project: &ProjectManifest) -> Result<String> {
@@ -261,7 +267,7 @@ fn complete(setup: &MixedSignalCosimSetup, project: &ProjectManifest) -> MixedSi
             *name = name.trim().into();
         }
     }
-    let supply = project.config.get("vdd_v").and_then(Value::as_f64);
+    let supply = analog_setting(project, "vdd_v").and_then(Value::as_f64);
     setup
         .vdd_v
         .get_or_insert(supply.unwrap_or(DEFAULT_SUPPLY_V));
@@ -277,6 +283,15 @@ fn complete(setup: &MixedSignalCosimSetup, project: &ProjectManifest) -> MixedSi
         setup.tran_stop_ns.get_or_insert(stop);
     }
     setup
+}
+
+/// A setting of the analog backend, whichever backend is active: some checks of circuits do not depend on
+/// it. A digital backend may still have settings of circuits from before each backend had its own.
+pub fn analog_setting<'a>(project: &'a ProjectManifest, key: &str) -> Option<&'a Value> {
+    let own = project.backend_configs.get(ANALOG_BACKEND);
+    let own = own.filter(|_| project.backend_id != ANALOG_BACKEND);
+    own.and_then(|settings| settings.get(key))
+        .or_else(|| project.config.get(key))
 }
 
 /// Those of the settings that a backend knows.

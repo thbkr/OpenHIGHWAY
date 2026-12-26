@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::iter::Peekable;
 
 use crate::Workspace;
+use crate::supply::{is_bulk, is_main_ground, is_main_power, is_metal_layer, sort_supply_pins};
 
 /// Lower-left and upper-right corner in µm.
 type Area = [f64; 4];
@@ -141,25 +142,33 @@ enum PinUse {
     Other,
 }
 
-/// Usual names of supply pins, for files that do not tell what a pin is for.
-const POWER_NAMES: [&str; 4] = ["vccd1", "VPWR", "VDD", "VDDCE"];
-const GROUND_NAMES: [&str; 4] = ["vssd1", "VGND", "VSS", "VSSE"];
+/// What a macro has at a pin.
+struct Supply {
+    pin_use: PinUse,
+    /// Whether it has a shape on a layer for wires.
+    has_metal: bool,
+}
 
-/// The pins with a use in the order of the file. If there are none, those with one of the names, in the
-/// order of the names.
-fn supply_pins(pins: &[(&str, PinUse)], wanted: PinUse, names: &[&str]) -> Vec<String> {
-    let declared = pins.iter().filter(|(_, pin_use)| *pin_use == wanted);
-    let declared: Vec<String> = declared.map(|(name, _)| name.to_string()).collect();
-    if !declared.is_empty() {
-        return declared;
-    }
-    let others = pins.iter().filter(|(_, pin_use)| *pin_use == PinUse::Other);
-    let others: Vec<&str> = others.map(|(name, _)| *name).collect();
-    let named = |name: &&str| {
-        let found = others.iter().find(|pin| pin.eq_ignore_ascii_case(name));
-        found.map(|pin| pin.to_string())
+/// The pins with a use, the best one for a power grid first. If there are none, or only connections of
+/// wells, also those with a usual name.
+fn supply_pins(
+    pins: &[(&str, Supply)],
+    wanted: PinUse,
+    is_main: impl Fn(&str) -> bool,
+) -> Vec<String> {
+    let names = |pin_use: PinUse| {
+        let pins = pins.iter().filter(move |(_, pin)| pin.pin_use == pin_use);
+        pins.map(|(name, _)| name.to_string())
     };
-    names.iter().filter_map(named).collect()
+    let mut found: Vec<String> = names(wanted).collect();
+    if found.iter().all(|name| is_bulk(name)) {
+        found.extend(names(PinUse::Other).filter(|name| is_main(name)));
+    }
+    sort_supply_pins(&mut found, |name| {
+        let pin = pins.iter().find(|(pin, _)| *pin == name);
+        pin.is_some_and(|(_, pin)| pin.has_metal)
+    });
+    found
 }
 
 /// Words and semicolons, without comments, and the line of each.
@@ -202,6 +211,8 @@ struct Reader<'a> {
     is_collecting: bool,
     /// Pin, layer and area of shapes, relative to the origin of the macro.
     collected: Vec<(&'a str, &'a str, Area)>,
+    /// Whether the current pin has a shape on a layer for wires.
+    has_metal: bool,
 }
 
 impl<'a> Reader<'a> {
@@ -215,6 +226,7 @@ impl<'a> Reader<'a> {
             tokens: tokens.peekable(),
             is_collecting: false,
             collected: vec![],
+            has_metal: false,
         }
     }
 
@@ -309,7 +321,7 @@ impl<'a> Reader<'a> {
         let name = self.word(line)?;
         let (mut size, mut origin, mut class_name) = (None, [0.0; 2], None);
         let mut pins: Vec<MacroPinGeometry> = Vec::new();
-        let mut uses = Vec::new();
+        let mut supplies = Vec::new();
         loop {
             let (line, keyword) = self
                 .keyword()
@@ -328,9 +340,9 @@ impl<'a> Reader<'a> {
                 "ORIGIN" => origin = numbers(&self.statement(), line)?,
                 "SIZE" => size = Some(self.size(line)?),
                 "PIN" => {
-                    let (pin, pin_use) = self.read_pin(line)?;
+                    let (pin, supply) = self.read_pin(line)?;
                     pins.push(pin);
-                    uses.push(pin_use);
+                    supplies.push(supply);
                 }
                 // They end with a plain `END`.
                 "OBS" | "DENSITY" => {
@@ -349,10 +361,10 @@ impl<'a> Reader<'a> {
                 *side = rounded(*side + origin[i % 2]);
             }
         }
-        let supplies: Vec<(&str, PinUse)> =
-            pins.iter().map(|p| p.name.as_str()).zip(uses).collect();
-        let power_pins = supply_pins(&supplies, PinUse::Power, &POWER_NAMES);
-        let ground_pins = supply_pins(&supplies, PinUse::Ground, &GROUND_NAMES);
+        let names = pins.iter().map(|pin| pin.name.as_str());
+        let supplies: Vec<(&str, Supply)> = names.zip(supplies).collect();
+        let power_pins = supply_pins(&supplies, PinUse::Power, is_main_power);
+        let ground_pins = supply_pins(&supplies, PinUse::Ground, is_main_ground);
         Ok(MacroLefInfo {
             lef_path: String::new(),
             macro_name: name.into(),
@@ -365,8 +377,9 @@ impl<'a> Reader<'a> {
         })
     }
 
-    fn read_pin(&mut self, line: usize) -> Parsed<(MacroPinGeometry, PinUse)> {
+    fn read_pin(&mut self, line: usize) -> Parsed<(MacroPinGeometry, Supply)> {
         let mut pin_use = PinUse::Other;
+        self.has_metal = false;
         let name = self.word(line)?;
         let mut pin = MacroPinGeometry {
             name: name.into(),
@@ -387,7 +400,8 @@ impl<'a> Reader<'a> {
                             pin.name
                         ));
                     }
-                    return Ok((pin, pin_use));
+                    let has_metal = self.has_metal;
+                    return Ok((pin, Supply { pin_use, has_metal }));
                 }
                 // `OUTPUT TRISTATE` has two words.
                 "DIRECTION" => pin.direction = Some(self.statement().join(" ").to_uppercase()),
@@ -439,6 +453,7 @@ impl<'a> Reader<'a> {
             if layer.is_none() {
                 layer = current.map(String::from);
             }
+            self.has_metal |= current.is_some_and(is_metal_layer);
             if let Some(layer) = current.filter(|_| self.is_collecting) {
                 self.collected.push((pin, layer, shape));
             }

@@ -44,6 +44,7 @@ mod recent;
 mod regressions;
 mod reveal;
 mod snapshots;
+mod supply;
 mod sweeps;
 mod templates;
 mod viewer;
@@ -54,7 +55,7 @@ pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
 pub use fingerprint::{
-    ANALOG_SETTINGS, FingerprintRequest, FingerprintResponse, SHARED_SETTINGS,
+    ANALOG_SETTINGS, FingerprintRequest, FingerprintResponse, SHARED_SETTINGS, analog_setting,
     analog_verify_fingerprint, cosim_fingerprint, fingerprint_now, rtl_inputs, sources_fingerprint,
 };
 pub use history::{append_run, load_runs, set_lvs_errors};
@@ -74,6 +75,7 @@ pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;
 pub use snapshots::{load_report_snapshot, save_layout_snapshot, save_report_snapshot};
+pub use supply::{is_metal_layer, sort_supply_pins};
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::{external_viewers, open_viewer};

@@ -208,7 +208,7 @@ fn finds_supply_pins() {
         assert_eq!(found.0, power, "{pins:?}");
         assert_eq!(found.1, ground, "{pins:?}");
     };
-    // Whatever their names are, in the order of the file.
+    // Whatever their names are. The main one comes first.
     let shape = "PORT\n LAYER m4 ;\n RECT 0 0 1 1 ;\n END\n USE power ;";
     check(
         &[
@@ -219,7 +219,7 @@ fn finds_supply_pins() {
             // Not one of them, as the file tells which are.
             ("VPWR", "DIRECTION INPUT ;"),
         ],
-        &["VDDARRAY!", "VDD!"],
+        &["VDD!", "VDDARRAY!"],
         &["VSS!"],
     );
     // By name, if the file does not tell. The first ones are the most usual.
@@ -233,6 +233,30 @@ fn finds_supply_pins() {
         &[("VSSE", ""), ("VDDCE", ""), ("VDD", "USE SIGNAL ;")],
         &["VDD", "VDDCE"],
         &["VSSE"],
+    );
+    // Connections of wells are the last choice, even if only they are told to be supplies.
+    let on = |layer: &str| format!("PORT\n LAYER {layer} ;\n RECT 0 0 1 1 ;\n END\n");
+    let (well, metal) = (on("nwell") + "USE POWER ;", on("nwell") + &on("met4"));
+    let (substrate, power) = (on("pwell") + "USE GROUND ;", metal.clone() + "USE POWER ;");
+    check(
+        &[
+            ("VPB", &well),
+            ("VNB", &substrate),
+            ("VPWR", &power),
+            ("VGND", "USE GROUND ;"),
+        ],
+        &["VPWR", "VPB"],
+        &["VGND", "VNB"],
+    );
+    check(
+        &[
+            ("VPB", &well),
+            ("VNB", &substrate),
+            ("VPWR", &metal),
+            ("VGND", &metal),
+        ],
+        &["VPWR", "VPB"],
+        &["VGND", "VNB"],
     );
     // Only one of the two is told.
     check(
