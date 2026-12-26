@@ -167,3 +167,26 @@ fn nothing_is_suggested_without_a_reason() {
     assert_eq!(with("wire x; dff u (.d(out), .q(x));"), None);
     assert!(with("reg [9:0] s; always @(posedge clk) s <= {s, out};").is_some());
 }
+
+/// At 40%, the floorplan of ORFS fails for the counter of the project template.
+#[test]
+fn the_counter_of_the_template_is_too_small_for_the_default_utilization() {
+    let dir = Dir::new("template");
+    let counter = include_str!("../../openhighway-workspace/src/templates/counter/counter.v");
+    dir.write("counter.v", counter);
+    let is_warned = |config: Value| {
+        let checked = dir.preflight(json!({
+            "domain": "digital", "top_module": "counter", "source_files": ["counter.v"],
+            "macros": [], "config": config,
+        }));
+        let mut issues = checked.issues.iter();
+        issues.any(|issue| issue.code == "small_design_utilization")
+    };
+    assert!(is_warned(json!({ "clock_port": "clk" })));
+    assert!(is_warned(
+        json!({ "clock_port": "clk", "core_utilization": 40 })
+    ));
+    assert!(!is_warned(
+        json!({ "clock_port": "clk", "core_utilization": 25 })
+    ));
+}

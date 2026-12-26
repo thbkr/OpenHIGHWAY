@@ -8,25 +8,45 @@ use crate::code::{Assignment, Instance, Item, Part, Statement, items};
 use crate::lexer::{after_group, is_identifier, split};
 use crate::top::Top;
 
-/// Sizes of one bit in NAND gates, fitted to what ORFS makes of small counters, state machines, converters
-/// and arithmetic for sky130hd.
-const REGISTER: u64 = 6;
-/// What a register needs besides to be reset, or to keep its value.
-const HOLD: u64 = 2;
-const ADDER: u64 = 8;
+/// Sizes of one bit in tenths of a NAND gate. They are close to those of the cells of sky130hd, and fitted to
+/// what ORFS makes of some 70 small counters, state machines, converters and calculations.
+const REGISTER: u64 = 58;
+/// A register with a reset that does not wait for the clock.
+const RESET_REGISTER: u64 = 66;
+/// The reset of other registers.
+const RESET: u64 = 10;
+/// What a register needs besides to keep its value.
+const HOLD: u64 = 30;
+/// The same for a counter, which may add nothing instead.
+const COUNTER_HOLD: u64 = 11;
+/// Any other constant that a register may get.
+const CLEAR: u64 = 11;
+/// Chooses if a signal gets a value.
+const CHOICE: u64 = 5;
+const CONSTANT_CHOICE: u64 = 4;
+/// If it is not the only value.
+const OTHER_VALUE: u64 = 17;
+/// Chooses between two signals.
+const MULTIPLEXER: u64 = 30;
+const ADDER: u64 = 58;
 /// Adds a constant, as counters do.
-const INCREMENTER: u64 = 2;
+const INCREMENTER: u64 = 33;
 /// Tells which of two signals is larger.
-const COMPARATOR: u64 = 4;
-const MULTIPLEXER: u64 = 1;
-const XOR: u64 = 2;
-const GATE: u64 = 1;
+const COMPARATOR: u64 = 63;
+const CONSTANT_COMPARATOR: u64 = 9;
+const EQUAL: u64 = 24;
+const XOR: u64 = 19;
+const GATE: u64 = 7;
+/// Makes one bit of all bits of a signal.
+const REDUCTION: u64 = 7;
 /// Of each bit that a variable index may choose for a value: finds out if it is the one, and otherwise keeps
 /// what it has.
-const CHOSEN_BIT: u64 = 4;
+const CHOSEN_BIT: u64 = 47;
+/// Of each bit of a memory, to choose one of its words.
+const WORD: u64 = 15;
 /// Of one bit of both factors.
-const MULTIPLIER: u64 = 6;
-const STANDARD_CELL: u64 = 3;
+const MULTIPLIER: u64 = 80;
+const STANDARD_CELL: u64 = 30;
 
 /// Designs with more instances are not small.
 const MAX_VISITED: usize = 1000;
@@ -35,15 +55,35 @@ struct Signal {
     bits: u64,
     is_array: bool,
     is_register: bool,
-    /// If it only gets a value under some condition.
+    /// Without waiting for the clock.
+    has_reset: bool,
+    /// If it may get a sum with itself.
+    is_counter: bool,
+    /// If it does not get a value each time.
     is_held: bool,
+    /// The values it may get, without constants.
+    values: Vec<String>,
+    /// How many constants it may get.
+    constants: usize,
+}
+
+/// Where an assignment is.
+#[derive(Clone, Copy, Default)]
+struct Context {
+    /// In a process that waits for a clock.
+    is_register: bool,
+    /// It also waits for a reset.
+    has_reset: bool,
+    /// Under a condition.
+    is_choice: bool,
 }
 
 struct Count<'w, 's, 't, 'a> {
     structure: &'w Structure<'s, 'a>,
     parsed: &'w Parsed<'t, 'a>,
     macros: &'w [&'w str],
-    gates: u64,
+    /// In tenths of a gate, as the constants above.
+    size: u64,
     limit: u64,
     visited: usize,
     /// Calculations of the current module. Synthesis shares those that are the same.
@@ -74,20 +114,22 @@ impl<'s, 'a> Structure<'s, 'a> {
             structure: self,
             parsed: &parsed,
             macros,
-            gates: 0,
-            limit,
+            size: 0,
+            // A part of a gate does not make more of them.
+            limit: limit.saturating_mul(10).saturating_add(9),
             visited: 0,
             shared: HashSet::new(),
         };
         count.module(top, parameters, 0)?;
-        Some(count.gates)
+        Some(count.size / 10)
     }
 }
 
 impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
-    fn add(&mut self, gates: u64, times: u64) -> Option<()> {
-        self.gates = self.gates.checked_add(gates.checked_mul(times)?)?;
-        (self.gates <= self.limit).then_some(())
+    /// `size` is one of the constants above.
+    fn add(&mut self, size: u64, times: u64) -> Option<()> {
+        self.size = self.size.checked_add(size.checked_mul(times)?)?;
+        (self.size <= self.limit).then_some(())
     }
 
     fn module(
@@ -130,11 +172,20 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
 
     /// Counts a signal if it turned out to be a register.
     fn register(&mut self, signal: &Signal) -> Option<()> {
-        let hold = if signal.is_held { HOLD } else { 0 };
-        self.add(
-            REGISTER + hold,
-            if signal.is_register { signal.bits } else { 0 },
-        )
+        if !signal.is_register {
+            return Some(());
+        }
+        let register = if signal.has_reset {
+            RESET_REGISTER
+        } else {
+            REGISTER
+        };
+        let hold = match (signal.is_held, signal.is_counter) {
+            (false, _) => 0,
+            (true, false) => HOLD,
+            (true, true) => COUNTER_HOLD,
+        };
+        self.add(register + hold, signal.bits)
     }
 
     fn declare(
@@ -149,7 +200,11 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
             bits: self.structure.scope(place).width(data_type, unpacked)?,
             is_array: !unpacked.is_empty(),
             is_register: false,
+            has_reset: false,
+            is_counter: false,
             is_held: false,
+            values: Vec::new(),
+            constants: 0,
         };
         // The block of a loop has signals of its own each time.
         match signals.insert(name, signal) {
@@ -169,10 +224,21 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
                 Item::Declaration(d) => {
                     self.declare(d.name, d.data_type, d.unpacked, place, signals)?;
                 }
-                Item::Assign(assignment) => self.assignment(assignment, false, false, signals)?,
+                Item::Assign(assignment) => {
+                    self.assignment(assignment, Context::default(), signals)?
+                }
                 Item::Process(process) => {
-                    let is_register = !process.edges.is_empty();
-                    self.statement(&process.body, is_register, false, place, signals)?;
+                    let context = Context {
+                        is_register: !process.edges.is_empty(),
+                        has_reset: process.edges.len() > 1,
+                        is_choice: false,
+                    };
+                    self.statement(&process.body, context, place, signals)?;
+                    let assigned = always_assigned(&process.body, signals);
+                    for name in targets(&process.body, signals) {
+                        let signal = signals.get_mut(name)?;
+                        signal.is_held |= !assigned.contains(name);
+                    }
                 }
                 Item::Instance(instance) => self.instance(instance, place)?,
                 Item::If {
@@ -232,54 +298,74 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
     fn statement(
         &mut self,
         statement: &Statement<'_, 'a>,
-        is_register: bool,
-        is_choice: bool,
+        context: Context,
         place: &Place<'_, 's, 'a>,
         signals: &mut Signals<'a>,
     ) -> Option<()> {
         match statement {
             Statement::Block(statements) => statements
                 .iter()
-                .try_for_each(|s| self.statement(s, is_register, is_choice, place, signals)),
+                .try_for_each(|s| self.statement(s, context, place, signals)),
             Statement::Choice {
                 condition,
                 branches,
+                ..
             } => {
                 self.expression(condition, 1, signals)?;
+                let context = Context {
+                    is_choice: true,
+                    ..context
+                };
                 branches
                     .iter()
-                    .try_for_each(|s| self.statement(s, is_register, true, place, signals))
+                    .try_for_each(|s| self.statement(s, context, place, signals))
             }
-            Statement::Loop { body, .. } => {
-                self.statement(body, is_register, is_choice, place, signals)
-            }
+            Statement::Loop { body, .. } => self.statement(body, context, place, signals),
             Statement::Declaration(d) => {
                 self.declare(d.name, d.data_type, d.unpacked, place, signals)
             }
-            Statement::Assign(assignment) => {
-                self.assignment(assignment, is_register, is_choice, signals)
-            }
+            Statement::Assign(assignment) => self.assignment(assignment, context, signals),
         }
     }
 
     fn assignment(
         &mut self,
         assignment: &Assignment<'_, 'a>,
-        is_register: bool,
-        is_choice: bool,
+        context: Context,
         signals: &mut Signals<'a>,
     ) -> Option<()> {
         let targets = operands(assignment.target, signals);
         let bits = targets.iter().map(|(_, bits)| bits).sum::<u64>().max(1);
+        let is_constant = operands(assignment.value, signals).is_empty();
+        let is_sum = ["+", "-"]
+            .iter()
+            .any(|sign| assignment.value.contains(sign));
+        let value = assignment.value.concat();
+        let (mut is_first_constant, mut is_other_value) = (true, false);
         for (name, _) in targets {
             let signal = signals.get_mut(name)?;
-            signal.is_register |= is_register;
-            signal.is_held |= is_choice;
+            signal.is_register |= context.is_register;
+            signal.has_reset |= context.has_reset;
+            signal.is_counter |= is_sum && assignment.value.contains(&name);
+            if is_constant {
+                is_first_constant &= signal.constants == 0;
+                signal.constants += 1;
+            } else if !signal.values.contains(&value) {
+                is_other_value |= !signal.values.is_empty();
+                signal.values.push(value.clone());
+            }
         }
-        // Choices between constants need less.
-        let is_constant = operands(assignment.value, signals).is_empty();
-        let choice = if is_constant { bits.div_ceil(2) } else { bits };
-        self.add(GATE, if is_choice { choice } else { 0 })?;
+        if context.is_choice {
+            let choice = match () {
+                () if !is_constant => CHOICE,
+                () if !context.is_register => CONSTANT_CHOICE,
+                () if !is_first_constant => CLEAR,
+                () if context.has_reset => 0,
+                () => RESET,
+            };
+            self.add(choice, bits)?;
+            self.add(OTHER_VALUE, if is_other_value { bits } else { 0 })?;
+        }
         self.add(CHOSEN_BIT, chosen_bits(assignment.target, signals))?;
         self.add(ADDER, if assignment.is_update { bits } else { 0 })?;
         self.expression(assignment.value, bits, signals)
@@ -296,15 +382,11 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
         for (name, _) in used {
             // One of its words is chosen.
             let signal = signals.get(name).filter(|signal| signal.is_array);
-            self.add(GATE, signal.map_or(0, |signal| signal.bits))?;
+            self.add(WORD, signal.map_or(0, |signal| signal.bits))?;
         }
-        let is_operator = |token: &&str| "+-*/%&|^~!<>=?".contains(*token);
         let mut i = 0;
         while i < value.len() {
-            let length = value[i..]
-                .iter()
-                .take_while(|token| is_operator(token))
-                .count();
+            let length = operator_length(&value[i..]);
             if length == 0 {
                 i = if value[i] == "[" {
                     after_group(value, i)
@@ -313,6 +395,7 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
                 };
                 continue;
             }
+            let start = i;
             let operator = value[i..i + length].concat();
             let sides = [
                 operand_before(&value[..i]),
@@ -331,7 +414,7 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
             }
             let is_shift = operator.starts_with("<<") || operator.starts_with(">>");
             let has = |characters: &[char]| operator.contains(characters);
-            let gates = match &operator {
+            let size = match &operator {
                 _ if is_shift => {
                     let is_variable = value[i..].iter().find(|token| **token != "(");
                     let is_variable = is_variable.is_some_and(|name| signals.contains_key(name));
@@ -341,18 +424,150 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
                 _ if has(&['*', '/', '%']) => MULTIPLIER.checked_mul(bits)?,
                 _ if has(&['+', '-']) && is_constant.contains(&true) => INCREMENTER,
                 _ if has(&['+', '-']) => ADDER,
-                _ if has(&['<', '>', '=']) && is_constant.contains(&true) => GATE,
+                _ if has(&['<', '>', '=']) && is_constant.contains(&true) => CONSTANT_COMPARATOR,
                 _ if has(&['<', '>']) => COMPARATOR,
-                _ if has(&['=']) => XOR,
-                _ if has(&['^']) => XOR,
+                _ if has(&['=']) => EQUAL,
                 _ if has(&['?']) && is_constant[1] => 0,
                 _ if has(&['?']) => MULTIPLEXER,
+                // `&count` makes one bit of all, and `a & (b == c)` has only one bit that is not zero.
+                _ if has(&['&', '|', '!']) && is_first(&value[..start]) => {
+                    self.add(REDUCTION, bits)?;
+                    continue;
+                }
+                _ if is_bit_before(&value[..start], signals) || is_bit(&value[i..], signals) => {
+                    self.add(if has(&['^']) { XOR } else { GATE }, 1)?;
+                    continue;
+                }
+                _ if has(&['^']) => XOR,
                 _ => GATE,
             };
-            self.add(gates, bits)?;
+            self.add(size, bits)?;
         }
         Some(())
     }
+}
+
+/// The signals that a statement gives a value to.
+fn targets<'a>(statement: &Statement<'_, 'a>, signals: &Signals<'a>) -> HashSet<&'a str> {
+    match statement {
+        Statement::Block(statements)
+        | Statement::Choice {
+            branches: statements,
+            ..
+        } => statements
+            .iter()
+            .flat_map(|s| targets(s, signals))
+            .collect(),
+        Statement::Loop { body, .. } => targets(body, signals),
+        Statement::Declaration(_) => HashSet::new(),
+        Statement::Assign(assignment) => {
+            let targets = operands(assignment.target, signals);
+            targets.into_iter().map(|(name, _)| name).collect()
+        }
+    }
+}
+
+/// Those of which all bits get a value, whatever the conditions are.
+fn always_assigned<'a>(statement: &Statement<'_, 'a>, signals: &Signals<'a>) -> HashSet<&'a str> {
+    let of = |statement| always_assigned(statement, signals);
+    match statement {
+        Statement::Block(statements) => statements.iter().flat_map(of).collect(),
+        Statement::Choice {
+            branches,
+            is_complete: true,
+            ..
+        } => {
+            let common = branches.iter().map(of).reduce(|a, b| &a & &b);
+            common.unwrap_or_default()
+        }
+        Statement::Assign(assignment) => {
+            let targets = operands(assignment.target, signals).into_iter();
+            let whole = targets.filter(|(name, bits)| signals[name].bits == *bits);
+            whole.map(|(name, _)| name).collect()
+        }
+        Statement::Choice { .. } | Statement::Loop { .. } | Statement::Declaration(_) => {
+            HashSet::new()
+        }
+    }
+}
+
+/// If nothing is in front of an operator, which then belongs to what follows. `tokens` are those before it.
+fn is_first(tokens: Part<'_, '_>) -> bool {
+    tokens
+        .last()
+        .is_none_or(|token| ["(", "{", ",", "?", ":"].contains(token))
+}
+
+/// If what the tokens begin with has a single bit.
+fn is_bit(tokens: Part<'_, '_>, signals: &Signals<'_>) -> bool {
+    match tokens {
+        ["(", ..] => {
+            let inside = tokens.get(1..after_group(tokens, 0) - 1);
+            inside.is_some_and(|tokens| is_truth(tokens, signals))
+        }
+        [name, "[", ..] => {
+            let index = &tokens[1..after_group(tokens, 1)];
+            signals.get(name).is_some_and(|s| !s.is_array) && !index.contains(&":")
+        }
+        [name, ..] => signals.get(name).is_some_and(|signal| signal.bits == 1),
+        [] => false,
+    }
+}
+
+/// The same for what they end with.
+fn is_bit_before(tokens: Part<'_, '_>, signals: &Signals<'_>) -> bool {
+    // The start of the last operand: a name, or a group and what is in front of it.
+    let mut depth = 0;
+    let start = tokens.iter().rposition(|token| {
+        match *token {
+            ")" | "]" => depth += 1,
+            "(" | "[" => depth -= 1,
+            _ => {}
+        }
+        depth == 0
+    });
+    let Some(start) = start else {
+        return false;
+    };
+    let is_index = tokens[start] == "[";
+    is_bit(
+        &tokens[start - usize::from(is_index && start > 0)..],
+        signals,
+    )
+}
+
+/// If an expression has a single bit: one that is true or false, or a reduction.
+fn is_truth(tokens: Part<'_, '_>, signals: &Signals<'_>) -> bool {
+    let (mut i, mut has_test) = (0, false);
+    while i < tokens.len() {
+        let length = operator_length(&tokens[i..]);
+        match &tokens[i..i + length] {
+            [] => {
+                i = after_group(tokens, i).max(i + 1);
+                continue;
+            }
+            operator if operator.contains(&"?") => return false,
+            [first, second, ..] if first == second && ["<", ">"].contains(first) => {}
+            ["&", "&", ..] | ["|", "|", ..] => has_test = true,
+            [..] => {
+                let tests = ["=", "!", "<", ">"];
+                has_test |= tokens[i..i + length].iter().any(|t| tests.contains(t));
+            }
+        }
+        i += length;
+    }
+    let is_one = match tokens {
+        [operator, _] => ["&", "|", "^"].contains(operator),
+        [_] => is_bit(tokens, signals),
+        _ => false,
+    };
+    has_test || is_one
+}
+
+/// The number of tokens of the operators that an expression begins with.
+fn operator_length(tokens: Part<'_, '_>) -> usize {
+    let is_operator = |token: &&&str| "+-*/%&|^~!<>=?".contains(**token);
+    tokens.iter().take_while(is_operator).count()
 }
 
 /// The number of bits of which variable indexes choose one.
@@ -514,6 +729,42 @@ mod tests {
             ("mux4", 49),
             ("clkdiv", 73),
             ("gray", 110),
+            ("sync_reset", 82),
+            ("async_reset", 81),
+            ("up_down", 167),
+            ("up_or_down", 140),
+            ("loadable", 121),
+            ("modulo", 108),
+            ("terminal_count", 96),
+            ("overflow_flag", 101),
+            ("next_value", 88),
+            ("clearable", 101),
+            ("carry_register", 102),
+            ("carry_when_full", 97),
+            ("counting_down", 101),
+            ("all_of_it", 193),
+            ("up_to_limit", 176),
+            ("bcd", 123),
+            ("johnson", 55),
+            ("parallel_in", 86),
+            ("timer", 102),
+            ("saturating", 112),
+            ("lfsr8", 85),
+            ("edges", 95),
+            ("calculator", 106),
+            ("vending", 51),
+            ("data_register", 110),
+            ("reloading", 121),
+            ("serial_in", 88),
+            ("universal_shift", 70),
+            ("seconds", 84),
+            ("counter_match", 113),
+            ("gray_register", 165),
+            ("sar5", 131),
+            ("parity", 104),
+            ("maximum", 93),
+            ("steps", 98),
+            ("handshake", 90),
         ] {
             let estimated = size(name);
             assert!(

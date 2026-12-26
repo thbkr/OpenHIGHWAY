@@ -93,6 +93,8 @@ pub(super) enum Statement<'t, 'a> {
     Choice {
         condition: Part<'t, 'a>,
         branches: Vec<Statement<'t, 'a>>,
+        /// With an `else` or a `default`, so that one of them is always done.
+        is_complete: bool,
     },
     /// Done once here, whatever the index is.
     Loop {
@@ -501,6 +503,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 }
                 Statement::Choice {
                     condition,
+                    is_complete: branches.len() == 2,
                     branches,
                 }
             }
@@ -509,7 +512,9 @@ impl<'t, 'a> Parser<'t, 'a> {
                 let condition = self.group();
                 let _ = self.eat("inside") || self.eat("matches");
                 let mut branches = Vec::new();
+                let mut is_complete = false;
                 while self.at < self.tokens.len() && !self.eat("endcase") {
+                    is_complete |= self.peek() == "default";
                     self.case_label();
                     if self.peek() != "endcase" {
                         let start = self.at;
@@ -520,6 +525,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 Statement::Choice {
                     condition,
                     branches,
+                    is_complete,
                 }
             }
             "for" | "foreach" | "while" | "repeat" => {
