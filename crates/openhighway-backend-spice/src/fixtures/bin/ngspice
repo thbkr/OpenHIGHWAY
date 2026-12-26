@@ -60,6 +60,10 @@ echo "dc_gain_db          =  $gain"
 if has "ac analysis"; then
   printf 'Title: t\nPlotname: AC Analysis\nFlags: complex\nVariables:\n\t0\tfrequency\tfrequency\n\t1\tv(vout)\tvoltage\nValues:\n 0\t1,0\n\t1000,0\n' > ac.raw
 fi
+if has "binary waveforms"; then
+  # `write` without `set filetype=ascii`: 1 as a double at last.
+  printf 'Title: t\nPlotname: AC Analysis\nFlags: complex\nNo. Points: 1\nVariables:\n\t0\tfrequency\tfrequency\nBinary:\n\000\000\000\000\000\000\360\077' > ac.raw
+fi
 if has "diverge $corner"; then
   # The first of the configured analyses are done.
   echo "tb_setup            =  1"

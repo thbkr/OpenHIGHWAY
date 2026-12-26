@@ -236,6 +236,69 @@ async fn both_simulators_run_together() {
     assert!(lines.contains(&"Simulating with ngspice-47...".into()));
 }
 
+#[tokio::test]
+async fn outputs_without_a_bridge_are_in_the_waveforms() {
+    let workspace = Workspace::new();
+    let rtl = "`include \"sizes.vh\"\nmodule sar(input clk, input comp, input spare, output reg [1:0] dac,\n\
+               output reg [`BITS-1:0] result, output reg done, output real level, inout pad);\n\
+               endmodule\n";
+    workspace.write("rtl/sar.v", rtl);
+    workspace.write("rtl/sizes.vh", "`define BITS 3\n");
+    // What the RTL gives these bits, and what Verilator says about a port that we do not know.
+    let signals = r"\t1\tv(out)\tvoltage\n\t2\tv(dig_done)\tvoltage\n\t3\tdig_result\tnotype\n";
+    let script =
+        format!(r"printf 'No. Points: 2\nVariables:\n\t0\ttime\ttime\n{signals}Binary:\n' > raw");
+    workspace.simulator_does(&script);
+    let hidden =
+        "echo \"%Warning-PINMISSING: sar_cosim.v:9:7: Instance has missing pin: 'hidden'\"\n";
+    workspace.write_tool("verilator", &format!("{VERILATOR}{hidden}"));
+
+    let mut request = workspace.request();
+    request.project.source_files.push("rtl/sizes.vh".into());
+    let manager = workspace.manager();
+    let result = manager.run_mixed_signal_cosim(request.clone()).await;
+    let result = result.unwrap();
+    assert!(result.succeeded, "{result:?}");
+    assert_eq!(result.digital_signals, ["v(dig_done)", "dig_result"]);
+    assert_eq!(result.analog_signals, ["v(out)"]);
+    assert_eq!(
+        result.warnings,
+        [
+            "Inputs of 'sar' without a bridge are always 0: spare.",
+            "Outputs of 'sar' without a bridge that are missing in the waveforms: \
+             level (it is not known to be a vector of a certain size), pad (it is an inout port).",
+            "Verilator says that some ports of 'sar' are not connected, or not with all bits, \
+             so that the waveforms lack them: hidden.",
+        ]
+    );
+    let wrapper = workspace.read(&format!("{COSIM}/sar_cosim.v"));
+    for expected in [
+        "    .result({ohcs_d_result_2, ohcs_d_result_1, ohcs_d_result_0}),\n",
+        "    .done(ohcs_d_done),\n",
+        "    .level(),\n    .pad()\n",
+    ] {
+        assert!(wrapper.contains(expected), "no {expected:?} in {wrapper}");
+    }
+    let deck = workspace.read(&format!("{COSIM}/cosim_wrapper.spice"));
+    for expected in [
+        "[ohcs_d_dac_0 ohcs_d_dac_1 ohcs_d_result_0 ohcs_d_result_1 ohcs_d_result_2 ohcs_d_done] null ohcs_m_rtl\n",
+        "\nlet dig_result = dig_result + 1*v(dig_result_0) + 2*v(dig_result_1) + 4*v(dig_result_2)\n",
+    ] {
+        assert!(deck.contains(expected), "no {expected:?} in {deck}");
+    }
+
+    // A circuit that saves some results only gets these as well.
+    workspace.write(
+        "ana/tb.spice",
+        &CIRCUIT.replace(".end\n", ".save v(out)\n.end\n"),
+    );
+    let result = manager.run_mixed_signal_cosim(request).await;
+    assert!(result.unwrap().succeeded);
+    let deck = workspace.read(&format!("{COSIM}/cosim_wrapper.spice"));
+    let save = " v(dig_result_0) v(dig_result_1) v(dig_result_2)";
+    assert!(deck.contains(save), "{deck}");
+}
+
 /// An exported cell, like those of Xschem.
 const XSCHEM: &str = r#"
 for argument; do

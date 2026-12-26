@@ -559,8 +559,8 @@ fn noise_and_bias_become_metrics() {
 mod flow {
     use super::*;
     use openhighway_core::{
-        AcSweepType, AnalogAnalysisSpec, AnalogSetupConfig, AnalogSimView, AppEvent, LogLine,
-        RunRecord,
+        AcSweepType, AnalogAnalysisSpec, AnalogSetupConfig, AnalogSimView, AppEvent, DesignDomain,
+        DiagnosticSeverity, LogLine, PreflightIssue, PreflightRequest, RunRecord,
     };
     use openhighway_executor::{EventStream, RunManager};
     use std::path::{Path, PathBuf};
@@ -780,6 +780,44 @@ mod flow {
         assert!(!done.record.metrics.analog_corners[0].passed);
         let warned = NodeStatus::SucceededWithWarnings;
         assert_eq!(done.statuses["sim_tt_25c"], warned);
+    }
+
+    #[tokio::test]
+    async fn complete_testbenches_need_no_top_cell() {
+        // Not a single subcircuit, and waveforms as ngspice writes them unless it is told otherwise.
+        let netlist = "* RC low-pass, with binary waveforms\nV1 in 0 DC 0 AC 1\nR1 in out 1k\n\
+                       C1 out 0 1n\n.control\nac dec 10 1 1G\nmeas ac dc_gain_db find vdb(out) at=1\n\
+                       write ac.raw\n.endc\n.end\n";
+        let ws = Workspace::new("no-top", netlist);
+        for domain in [
+            DesignDomain::Analog,
+            DesignDomain::MixedSignal,
+            DesignDomain::Digital,
+        ] {
+            let mut project = ws.project(&[("specs", json!("dc_gain_db >= 50"))]);
+            project.domain = domain;
+            project.top_module.clear();
+            let workspace = openhighway_workspace::Workspace::open(ws.root()).unwrap();
+            let request = PreflightRequest {
+                project: project.clone(),
+            };
+            let checked = ws.manager().preflight(workspace, request).await.unwrap();
+            let is_about_top = |issue: &PreflightIssue| issue.detail.contains("top");
+            assert!(!checked.issues.iter().any(is_about_top), "{checked:?}");
+            let is_error = |issue: &&PreflightIssue| issue.severity == DiagnosticSeverity::Error;
+            // The stand-in has no version.
+            let errors = checked.issues.iter().filter(is_error);
+            assert!(
+                errors.clone().all(|e| e.title.contains("ngspice")),
+                "{checked:?}"
+            );
+
+            let done = run(&ws, project).await;
+            assert!(done.record.succeeded, "{:#?}", done.logs);
+            let corners = &done.record.metrics.analog_corners;
+            assert_eq!(corners.len(), 3);
+            assert!(corners.iter().all(|c| c.passed && c.dc_gain_db.is_some()));
+        }
     }
 
     #[tokio::test]

@@ -400,8 +400,11 @@ impl ExecutionRuntime for SshRemoteRuntime {
         let mut session = self.connect().await?;
         let mut bytes = Vec::new();
         session.read_file(relative_path, &mut bytes).await?;
-        String::from_utf8(bytes)
-            .map_err(|_| CoreError::Runtime(format!("'{relative_path}' is not UTF-8 text")))
+        // The same kind of error as for local files.
+        String::from_utf8(bytes).map_err(|_| {
+            let problem = format!("'{relative_path}' is not UTF-8 text");
+            std::io::Error::new(std::io::ErrorKind::InvalidData, problem).into()
+        })
     }
 
     /// Uploads project files whose content differs on the server. Unchanged files keep their

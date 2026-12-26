@@ -10,6 +10,7 @@
 //! - [`cdc_audit`]: finds signals that change their clock or reset domain without a synchronizer.
 //! - [`audit_constraints`]: finds what the timing constraints of a project miss.
 //! - [`module_ports`]: the ports of a module with their widths.
+//! - [`output_widths`]: the outputs of a module that wires can be connected to.
 //! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
 //! - [`macro_pins::macro_stub`]: the empty module that stands for a hard macro.
 //!
@@ -33,6 +34,7 @@ mod preprocess;
 mod scan;
 mod sdc;
 mod selection;
+mod small_design;
 mod source;
 mod structure;
 mod top;
@@ -45,12 +47,12 @@ pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
 pub use macro_checks::{MacroProblem, has_own_connections, placement_problems};
 pub use macro_origins::place_origins;
-pub use preflight::{padring_problem, preflight};
+pub use preflight::{is_simulated_circuit, padring_problem, preflight};
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
 pub use selection::{defines_module, gate_level_sources, packages_first};
 pub use structure::{DesignInstances, Outline, outline};
-pub use top::{clock_names, module_ports};
+pub use top::{clock_names, module_ports, output_widths};
 
 #[cfg(test)]
 mod tests;
@@ -64,3 +66,5 @@ mod v051_tests;
 mod v082_tests;
 #[cfg(test)]
 mod v083_tests;
+#[cfg(test)]
+mod v086_tests;

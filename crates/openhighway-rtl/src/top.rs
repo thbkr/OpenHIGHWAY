@@ -1,11 +1,12 @@
 //! Finds the top module of a design, and what is of interest about it.
 
 use openhighway_core::{NetlistPortInfo, RtlParameterInfo, RtlPortInfo};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::classify::File;
 use crate::expr::Scope;
-use crate::lexer::{join, without_comments};
+use crate::lexer::{join, tokens, without_comments};
+use crate::preprocess::View;
 use crate::source::{Direction, Module, Port, Source};
 use crate::structure::Structure;
 
@@ -214,12 +215,51 @@ pub(crate) fn is_interface(port: &Port, files: &[&File]) -> bool {
         || modules.any(|module| module.is_other && module.name == *name)
 }
 
-/// The ports that are no interfaces, and their number of bits.
-fn port_widths<'s, 'a>(
-    top: Top<'s, 'a>,
+/// Number of bits of the outputs of a module, for those that a vector of wires can be connected to. Real
+/// numbers, unpacked arrays and those whose size cannot be told are missing. Files are given by path and
+/// text, and are read as in a simulation. `parameters` are values for those of the module, such as `8` or
+/// `8'h10`.
+pub fn output_widths(
+    files: &[(String, String)],
+    module: &str,
+    parameters: &[(String, String)],
+) -> BTreeMap<String, u32> {
+    let texts = files.iter().map(|(_, text)| without_comments(text));
+    let texts: Vec<String> = texts.collect();
+    let files = files.iter().zip(&texts);
+    let files: Vec<File> = files
+        .map(|((path, _), text)| File::with_view(path, text, View::Simulation))
+        .collect();
+    let files: Vec<&File> = files.iter().collect();
+    let Some(top) = find_module(&files, module) else {
+        return BTreeMap::new();
+    };
+    let values = with_scope(top, &files, &HashMap::new(), |scope| {
+        let values = parameters.iter().filter_map(|(name, value)| {
+            let value = scope.evaluate(&tokens(value))?;
+            Some((name.clone(), value))
+        });
+        values.collect()
+    });
+    with_scope(top, &files, &values, |scope| {
+        let outputs = top.module.ports.iter();
+        let outputs = outputs.filter(|port| port.direction == Some(Direction::Output));
+        let widths = outputs.filter_map(|port| {
+            let width = scope.vector_width(&port.data_type, &port.unpacked)?;
+            let width = u32::try_from(width).ok().filter(|width| *width > 0)?;
+            Some((port.name.to_string(), width))
+        });
+        widths.collect()
+    })
+}
+
+/// What the ports of a module can refer to.
+fn with_scope<T>(
+    top: Top,
     files: &[&File],
     overrides: &HashMap<String, i64>,
-) -> Vec<(&'s Port<'a>, u64)> {
+    read: impl FnOnce(&Scope) -> T,
+) -> T {
     let packages = files.iter().flat_map(|f| &f.source.packages);
     let packages = packages
         .map(|(name, declarations)| (*name, declarations))
@@ -227,12 +267,22 @@ fn port_widths<'s, 'a>(
     let defines = files.iter().flat_map(|f| &f.source.defines);
     let defines = defines.map(|(name, value)| (*name, value)).collect();
     let (module, file) = (&top.module.declarations, &top.source.declarations);
-    let scope = Scope::new(module, file, &packages, &defines, overrides);
+    read(&Scope::new(module, file, &packages, &defines, overrides))
+}
+
+/// The ports that are no interfaces, and their number of bits.
+fn port_widths<'s, 'a>(
+    top: Top<'s, 'a>,
+    files: &[&File],
+    overrides: &HashMap<String, i64>,
+) -> Vec<(&'s Port<'a>, u64)> {
     let ports = top.module.ports.iter();
     let ports = ports.filter(|port| !is_interface(port, files));
-    let widths = ports.map(|port| {
-        let width = scope.width(&port.data_type, &port.unpacked);
-        (port, width.unwrap_or(1))
-    });
-    widths.collect()
+    with_scope(top, files, overrides, |scope| {
+        let widths = ports.map(|port| {
+            let width = scope.width(&port.data_type, &port.unpacked);
+            (port, width.unwrap_or(1))
+        });
+        widths.collect()
+    })
 }

@@ -22,6 +22,30 @@ const BUDGET: u32 = 20_000;
 /// Nesting of brackets and references.
 const MAX_DEPTH: u32 = 60;
 
+/// Words in front of a type that do not change its size.
+const MODIFIERS: [&str; 16] = [
+    "var",
+    "wire",
+    "tri",
+    "tri0",
+    "tri1",
+    "wand",
+    "wor",
+    "supply0",
+    "supply1",
+    "uwire",
+    "signed",
+    "unsigned",
+    "const",
+    "packed",
+    "automatic",
+    "static",
+];
+/// Types that have a size of their own.
+const BIT_TYPES: [&str; 10] = [
+    "logic", "reg", "bit", "byte", "shortint", "int", "integer", "longint", "time", "enum",
+];
+
 impl<'s, 'a> Scope<'s, 'a> {
     pub(crate) fn new(
         module: &'s Declarations<'a>,
@@ -44,6 +68,37 @@ impl<'s, 'a> Scope<'s, 'a> {
         self.budget.set(BUDGET);
         let width = self.type_width(data_type, 0)?;
         width.checked_mul(self.dimensions(unpacked, 0)?)
+    }
+
+    /// Number of bits of a port that a vector of wires can be connected to.
+    pub(crate) fn vector_width(&self, data_type: &[&str], unpacked: &[&str]) -> Option<u64> {
+        self.budget.set(BUDGET);
+        let is_vector = unpacked.is_empty() && self.is_vector(data_type, 0)?;
+        is_vector.then(|| self.width(data_type, &[]))?
+    }
+
+    /// Whether a type is made of bits in a row, unlike real numbers and unpacked arrays or structures.
+    fn is_vector(&self, tokens: &[&str], depth: u32) -> Option<bool> {
+        self.spend(depth)?;
+        let modifiers = tokens.iter().take_while(|t| MODIFIERS.contains(t)).count();
+        let named = |declarations: &Declarations<'a>, name: &str| {
+            let is_array = declarations.arrays.contains(name);
+            let data_type = declarations.types.get(name)?;
+            Some(!is_array && self.is_vector(data_type, depth + 1)?)
+        };
+        match &tokens[modifiers..] {
+            ["real" | "realtime" | "shortreal", ..] => Some(false),
+            ["struct" | "union", rest @ ..] => {
+                let open = rest.iter().position(|t| *t == "{")?;
+                Some(rest[..open].contains(&"packed"))
+            }
+            [package, "::", name, ..] => named(self.packages.get(package)?, name),
+            [name, ..] if is_identifier(name) && !BIT_TYPES.contains(name) => {
+                let place = self.find(|d| d.types.contains_key(name).then_some(d))?;
+                named(place, name)
+            }
+            _ => Some(true),
+        }
     }
 
     fn spend(&self, depth: u32) -> Option<()> {
@@ -81,24 +136,6 @@ impl<'s, 'a> Scope<'s, 'a> {
 
     fn type_width(&self, tokens: &[&str], depth: u32) -> Option<u64> {
         self.spend(depth)?;
-        const MODIFIERS: [&str; 16] = [
-            "var",
-            "wire",
-            "tri",
-            "tri0",
-            "tri1",
-            "wand",
-            "wor",
-            "supply0",
-            "supply1",
-            "uwire",
-            "signed",
-            "unsigned",
-            "const",
-            "packed",
-            "automatic",
-            "static",
-        ];
         let modifiers = tokens.iter().take_while(|t| MODIFIERS.contains(t)).count();
         let tokens = &tokens[modifiers..];
         let (base, rest) = match tokens {

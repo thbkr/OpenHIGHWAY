@@ -1166,7 +1166,9 @@ fn check_project(
 ) -> Result<PreflightResponse> {
     let mut response = openhighway_rtl::preflight(workspace, request)?;
     let project = &request.project;
-    let Some(backend) = backend.filter(|_| !matches!(project.domain, DesignDomain::Digital)) else {
+    let is_digital =
+        project.domain == DesignDomain::Digital && !openhighway_rtl::is_simulated_circuit(project);
+    let Some(backend) = backend.filter(|_| !is_digital) else {
         return Ok(response);
     };
     let checked = backend

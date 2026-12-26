@@ -118,6 +118,36 @@ async fn local_cancel_kills_the_whole_process_tree() {
     eventually("grandchild exit", || !is_running(&pid)).await;
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn nothing_is_left_running_when_a_cancelled_exec_returns() {
+    let dir = TempDir::new();
+    let rt = LocalRuntime::new(dir.0.clone());
+    let cancel = CancellationToken::new();
+    // So many that the last ones still run for a moment after they were killed.
+    let script = "for i in $(seq 200); do sh -c 'trap \"\" TERM; echo $$ >> pids; exec sleep 60' > /dev/null 2>&1 & done; wait";
+    let pids = || std::fs::read_to_string(dir.0.join("pids")).unwrap_or_default();
+    let ((out, _), ()) = tokio::join!(run(&rt, sh(script, &cancel)), async {
+        eventually("start", || pids().lines().count() == 200).await;
+        cancel.cancel();
+    });
+    assert!(matches!(out, Err(CoreError::Cancelled)));
+    let pids = pids();
+    // `ps` would take long enough for all of them to end.
+    let is_running = |pid: &&str| {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        stat.is_ok_and(|stat| {
+            !stat
+                .rsplit(')')
+                .next()
+                .unwrap_or_default()
+                .starts_with(" Z")
+        })
+    };
+    let left = pids.lines().rev().filter(is_running).count();
+    assert_eq!(left, 0);
+}
+
 #[tokio::test]
 async fn dropping_exec_kills_the_process() {
     let dir = TempDir::new();

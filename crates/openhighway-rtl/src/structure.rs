@@ -11,6 +11,8 @@ use crate::lexer::{after_group, is_identifier, split, without_comments};
 use crate::source::{Declarations, Direction, Tokens};
 use crate::top::{Top, clock_names, find_module, is_interface, ports};
 
+mod size;
+
 /// Larger designs are only looked at in part.
 const MAX_INSTANCES: usize = 20_000;
 const MAX_REPEATED: usize = 4096;
@@ -178,6 +180,87 @@ impl<'s, 'a> Structure<'s, 'a> {
         bodies
     }
 
+    /// What code at a place can refer to.
+    fn scope<'p>(&'p self, place: &'p Place<'_, 's, 'a>) -> Scope<'p, 'a> {
+        Scope::new(
+            &place.module.module.declarations,
+            &place.module.source.declarations,
+            &self.packages,
+            &self.defines,
+            place.values,
+        )
+    }
+
+    /// The variable of a loop and its values: `genvar i = 0; i < N; i = i + 1`.
+    fn indexes<'h>(
+        &self,
+        header: &[&'h str],
+        place: &Place<'_, 's, 'a>,
+    ) -> Option<(&'h str, Vec<i64>)> {
+        let [start, condition, step] = split(header, ";")[..] else {
+            return None;
+        };
+        let start = match start {
+            ["genvar", start @ ..] => start,
+            start => start,
+        };
+        let [variable, "=", first @ ..] = start else {
+            return None;
+        };
+        let next: Vec<&str> = match step {
+            [name, "+", "+"] | ["+", "+", name] if name == variable => vec![name, "+", "1"],
+            [name, "-", "-"] | ["-", "-", name] if name == variable => vec![name, "-", "1"],
+            [name, "=", rest @ ..] if name == variable => rest.to_vec(),
+            [name, operator, "=", rest @ ..] if name == variable => {
+                let mut next = vec![*name, *operator, "("];
+                next.extend(rest);
+                next.push(")");
+                next
+            }
+            _ => return None,
+        };
+        let mut value = self.scope(place).evaluate(first)?;
+        let mut values = place.values.clone();
+        let mut indexes = Vec::new();
+        loop {
+            values.insert(variable.to_string(), value);
+            let place = Place {
+                values: &values,
+                ..*place
+            };
+            if self.scope(&place).evaluate(condition)? == 0 {
+                return Some((variable, indexes));
+            }
+            if indexes.len() >= MAX_REPEATED {
+                return None;
+            }
+            indexes.push(value);
+            value = self.scope(&place).evaluate(&next)?;
+        }
+    }
+
+    /// The values that an instance gives to the parameters of its module.
+    fn parameters(
+        &self,
+        instance: &Instance<'_, 'a>,
+        module: Top<'s, 'a>,
+        place: &Place<'_, 's, 'a>,
+    ) -> HashMap<String, i64> {
+        let mut values = HashMap::new();
+        let mut names = module.module.parameters.iter().map(|p| p.name);
+        for parameter in &instance.parameters {
+            let (name, value) = match parameter {
+                Connection::Named(name, value) => (Some(*name), *value),
+                Connection::Positional(value) => (names.next(), *value),
+                Connection::All => continue,
+            };
+            if let Some((name, value)) = name.zip(self.scope(place).evaluate(value)) {
+                values.insert(name.to_string(), value);
+            }
+        }
+        values
+    }
+
     /// The instances in a module, and those of black boxes below it.
     pub(crate) fn instances(
         &self,
@@ -287,15 +370,7 @@ struct Place<'p, 's, 'a> {
 
 impl<'s, 'a> Walk<'_, 's, '_, 'a> {
     fn evaluate(&self, place: &Place<'_, 's, 'a>, tokens: &[&str]) -> Option<i64> {
-        let (module, source) = (place.module.module, place.module.source);
-        let scope = Scope::new(
-            &module.declarations,
-            &source.declarations,
-            &self.structure.packages,
-            &self.structure.defines,
-            place.values,
-        );
-        scope.evaluate(tokens)
+        self.structure.scope(place).evaluate(tokens)
     }
 
     fn module(
@@ -348,7 +423,7 @@ impl<'s, 'a> Walk<'_, 's, '_, 'a> {
                     if !has_instances(body) {
                         continue;
                     }
-                    let Some((variable, indexes)) = self.indexes(header, place) else {
+                    let Some((variable, indexes)) = self.structure.indexes(header, place) else {
                         self.is_complete = false;
                         self.block(body, place, unnamed, None);
                         continue;
@@ -403,54 +478,6 @@ impl<'s, 'a> Walk<'_, 's, '_, 'a> {
         self.items(items, &place);
     }
 
-    /// The variable of a loop and its values: `genvar i = 0; i < N; i = i + 1`.
-    fn indexes<'h>(
-        &self,
-        header: &[&'h str],
-        place: &Place<'_, 's, 'a>,
-    ) -> Option<(&'h str, Vec<i64>)> {
-        let [start, condition, step] = split(header, ";")[..] else {
-            return None;
-        };
-        let start = match start {
-            ["genvar", start @ ..] => start,
-            start => start,
-        };
-        let [variable, "=", first @ ..] = start else {
-            return None;
-        };
-        let next: Vec<&str> = match step {
-            [name, "+", "+"] | ["+", "+", name] if name == variable => vec![name, "+", "1"],
-            [name, "-", "-"] | ["-", "-", name] if name == variable => vec![name, "-", "1"],
-            [name, "=", rest @ ..] if name == variable => rest.to_vec(),
-            [name, operator, "=", rest @ ..] if name == variable => {
-                let mut next = vec![*name, *operator, "("];
-                next.extend(rest);
-                next.push(")");
-                next
-            }
-            _ => return None,
-        };
-        let mut value = self.evaluate(place, first)?;
-        let mut values = place.values.clone();
-        let mut indexes = Vec::new();
-        loop {
-            values.insert(variable.to_string(), value);
-            let place = Place {
-                values: &values,
-                ..*place
-            };
-            if self.evaluate(&place, condition)? == 0 {
-                return Some((variable, indexes));
-            }
-            if indexes.len() >= MAX_REPEATED {
-                return None;
-            }
-            indexes.push(value);
-            value = self.evaluate(&place, &next)?;
-        }
-    }
-
     fn instance(&mut self, instance: &Instance<'_, 'a>, place: &Place<'_, 's, 'a>) {
         self.visited += 1;
         if self.visited > MAX_INSTANCES {
@@ -479,20 +506,8 @@ impl<'s, 'a> Walk<'_, 's, '_, 'a> {
                 vec![instance.name.to_string()]
             }
         };
-        let mut values = HashMap::new();
-        if let Some(module) = module {
-            let mut names = module.module.parameters.iter().map(|p| p.name);
-            for parameter in &instance.parameters {
-                let (name, value) = match parameter {
-                    Connection::Named(name, value) => (Some(*name), *value),
-                    Connection::Positional(value) => (names.next(), *value),
-                    Connection::All => continue,
-                };
-                if let Some((name, value)) = name.zip(self.evaluate(place, value)) {
-                    values.insert(name.to_string(), value);
-                }
-            }
-        }
+        let values = module.map(|module| structure.parameters(instance, *module, place));
+        let values = values.unwrap_or_default();
         for name in names {
             let path = format!("{}{name}", place.prefix);
             if place.depth == 0 || module.is_none() {

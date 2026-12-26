@@ -17,6 +17,7 @@ use openhighway_runtime::DockerImageFamily;
 use openhighway_workspace::{Workspace, is_circuit};
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::io::ErrorKind;
 
 use crate::config::{
     self, Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
@@ -722,7 +723,12 @@ async fn evaluate(
         Some(message) => Some(format!("the simulation failed: {message}")),
         None => (exit_code != 0).then(aborted),
     };
-    let ac_raw = read_if_exists(ctx, &format!("{dir}/{AC_RAW}")).await?;
+    let ac_raw = match read_if_exists(ctx, &format!("{dir}/{AC_RAW}")).await {
+        // Testbenches of the user write it in the binary format unless they choose another one. It is for the
+        // viewer then, and the metrics are those that the testbench measures.
+        Err(CoreError::Io(e)) if e.kind() == ErrorKind::InvalidData => None,
+        result => result?,
+    };
     let devices = read_if_exists(ctx, &format!("{dir}/{DEVICE_TABLE}")).await?;
     let devices = devices.as_deref().map(parse_device_table);
     if let Some(problem) = &problem {

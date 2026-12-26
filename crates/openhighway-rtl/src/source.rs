@@ -13,6 +13,8 @@ pub(crate) type Tokens<'a> = Vec<&'a str>;
 pub(crate) struct Declarations<'a> {
     pub(crate) constants: HashMap<&'a str, Tokens<'a>>,
     pub(crate) types: HashMap<&'a str, Tokens<'a>>,
+    /// Those of the types that are unpacked arrays.
+    pub(crate) arrays: HashSet<&'a str>,
     /// Packages of `import name::…`.
     pub(crate) imports: Vec<&'a str>,
 }
@@ -525,6 +527,9 @@ fn declare<'a>(
                     let mut data_type = statement[..at].to_vec();
                     // Dimensions after the name. The order does not matter for the size.
                     data_type.extend(&statement[at + 1..]);
+                    if at + 1 < statement.len() {
+                        declarations.arrays.insert(name);
+                    }
                     declarations.types.insert(name, data_type);
                 }
             }
