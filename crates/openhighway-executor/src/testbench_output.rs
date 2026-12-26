@@ -4,7 +4,7 @@
 use openhighway_workspace::{is_verilog, is_verilog_header};
 
 /// What is counted in summaries such as `FAILED: 0 of 12 tests`.
-const COUNTED: [&str; 32] = [
+const COUNTED: [&str; 36] = [
     "assertion",
     "assertions",
     "case",
@@ -19,6 +19,8 @@ const COUNTED: [&str; 32] = [
     "failure",
     "failures",
     "ignored",
+    "issue",
+    "issues",
     "mismatch",
     "mismatches",
     "of",
@@ -26,6 +28,8 @@ const COUNTED: [&str; 32] = [
     "pass",
     "passed",
     "passes",
+    "problem",
+    "problems",
     "skipped",
     "test",
     "testcase",
@@ -37,6 +41,19 @@ const COUNTED: [&str; 32] = [
     "violation",
     "violations",
     "warnings",
+];
+
+/// What happens to errors, as in `ERROR: none detected`.
+const NOTICED: [&str; 9] = [
+    "counted",
+    "detected",
+    "encountered",
+    "found",
+    "logged",
+    "observed",
+    "occurred",
+    "reported",
+    "seen",
 ];
 
 /// What is counted by counters such as `FAIL_COUNT = 3`.
@@ -99,7 +116,8 @@ fn words(line: &str) -> Vec<Word<'_>> {
 /// - `Errors: 3`, `Error count: 2` or `FAIL_COUNT = 3` at the start of the line.
 /// - What UVM prints for `UVM_ERROR` and `UVM_FATAL`, and its summary if it counts any.
 ///
-/// Summaries that count no failures, such as `FAILED: 0` and `0 tests failed`, are none.
+/// Summaries that count no failures, such as `FAILED: 0`, `0 tests failed` and `ERROR: none detected`, are
+/// none.
 pub(crate) fn is_reported_error(line: &str) -> bool {
     let bytes = line.as_bytes();
     let has = |word: &[u8]| {
@@ -383,8 +401,8 @@ fn is_verdict(line: &str, words: &[Word], i: usize) -> bool {
     !before.is(&NEGATIONS) && !is_total
 }
 
-/// Whether what comes after `FAIL` says that there is none, such as `: 0`, ` COUNT = 0`, `: 0 of 12 tests` or
-/// `: none`. In `: 0 expected, got 3`, the 0 is something else.
+/// Whether what comes after `FAIL` or `ERROR` says that there is none, such as `: 0`, ` COUNT = 0`,
+/// `: 0 of 12 tests`, `: none` or `: none detected`. In `: 0 expected, got 3`, the 0 is something else.
 fn counts_none(rest: &str) -> bool {
     let words = words(rest);
     let is_count = |word: &&Word| word.is(&["count", "counter", "counts", "total", "tests"]);
@@ -394,16 +412,33 @@ fn counts_none(rest: &str) -> bool {
     };
     let next = words.get(first + 1);
     let is_counted = next.is_some_and(|next| next.is(&COUNTED));
+    let is_noticed = next.is_some_and(|next| next.is(&NOTICED));
     match count.lower.as_str() {
-        "no" => next.is_none() || is_counted,
-        "false" | "none" | "ok" | "pass" | "passed" => next.is_none(),
-        _ if count.is_zero() => {
+        "no" => next.is_none() || (is_counted && !are_missed(&words)),
+        "none" => next.is_none() || (is_noticed && !are_missed(&words)),
+        "false" | "ok" | "pass" | "passed" => next.is_none(),
+        number if count.is_zero() || number == "zero" => {
             let after = &rest[count.end..];
             let after = &after[..next.map_or(after.len(), |next| next.start - count.end)];
-            is_counted || next.is_none() || after.contains(['/', '|', ';', ')'])
+            // In `0 found at address 3`, it can be a value.
+            let is_all = is_noticed && words.len() == first + 2;
+            // `ERROR: 0, WARNING: 3`
+            let is_list = next.is_some_and(|next| next.is(&["fatal", "info", "warning"]));
+            let is_separate = is_list || after.contains(['/', '|', ';', ')']);
+            is_counted || is_all || next.is_none() || is_separate
         }
         _ => false,
     }
+}
+
+/// Whether there should have been errors, as a test that causes some would say: `none detected, expected 1`.
+/// Not in `none detected (expected 0)` or `none detected, as expected`.
+fn are_missed(words: &[Word]) -> bool {
+    let amounts = ["a", "an", "at", "error", "errors", "got", "one", "some"];
+    words.windows(2).any(|pair| {
+        let is_some = pair[1].is_number() && !pair[1].is_zero();
+        pair[0].lower.starts_with("expect") && (is_some || pair[1].is(&amounts))
+    })
 }
 
 /// Whether there is nothing but a number with a fraction, and perhaps its unit.
@@ -470,6 +505,21 @@ mod tests {
             "SIMULATION FAILED",
             "ASSERTION FAILED: q",
             "Assertion failed in tb_a: q",
+            "ERROR: mismatch on bit 3",
+            "ERROR: none of the replies came",
+            "ERROR: none received",
+            "ERROR: none expected, got 3",
+            "ERROR: none detected, expected 1",
+            "ERROR: none detected, expected an error",
+            "ERROR: no errors detected, expected 3",
+            "ERROR: no errors expected, got 3",
+            "ERROR: no response detected",
+            "ERROR: no info received",
+            "ERROR: 0 found at address 3",
+            "ERROR: 0 detected, expected 1",
+            "ERROR: zero expected, got 3",
+            "ERROR: 1 detected",
+            "ERROR: detected",
             "Errors: 3",
             "  Errors: 3",
             "\tERRORS : 12",
@@ -535,7 +585,36 @@ mod tests {
             "PASS: FAIL: is not set",
             "ERROR: 0",
             "ERROR: none",
+            "ERROR: None.",
+            "ERROR: (none)",
+            "ERROR: none detected",
+            "ERROR: none detected.",
+            "Error: None found",
+            "ERROR: none reported after 100 cycles",
+            "ERROR: none detected (expected 0)",
+            "ERROR: none detected, as expected",
+            "[120] ERROR: none detected",
+            "tb_top ERROR: none detected",
+            "[ERROR] none detected",
+            "*** ERROR: none detected ***",
+            "*** FAIL: none detected ***",
+            "FAIL: none",
+            "FAIL: none detected",
+            "FAILED: none",
+            "ERRORS: none detected",
+            "FATAL: none detected",
+            "UVM_FATAL: none detected",
             "Error: no errors",
+            "ERROR: no errors found",
+            "ERROR: No error detected",
+            "ERROR: no mismatches",
+            "ERROR: no issues found",
+            "ERROR: 0 detected",
+            "ERROR: 0 errors",
+            "ERROR: 0 errors detected in 12 tests",
+            "ERROR: 0, WARNING: 3",
+            "ERROR: zero",
+            "ERROR: zero errors",
             "FAIL: false",
             "Error: 0.02",
             "ERROR: 1.5 mV",
