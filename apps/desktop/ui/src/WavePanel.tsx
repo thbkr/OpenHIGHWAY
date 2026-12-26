@@ -1,7 +1,7 @@
 import { cloneElement, isValidElement, useEffect, useLayoutEffect, useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { SignalBrowser, type SignalBrowserProps } from "./SignalBrowser";
 import { recallWaveform, rememberWaveform } from "./waveSession";
-import { initialSignals, isDcSweep } from "./waveformModel";
+import { initialSignals, isDcSweep, isTransient } from "./waveformModel";
 import { WaveViewer } from "./WaveViewer";
 
 type Parent = ReactElement<{ className?: string; children: ReactNode[] }>;
@@ -34,7 +34,8 @@ export function WavePanel({ projectId, path, outputs, ...props }: ComponentProps
     const known = new Set(signals.map(s => s.id));
     const kept = saved?.path === path ? saved.ids.filter(id => known.has(id)) : [];
     if (kept.length) found?.browser.select(kept);
-    else if (outputs.length && isDcSweep(signals)) found?.browser.select(initialSignals(signals, props.top, outputs).ids);
+    else if (outputs.length && (isDcSweep(signals) || isTransient(signals)))
+      found?.browser.select(initialSignals(signals, props.top, outputs).ids);
   }, []);
   useEffect(() => {
     if (ids) rememberWaveform(projectId, { path, ids });

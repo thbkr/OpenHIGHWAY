@@ -1,6 +1,6 @@
 import type { OpenHighwayClient } from "./transport/client";
 import { parentDir } from "./transport/workspace";
-import { isInput, isSupply } from "./nodeNames";
+import { isInput, isSupply, nodeRank } from "./nodeNames";
 
 /** Reads SPICE netlists and Xschem schematics as far as input suggestions need it. */
 export type CircuitFile = { path: string; text: string };
@@ -125,7 +125,14 @@ export function sweepSource(files: CircuitFile[]) {
   return sources.sort((a, b) => rank(a) - rank(b))[0]?.[0] ?? "";
 }
 
-export type AnalogNode = { name: string; detail: string };
+export type AnalogNode = { name: string; detail: string; bus?: boolean };
+
+/** Noise measures one physical node. Bus aliases only exist for bridge mapping. */
+export function noiseOutput(nodes: AnalogNode[], outputs: string[]) {
+  if (outputs.length) return outputs[0];
+  const candidates = nodes.filter(n => !n.bus && !isSupply(n.name) && !isInput(n.name));
+  return candidates.sort((a, b) => nodeRank(a.name) - nodeRank(b.name))[0]?.name ?? "";
+}
 
 /**
  * Nodes that a co-simulation bridge can name. `files` starts with the selected netlist, followed by the files that
@@ -162,7 +169,7 @@ function withBuses(names: string[], detail: string): AnalogNode[] {
   }
   return [
     ...[...buses].filter(([base, bits]) => bits.length > 1 && !names.includes(base))
-      .map(([name, bits]) => ({ name, detail: `Bus · ${bits[0]} … ${bits.at(-1)}` })),
+      .map(([name, bits]) => ({ name, bus: true, detail: `Bus · ${bits[0]} … ${bits.at(-1)}` })),
     ...names.map(name => ({ name, detail })),
   ];
 }

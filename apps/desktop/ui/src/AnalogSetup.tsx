@@ -1,6 +1,7 @@
 import { SimulationView } from "./PhysicalFields";
 import { useEffect, useId, useMemo, useRef, useState } from "react";
-import { analogNodes, circuitSources, sweepSource, type CircuitFile } from "./netlistNodes";
+import { analogNodes, circuitSources, noiseOutput, sweepSource, type CircuitFile } from "./netlistNodes";
+import { outputNodes } from "./nodeNames";
 import type { AnalogAnalysisSpec, AnalogSetupConfig, ConfigSchema, MonteCarloConfig, ProjectManifest } from "./contracts/protocol";
 
 const labels = { op: "OP", ac: "AC", tran: "Tran", dc: "DC", noise: "Noise" };
@@ -83,13 +84,14 @@ function AnalysisFields({ a, list, update }: { list: string; a: AnalogAnalysisSp
     <Numeric label="Points" integer min={1} value={a.points} set={points => update({ ...a, points })} />
     <Numeric label="Start (Hz)" min={Number.MIN_VALUE} value={a.start_hz} set={start_hz => update({ ...a, start_hz })} />
     <Numeric label="Stop (Hz)" min={Number.MIN_VALUE} value={a.stop_hz} set={stop_hz => update({ ...a, stop_hz })} />
-    <label>Output node<input list={list + "-nodes"} required={a.kind === "noise"} placeholder={a.kind === "ac" ? "Optional" : ""}
+    <label>Output node<input list={list + "-nodes"} required={a.kind === "noise"} placeholder={a.kind === "ac" ? "Optional" : undefined}
+      pattern={a.kind === "noise" ? ".*\\S.*" : undefined}
       value={a.output_node ?? ""} onChange={e => update(a.kind === "ac" ?
         { ...a, output_node: e.target.value || null } : { ...a, output_node: e.target.value })} /></label>
     {a.kind === "noise" && <>
       <label>Reference node<input placeholder="Optional" value={a.reference_node ?? ""}
         onChange={e => update({ ...a, reference_node: e.target.value || null })} /></label>
-      <label>Input source<input list={list + "-sources"} required value={a.input_source} onChange={e => update({ ...a, input_source: e.target.value })} /></label>
+      <label>Input source<input list={list + "-sources"} required pattern=".*\S.*" value={a.input_source} onChange={e => update({ ...a, input_source: e.target.value })} /></label>
     </>}
   </>;
 }
@@ -105,13 +107,19 @@ export function AnalogSetup({ project, schema, update, files }: {
   const setup = project.analog_setup ?? {};
   const { analyses = [], measurements = [], monte_carlo } = setup;
   const corners = cornerOptions(project, schema);
-  // The sweep can be switched on before the netlists have been read.
-  const awaiting = useRef(false);
+  function withDefaults(a: AnalogAnalysisSpec): AnalogAnalysisSpec {
+    if (a.kind === "dc") return { ...a, source: a.source || swept };
+    if (a.kind === "noise") return { ...a, output_node: a.output_node || noiseOutput(nodes, outputNodes(project)),
+      input_source: a.input_source || swept };
+    return a;
+  }
+  // Only finish newly enabled analyses when the netlists arrive. Keep any fields already filled in.
+  const awaiting = useRef(new Set<AnalogAnalysisSpec["kind"]>());
   useEffect(() => {
-    if (!files || !awaiting.current) return;
-    awaiting.current = false;
-    if (swept && analyses.some(a => a.kind === "dc" && !a.source))
-      update({ ...setup, analyses: analyses.map(a => a.kind === "dc" && !a.source ? { ...a, source: swept } : a) });
+    if (!files || !awaiting.current.size) return;
+    const next = analyses.map(a => awaiting.current.has(a.kind) ? withDefaults(a) : a);
+    awaiting.current.clear();
+    update({ ...setup, analyses: next });
   }, [files]);
   return <section className="ade ade-setup">
     <datalist id={list + "-sources"}>{sources.map(name => <option key={name} value={name} />)}</datalist>
@@ -120,12 +128,12 @@ export function AnalogSetup({ project, schema, update, files }: {
     <h3>Analyses &amp; measurements</h3>
     <small>{analyses.length ? "An existing .control block takes precedence." : "No overrides. The netlist controls the analysis."}</small>
     {defaults.map(d => {
-      const initial = d.kind === "dc" ? { ...d, source: swept } : d;
       const enabled = analyses.filter(a => a.kind === d.kind);
       return <div className="ade-card" key={d.kind}>
         <label><input type="checkbox" checked={!!enabled.length} onChange={e => {
-          if (d.kind === "dc") awaiting.current = e.target.checked && !files;
-          update({ ...setup, analyses: e.target.checked ? [...analyses, initial] : analyses.filter(a => a.kind !== d.kind) });
+          if (e.target.checked && !files && (d.kind === "dc" || d.kind === "noise")) awaiting.current.add(d.kind);
+          else awaiting.current.delete(d.kind);
+          update({ ...setup, analyses: e.target.checked ? [...analyses, withDefaults(d)] : analyses.filter(a => a.kind !== d.kind) });
         }} />{labels[d.kind]}</label>
         {enabled.map((a, i) => <div className="ade-fields" key={i}>
           <AnalysisFields list={list} a={a} update={value => update({ ...setup, analyses: analyses.map(x => x === a ? value : x) })} />

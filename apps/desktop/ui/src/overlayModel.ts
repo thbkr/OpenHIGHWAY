@@ -1,6 +1,6 @@
 import type { ProjectManifest, OverlayTraceSeries, WaveformArtifact, WaveformSignalInfo, WaveformOverlayResponse } from "./contracts/protocol";
 import type { Camera } from "./waveformCanvas";
-import { sweptSignals } from "./waveformModel";
+import { sweptSignals, transientSignals } from "./waveformModel";
 import { outputNodes } from "./nodeNames";
 
 export function cornerArtifacts(files: WaveformArtifact[]) {
@@ -125,6 +125,7 @@ export function drawOverlay(canvas: HTMLCanvasElement, data: WaveformOverlayResp
 
 export function overlayDefault(project: ProjectManifest, analysis: string, signals: WaveformSignalInfo[]) {
   if (analysis === "dc") return sweptSignals(signals, outputNodes(project))[0]?.id;
+  if (analysis === "tran") return transientSignals(signals, outputNodes(project))[0]?.id;
   return bodeDefault(project, signals.map(s => s.id));
 }
 

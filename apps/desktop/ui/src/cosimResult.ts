@@ -31,15 +31,16 @@ export function cosimOutcome(result: MixedSignalCosimResult) {
 /** The setup of the project, with defaults for what it leaves open. */
 export function cosimSetup(project: ProjectManifest) {
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
+  const savedVdd = project.backend_id === "spice" ? undefined : project.backend_configs?.spice?.vdd_v;
   return {
     digital_top: project.domain === "mixed_signal" ? project.top_module : "",
     digital_sources: project.source_files.filter(f => /\.s?v$/i.test(f)),
     analog_netlist: project.source_files.find(f => /\.(spice|sp|cir|sch)$/i.test(f)) ?? "",
     bridges: [blankPin()],
-    vdd_v: Number(project.config.vdd_v ?? 1.8),
     tran_step_ns: tran?.step_ns,
     tran_stop_ns: tran?.stop_ns,
     ...project.cosim_setup,
+    vdd_v: project.cosim_setup?.vdd_v ?? Number(savedVdd ?? project.config.vdd_v ?? 1.8),
   };
 }
 

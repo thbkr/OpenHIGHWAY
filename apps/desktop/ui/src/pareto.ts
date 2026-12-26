@@ -31,6 +31,17 @@ export const analogAxes = [
   worst("ugbw_hz", "Min UGBW (Hz)"), worst("phase_margin_deg", "Min phase margin (°)"),
 ];
 
+/** Prefer the first pair in display order with both coordinates on the same successful point. */
+export function defaultAxes(points: SweepPoint[], objectives: Objective[]) {
+  for (let x = 0; x < objectives.length; x++) {
+    for (let y = x + 1; y < objectives.length; y++) {
+      if (points.some(p => p.status === "succeeded" && p.metrics &&
+        Number.isFinite(objectives[x].value(p.metrics)) && Number.isFinite(objectives[y].value(p.metrics)))) return [x, y];
+    }
+  }
+  return [0, 1];
+}
+
 export function frontier(points: SweepPoint[], objectives: Objective[]) {
   const candidates = points.flatMap(point => {
     if (point.status !== "succeeded" || !point.metrics || point.metrics.digital?.drc_violations) return [];
