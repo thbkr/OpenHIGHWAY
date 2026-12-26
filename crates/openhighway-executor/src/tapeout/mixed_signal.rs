@@ -10,7 +10,7 @@ use std::io::BufReader;
 
 use super::readiness::{Check, Status};
 use super::subject::{Layout, Subject};
-use crate::analog::{LayoutCheck, analog_signoff};
+use crate::analog::{LayoutCheck, analog_signoff, is_packaged};
 use crate::pdk::foundry_name;
 use crate::spice::{subcircuits, top_cell};
 
@@ -18,6 +18,16 @@ const NAME: &str = "Mixed-Signal Analog Integration";
 const NO_MACRO: &str = "Mixed-signal project has analog circuits but no integrated hard macro in the top-level GDS — package the analog block and add it to Macros before tapeout.";
 /// Names that are listed in one line.
 const MAX_NAMES: usize = 5;
+
+/// Analog macros in the order of their names, for each thing that there is to say about them.
+type Findings<'a> = BTreeMap<String, Vec<&'a str>>;
+
+/// `integrated macro 'amp'`, `integrated macros 'amp', 'bias'`
+fn quoted(names: &[&str]) -> String {
+    let plural = if names.len() == 1 { "" } else { "s" };
+    let names = names.iter().map(|name| format!("'{name}'"));
+    format!("integrated macro{plural} {}", listed(names))
+}
 
 /// `amp, bias and 2 more`
 fn listed<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
@@ -32,12 +42,20 @@ fn listed<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
 
 impl Subject {
     /// Whether the project has more than its digital design.
-    fn has_analog_circuits(&self) -> bool {
+    fn has_analog_circuits(&self, workspace: &Workspace) -> bool {
         let project = &self.project;
         project.domain == DesignDomain::MixedSignal
             && (project.source_files.iter().any(|file| is_circuit(file))
                 || project.analog_setup.is_some()
-                || project.cosim_setup.is_some())
+                || project.cosim_setup.is_some()
+                || self.packaged_macros(workspace).next().is_some())
+    }
+
+    /// Macros of the project that were made of analog layouts, whatever their circuits are called.
+    fn packaged_macros(&self, workspace: &Workspace) -> impl Iterator<Item = String> {
+        let macros = self.project.macros.iter();
+        let made_here = macros.filter(|used| is_packaged(workspace, &used.gds_path));
+        made_here.map(|used| used.name.trim().to_string())
     }
 
     /// Judges how the analog circuits got into the final layout. None if the project has none.
@@ -46,7 +64,7 @@ impl Subject {
         workspace: &Workspace,
         layout: Option<&Layout>,
     ) -> Option<Check> {
-        self.has_analog_circuits()
+        self.has_analog_circuits(workspace)
             .then(|| Check::required(NAME, self.judge_integration(workspace, layout)))
     }
 
@@ -75,10 +93,14 @@ impl Subject {
             },
         };
 
-        let analog = self.analog_names(workspace);
+        let circuits = self.analog_names(workspace);
+        let mut analog = circuits.clone();
+        analog.extend(self.packaged_macros(workspace));
         let is_analog = |name: &str| analog.iter().any(|a| a.eq_ignore_ascii_case(name));
+        let blocks = integrated.iter().map(String::as_str);
+        let blocks: Vec<&str> = blocks.filter(|name| is_analog(name)).collect();
         let mut status = Status::Pass;
-        if !analog.is_empty() && !integrated.iter().any(|name| is_analog(name)) {
+        if !analog.is_empty() && blocks.is_empty() {
             // Another one, such as a memory, does not replace it.
             let left_out = names.iter().filter(|name| is_analog(name));
             let left_out: Vec<&&str> = left_out.collect();
@@ -93,14 +115,18 @@ impl Subject {
             status = Status::Warn;
             detail += &format!(
                 " None of them is named like an analog circuit of the project ({}). Check that the analog block is among them.",
-                listed(&analog)
+                listed(&circuits)
             );
         }
-        let (checks, checked) = self.judge_blocks(&integrated);
-        detail += &format!(" {checked}");
-        match (status, checks) {
-            (Status::Warn, Status::Pass) => (Status::Warn, detail),
-            _ => (checks, detail),
+        let all = || integrated.iter().map(String::as_str).collect();
+        let (checks, checked) = match blocks.is_empty() {
+            true => self.judge_blocks(all(), false),
+            false => self.judge_blocks(blocks, true),
+        };
+        match checks {
+            Status::Pass => (status, format!("{detail} {checked}")),
+            // What is left to do comes first.
+            _ => (checks, format!("{checked} {detail}")),
         }
     }
 
@@ -180,62 +206,70 @@ impl Subject {
         names
     }
 
-    /// What DRC and LVS of the analog layouts say. They are kept for the last layout that was checked.
-    fn judge_blocks(&self, integrated: &BTreeSet<String>) -> (Status, String) {
+    /// What DRC and LVS say about the layouts of the analog macros. A chip with one that nobody has checked is
+    /// not ready, however clean the digital part is.
+    ///
+    /// If it is not known which of the macros are analog, those that were checked are.
+    fn judge_blocks(&self, mut macros: Vec<&str>, are_analog: bool) -> (Status, String) {
         let signoff = analog_signoff(&self.workspace_root, &self.project.id);
-        let is_integrated = |about: &LayoutCheck| {
-            let mut names = integrated.iter().map(String::as_str);
-            names.any(|name| name.eq_ignore_ascii_case(&about.cell_name))
-        };
-        let drc = signoff.drc.filter(|saved| is_integrated(&saved.about));
-        let lvs = signoff.lvs.filter(|saved| is_integrated(&saved.about));
-        let results = [
-            (
-                "DRC",
-                drc.map(|s| (s.result.passed, s.result.detail, s.about)),
-            ),
-            (
-                "LVS",
-                lvs.map(|s| (s.result.passed, s.result.detail, s.about)),
-            ),
-        ];
-        let (mut missing, mut outdated, mut failed, mut passed) = (vec![], vec![], vec![], vec![]);
-        for (what, result) in results {
-            let Some((has_passed, detail, about)) = result else {
-                missing.push(what);
-                continue;
-            };
-            if self.is_old(&about, what == "LVS") {
-                outdated.push(what);
-            } else if has_passed {
-                passed.push(format!("{what} of '{}'", about.cell_name));
-            } else {
-                failed.push(format!("{what} of '{}': {detail}", about.cell_name));
+        if !are_analog {
+            let is_checked =
+                |name: &&str| signoff.drc_of(name).is_some() || signoff.lvs_of(name).is_some();
+            let checked: Vec<&str> = macros.iter().copied().filter(is_checked).collect();
+            if !checked.is_empty() {
+                macros = checked;
             }
         }
-        if !failed.is_empty() {
-            let detail = format!("The analog layout has errors. {}", failed.join(" "));
-            return (Status::Fail, detail);
+        let (mut missing, mut outdated) = (Findings::new(), Findings::new());
+        let (mut failed, mut passed) = (Vec::new(), Vec::new());
+        for name in macros {
+            let drc = signoff.drc_of(name);
+            let drc = drc.map(|s| (s.result.passed, &s.result.detail, &s.about));
+            let lvs = signoff.lvs_of(name);
+            let lvs = lvs.map(|s| (s.result.passed, &s.result.detail, &s.about));
+            let (mut not_done, mut old) = (Vec::new(), Vec::new());
+            for (what, result) in [("DRC", drc), ("LVS", lvs)] {
+                match result {
+                    None => not_done.push(what),
+                    Some((_, _, about)) if self.is_old(about, what == "LVS") => old.push(what),
+                    Some((true, ..)) => passed.push(format!("{what} of '{name}'")),
+                    Some((false, detail, _)) => {
+                        failed.push(format!("{what} of '{name}': {detail}"))
+                    }
+                }
+            }
+            for (checks, findings) in [(not_done, &mut missing), (old, &mut outdated)] {
+                if !checks.is_empty() {
+                    findings.entry(checks.join("/")).or_default().push(name);
+                }
+            }
         }
+
         let mut open = Vec::new();
-        if !missing.is_empty() {
+        if !failed.is_empty() {
             open.push(format!(
-                "Analog {} {} not been run for the macro yet. Verify the layout of the analog block with Magic and Netgen.",
-                missing.join(" and "),
-                if missing.len() == 1 { "has" } else { "have" }
+                "The analog layout has errors. {}",
+                failed.join(" ")
             ));
         }
-        if !outdated.is_empty() {
+        for (checks, names) in &missing {
             open.push(format!(
-                "Analog {} {} outdated, because the layout, its circuits or the PDK have changed since then. Verify the layout again.",
-                outdated.join(" and "),
-                if outdated.len() == 1 { "is" } else { "are" }
+                "Analog {checks} has not been verified for {}. Verify the layout with Magic and Netgen before tapeout.",
+                quoted(names)
             ));
         }
-        match open.is_empty() {
-            true => (Status::Pass, format!("Passed: {}.", passed.join(", "))),
-            false => (Status::Warn, open.join(" ")),
+        for (checks, names) in &outdated {
+            open.push(format!(
+                "Analog {checks} is outdated for {}, because the layout, its circuits or the PDK have changed since then. Verify the layout again.",
+                quoted(names)
+            ));
         }
+        let status = match (open.is_empty(), failed.is_empty() && missing.is_empty()) {
+            (true, _) => return (Status::Pass, format!("Passed: {}.", passed.join(", "))),
+            (false, true) => Status::Outdated,
+            (false, false) => Status::Fail,
+        };
+        (status, open.join(" "))
     }
 
     /// Whether a check says nothing about the analog layout as it is now.

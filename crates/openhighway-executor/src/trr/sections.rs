@@ -570,7 +570,7 @@ impl Review<'_> {
 
 /// DRC, LVS and the extraction of an analog layout.
 fn analog_layout(page: &mut Page, analog: &AnalogEvidence) {
-    let AnalogSignoff { drc, lvs, pex } = &analog.signoff;
+    let AnalogSignoff { drc, lvs, pex, .. } = &analog.signoff;
     let mut rows = Vec::new();
     let mut add = |name: &str, about: &LayoutCheck, result: Cell, detail: &str| {
         rows.push(vec![

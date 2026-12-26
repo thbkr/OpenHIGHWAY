@@ -185,7 +185,7 @@ fn unless_outdated(
 impl AnalogEvidence {
     /// The layout that was checked last.
     pub(crate) fn layout(&self) -> Option<&LayoutCheck> {
-        let AnalogSignoff { drc, lvs, pex } = &self.signoff;
+        let AnalogSignoff { drc, lvs, pex, .. } = &self.signoff;
         let checks = [
             drc.as_ref().map(|saved| &saved.about),
             lvs.as_ref().map(|saved| &saved.about),

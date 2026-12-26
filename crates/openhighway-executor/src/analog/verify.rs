@@ -133,10 +133,10 @@ impl Verification {
             saved::update(&root, &id, |signoff| {
                 if let Some(result) = results.0 {
                     let about = about.clone();
-                    signoff.drc = Some(Saved { result, about });
+                    signoff.set_drc(Saved { result, about });
                 }
                 if let Some(result) = results.1 {
-                    signoff.lvs = Some(Saved { result, about });
+                    signoff.set_lvs(Saved { result, about });
                 }
             })
         };
