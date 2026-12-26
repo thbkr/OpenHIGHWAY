@@ -20,6 +20,15 @@
 .signoff input:disabled { opacity: .55 }
 .signoff .physical-path input[aria-invalid=true] { border-color: var(--amber) }
 .macro-dialog pre { white-space: pre-wrap; max-height: 22vh; overflow: auto; background: #12141c; padding: 10px }
+/* With many measurements, the labelled groups are easier to read than narrow columns. */
+.signoff-delta table[data-dense=true], .signoff-delta table[data-dense=true] tbody { display: block }
+.signoff-delta table[data-dense=true] thead { display: none }
+.signoff-delta table[data-dense=true] tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(124px,100%),1fr)); border-top: 1px solid var(--line) }
+.signoff-delta table[data-dense=true] td { text-align: left; border: none }
+.signoff-delta table[data-dense=true] td:first-child { grid-column: 1 / -1; font-weight: 600 }
+.signoff-delta table[data-dense=true] td:not(:first-child)::before { content: attr(data-label); display: block; color: var(--muted); margin-bottom: 6px }
+.view-tag { font-size: 11px; padding: 3px 7px; border-radius: 5px; background: #25304a; color: #9cc3ff }
+.view-tag[data-view=post_layout_pex] { background: #34304a; color: #c9baff }
 @container (width < 910px) {
   .signoff-delta :is(table,tbody) { display: block }
   .signoff-delta thead { display: none }

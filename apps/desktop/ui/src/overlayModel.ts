@@ -129,5 +129,13 @@ export function bodeDefault(project: ProjectManifest, ids: string[]) {
     const match = ids.find(id => id.toLowerCase().endsWith(".db(v(" + node + "))"));
     if (match) return match;
   }
-  return ids.find(id => id.includes(".db("));
+  // An output is a better start than an input, and any voltage than the current of an inductor or source.
+  const magnitudes = ids.filter(id => id.includes(".db("));
+  const voltages = magnitudes.filter(id => /\.db\(v\(/i.test(id));
+  for (const node of ["out", "vout", "tb_out"]) {
+    const match = voltages.find(id => id.toLowerCase().endsWith("(v(" + node + "))"));
+    if (match) return match;
+  }
+  return voltages.find(id => /out/i.test(id.slice(id.lastIndexOf("(")))) ?? voltages[0] ??
+    magnitudes.find(id => !/\.db\((i\(|@)|#branch/i.test(id)) ?? magnitudes[0];
 }

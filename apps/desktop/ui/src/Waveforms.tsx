@@ -13,9 +13,11 @@ import { recallWaveform, rememberWaveform } from "./waveSession";
 const CornerOverlay = lazy(() => import("./CornerOverlay"));
 const demo = "demo_waveform";
 
-export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & { sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
-  const { client, project, sample, active } = props;
-  const [cosim, showCosim] = useState(false);
+export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
+  /** The Co-Simulation page is in front of the waveforms. */
+  cosim: boolean; showCosim: (show: boolean) => void;
+  sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
+  const { client, project, sample, active, cosim, showCosim } = props;
   const [suite, showSuite] = useState(false);
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
   const corners = useMemo(() => cornerArtifacts(files), [files]);

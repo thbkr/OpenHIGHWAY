@@ -1,4 +1,5 @@
 import { friendlyError } from "./friendlyError";
+import { circuitSetting } from "./runFailure";
 import { orfsLocation, orfsMissing } from "./orfsLocation";
 import { extraSettings } from "./signoffModel";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
@@ -66,15 +67,18 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
     {result && <strong className={result.ready ? warnings ? "amber" : "green" : "red"}>
       {result.ready ? warnings ? "Review warnings" : "Ready to run" : "Preflight found errors"}
     </strong>}
-    {result?.issues.map(({ code, severity, title, detail, quick_fix: quick }, i) =>
-      <section className="preflight-issue" key={code + i}>
+    {result?.issues.map(({ code, severity, title, detail, quick_fix: quick }, i) => {
+      const circuit = circuitSetting(project, title, detail);
+      return <section className="preflight-issue" key={code + i}>
         <h3><small className={severity === "error" ? "red" : severity === "warning" ? "amber" : "blue"}>{severity}</small>{title}</h3>
         <p>{detail}</p>
         {quick?.action.kind === "run_command_hint" && <code>{quick.action.command}</code>}
         {quick && <button className="purple" title={quick.description} onClick={() => fix(quick.action)}>{quick.label}</button>}
         {orfsMissing(project, code, title, detail) &&
           <button onClick={() => { close(); edit(orfsLocation); }}>Open ORFS Location setting</button>}
-      </section>)}
+        {circuit && <button onClick={() => { close(); edit(circuit.key); }}>{circuit.label}</button>}
+      </section>;
+    })}
     {multiClock && !clockIssue && <p className="amber">Multiple clocks without a custom SDC · {clocks.join(", ")}</p>}
     {multiClock && <SdcButton {...{ generate, disabled }} />}
     {copied && <small role="status">{copied}</small>}

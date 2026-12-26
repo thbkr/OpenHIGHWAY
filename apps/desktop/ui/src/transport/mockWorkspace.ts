@@ -121,7 +121,7 @@ END ram_pdn`);
       this.history.push({ run_id: "opamp-" + view, label: view === "schematic" ? "Schematic PVT" : "PEX PVT",
         project_id: projects[2].id, backend_id: "spice", pdk: projects[2].pdk,
         started_at: view === "schematic" ? projects[2].created_at : "2026-01-02T00:00:00Z",
-        succeeded: true, metrics: simulationMetrics(view) });
+        succeeded: true, sim_view: view, metrics: simulationMetrics(view) });
     }
     for (const c of corners) for (const kind of ["ac", "tran", "dc", "noise"])
       this.put(`.openhighway-work/${projects[2].id}/sim_${c.corner_name}/${kind}.raw`, "Mock " + kind);
@@ -135,7 +135,7 @@ END ram_pdn`);
   preserveForReload(path: string, project: ProjectManifest) {
     const files = new Set([path, ...project.source_files, ...(project.sim_files ?? [])]);
     for (const file of this.entries.keys()) {
-      if (file.startsWith(".openhighway-work/" + project.id + "/lec/")) files.add(file);
+      if (["lec", "analog-verify", "cosim", "pex"].some(job => file.startsWith(`.openhighway-work/${project.id}/${job}/`))) files.add(file);
     }
     const entries = [...files].flatMap(file => {
       const content = this.entries.get(file)?.content;
@@ -463,6 +463,8 @@ END ram_pdn`);
     for (const folder of projectFolders) this.ensureDir(dir + "/" + folder, true);
     const source_files = copy("sources", [...report.rtl_files, ...files.filter(p => /\.(spice|sp|cir|sch)$/i.test(p))]);
     const sim_files = copy("sim", [...report.testbench_files, ...report.sim_helper_files]);
+    const layouts = files.filter(p => /\.(gds|mag)$/i.test(p));
+    const copied = copy(domain === "analog" ? "sources/analog" : "macros", layouts);
     const constraints = copy("constraints", files.filter(p => /\.(sdc|xdc|pcf)$/i.test(p)));
     const sdc = constraints.filter(p => /\.sdc$/i.test(p));
     const config: ProjectManifest["config"] = {};
@@ -473,6 +475,7 @@ END ram_pdn`);
     const project: ProjectManifest = {
       id: slug + "-" + crypto.randomUUID(), name, domain, backend_id, pdk, config, macros: [],
       top_module: req.top_module || report.suggested_top_module || "top",
+      ...(domain !== "digital" && copied.length === 1 && { analog_setup: { layout_path: copied[0] } }),
       source_files, sim_files, target: target ?? { kind: "local" }, created_at: stamp, updated_at: stamp,
     };
     this.put(path, envelope(project));

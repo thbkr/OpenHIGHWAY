@@ -3,6 +3,9 @@ import { appendFiles, configSlot } from "./filePick";
 import type { OpenHighwayClient } from "./transport/client";
 import { sdcKey } from "./rtlTools";
 import { AnalogSetup } from "./AnalogSetup";
+import { AnalogTopCell, hasAnalogTop } from "./AnalogTopCell";
+import { SpecNames } from "./SpecNames";
+import { useCircuits } from "./useCircuits";
 import { BoundsSync } from "./BoundsSync";
 import { Splitter } from "./Splitter";
 import { useState, useLayoutEffect, useRef } from "react";
@@ -157,6 +160,7 @@ function Preview({ name, text }: { name: string; text: string }) {
 
 export function Config({
   focusField,
+  sourceSaves,
   client,
   schema,
   project,
@@ -174,6 +178,8 @@ export function Config({
 }: {
   client: OpenHighwayClient;
   focusField?: { key: string };
+  /** Counts the source files saved here, which can declare measurements and circuits. */
+  sourceSaves: number;
   schema: ConfigSchema;
   project: ProjectManifest;
   bundle: GeneratedConfigBundle | null;
@@ -208,6 +214,11 @@ export function Config({
     focused.current = focusField;
   }, [focusField, schema, advanced, disabled]);
   const [revision, reset] = useState(0);
+  const spice = project.backend_id === "spice";
+  const circuits = useCircuits(client, project.source_files, sourceSaves, spice);
+  // Clearing the name must not take the field away.
+  const analogTop = useRef(false);
+  analogTop.current ||= hasAnalogTop(project);
   return (
     <div ref={form} className="config">
       <div>
@@ -253,8 +264,9 @@ export function Config({
               {modules.map(name => <option key={name} value={name} />)}
             </datalist>
             {topError && <small id="design-top-error" className="red" role="alert">{topError}</small>}
+            {spice && analogTop.current && <AnalogTopCell {...{ project, circuits }} update={updateSetup} />}
           </section>
-          {project.backend_id === "spice" && <AnalogSetup {...{ project, schema }} update={updateSetup} />}
+          {spice && <AnalogSetup {...{ project, schema }} update={updateSetup} />}
           {schema.sections.filter(s => advanced || s.fields.some(f => !f.advanced)).map((section) => (
             <section key={section.id}>
               <h3>{section.title}</h3>
@@ -278,6 +290,8 @@ export function Config({
                     />
                     {["CLOCK_PERIOD", "clock_period_ns"].includes(f.key) && typeof sdc === "string" && sdc.trim() &&
                       <small className="amber sdc-note">Clock Period is overridden by the custom SDC file · {sdc}</small>}
+                    {spice && f.key === "specs" && <SpecNames {...{ project, circuits }} specs={project.config.specs}
+                      update={specs => update({ ...project.config, specs })} />}
                   </div>
                 ))}
             </section>
@@ -289,7 +303,7 @@ export function Config({
         <div className="strip">
           Generated files <small className="push">{pending ? "Updating…" : "Read only"}</small>
         </div>
-        {project.backend_id === "spice" && project.analog_setup &&
+        {spice && project.analog_setup &&
           <Preview name="Project · analog_setup" text={JSON.stringify(project.analog_setup, null, 2)} />}
         {bundle &&
           Object.entries(bundle.files).map(([name, text]) => <Preview key={name} name={name} text={text} />)}

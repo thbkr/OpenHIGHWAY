@@ -134,10 +134,10 @@ test("LibreLane streamout quick-fix preserves existing JSON settings and clears 
   }
 });
 
-test("Bode signal prefers the AC output, then config, then the first magnitude", () => {
+test("Bode signal prefers the AC output, then config, then a voltage that is named like an output", () => {
   const ids = ["ac1.db(v(in))", "ac1.db(v(out))", "ac1.db(v(Sense))"];
   const design = { ...project, config: { output_node: "V(OUT)" } };
   assert.equal(bodeDefault(design, ids), ids[1]);
   assert.equal(bodeDefault({ ...design, analog_setup: { analyses: [{ kind: "ac", output_node: "sense" }] } }, ids), ids[2]);
-  assert.equal(bodeDefault(project, ids), ids[0]);
+  assert.equal(bodeDefault(project, ids), ids[1]);
 });

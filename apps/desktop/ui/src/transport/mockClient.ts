@@ -29,6 +29,7 @@ export class MockTransport extends MockLab implements OpenHighwayClient {
   private physical = new MockPhysical(this, event => this.listeners.forEach(f => f(event)));
   runAnalogVerify(req: AnalogVerifyRequest) { return this.physical.verify(req); }
   async cancelAnalogVerify(projectId: string) { return this.physical.cancel(projectId, "verify"); }
+  async getAnalogVerify(projectId: string) { return this.physical.latestVerify(projectId); }
   extractAnalogPex(req: AnalogPexRequest) { return this.physical.extract(req); }
   async cancelAnalogPex(projectId: string) { return this.physical.cancel(projectId, "pex"); }
   packageAnalogMacro(req: PackageAnalogMacroRequest) { return this.physical.packageMacro(req); }
@@ -121,6 +122,8 @@ export class MockTransport extends MockLab implements OpenHighwayClient {
                 "V",
               ),
               field("corners", "Corners", "tt_25c,ss_125c,ff_m40c", { type: "string" }),
+              { ...field("specs", "Specifications", undefined, { type: "string" }), required: false,
+                description: "Comma-separated limits, e.g. dc_gain_db >= 60, phase_margin_deg >= 55" },
             ],
           },
         ],

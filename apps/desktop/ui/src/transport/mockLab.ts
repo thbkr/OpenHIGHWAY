@@ -6,11 +6,14 @@ import { MockSignoff } from "./mockSignoff";
 import { workspacePath } from "./workspace";
 import { mockPadring } from "./mockPadring";
 import { MockTuner } from "./mockTuner";
+import { missingNodes, readCircuits } from "../netlistNodes";
 import type { OpenHighwayClient } from "./client";
 
 function cluster(target: ExecutionTargetConfig) {
   return target.kind === "ssh_remote" ? target.user + "@" + target.host + ":" + target.port : target.kind;
 }
+
+const cosimFile = (id: string) => ".openhighway-work/" + id + "/cosim/result.json";
 
 type MockWindow = Window & { openHighwayMockLab?: MockLab };
 
@@ -83,6 +86,9 @@ export abstract class MockLab extends MockSignoff {
     return { job_id, cancelled, detail: cancelled ? "Cancelled job " + job_id : "Job unavailable or owned by another user." };
   }
 
+  async getMixedSignalCosim(id: string): Promise<MixedSignalCosimResult | null> {
+    return this.readWorkspaceFile(cosimFile(id)).then(file => JSON.parse(file.content), () => null);
+  }
   async cancelMixedSignalCosim(id: string) {
     const cancelled = this.cosims.has(id);
     if (cancelled) this.stopping.add(id);
@@ -118,7 +124,8 @@ export abstract class MockLab extends MockSignoff {
         ".model adc adc_bridge(in_low=" + (req.v_il_v ?? .3 * vdd_v) + " in_high=" + (req.v_ih_v ?? .7 * vdd_v) + ")",
         ".model dac dac_bridge(out_low=0 out_high=" + vdd_v + " t_rise=" + (req.t_rise_ns ?? .1) + "n t_fall=" + (req.t_fall_ns ?? .1) + "n)",
         ".model digital d_cosim(simulation=\"" + digital_top + ".so\")"];
-      const inputs: string[] = [], outputs: string[] = [];
+      const inputs: string[] = [], outputs: string[] = [], warnings: string[] = [];
+      const circuit = await readCircuits(this, [req.analog_netlist]);
       for (const pin of bridges) {
         const width = pin.bit_width ?? 1;
         const adc = pin.direction === "analog_to_digital";
@@ -129,15 +136,19 @@ export abstract class MockLab extends MockSignoff {
           deck.push("A_" + port + " " + (adc ? "[" + node + "] [" + port + "] adc" : "[" + port + "] [" + node + "] dac"));
           info.signals.push({ id: "analog." + node, scope: "analog", name: "v(" + node + ")", domain: "analog", bit_width: 1, unit: "V", kind: "voltage" });
         }
+        const missing = missingNodes(circuit, pin.analog_node, width);
+        if (!adc && missing.length) warnings.push(`The port '${pin.name}' drives nothing: the circuit has no node ${missing.join(", ")}.`);
         info.signals.push({ id: digital_top + "." + pin.name, scope: digital_top, name: pin.name, bit_width: width, domain: "digital", kind: "wire" });
       }
       deck.push("A_dig [" + inputs.join(" ") + "] [" + outputs.join(" ") + "] digital", ".tran " + tran_step_ns + "n " + tran_stop_ns + "n", ".end");
       await this.writeWorkspaceFile(bridge_spice_path, deck.join("\n"), true);
       await this.writeWorkspaceFile(waveform_path, JSON.stringify({ info, vdd_v }), true);
-      return { succeeded: true, engine, duration_ms: Date.now() - start, waveform_path, bridge_spice_path,
+      const result = { succeeded: true, engine, duration_ms: Date.now() - start, waveform_path, bridge_spice_path, warnings,
         digital_signals: info.signals.filter(s => s.domain === "digital").map(s => s.name),
         analog_signals: info.signals.filter(s => s.domain === "analog").map(s => s.name),
         measurements: { peak_v: vdd_v, rise_ns: req.t_rise_ns ?? .1 } };
+      await this.writeWorkspaceFile(cosimFile(id), JSON.stringify(result), true);
+      return result;
     } finally { this.cosims.delete(id); this.stopping.delete(id); }
   }
 }

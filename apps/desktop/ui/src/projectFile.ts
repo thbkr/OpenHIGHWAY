@@ -143,6 +143,8 @@ export function projectFolderPreview(domain: DesignDomain) {
   ];
 }
 
+export const fileName = (path: string) => path.split(/[\\/]/).pop()!;
+
 /** Project files that Save can overwrite. Imported JSON projects need Save As first. */
 export const isProjectFile = (path: string) => /\.ohw$/i.test(path);
 

@@ -2,7 +2,7 @@ import type { JobNotice } from "./JobNotice";
 import type { LecState } from "./useLec";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { DetachedPanelKind, FlowNode, LecTargetStage, LogLine, LvsResult, SignoffOverlayMarker, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
+import type { DetachedPanelKind, FlowNode, LecTargetStage, LogLine, LvsResult, MixedSignalCosimResult, SignoffOverlayMarker, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
 import type { SourceLocation } from "./Sources";
 
 export type Context = OpenedProject & {
@@ -22,6 +22,7 @@ export type Context = OpenedProject & {
   lvsBusy: boolean;
   physical?: PhysicalState;
   lvs?: LvsResult;
+  cosim?: MixedSignalCosimResult;
   lvsNotice?: JobNotice;
   lvsCancelling?: boolean;
 };
@@ -30,7 +31,8 @@ export type Action =
   | { type: "lec"; stage: LecTargetStage | "cancel" }
   | { type: "physical"; command: PhysicalCommand }
   | { type: "dock"; panel: DetachedPanelKind }
-  | { type: "show"; name: string; location?: SourceLocation; configKey?: string }
+  | { type: "show"; name: string; location?: SourceLocation; configKey?: string; cosim?: boolean }
+  | { type: "cosim"; result?: MixedSignalCosimResult }
   | { type: "edit"; project: ProjectManifest }
   | { type: "saved"; project: ProjectManifest; path: string }
   | { type: "probe"; marker: SignoffOverlayMarker }

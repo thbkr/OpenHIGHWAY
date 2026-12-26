@@ -122,6 +122,7 @@ export function simulate(
         finished_at: new Date().toISOString(),
         duration_secs: (Date.now() - start) / 1000,
         succeeded,
+        ...(project.backend_id === "spice" && { sim_view: project.analog_setup?.sim_view ?? "schematic" }),
         metrics,
       },
     });

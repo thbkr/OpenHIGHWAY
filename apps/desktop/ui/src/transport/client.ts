@@ -70,6 +70,8 @@ export interface OpenHighwayClient extends WorkspaceClient {
   extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
   runMixedSignalCosim(req: MixedSignalCosimRequest): Promise<MixedSignalCosimResult>;
   cancelMixedSignalCosim(projectId: string): Promise<CancelLvsResponse>;
+  /** The latest saved result, or null if the project has none. */
+  getMixedSignalCosim(projectId: string): Promise<MixedSignalCosimResult | null>;
   generatePadring(req: PadringGenerateRequest): Promise<PadringGenerateResponse>;
   getSlurmStatus(req: SlurmStatusRequest): Promise<SlurmClusterStatus>;
   cancelSlurmJob(req: SlurmCancelRequest): Promise<SlurmCancelResponse>;
@@ -103,6 +105,8 @@ export interface OpenHighwayClient extends WorkspaceClient {
   revealInFileManager(path: string): Promise<RevealPathResponse>;
   runAnalogVerify(req: AnalogVerifyRequest): Promise<AnalogVerifyResult>;
   cancelAnalogVerify(projectId: string): Promise<CancelLvsResponse>;
+  /** The latest saved result, or null if the project has none. */
+  getAnalogVerify(projectId: string): Promise<AnalogVerifyResult | null>;
   extractAnalogPex(req: AnalogPexRequest): Promise<AnalogPexResult>;
   cancelAnalogPex(projectId: string): Promise<CancelLvsResponse>;
   packageAnalogMacro(req: PackageAnalogMacroRequest): Promise<PackageAnalogMacroResponse>;
@@ -287,6 +291,9 @@ class TauriTransport implements OpenHighwayClient {
   runMixedSignalCosim(req: MixedSignalCosimRequest) {
     return invoke<MixedSignalCosimResult>("run_mixed_signal_cosim", { req });
   }
+  getMixedSignalCosim(projectId: string) {
+    return invoke<MixedSignalCosimResult | null>("get_mixed_signal_cosim", { projectId });
+  }
   cancelMixedSignalCosim(projectId: string) {
     return invoke<CancelLvsResponse>("cancel_mixed_signal_cosim", { project_id: projectId });
   }
@@ -382,6 +389,9 @@ class TauriTransport implements OpenHighwayClient {
   }
   runAnalogVerify(req: AnalogVerifyRequest) {
     return invoke<AnalogVerifyResult>("run_analog_verify", { req });
+  }
+  getAnalogVerify(projectId: string) {
+    return invoke<AnalogVerifyResult | null>("get_analog_verify", { projectId });
   }
   cancelAnalogVerify(projectId: string) {
     return invoke<CancelLvsResponse>("cancel_analog_verify", { project_id: projectId });
@@ -642,6 +652,9 @@ export class HttpTransport implements OpenHighwayClient {
   runMixedSignalCosim(req: MixedSignalCosimRequest) {
     return this.json<MixedSignalCosimResult>("/api/ams/cosim", "POST", req);
   }
+  getMixedSignalCosim(projectId: string) {
+    return this.json<MixedSignalCosimResult | null>("/api/ams/cosim/" + encodeURIComponent(projectId));
+  }
   cancelMixedSignalCosim(projectId: string) {
     return this.json<CancelLvsResponse>("/api/ams/cosim/cancel", "POST", { project_id: projectId });
   }
@@ -738,6 +751,9 @@ export class HttpTransport implements OpenHighwayClient {
   }
   runAnalogVerify(req: AnalogVerifyRequest) {
     return this.json<AnalogVerifyResult>("/api/analog/verify", "POST", req);
+  }
+  getAnalogVerify(projectId: string) {
+    return this.json<AnalogVerifyResult | null>("/api/analog/verify/" + encodeURIComponent(projectId));
   }
   cancelAnalogVerify(projectId: string) {
     return this.json<CancelLvsResponse>("/api/analog/verify/cancel", "POST", { project_id: projectId });
