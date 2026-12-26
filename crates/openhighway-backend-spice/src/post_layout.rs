@@ -3,6 +3,7 @@
 
 use openhighway_backend_common::read_if_exists;
 use openhighway_core::{CoreError, LogSeverity, Result};
+use openhighway_diagnostics::is_pdk_file;
 use openhighway_executor::ExecContext;
 use openhighway_executor::post_layout::Circuit;
 use openhighway_executor::spice::{
@@ -76,6 +77,19 @@ pub(crate) struct Readable {
     pub(crate) sources: usize,
     /// Whether these are all files that matter. Those of a PDK do not.
     pub(crate) is_complete: bool,
+    /// Files that a netlist loads from the workspace, which does not have them.
+    pub(crate) missing: Vec<Missing>,
+}
+
+/// A file that does not exist.
+pub(crate) struct Missing {
+    /// The netlist that loads it, and the number of the line.
+    pub(crate) from: String,
+    pub(crate) line: usize,
+    /// As it is in the netlist.
+    pub(crate) file: String,
+    /// Where it should be, relative to the workspace.
+    pub(crate) path: String,
 }
 
 impl Readable {
@@ -90,26 +104,51 @@ impl Readable {
             sources: files.len(),
             is_complete: files.len() == sources.len(),
             files: vec![],
+            missing: vec![],
         };
         let mut known: BTreeSet<String> = files.iter().map(|s| s.path.clone()).collect();
         let mut index = 0;
         while let Some(source) = files.get(index) {
             index += 1;
-            let is_of_pdk = |path: &str| path.contains("libs.tech") || path.contains("libs.ref");
-            for reference in all_references(source) {
-                let path = reference.path;
-                if is_of_pdk(&path) || !known.insert(path.clone()) {
+            // What Xschem exports is in another directory, where other paths count.
+            let (from, is_drawn) = (source.path.clone(), source.path.ends_with(".sch"));
+            for Reference {
+                line, file, path, ..
+            } in all_references(source)
+            {
+                if is_pdk_file(&path) || !known.insert(path.clone()) {
                     continue;
                 }
                 let is_known = files.len() < MAX_FILES && !is_outside(&path);
-                match read(&path).filter(|_| is_known) {
-                    Some(file) => files.push(file),
-                    None => readable.is_complete = false,
+                if let Some(file) = read(&path).filter(|_| is_known) {
+                    files.push(file);
+                    continue;
+                }
+                readable.is_complete = false;
+                let is_missing = || matches!(workspace.locate(&path), Err(CoreError::NotFound(_)));
+                if is_known && !is_drawn && is_missing() {
+                    readable.missing.push(Missing {
+                        from: from.clone(),
+                        line: line + 1,
+                        file,
+                        path,
+                    });
                 }
             }
         }
         readable.files = files;
         readable
+    }
+
+    /// What all netlists contain, without schematics.
+    pub(crate) fn contents(&self) -> Contents {
+        let mut contents = Contents::default();
+        let netlists = self
+            .files
+            .iter()
+            .filter(|file| !file.path.ends_with(".sch"));
+        netlists.for_each(|file| contents.scan(&file.text));
+        contents
     }
 }
 

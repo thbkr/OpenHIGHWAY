@@ -19,6 +19,7 @@ mod lvs;
 mod macro_stubs;
 mod manager;
 mod monte_carlo;
+mod netlist_age;
 mod odb;
 mod pareto;
 mod pdk;

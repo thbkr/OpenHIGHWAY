@@ -3,6 +3,7 @@
 use crate::classify::{File, dependencies, sort_by_dependency};
 use crate::lexer::without_comments;
 use crate::preprocess::View;
+use openhighway_workspace::is_verilog_header;
 
 /// Files to compile with the netlist of the module `design`, in the given order: `kept` ones such
 /// as the testbench, packages, headers, and whatever these need, such as interfaces. The design and
@@ -43,6 +44,37 @@ pub fn gate_level_sources(
     let chosen =
         chosen.filter(|(i, file)| needed[*i] || (file.is_package_or_header() && !has_design(*i)));
     uses_design.then(|| chosen.map(|(_, file)| file.path.to_string()).collect())
+}
+
+/// The files that the module `design` is made of, in the given order: its own, those with whatever it needs,
+/// and headers that no file includes, since their macros are for all that follow. Testbenches and what only
+/// they need are not among them. Files come with their content. None if no file has the module.
+pub fn design_sources(files: &[(String, String)], design: &str) -> Option<Vec<String>> {
+    let texts: Vec<(&str, String)> = files
+        .iter()
+        .map(|(path, text)| (path.as_str(), without_comments(text)))
+        .collect();
+    let files: Vec<File> = texts
+        .iter()
+        .map(|(path, text)| File::new(path, text))
+        .collect();
+    let dependencies = dependencies(&files);
+    let has_design = |i: &usize| files[*i].source.modules.iter().any(|m| m.name == design);
+    let mut pending: Vec<usize> = (0..files.len()).filter(has_design).collect();
+    if pending.is_empty() {
+        return None;
+    }
+    let is_included = |i: usize| dependencies.iter().any(|needed| needed.contains(&i));
+    pending
+        .extend((0..files.len()).filter(|i| is_verilog_header(files[*i].path) && !is_included(*i)));
+    let mut needed = vec![false; files.len()];
+    while let Some(file) = pending.pop() {
+        if !std::mem::replace(&mut needed[file], true) {
+            pending.extend(&dependencies[file]);
+        }
+    }
+    let chosen = files.iter().zip(needed).filter(|(_, needed)| *needed);
+    Some(chosen.map(|(file, _)| file.path.to_string()).collect())
 }
 
 /// Files with their content in an order that tools accept: headers and packages first, those that

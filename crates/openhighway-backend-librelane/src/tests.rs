@@ -617,6 +617,50 @@ fn accepts_infinity_as_python_writes_it() {
     assert!(LibreLaneBackend::new().parse_metrics(&broken).is_err());
 }
 
+/// Lines and values are those of an 8-bit counter whose settings have `clkk` as its clock port.
+#[test]
+fn a_missing_clock_leaves_no_timing() {
+    let logs = "runs/openhighway/12-openroad-staprepnr/tt/sta.log:port 'clkk' not found\n\
+                runs/openhighway/12-openroad-staprepnr/tt/checks.rpt:There are 8 unclocked register";
+    let run = |slack: &str, config: &str, logs: &str| {
+        let metrics = json!({
+            "design__instance__count": 38, "design__instance__count__seq": 8,
+            "timing__setup__ws": "SLACK", "timing__hold__ws": 0.1, "timing__setup__tns": 0,
+            "timing__setup_vio__count": 0, "timing__hold_vio__count": 0,
+        });
+        let metrics = metrics.to_string().replace("\"SLACK\"", slack);
+        parse(&[
+            ("metrics.json", &metrics),
+            ("config.json", config),
+            ("openhighway_clocks.txt", logs),
+        ])
+    };
+    let wrong = r#"{"CLOCK_PORT": "clkk", "CLOCK_PERIOD": 10.0}"#;
+    let own = r#"{"CLOCK_PORT": "clkk", "CLOCK_PERIOD": 10.0, "PNR_SDC_FILE": "top.sdc"}"#;
+    let missing = Some("Configured clock port 'clkk' was not found");
+    for (slack, config, logs, expected) in [
+        ("1e39", wrong, logs, missing),
+        ("Infinity", wrong, logs, missing),
+        // Of a path between ports.
+        ("5.2", wrong, logs, missing),
+        ("5.2", wrong, "", None),
+        ("Infinity", own, "", Some("No path has a timing constraint")),
+        // Any other port than that of the clock.
+        ("5.2", own, "a.log:port 'ready' not found", None),
+    ] {
+        let metrics = run(slack, config, logs);
+        let warning = metrics.extra.get("clock_warning");
+        let expected =
+            expected.map(|reason| json!(format!("{reason} — timing metrics are unconstrained")));
+        assert_eq!(warning, expected.as_ref(), "{slack} {config}");
+        let digital = metrics.digital.unwrap();
+        let timing = [digital.fmax_mhz, digital.wns_ns, digital.hold_wns_ns];
+        assert_eq!(timing.map(|t| t.is_none()), [warning.is_some(); 3]);
+        let violations = &metrics.extra["signoff"]["setup_violations"];
+        assert_eq!(violations.is_null(), warning.is_some());
+    }
+}
+
 #[test]
 fn turns_magic_and_klayout_violations_into_markers() {
     let metrics = parse(&[

@@ -4,7 +4,8 @@ use openhighway_core::{
     AnalogDrcResult, AnalogDrcRuleCount, AnalogVerifyRequest, AnalogVerifyResult, CoreError,
     LogSeverity, LvsResult, Result,
 };
-use std::path::PathBuf;
+use openhighway_workspace::analog_verify_fingerprint;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -26,6 +27,18 @@ const LVS: (&str, &str) = (include_str!("lvs.sh"), "Magic and Netgen");
 pub(super) struct Verification {
     request: AnalogVerifyRequest,
     layout: Layout,
+}
+
+/// The state of the inputs, before anyone can change them during the check. It compares to that of a project
+/// with the same layout.
+fn fingerprint(workspace_root: &Path, request: &AnalogVerifyRequest) -> Option<String> {
+    let mut project = request.project.clone();
+    let setup = project.analog_setup.get_or_insert_default();
+    setup.layout_path = Some(request.layout_path.clone());
+    // Without a workspace, the check fails anyway.
+    analog_verify_fingerprint(workspace_root, &project)
+        .ok()
+        .flatten()
 }
 
 /// The answer for PDKs without rules for Magic and Netgen.
@@ -70,8 +83,12 @@ impl Verification {
         log: &mut LiveLog,
     ) -> Result<AnalogVerifyResult> {
         let start = Instant::now();
-        let (layout, pdk) = (self.layout.clone(), self.request.project.pdk.clone());
-        let about = blocking(move || Ok(LayoutCheck::of(&layout, &pdk))).await?;
+        let (layout, request) = (self.layout.clone(), self.request.clone());
+        let (about, sources_fingerprint) = blocking(move || {
+            let fingerprint = fingerprint(&layout.workspace_root, &request);
+            Ok((LayoutCheck::of(&layout, &request.project.pdk), fingerprint))
+        })
+        .await?;
         // Before the rules are checked, which may take long.
         let reference = match self.request.run_lvs {
             true => {
@@ -137,7 +154,7 @@ impl Verification {
             lvs,
             duration_ms: start.elapsed().as_millis() as u64,
             detail: detail.join(" "),
-            sources_fingerprint: None,
+            sources_fingerprint,
         })
     }
 

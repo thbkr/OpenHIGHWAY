@@ -1,11 +1,12 @@
 use super::*;
 use crate::config::Limit;
-use crate::netlist::{Contents, adapt_export, has_supply, testbench, uses_supply};
+use crate::netlist::{Contents, NO_ANALYSIS, adapt_export, has_supply, testbench, uses_supply};
 use crate::results::{Outputs, corner_metrics, missing_output, parse_log};
 use crate::setup::Setup;
 use chrono::Utc;
 use openhighway_core::{CoreError, ExecutionTargetConfig};
 use openhighway_reports::DeviceTable;
+use openhighway_workspace::{ANALOG_SETTINGS, SHARED_SETTINGS};
 
 mod analog;
 #[cfg(unix)]
@@ -313,6 +314,24 @@ fn bare_amplifiers_get_an_open_loop_testbench() {
     assert!(error(".subckt amp inp inn out bias\n.ends\n").contains("port 'bias'"));
     assert!(error(".subckt amp inp out vdd\n.ends\n").contains("like 'inn'"));
     assert!(error(".subckt other a b\n.ends\n").contains("nothing to simulate"));
+    // These are complete, with or without a subcircuit that a testbench could be made for.
+    for circuit in ["", ".subckt amp inp inn out\n.ends\n"] {
+        let error = error(&format!("{circuit}V1 a 0 1\nR1 a 0 1k\n"));
+        assert_eq!(error, format!("configuration error: {NO_ANALYSIS}"));
+    }
+}
+
+/// Fingerprints tell the settings of circuits from those of digital flows.
+#[test]
+fn all_settings_count_for_the_fingerprints_of_circuits() {
+    let schema = SpiceBackend::new().config_schema();
+    let schema = json!(schema).to_string();
+    let known = ANALOG_SETTINGS.iter().chain(&SHARED_SETTINGS);
+    let known: Vec<String> = known.map(|key| format!("\"key\":\"{key}\"")).collect();
+    for key in &known {
+        assert!(schema.contains(key), "{key}");
+    }
+    assert_eq!(schema.matches("\"key\":").count(), known.len(), "{schema}");
 }
 
 #[test]
@@ -818,6 +837,124 @@ mod flow {
             assert_eq!(corners.len(), 3);
             assert!(corners.iter().all(|c| c.passed && c.dc_gain_db.is_some()));
         }
+    }
+
+    /// Issues with the netlists before a run, by code.
+    async fn mistakes(ws: &Workspace, project: &ProjectManifest) -> Vec<PreflightIssue> {
+        let workspace = openhighway_workspace::Workspace::open(ws.root()).unwrap();
+        let request = PreflightRequest {
+            project: project.clone(),
+        };
+        let mut checked = ws.manager().preflight(workspace, request).await.unwrap();
+        let known = ["missing_include", "no_analysis", "invalid_config"];
+        checked.issues.retain(|i| known.contains(&i.code.as_str()));
+        checked.issues
+    }
+
+    #[tokio::test]
+    async fn circuits_need_an_analysis() {
+        const CIRCUIT: &str = "* RC\nV1 in 0 DC 0 AC 1\nR1 in out 1k\nC1 out 0 1n\n";
+        let ws = Workspace::new("no-analysis", CIRCUIT);
+        let mut project = ws.project(&[]);
+        let found = mistakes(&ws, &project).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].code, "no_analysis");
+        assert_eq!(found[0].severity, DiagnosticSeverity::Error);
+        assert!(found[0].detail.starts_with(NO_ANALYSIS));
+        let done = run(&ws, project.clone()).await;
+        assert!(!done.record.succeeded);
+        assert_eq!(done.statuses["netlist"], NodeStatus::Failed);
+        assert!(done.has_log(NO_ANALYSIS), "{:#?}", done.logs);
+        let request = openhighway_core::AnalyzeDiagnosticsRequest {
+            project: project.clone(),
+            logs: done.logs,
+            metrics: None,
+            failed_node_id: Some("netlist".into()),
+        };
+        let explained = openhighway_diagnostics::analyze(&request).diagnostics;
+        assert_eq!(explained.len(), 1, "{explained:?}");
+        assert_eq!(explained[0].rule_id, "spice.no_analysis");
+
+        // Any analysis will do: in the setup, ...
+        let setup = json!({ "analyses": [{ "kind": "op" }] });
+        project.analog_setup = Some(serde_json::from_value(setup).unwrap());
+        assert!(mistakes(&ws, &project).await.is_empty());
+        // ... or in a file that the netlist includes.
+        project.analog_setup = None;
+        let path = ws.0.join("spice/opamp_top.spice");
+        std::fs::write(path, format!("{CIRCUIT}.include analyses.inc\n")).unwrap();
+        std::fs::write(ws.0.join("spice/analyses.inc"), ".op\n").unwrap();
+        assert!(mistakes(&ws, &project).await.is_empty());
+        let done = run(&ws, project).await;
+        assert_eq!(done.statuses["netlist"], NodeStatus::Succeeded);
+        assert!(ws.read("testbench.spice").contains("\nop\n"));
+    }
+
+    #[tokio::test]
+    async fn schematics_need_an_analysis() {
+        let ws = Workspace::new("no-analysis-drawn", "");
+        let mut project = ws.project(&[]);
+        project.source_files = vec!["spice/tb.sch".into()];
+        let sources = "C {devices/vsource.sym} 0 0 0 0 {name=V1 value=1}\n";
+        let write = |text: &str| std::fs::write(ws.0.join("spice/tb.sch"), text).unwrap();
+        write(sources);
+        let found = mistakes(&ws, &project).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        // Symbols may have one.
+        assert_eq!(found[0].severity, DiagnosticSeverity::Warning);
+        let code = "C {devices/code_shown.sym} 0 0 0 0 {name=S1 value=\".tran 1n 1u\"}\n";
+        write(&format!("{sources}{code}"));
+        assert!(mistakes(&ws, &project).await.is_empty());
+        // A cell without sources.
+        write("C {devices/res.sym} 0 0 0 0 {name=R1 value=1k}\n");
+        assert!(mistakes(&ws, &project).await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn missing_includes_are_found_before_a_run() {
+        let ws = Workspace::new(
+            "includes",
+            "* Testbench\nV1 a 0 1\n.include \"bias.spice\"\n.INC 'models/r.spice'\n\
+             .lib my.lib tt\n.lib cornerMOSlv.lib mos_tt\n\
+             .include $PDK_ROOT/a.spice\n.include /foss/pdks/b.spice\n\
+             .lib ../pdk/libs.tech/ngspice/c.lib tt\n.op\n",
+        );
+        let mut project = ws.project(&[]);
+        let found = mistakes(&ws, &project).await;
+        let details: Vec<&str> = found.iter().map(|issue| issue.detail.as_str()).collect();
+        assert_eq!(found.len(), 3, "{details:#?}");
+        assert!(found.iter().all(|issue| issue.code == "missing_include"));
+        assert!(
+            found
+                .iter()
+                .all(|i| i.severity == DiagnosticSeverity::Error)
+        );
+        assert_eq!(found[0].title, "Included file 'bias.spice' is missing");
+        assert_eq!(
+            details[0],
+            "'spice/opamp_top.spice' loads 'bias.spice' in line 3, but the workspace has no file 'spice/bias.spice'. Add the file, or correct its path in the netlist."
+        );
+        assert!(details[1].contains("no file 'spice/models/r.spice'"));
+        assert!(details[2].contains("no file 'spice/my.lib'"));
+
+        // Files that are there may load others.
+        std::fs::create_dir_all(ws.0.join("spice/models")).unwrap();
+        for (file, text) in [
+            ("bias.spice", "* bias\n.include deep.spice\n"),
+            ("models/r.spice", ""),
+            ("my.lib", ".lib tt\n.endl tt\n"),
+        ] {
+            std::fs::write(ws.0.join("spice").join(file), text).unwrap();
+        }
+        project.source_files.push("other/deep.spice".into());
+        let found = mistakes(&ws, &project).await;
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert!(found[0].detail.starts_with("'spice/bias.spice' loads"));
+        assert!(
+            found[0]
+                .detail
+                .contains("The project has 'other/deep.spice'")
+        );
     }
 
     #[tokio::test]

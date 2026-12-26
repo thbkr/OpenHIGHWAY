@@ -22,6 +22,9 @@ pub(crate) async fn simulate(runs: &RunManager, request: RtlSimRequest) -> Resul
     if let Some(error) = &result.error {
         eprintln!("error: {error}");
     }
+    for warning in &result.warnings {
+        eprintln!("warning: {warning}");
+    }
     let seconds = result.duration_ms as f64 / 1e3;
     let cached = if result.cache_hit { " (cached)" } else { "" };
     println!("{}{cached} took {seconds:.1} s", result.simulator_used);

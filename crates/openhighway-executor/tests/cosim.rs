@@ -4,6 +4,7 @@
 use chrono::Utc;
 use openhighway_core::*;
 use openhighway_executor::RunManager;
+use openhighway_workspace::cosim_fingerprint;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -234,6 +235,54 @@ async fn both_simulators_run_together() {
     }
     assert!(lines.contains(&"Compiling the RTL with Verilator 5.054 2026-11-01...".into()));
     assert!(lines.contains(&"Simulating with ngspice-47...".into()));
+}
+
+#[tokio::test]
+async fn results_tell_which_inputs_they_have() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let request = workspace.request();
+    let result = manager
+        .run_mixed_signal_cosim(request.clone())
+        .await
+        .unwrap();
+    let made = result.sources_fingerprint.unwrap();
+    let saved = workspace.read(".openhighway-work/p/cosim_result.json");
+    let saved: MixedSignalCosimResult = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved.sources_fingerprint.as_ref(), Some(&made));
+
+    // What the project has once it is set up like the request.
+    let mut project = request.project;
+    project.cosim_setup = Some(MixedSignalCosimSetup {
+        digital_top: Some("sar".into()),
+        digital_sources: vec![],
+        analog_netlist: Some("ana/tb.spice".into()),
+        bridges: request.bridges,
+        vdd_v: Some(1.8),
+        v_il_v: None,
+        v_ih_v: None,
+        t_rise_ns: None,
+        t_fall_ns: Some(0.2),
+        tran_step_ns: Some(1.0),
+        tran_stop_ns: Some(50.0),
+        corner: Some(" ".into()),
+    });
+    let now = |project: &ProjectManifest| {
+        let now = cosim_fingerprint(&workspace.0, project).unwrap();
+        now.unwrap() == made
+    };
+    assert!(now(&project));
+    // The setup may leave out what the project has.
+    let setup = project.cosim_setup.as_mut().unwrap();
+    setup.digital_top = None;
+    setup.digital_sources = vec!["rtl/sar.v".into()];
+    assert!(now(&project));
+    project.cosim_setup.as_mut().unwrap().vdd_v = Some(1.6);
+    assert!(!now(&project));
+    project.cosim_setup.as_mut().unwrap().vdd_v = Some(1.8);
+    let circuit = workspace.read("ana/tb.spice");
+    workspace.write("ana/tb.spice", &format!("{circuit}* changed\n"));
+    assert!(!now(&project));
 }
 
 #[tokio::test]

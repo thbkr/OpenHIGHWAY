@@ -1,7 +1,10 @@
 //! Runs ORFS make targets through the `ExecutionRuntime` and collects their reports.
 
 use async_trait::async_trait;
-use openhighway_backend_common::{log_instance_counts, publish_layout, read_if_exists, work_dir};
+use openhighway_backend_common::{
+    CLOCK_PROBLEMS, CLOCK_WARNING_KEY, find_clock_problems, log_clock_warning, log_instance_counts,
+    publish_layout, read_if_exists, work_dir,
+};
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
     RunMetrics,
@@ -18,7 +21,7 @@ use openhighway_runtime::ExecOutput;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::OrfsBackend;
-use crate::config::{self, CONFIG_MK, flow_home, input_files};
+use crate::config::{self, CONFIG_MK, CONSTRAINT_SDC, flow_home, input_files};
 use crate::floorplan::{IO_CONSTRAINTS_TCL, MACRO_NETS_TCL, MACRO_PLACEMENT_TCL};
 use crate::power::PDN_MACROS_TCL;
 use crate::reports::{
@@ -65,6 +68,19 @@ use_path_tool YOSYS_EXE yosys/bin/yosys yosys
 const RUN_MAKE: &str = r#"
 shift
 exec make --file="$flow/Makefile" "$@"
+"#;
+
+/// Prints the first of the headers that was changed after the synthesis had read it. The first argument is
+/// where the results are.
+const CHANGED_HEADER: &str = r#"
+results=$1; shift
+for made in "$results/1_1_yosys_canonicalize.rtlil" "$results/1_synth.odb"; do
+  if [ -f "$made" ]; then break; fi
+done
+if [ ! -f "$made" ]; then exit 0; fi
+for header in "$@"; do
+  if [ "$header" -nt "$made" ]; then echo "$header"; exit 0; fi
+done
 "#;
 
 /// Writes the layout of a stage as DEF, which the built-in viewer can show. ORFS itself does so
@@ -190,6 +206,21 @@ fn make_args(ctx: &ExecContext, goals: &[&str]) -> Vec<String> {
     script_args(ctx, RUN_MAKE, args)
 }
 
+/// A header that was changed since the last synthesis.
+async fn changed_header(ctx: &ExecContext) -> Result<Option<String>> {
+    let headers = ctx.headers().await?;
+    if headers.is_empty() {
+        return Ok(None);
+    }
+    let mut args = ["-c", CHANGED_HEADER, "headers", &results_dir(ctx)]
+        .map(String::from)
+        .to_vec();
+    args.extend(headers.iter().cloned());
+    let (_, lines) = ctx.exec_capture("sh", args).await?;
+    // Containers may print something as well.
+    Ok(lines.into_iter().find(|line| headers.contains(line)))
+}
+
 async fn make(ctx: &ExecContext, goals: &[&str]) -> Result<()> {
     let (dir, goal) = (work_dir(&ctx.project), goals.join(" "));
     let command = format!("make DESIGN_CONFIG=./{dir}/{CONFIG_MK} WORK_HOME=./{dir} {goal}");
@@ -304,10 +335,19 @@ impl ExecutableBackend for OrfsBackend {
                 outdated.push((name, path, content));
             }
         }
-        if outdated.is_empty() {
+        let changed_header = match had_config {
+            true => changed_header(ctx).await?,
+            false => None,
+        };
+        if outdated.is_empty() && changed_header.is_none() {
             return Ok(());
         }
-        if had_config {
+        if let Some(header) = changed_header {
+            // ORFS only compares the files that it compiles.
+            let text = format!("{header} changed, discarding previous results");
+            ctx.log(LogSeverity::Info, text).await;
+            make(ctx, &["clean_all"]).await?;
+        } else if had_config {
             // ORFS does not track changed variables and would keep serving the old results.
             // Cleaning precedes writing, so an interrupted clean is repeated on the next run.
             let is_late = |name: &str| {
@@ -396,6 +436,7 @@ impl ExecutableBackend for OrfsBackend {
         };
         log_instance_counts(ctx, &metrics).await;
         if node.id == "finish" {
+            log_clock_warning(ctx, &metrics).await;
             let gds = format!("{}/{FINAL_GDS}", results_dir(ctx));
             match publish_layout(ctx, &gds, &mut metrics).await {
                 Ok(()) => {}
@@ -557,7 +598,7 @@ fn stage_dir(ctx: &ExecContext, kind: &str) -> String {
     )
 }
 
-/// Violations left by the stages that are responsible for removing them.
+/// Violations left by the stages that are responsible for removing them, or a clock that they did not have.
 fn has_violations(node_id: &str, metrics: &RunMetrics) -> bool {
     let Some(m) = &metrics.digital else {
         return false;
@@ -566,7 +607,10 @@ fn has_violations(node_id: &str, metrics: &RunMetrics) -> bool {
     let negative = |slack: Option<f64>| slack.is_some_and(|s| s < 0.0);
     match node_id {
         "route" => physical,
-        "finish" => physical || negative(m.wns_ns) || negative(m.hold_wns_ns),
+        "finish" => {
+            let has_no_clock = metrics.extra.contains_key(CLOCK_WARNING_KEY);
+            physical || has_no_clock || negative(m.wns_ns) || negative(m.hold_wns_ns)
+        }
         _ => false,
     }
 }
@@ -619,6 +663,12 @@ async fn collect_metrics(ctx: &ExecContext, node_id: &str) -> Result<RunMetrics>
         raw.insert(FINAL_DEF.into(), placements);
         raw.insert(FINISH_RPT.into(), report);
     }
+    let files = OrfsBackend::new().generate_config(project)?.files;
+    raw.extend(files.into_iter().filter(|(name, _)| name == CONSTRAINT_SDC));
+    // Only these stages read the constraints of the project. Logs of later ones may be older.
+    let logs = stage_dir(ctx, "logs");
+    let problems = find_clock_problems(ctx, &logs, &["1_*.log", "2_*.log"]).await?;
+    raw.insert(CLOCK_PROBLEMS.into(), problems);
     reports::run_metrics(&raw, node_id)
 }
 

@@ -84,8 +84,11 @@ impl Fixture {
     }
 
     fn rtl(project: &ProjectManifest) -> RtlOptions {
+        // Backends leave out circuits.
+        let mut files = project.source_files.clone();
+        files.retain(|file| !file.ends_with(".spice"));
         RtlOptions {
-            files: project.source_files.clone(),
+            files,
             ..RtlOptions::default()
         }
     }
@@ -598,4 +601,243 @@ fn bad_corners_and_yields_are_told() {
         assert_eq!(item.status, expected, "{}", item.detail);
         assert_eq!(report.ready_for_tapeout, expected != "fail");
     }
+}
+
+/// A layout whose top cell has an instance of each of the others. Those without shapes are empty.
+fn gds(cells: &[(&str, bool)]) -> Vec<u8> {
+    let mut bytes: Vec<u8> = Vec::new();
+    let mut record = |kind: u8, data: &[u8]| {
+        bytes.extend((data.len() as u16 + 4).to_be_bytes());
+        bytes.extend([kind, 0]);
+        bytes.extend(data);
+    };
+    let padded = |name: &str| {
+        let mut name = name.as_bytes().to_vec();
+        name.resize(name.len().next_multiple_of(2), 0);
+        name
+    };
+    record(0x00, &[2, 88]);
+    for (name, has_shapes) in cells {
+        record(0x05, &[]);
+        record(0x06, &padded(name));
+        if *has_shapes {
+            record(0x08, &[]);
+            record(0x11, &[]);
+        }
+        record(0x07, &[]);
+    }
+    record(0x05, &[]);
+    record(0x06, &padded("dut"));
+    for (name, _) in cells {
+        record(0x0A, &[]);
+        record(0x12, &padded(name));
+        record(0x11, &[]);
+    }
+    record(0x07, &[]);
+    record(0x04, &[]);
+    bytes
+}
+
+const INTEGRATION: &str = "Mixed-Signal Analog Integration";
+
+impl Fixture {
+    /// A finished digital design with an amplifier next to it.
+    fn mixed_signal(&self) -> ProjectManifest {
+        let mut project = self.finished("mixed", "sky130hd");
+        project.domain = DesignDomain::MixedSignal;
+        self.write("amp/amp.spice", ".subckt amp in out\n.ends\n", 60);
+        self.write("amp/amp.gds", "layout", 60);
+        project.source_files.push("amp/amp.spice".into());
+        project
+    }
+
+    fn replace_layout(&self, project: &ProjectManifest, cells: &[(&str, bool)]) {
+        let layout = format!(
+            "{}/results/sky130hd/dut/base/6_final.gds",
+            work_dir(&project.id)
+        );
+        self.write(&layout, "", 20);
+        let path = self.root.join(&layout);
+        let time = path.metadata().unwrap().modified().unwrap();
+        std::fs::write(&path, gds(cells)).unwrap();
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(time).unwrap();
+    }
+
+    fn integration(&self, project: &ProjectManifest) -> (String, String, bool) {
+        let is_ready = self.is_ready(project);
+        let checklist = self.package(project).checklist;
+        let item = row(&checklist, INTEGRATION);
+        (item.status.clone(), item.detail.clone(), is_ready)
+    }
+}
+
+fn hard_macro(name: &str) -> MacroReference {
+    MacroReference {
+        name: name.into(),
+        lef_path: format!("macros/{name}.lef"),
+        gds_path: format!("macros/{name}.gds"),
+        lib_path: None,
+        origin_um: None,
+        orientation: None,
+        power: None,
+    }
+}
+
+#[test]
+fn analog_circuits_must_be_in_the_layout() {
+    let fixture = Fixture::new();
+    let mut project = fixture.mixed_signal();
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!(
+        (status.as_str(), is_ready),
+        ("fail", false),
+        "clean digital results do not help"
+    );
+    assert_eq!(
+        detail,
+        "Mixed-signal project has analog circuits but no integrated hard macro in the top-level GDS — package the analog block and add it to Macros before tapeout."
+    );
+    let html = fixture.html(&fixture.report(&project));
+    assert!(html.contains("Not ready for tapeout. Failed: Mixed-Signal Analog Integration."));
+
+    // Neither do setups without a netlist.
+    let mut other = project.clone();
+    other.source_files.pop();
+    assert!(fixture.is_ready(&other), "a digital design");
+    other.cosim_setup = Some(Default::default());
+    assert_eq!(fixture.integration(&other).0, "fail");
+    (other.cosim_setup, other.analog_setup) = (None, Some(Default::default()));
+    assert_eq!(fixture.integration(&other).0, "fail");
+    other.domain = DesignDomain::Digital;
+    assert!(fixture.is_ready(&other));
+
+    // A macro that is only in the list.
+    for name in ["amp", "ram"] {
+        fixture.write(&format!("macros/{name}.lef"), "MACRO", 60);
+        fixture.write(&format!("macros/{name}.gds"), "layout", 60);
+    }
+    project.macros.push(hard_macro("amp"));
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    assert!(
+        detail.contains("The RTL of 'dut' has no instance"),
+        "{detail}"
+    );
+    fixture.replace_layout(&project, &[]);
+    let (status, detail, _) = fixture.integration(&project);
+    assert_eq!(status, "fail");
+    assert!(detail.contains("has none of the hard macros"), "{detail}");
+    // One whose layout is missing.
+    fixture.replace_layout(&project, &[("amp", false)]);
+    let (status, detail, _) = fixture.integration(&project);
+    assert_eq!(status, "fail");
+    assert!(detail.contains("only an empty cell for amp"), "{detail}");
+    // Another one instead.
+    project.macros.push(hard_macro("ram"));
+    fixture.replace_layout(&project, &[("ram", true)]);
+    let (status, detail, _) = fixture.integration(&project);
+    assert_eq!(status, "fail");
+    assert!(
+        detail.contains("The analog macro is not among them: amp."),
+        "{detail}"
+    );
+}
+
+#[test]
+fn integrated_analog_circuits_need_checks_of_their_own() {
+    let fixture = Fixture::new();
+    let mut project = fixture.mixed_signal();
+    for name in ["amp", "ram"] {
+        fixture.write(&format!("macros/{name}.lef"), "MACRO", 60);
+        fixture.write(&format!("macros/{name}.gds"), "layout", 60);
+    }
+    project.macros.push(hard_macro("amp"));
+    fixture.replace_layout(&project, &[("amp", true)]);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("warn", true));
+    assert!(
+        detail.starts_with(
+            "Hard macros in the top-level GDS: amp. Analog DRC and LVS have not been run"
+        ),
+        "{detail}"
+    );
+
+    // Both were done while the backend was the analog one, which has another name for the PDK.
+    let mut analog = project.clone();
+    analog.pdk = "sky130A".into();
+    fixture.sign_off(&analog);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("pass", true), "{detail}");
+    assert!(
+        detail.ends_with("Passed: DRC of 'amp', LVS of 'amp'."),
+        "{detail}"
+    );
+
+    // The RTL has nothing to do with it, but the circuit has.
+    fixture.write("amp/amp.spice", ".subckt amp in out vdd\n.ends\n", 35);
+    let (status, detail, _) = fixture.integration(&project);
+    assert_eq!(status, "warn");
+    assert!(detail.contains("Analog LVS is outdated"), "{detail}");
+    fixture.write("amp/amp.gds", "other", 35);
+    let (_, detail, _) = fixture.integration(&project);
+    assert!(
+        detail.contains("Analog DRC and LVS are outdated"),
+        "{detail}"
+    );
+    fixture.write("amp/amp.gds", "layout", 60);
+    fixture.write("amp/amp.spice", ".subckt amp in out\n.ends\n", 60);
+
+    // Known errors are not only a warning.
+    let path = format!("{}/analog_signoff.json", work_dir("mixed"));
+    let text = std::fs::read_to_string(fixture.root.join(&path)).unwrap();
+    fixture.write(
+        &path,
+        &text.replace("\"passed\":true", "\"passed\":false"),
+        40,
+    );
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    assert!(
+        detail.contains("The analog layout has errors. DRC of 'amp'"),
+        "{detail}"
+    );
+    fixture.write(&path, &text, 40);
+
+    // Its name may be another one, but nobody can tell.
+    project.macros = vec![hard_macro("ram")];
+    fixture.replace_layout(&project, &[("ram", true)]);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("warn", true));
+    assert!(detail.contains("None of them is named like an analog circuit of the project (amp)"));
+}
+
+#[test]
+fn without_a_layout_the_rtl_tells_what_is_integrated() {
+    let fixture = Fixture::new();
+    let mut project = fixture.project("new", "orfs", "sky130hd");
+    project.domain = DesignDomain::MixedSignal;
+    project.analog_setup = Some(Default::default());
+    project.macros.push(hard_macro("amp"));
+    let integration = |project: &ProjectManifest| {
+        let report = fixture.report(project);
+        assert!(!report.ready_for_tapeout);
+        let item = row(&report.checklist, INTEGRATION);
+        (item.status.clone(), item.detail.clone())
+    };
+    let (status, detail) = integration(&project);
+    assert_eq!(status, "fail", "{detail}");
+    let instance = "module dut (input clk); amp u_amp (.in(clk)); endmodule";
+    fixture.write("rtl/dut.v", instance, 60);
+    let (status, detail) = integration(&project);
+    assert_eq!(status, "warn");
+    assert!(
+        detail.starts_with("Hard macros in the RTL of 'dut': amp."),
+        "{detail}"
+    );
+    project.source_files.push("rtl/missing.v".into());
+    fixture.write("rtl/dut.v", DUT, 60);
+    let (status, detail) = integration(&project);
+    assert_eq!(status, "warn");
+    assert!(detail.starts_with("It is not known whether"), "{detail}");
 }

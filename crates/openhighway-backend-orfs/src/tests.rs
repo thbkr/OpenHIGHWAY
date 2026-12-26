@@ -822,6 +822,76 @@ fn the_slowest_clock_limits_the_design() {
     assert_eq!(fmax(metadata, "finish"), Some(300.0));
 }
 
+/// Values and lines are those of an 8-bit counter whose settings have `clkk` as its clock port.
+#[test]
+fn a_missing_clock_leaves_no_timing() {
+    const WARNING: &str =
+        "Configured clock port 'clkk' was not found — timing metrics are unconstrained";
+    let metadata = |slack: f64| {
+        json!({
+            "constraints__clocks__count": 1,
+            "synth__design__instance__count__stdcell": 23,
+            "floorplan__design__instance__count__stdcell": 23,
+            "floorplan__design__instance__count__class__sequential_cell": 8,
+            "floorplan__timing__setup__ws": slack,
+            "floorplan__timing__setup__tns": 0,
+            "floorplan__timing__fmax": 419795000.0,
+            "finish__design__die__area": 3387.7,
+            "finish__timing__setup__ws": slack,
+            "finish__timing__setup__tns": 0,
+            "finish__timing__fmax": 372950000.0,
+        })
+        .to_string()
+    };
+    let mut project = sample_project();
+    let sdc = |project: &ProjectManifest| {
+        let mut files = OrfsBackend::new().generate_config(project).unwrap().files;
+        files.remove("constraint.sdc").unwrap_or_default()
+    };
+    let good = sdc(&project);
+    project.config.insert("clock_port".into(), json!("clkk"));
+    let wrong = sdc(&project);
+    let logs = "logs/1_synth.log:port 'clkk' not found\n\
+                logs/2_1_floorplan.log:There are 8 unclocked register";
+    let run = |metadata: &str, sdc: &str, problems: &str, node: &str| {
+        let raw = reports(&[
+            ("metadata.json", metadata),
+            ("constraint.sdc", sdc),
+            ("openhighway_clocks.txt", problems),
+        ]);
+        let metrics = reports::run_metrics(&raw, node).unwrap();
+        let warning = metrics.extra.get("clock_warning");
+        let warning = warning.map(|text| text.as_str().unwrap().to_string());
+        (metrics.digital.unwrap(), warning)
+    };
+    // Paths between ports can still meet the constraints of the virtual clock.
+    for slack in [1e39, 5.2] {
+        for node in ["synth", "floorplan", "finish"] {
+            let (digital, warning) = run(&metadata(slack), &wrong, logs, node);
+            assert_eq!(warning.as_deref(), Some(WARNING), "{node}");
+            assert_eq!((digital.fmax_mhz, digital.wns_ns), (None, None));
+            assert_eq!((digital.tns_ns, digital.hold_wns_ns), (None, None));
+        }
+    }
+    let (digital, _) = run(&metadata(1e39), &wrong, logs, "finish");
+    assert_eq!(digital.die_area_um2, Some(3387.7));
+
+    let (digital, warning) = run(&metadata(5.2), &good, "", "finish");
+    assert_eq!(
+        (digital.fmax_mhz, digital.wns_ns),
+        (Some(372.95), Some(5.2))
+    );
+    assert_eq!(warning, None);
+    // Constraints of the user that do not define any clock.
+    let none = metadata(1e39).replace("count\":1", "count\":0");
+    let (digital, warning) = run(&none, "", "", "finish");
+    let expected = "No clock is defined — timing metrics are unconstrained";
+    assert_eq!(
+        (digital.fmax_mhz, warning.as_deref()),
+        (None, Some(expected))
+    );
+}
+
 #[test]
 fn partial_runs_ignore_leftovers_of_later_stages() {
     let raw = reports(&[("metadata.json", METADATA)]);
@@ -1251,6 +1321,30 @@ mod flow {
                 "ran synth util=50"
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn changed_headers_discard_previous_results() {
+        let ws = Workspace::new("headers");
+        let source = project().source_files[0].clone();
+        let text = std::fs::read_to_string(ws.0.join(&source)).unwrap();
+        std::fs::write(ws.0.join(&source), format!("`include \"width.vh\"\n{text}")).unwrap();
+        let header = ws.0.join(&source).with_file_name("width.vh");
+        // In seconds from now.
+        for (age, text) in [
+            (-100, "`define W 1"),
+            (-100, "`define W 1"),
+            (100, "`define W 2"),
+        ] {
+            std::fs::write(&header, text).unwrap();
+            let time = chrono::Utc::now() + chrono::Duration::seconds(age);
+            let file = std::fs::File::options().write(true).open(&header);
+            file.unwrap().set_modified(time.into()).unwrap();
+            assert!(run(&ws, project(), Some("synth")).await.record.succeeded);
+        }
+        let history = ws.history();
+        let goals: Vec<&str> = history.iter().filter_map(|l| l.split(' ').next()).collect();
+        assert_eq!(goals, ["ran", "ran", "clean_all", "ran"]);
     }
 
     #[tokio::test]

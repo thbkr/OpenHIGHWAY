@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 
 mod config;
 mod exec;
+mod mistakes;
 mod netlist;
 mod post_layout;
 mod results;

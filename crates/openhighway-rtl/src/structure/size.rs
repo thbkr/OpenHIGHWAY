@@ -1,19 +1,29 @@
 //! Estimates the size of small designs from their code. Synthesis would tell it exactly, but takes tools
 //! and time.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use super::{MAX_DEPTH, Parsed, Place, Structure, is_standard_cell};
 use crate::code::{Assignment, Instance, Item, Part, Statement, items};
 use crate::lexer::{after_group, is_identifier, split};
 use crate::top::Top;
 
-/// Sizes of one bit in NAND gates, which fit to what Yosys makes of small designs.
+/// Sizes of one bit in NAND gates, fitted to what ORFS makes of small counters, state machines, converters
+/// and arithmetic for sky130hd.
 const REGISTER: u64 = 6;
-const ADDER: u64 = 4;
-const COMPARATOR: u64 = 2;
-const MULTIPLEXER: u64 = 2;
+/// What a register needs besides to be reset, or to keep its value.
+const HOLD: u64 = 2;
+const ADDER: u64 = 8;
+/// Adds a constant, as counters do.
+const INCREMENTER: u64 = 2;
+/// Tells which of two signals is larger.
+const COMPARATOR: u64 = 4;
+const MULTIPLEXER: u64 = 1;
+const XOR: u64 = 2;
 const GATE: u64 = 1;
+/// Of each bit that a variable index may choose for a value: finds out if it is the one, and otherwise keeps
+/// what it has.
+const CHOSEN_BIT: u64 = 4;
 /// Of one bit of both factors.
 const MULTIPLIER: u64 = 6;
 const STANDARD_CELL: u64 = 3;
@@ -25,6 +35,8 @@ struct Signal {
     bits: u64,
     is_array: bool,
     is_register: bool,
+    /// If it only gets a value under some condition.
+    is_held: bool,
 }
 
 struct Count<'w, 's, 't, 'a> {
@@ -33,6 +45,8 @@ struct Count<'w, 's, 't, 'a> {
     gates: u64,
     limit: u64,
     visited: usize,
+    /// Calculations of the current module. Synthesis shares those that are the same.
+    shared: HashSet<[&'t str; 3]>,
 }
 
 type Signals<'a> = HashMap<&'a str, Signal>;
@@ -58,13 +72,14 @@ impl<'s, 'a> Structure<'s, 'a> {
             gates: 0,
             limit,
             visited: 0,
+            shared: HashSet::new(),
         };
         count.module(top, parameters, 0)?;
         Some(count.gates)
     }
 }
 
-impl<'s, 'a> Count<'_, 's, '_, 'a> {
+impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
     fn add(&mut self, gates: u64, times: u64) -> Option<()> {
         self.gates = self.gates.checked_add(gates.checked_mul(times)?)?;
         (self.gates <= self.limit).then_some(())
@@ -91,6 +106,7 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
             depth,
         };
         let mut signals = Signals::new();
+        let shared = std::mem::take(&mut self.shared);
         for port in &module.module.ports {
             self.declare(
                 port.name,
@@ -101,6 +117,7 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
             )?;
         }
         self.items(items, &place, &mut signals)?;
+        self.shared = shared;
         signals
             .values()
             .try_for_each(|signal| self.register(signal))
@@ -108,7 +125,11 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
 
     /// Counts a signal if it turned out to be a register.
     fn register(&mut self, signal: &Signal) -> Option<()> {
-        self.add(REGISTER, if signal.is_register { signal.bits } else { 0 })
+        let hold = if signal.is_held { HOLD } else { 0 };
+        self.add(
+            REGISTER + hold,
+            if signal.is_register { signal.bits } else { 0 },
+        )
     }
 
     fn declare(
@@ -123,6 +144,7 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
             bits: self.structure.scope(place).width(data_type, unpacked)?,
             is_array: !unpacked.is_empty(),
             is_register: false,
+            is_held: false,
         };
         // The block of a loop has signals of its own each time.
         match signals.insert(name, signal) {
@@ -244,8 +266,13 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
         for (name, _) in targets {
             let signal = signals.get_mut(name)?;
             signal.is_register |= is_register;
+            signal.is_held |= is_choice;
         }
-        self.add(GATE, if is_choice { bits } else { 0 })?;
+        // Choices between constants need less.
+        let is_constant = operands(assignment.value, signals).is_empty();
+        let choice = if is_constant { bits.div_ceil(2) } else { bits };
+        self.add(GATE, if is_choice { choice } else { 0 })?;
+        self.add(CHOSEN_BIT, chosen_bits(assignment.target, signals))?;
         self.add(ADDER, if assignment.is_update { bits } else { 0 })?;
         self.expression(assignment.value, bits, signals)
     }
@@ -279,7 +306,21 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
                 continue;
             }
             let operator = value[i..i + length].concat();
+            let sides = [
+                operand_before(&value[..i]),
+                operand_after(&value[i + length..]),
+            ];
             i += length;
+            let is_constant =
+                sides.map(|side| side.is_some_and(|name| !signals.contains_key(name)));
+            if is_constant == [true, true] {
+                continue;
+            }
+            if let [Some(left), Some(right)] = sides
+                && !self.shared.insert([left, value[i - length], right])
+            {
+                continue;
+            }
             let is_shift = operator.starts_with("<<") || operator.starts_with(">>");
             let has = |characters: &[char]| operator.contains(characters);
             let gates = match &operator {
@@ -290,8 +331,13 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
                     MULTIPLEXER * u64::from(stages)
                 }
                 _ if has(&['*', '/', '%']) => MULTIPLIER.checked_mul(bits)?,
+                _ if has(&['+', '-']) && is_constant.contains(&true) => INCREMENTER,
                 _ if has(&['+', '-']) => ADDER,
-                _ if has(&['<', '>', '=']) => COMPARATOR,
+                _ if has(&['<', '>', '=']) && is_constant.contains(&true) => GATE,
+                _ if has(&['<', '>']) => COMPARATOR,
+                _ if has(&['=']) => XOR,
+                _ if has(&['^']) => XOR,
+                _ if has(&['?']) && is_constant[1] => 0,
                 _ if has(&['?']) => MULTIPLEXER,
                 _ => GATE,
             };
@@ -299,6 +345,41 @@ impl<'s, 'a> Count<'_, 's, '_, 'a> {
         }
         Some(())
     }
+}
+
+/// The number of bits of which variable indexes choose one.
+fn chosen_bits(tokens: Part<'_, '_>, signals: &Signals<'_>) -> u64 {
+    let chosen = tokens.iter().enumerate().filter_map(|(i, name)| {
+        let signal = signals.get(name).filter(|signal| !signal.is_array)?;
+        let index = &tokens[i + 1..after_group(tokens, i + 1)];
+        let is_variable = index.first() == Some(&"[")
+            && !index.contains(&":")
+            && index.iter().any(|name| signals.contains_key(name));
+        is_variable.then_some(signal.bits)
+    });
+    chosen.sum()
+}
+
+/// The name or number in front of an operator. None if it is an expression of its own.
+fn operand_before<'a>(tokens: Part<'_, 'a>) -> Option<&'a str> {
+    tokens.last().copied().filter(|token| is_operand(token))
+}
+
+/// The same for what follows after an operator.
+fn operand_after<'a>(tokens: Part<'_, 'a>) -> Option<&'a str> {
+    // The size of a number is not part of its value.
+    let value = match tokens {
+        [size, "'", value, ..] if is_operand(size) => value,
+        ["'", value, ..] => value,
+        [_, "[" | "(" | "." | "::", ..] => return None,
+        [value, ..] => value,
+        [] => return None,
+    };
+    Some(*value).filter(|token| is_operand(token))
+}
+
+fn is_operand(token: &str) -> bool {
+    is_identifier(token) || token.starts_with(|c: char| c.is_ascii_digit())
 }
 
 /// The signals of an expression with the number of bits that are used of them, without those that choose
@@ -380,10 +461,58 @@ mod tests {
             (fifo, 847),
         ] {
             let estimated = gates(code, 100_000).unwrap();
-            let is_close = estimated * 10 >= real * 7 && estimated * 10 <= real * 15;
-            assert!(is_close, "{estimated} instead of {real}: {code}");
+            assert!(
+                is_close(estimated, real),
+                "{estimated} instead of {real}: {code}"
+            );
         }
         assert_eq!(gates(counter, 50), None);
+    }
+
+    /// A few gates make a large difference for a single register, but do not matter.
+    fn is_close(estimated: u64, real: u64) -> bool {
+        let is_similar = (real * 70..=real * 135).contains(&(estimated * 100));
+        is_similar || estimated.abs_diff(real) <= 5
+    }
+
+    /// Also measured with ORFS.
+    #[test]
+    fn state_machines_and_converters_are_not_smaller_than_they_are() {
+        let code = without_comments(include_str!("../fixtures/small_designs.sv"));
+        let file = File::new("small_designs.sv", &code);
+        let files = [&file];
+        let size = |name: &str| {
+            let top = find_module(&files, name).unwrap();
+            let gates = Structure::new(&files).gates(top, &HashMap::new(), 100_000);
+            gates.unwrap_or_else(|| panic!("{name}"))
+        };
+        for (name, real) in [
+            ("sar_steps", 150),
+            ("sar_index", 151),
+            ("sar_mask", 234),
+            ("sar4", 110),
+            ("sar8", 395),
+            ("sar_two_process", 313),
+            ("detector", 49),
+            ("seqdet", 44),
+            ("traffic", 88),
+            ("arbiter", 140),
+            ("compare", 266),
+            ("pwm", 139),
+            ("accumulator", 150),
+            ("debounce", 164),
+            ("uart_tx", 341),
+            ("stretch", 60),
+            ("mux4", 49),
+            ("clkdiv", 73),
+            ("gray", 110),
+        ] {
+            let estimated = size(name);
+            assert!(
+                is_close(estimated, real),
+                "{name}: {estimated} instead of {real}"
+            );
+        }
     }
 
     #[test]

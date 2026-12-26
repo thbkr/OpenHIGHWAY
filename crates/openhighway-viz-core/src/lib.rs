@@ -10,6 +10,7 @@ mod def;
 mod document;
 mod floorplan;
 mod gds;
+mod gds_cells;
 mod gds_edit;
 mod geometry;
 mod heatmap;
@@ -29,6 +30,7 @@ pub use floorplan::{
     edge_pins, generate_padring, is_pin_name, macro_references, other_pins, placed_macros,
     powered_macros, validate_floorplan,
 };
+pub use gds_cells::{CellUse, find_cells};
 pub use gds_edit::{
     MacroGdsEdit, WithoutEmptyCells, edit_macro_gds, gds_layers, remove_empty_cells,
 };

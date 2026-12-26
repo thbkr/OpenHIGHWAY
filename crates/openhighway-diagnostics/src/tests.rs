@@ -541,9 +541,9 @@ fn mistakes_in_netlists_are_explained() {
         ),
         (
             "Error: unknown subckt: xm1 d g s b sky130_fd_pr__nfet_01v8 l=0.5",
-            "spice.missing_subcircuit",
-            "Subcircuit is not defined",
-            "turn on 'Load PDK Models'",
+            "spice.unknown_model",
+            "The device 'sky130_fd_pr__nfet_01v8' has no model",
+            "installed version of the PDK",
         ),
         (
             "Too few parameters for subcircuit type \"ota\" (instance: xx1)",
@@ -581,6 +581,18 @@ fn mistakes_in_netlists_are_explained() {
             "spice.convergence_or_model",
             "SPICE model is missing",
             "find a model",
+        ),
+        (
+            "ERROR, library file ../pdk-models/sky130.lib.spice not found",
+            "spice.convergence_or_model",
+            "SPICE model is missing",
+            "library file",
+        ),
+        (
+            "no analysis is enabled \u{2014} enable OP, AC, Tran, DC, or Noise in Analog Setup",
+            "spice.no_analysis",
+            "No analysis is enabled",
+            "No analysis is enabled \u{2014} enable OP, AC, Tran, DC, or Noise in Analog Setup",
         ),
         (
             "nothing to simulate: the netlists have neither an analysis (such as `.ac`) nor a subcircuit 'x'",
@@ -629,6 +641,123 @@ fn mistakes_in_netlists_are_explained() {
     let found = only(&request);
     assert_eq!(found.title, "Device was ignored");
     assert_eq!(found.severity, DiagnosticSeverity::Warning);
+}
+
+#[test]
+fn missing_files_of_netlists_are_named() {
+    for (log, file) in [
+        (
+            "Error: Could not find include file bias.spice\n    While reading a.spice\n\nERROR: fatal error in ngspice, exit(1)",
+            "bias.spice",
+        ),
+        (
+            "Error: Could not find library file lib/my models.lib\nERROR, library file lib/my models.lib not found",
+            "lib/my models.lib",
+        ),
+    ] {
+        let found = only(&simulated(log));
+        assert_eq!(found.rule_id, "spice.missing_include");
+        assert_eq!(found.title, format!("Included file '{file}' is missing"));
+        let text = json!(found).to_string();
+        assert!(!text.contains("PDK") && !text.contains("ciel"), "{text}");
+    }
+    let mut request = simulated("Error: Could not find include file bias.spice");
+    request
+        .project
+        .source_files
+        .push("blocks/bias.spice".into());
+    let found = only(&request);
+    assert!(
+        found
+            .summary
+            .contains("The project has 'blocks/bias.spice'")
+    );
+}
+
+#[test]
+fn names_that_are_almost_those_of_devices_are_recognized() {
+    let diagnose = |pdk: &str, load_models: serde_json::Value, log: &str| {
+        let mut request = simulated(log);
+        request.project.pdk = pdk.into();
+        request
+            .project
+            .config
+            .insert("load_pdk_models".into(), load_models);
+        only(&request)
+    };
+    let subcircuit = |name: &str| format!("Error: unknown subckt: xm1 d g 0 0 {name} w=1 l=0.15");
+    let model = |name: &str| {
+        format!(
+            "warning, can't find model '{name}' from line\n    m1 d g 0 0 {name} w=1u\n\
+             Error on line 3 or its substitute:\n  m1 d g 0 0 {name} w=1u\ncould not find a valid modelname"
+        )
+    };
+    for (pdk, name, meant) in [
+        ("sky130A", "nfet_01v9", "nfet_01v8"),
+        ("sky130A", "pfet_01v8_lwt", "pfet_01v8_lvt"),
+        (
+            "sky130A",
+            "sky130_fd_pr__nfet_01v9",
+            "sky130_fd_pr__nfet_01v8",
+        ),
+        (
+            "sky130A",
+            "sky130_fd_pr_pfet_01v8",
+            "sky130_fd_pr__pfet_01v8",
+        ),
+        ("sky130A", "nfet_01v8", "sky130_fd_pr__nfet_01v8"),
+        ("gf180mcuD", "nfet_3v3", "nfet_03v3"),
+        ("ihp-sg13g2", "sg13_lv_nmoss", "sg13_lv_nmos"),
+        ("ihp-sg13g2", "rppb", "rppd"),
+    ] {
+        for log in [subcircuit(name), model(name)] {
+            let found = diagnose(pdk, json!(true), &log);
+            let expected = format!("Unknown SPICE model '{name}' \u{2014} did you mean '{meant}'?");
+            assert_eq!(found.rule_id, "spice.unknown_model");
+            assert_eq!(found.title, expected, "{log}");
+            assert!(found.summary.starts_with(&expected), "{}", found.summary);
+            assert!(!json!(found).to_string().contains("Load PDK Models"));
+            assert!(commands(&found).is_empty(), "{found:?}");
+        }
+    }
+    // Only if it is off.
+    for name in ["nfet_01v9", "sky130_fd_pr__nfet_01v8"] {
+        for off in [json!(false), json!("false")] {
+            let found = diagnose("sky130A", off, &subcircuit(name));
+            assert!(found.summary.contains("'Load PDK Models' is off"));
+            let fixes = found.quick_fixes.iter().map(|fix| json!(fix.action));
+            let mut fixes = fixes.filter(|action| action["key"] == "load_pdk_models");
+            assert_eq!(fixes.next().unwrap()["value"], true);
+        }
+    }
+    let found = diagnose("sky130A", json!(false), &model("nch"));
+    assert_eq!(found.title, "SPICE model is missing");
+    assert!(found.summary.contains("model 'nch'") && found.summary.contains("which is off"));
+
+    let found = diagnose("sky130A", json!(true), &subcircuit("nfet_03v3"));
+    assert_eq!(found.title, "'nfet_03v3' is not a device of 'sky130A'");
+    // Devices of the circuit itself.
+    for name in ["ota", "bias", "nmos", "comparator"] {
+        let found = diagnose("sky130A", json!(true), &subcircuit(name));
+        assert_eq!(found.rule_id, "spice.missing_subcircuit", "{name}");
+    }
+}
+
+#[test]
+fn names_that_are_almost_those_of_the_netlists_are_recognized() {
+    let dir = std::env::temp_dir().join(format!("openhighway-similar-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tb")).unwrap();
+    let netlist = "* tb\n.subckt comparator a b\n.ends\nXdut a 0 comparater\n.op\n";
+    std::fs::write(dir.join("tb/ota.spice"), netlist).unwrap();
+    let workspace = Workspace::open(&dir).unwrap();
+    let request = simulated("Error: unknown subckt: xdut a 0 comparater");
+    let found = analyze_in(Some(&workspace), &request).diagnostics.remove(0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(
+        found.title,
+        "Unknown SPICE model 'comparater' \u{2014} did you mean 'comparator'?"
+    );
+    assert_eq!(found.line_number, Some(4));
 }
 
 #[test]
@@ -897,4 +1026,167 @@ fn long_logs_are_read_from_the_end() {
     // The limit of 5 ms is for optimized builds.
     let limit = if cfg!(debug_assertions) { 500 } else { 5 };
     assert!(elapsed.as_millis() < limit, "{elapsed:?}");
+}
+/// A run of LibreLane that succeeded.
+fn finished(warnings: &[(&str, usize)]) -> AnalyzeDiagnosticsRequest {
+    let lines = warnings
+        .iter()
+        .flat_map(|(text, count)| std::iter::repeat_n(*text, *count));
+    let lines = lines.map(|text| LogLine {
+        severity: LogSeverity::Warning,
+        ..line(text)
+    });
+    AnalyzeDiagnosticsRequest {
+        logs: lines.collect(),
+        failed_node_id: None,
+        ..request("librelane", &[])
+    }
+}
+
+/// The lines, and most of their numbers, are those of an 8-bit counter with sky130A.
+const ROUTINE: [(&str, usize); 11] = [
+    (
+        "[11:54:25] WARNING  [STA-1171] /foss/pdks/sky130A/libs.ref/sky130_fd_io/lib/slices_stubs.lib.gz line 33, default_fanout_load is 0.0.          openroad.py:323",
+        343,
+    ),
+    (
+        "[11:54:41] WARNING  [STA-1140] /foss/pdks/sky130A/libs.ref/sky130_fd_io/lib/slices_stubs.lib.gz line 18, library slices_stubs already exists.  openroad.py:323",
+        156,
+    ),
+    (
+        "[11:54:25] WARNING  [ORD-2056] The following 2 liberty cell(s) do not have LEF masters and will be marked as dont-use:          openroad.py:323",
+        24,
+    ),
+    (
+        "[11:55:40] WARNING  [DRT-0349] LEF58_ENCLOSURE with no CUTCLASS is not supported. Skipping for layer via          openroad.py:323",
+        10,
+    ),
+    (
+        "[11:54:33] WARNING  [PDN-1051] No instances found for grid (macro).          openroad.py:323",
+        1,
+    ),
+    (
+        "[11:54:21] WARNING  'PNR_SDC_FILE' is not defined. Using generic fallback SDC for OpenROAD PnR steps.          openroad.py:180",
+        2,
+    ),
+    (
+        "Warning:  cell sky130_fd_io__top_power_lvc_wpad already existed before reading GDS!",
+        21,
+    ),
+    (
+        "Warning: Calma reading is not undoable!  I hope that's OK.",
+        13,
+    ),
+    (
+        "WARNING: RLIMIT_NOFILE is above 1024 and Tcl_Version<9 this may cause runtime issues [rlim_cur=20000]",
+        11,
+    ),
+    (
+        "[11:54:21] WARNING  The following warnings were generated by the flow:          flow.py:699",
+        6,
+    ),
+    (
+        "[11:54:21] WARNING  [OpenROAD.CTS] [STA-1171] /foss/pdks/sky130A/libs.ref/sky130_fd_io/lib/slices_stubs.lib.gz line 33, (and 20 similar warnings)          flow.py:701",
+        18,
+    ),
+];
+
+#[test]
+fn routine_warnings_are_summarized() {
+    let diagnostic = only(&finished(&ROUTINE));
+    assert_eq!(diagnostic.rule_id, "flow.warning_summary");
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Info);
+    assert_eq!(
+        diagnostic.title,
+        "None of the 605 warnings is about the design"
+    );
+    for part in [
+        "605 of 605 warnings are routine: ",
+        "523 about Liberty files of the PDK",
+        "10 about LEF files of the PDK",
+        "48 about defaults and steps of the tools",
+        "24 in the lists that LibreLane repeats",
+        "need no action.",
+    ] {
+        assert!(diagnostic.summary.contains(part), "{}", diagnostic.summary);
+    }
+    assert!(!diagnostic.summary.contains("Check the others"));
+}
+
+#[test]
+fn warnings_about_the_design_stand_out() {
+    let mut warnings = ROUTINE.to_vec();
+    warnings.extend([
+        (
+            "[11:54:21] WARNING  [STA-0450] virtual clock clkk can not be propagated.          openroad.py:323",
+            26,
+        ),
+        (
+            "[11:58:02] WARNING  12 Max Slew violations found.          checker.py:122",
+            1,
+        ),
+        (
+            "[11:58:03] WARNING  7 Max Slew violations found.          checker.py:122",
+            1,
+        ),
+        // Of the project, not of the PDK.
+        (
+            "[11:54:25] WARNING  [STA-1171] macros/ram/ram.lib line 9, default_fanout_load is 0.0.          openroad.py:323",
+            1,
+        ),
+    ]);
+    let diagnostic = only(&finished(&warnings));
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+    assert_eq!(diagnostic.title, "29 of 634 warnings are about the design");
+    assert_eq!(
+        diagnostic.evidence.as_deref(),
+        Some("[STA-0450] virtual clock clkk can not be propagated.")
+    );
+    let (_, others) = diagnostic.summary.split_once("Check the others: ").unwrap();
+    assert_eq!(
+        others,
+        "[STA-0450] virtual clock clkk can not be propagated. (26 times); 12 Max Slew violations found. (2 times); [STA-1171] macros/ram/ram.lib line 9, default_fanout_load is 0.0."
+    );
+
+    // The grid of the macros should have found this one.
+    let mut request = finished(&ROUTINE);
+    request.project.macros = vec![MacroReference {
+        name: "ram".into(),
+        lef_path: "ram.lef".into(),
+        gds_path: "ram.gds".into(),
+        lib_path: None,
+        origin_um: None,
+        orientation: None,
+        power: None,
+    }];
+    let title = only(&request).title;
+    assert_eq!(title, "1 of 605 warnings is about the design");
+}
+
+#[test]
+fn warnings_are_only_summarized_if_that_helps() {
+    let is_empty = |request: &AnalyzeDiagnosticsRequest| analyze(request).diagnostics.is_empty();
+    let few = finished(&[(ROUTINE[0].0, 9)]);
+    assert!(is_empty(&few));
+    // What stopped the run is more important.
+    let mut failed = finished(&ROUTINE);
+    failed.failed_node_id = Some("route".into());
+    let rules = analyze(&failed).diagnostics;
+    assert!(rules.iter().all(|d| d.rule_id != "flow.warning_summary"));
+    let mut spice = finished(&ROUTINE);
+    spice.project.backend_id = "spice".into();
+    let rules = analyze(&spice).diagnostics;
+    assert!(rules.iter().all(|d| d.rule_id != "flow.warning_summary"));
+}
+
+#[test]
+fn runs_without_a_clock_did_not_check_the_timing() {
+    let warning = "Configured clock port 'clkk' was not found — timing metrics are unconstrained";
+    let mut request = with_metrics("orfs", DigitalMetrics::default());
+    let metrics = request.metrics.as_mut().unwrap();
+    metrics.extra.insert("clock_warning".into(), json!(warning));
+    let diagnostic = only(&request);
+    assert_eq!(diagnostic.rule_id, "timing.unconstrained");
+    assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
+    assert!(diagnostic.summary.starts_with(warning));
 }

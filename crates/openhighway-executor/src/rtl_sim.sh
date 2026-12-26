@@ -129,6 +129,10 @@ case $SIM_MODE in
 esac
 if [ "$SIM_MODE" != rtl ]; then
   if [ -z "$netlist" ]; then exit 94; fi
+  # GNU and BSD have different options.
+  made=$(stat -c %Y -- "$netlist" 2>/dev/null || stat -f %m -- "$netlist" 2>/dev/null)
+  case $made in *[!0-9]*) made= ;; esac
+  say "netlist:${made:+$(($(date +%s) - made))}:$netlist"
   defines="$defines -DFUNCTIONAL -DUNIT_DELAY=#0"
 fi
 
