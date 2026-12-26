@@ -55,7 +55,8 @@ span.digital-badge { text-transform: capitalize }
   .report .area-share progress { max-width: 100% }
 }
 .modal:has(.tapeout) { width: min(760px,94vw) }
-.tapeout h3[role=status] { padding: 12px; border-radius: 6px; background: #10131a; font-size: 15px }
+.tapeout-summary { display: grid; gap: 8px; padding: 12px; border-radius: 6px; background: #10131a }
+.tapeout-summary h3 { margin: 0; font-size: 15px }
 .tapeout .digital-table { max-height: none }
 .tapeout .digital-table :is(th,td):last-child { width: 43% }
 .tapeout .digital-table code { margin: 0 }

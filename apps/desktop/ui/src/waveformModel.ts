@@ -81,10 +81,10 @@ function mixedSignals(signals: Signal[]) {
 }
 
 /** The output of a DC sweep. The swept input is a straight line, and supplies are flat. */
-function sweptSignals(signals: Signal[], outputs: string[]) {
+export function sweptSignals(signals: Signal[], outputs: string[]) {
   const ranked = signals.filter(s => voltage(s) && !digital(s)).map(signal => ({ signal, rank: nodeRank(signal.name, outputs) }));
   const best = Math.min(...ranked.map(s => s.rank));
-  return best < 4 ? ranked.filter(s => s.rank === best).slice(0, shown).map(s => s.signal) : [];
+  return best <= 4 ? ranked.filter(s => s.rank === best).slice(0, shown).map(s => s.signal) : [];
 }
 
 export const isDcSweep = (signals: Signal[]) => signals.some(s => /^dc\d*$/i.test(s.scope));

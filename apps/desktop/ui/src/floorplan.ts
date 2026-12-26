@@ -176,6 +176,23 @@ export function updateConfig(
   return resized ? fitCore(next, before) : next;
 }
 
+export const isAreaFix = (key: string) => /^(die|core)_area$/i.test(key);
+
+/** A die-size fix must grow the usable core too, even when the old core still fits. */
+export function configFix(project: ProjectManifest, key: string, value: unknown) {
+  if (!isAreaFix(key)) return updateConfig(project, { ...project.config, [key]: value });
+  const rect = parseRect(value);
+  if (!rect) throw new Error("Invalid floorplan coordinates. Review the bounds in Flow Config.");
+  const resizing = key.toLowerCase() === "die_area";
+  const die = resizing ? rect : flowBounds(project).die;
+  const core = resizing ? insetCore(rect) : rect;
+  if (!die || !contains(die, core)) throw new Error("Set a die that contains the proposed core in Flow Config.");
+  const [dieKey, coreKey] = areaKeys(project.backend_id);
+  const config = { ...project.config, [dieKey]: die.join(" "), [coreKey]: core.join(" ") };
+  delete config[project.backend_id === "librelane" ? "FP_CORE_UTIL" : "core_utilization"];
+  return { ...project, config, floorplan: patchPlan(project, { die_area_um: die, core_area_um: core }) };
+}
+
 export function applyBounds(project: ProjectManifest, die: Rect, core: Rect): ProjectManifest {
   const config = { ...project.config };
   const [dieKey, coreKey] = areaKeys(project.backend_id);

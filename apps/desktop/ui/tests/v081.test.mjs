@@ -23,22 +23,24 @@ test("backend settings round-trip by project, mapping aliases and preferring exa
   assert.equal(digital.pdk, "gf180");
   assert.deepEqual(digital.config, {});
   const b = { ...a, id: "b", config: { vdd_v: 3 } };
-  assert.deepEqual(swap(swap(b, orfs, () => true), spice, assert.fail), b);
+  assert.deepEqual(swap(swap(b, orfs, () => true), spice, assert.fail),
+    { ...b, backend_configs: { spice: b.config, orfs: {} } });
   const edited = { ...digital, config: { clock: 5 } };
-  assert.deepEqual(swap(edited, spice, assert.fail), a);
-  assert.deepEqual(swap(a, orfs, assert.fail), edited);
+  const restored = swap(edited, spice, assert.fail);
+  assert.deepEqual(restored, { ...a, backend_configs: { spice: a.config, orfs: edited.config } });
+  assert.deepEqual(swap(restored, orfs, assert.fail), { ...edited, backend_configs: restored.backend_configs });
   for (const [pdk, expected] of [["sky130A", "sky130hd"], ["ihp-sg13g2", "ihp-sg13g2"]]) {
     const original = { ...a, id: pdk, pdk, config: {} };
     const mapped = swap(original, orfs, assert.fail);
     assert.equal(mapped.pdk, expected);
-    assert.deepEqual(swap(mapped, spice, assert.fail), original);
+    assert.deepEqual(swap(mapped, spice, assert.fail), { ...original, backend_configs: { spice: {}, orfs: {} } });
   }
   assert.equal(swap(a, { id: "both", supported_pdks: ["gf180", "gf180mcuD"] }, () => true).pdk, a.pdk);
   assert.equal(swap({ ...digital, pdk: "asap7" }, spice, message => {
     assert.match(message, /asap7.*gf180mcuD/);
     return false;
   }), undefined);
-  assert.deepEqual(swap(a, orfs, assert.fail), edited);
+  assert.deepEqual(swap(restored, orfs, assert.fail), { ...edited, backend_configs: restored.backend_configs });
 });
 
 test("HTTP status survives JSON messages, and unsuccessful recovery remains retryable", async t => {

@@ -23,28 +23,30 @@ function carryOver({ backend_id, config }: ProjectManifest, next: string, earlie
   return result;
 }
 
-type Settings = Pick<ProjectManifest, "pdk" | "config">;
-
 export function createBackendSwitcher() {
-  const projects = new Map<string, Map<string, Settings>>();
+  // Only PDK preferences are session-local. Configs belong to the manifest.
+  const projects = new Map<string, Map<string, string>>();
   return (project: ProjectManifest, next: BackendInfo, confirm: (message: string) => boolean) => {
     if (next.id === project.backend_id) return;
-    const cache = projects.get(project.id) ?? new Map<string, Settings>();
-    const saved = cache.get(next.id);
+    const cache = projects.get(project.id) ?? new Map<string, string>();
+    const priorPdk = cache.get(next.id);
+    const saved = project.backend_configs?.[next.id];
     const supported = next.supported_pdks;
     const compatible = supported.includes(project.pdk) ? project.pdk :
       supported.find(pdk => pdk === aliases.get(project.pdk));
-    const pdk = compatible ?? (saved && supported.includes(saved.pdk) ? saved.pdk : supported[0]);
+    const pdk = compatible ?? (priorPdk && supported.includes(priorPdk) ? priorPdk : supported[0]);
     if (!pdk) return;
 
     const changes = [];
     if (!compatible) changes.push(`Change PDK from ${project.pdk} to ${pdk}?`);
     if (!saved && Object.keys(project.config).length)
-      changes.push(`Carry over compatible settings and use defaults for other fields in ${next.display_name || next.id}? Your ${project.backend_id} settings will be kept in this workspace until you reload.`);
+      changes.push(`Carry over compatible settings and use defaults for other fields in ${next.display_name || next.id}? Your ${project.backend_id} settings will be saved with the project.`);
     if (changes.length && !confirm(changes.join("\n"))) return;
 
-    cache.set(project.backend_id, { pdk: project.pdk, config: project.config });
+    cache.set(project.backend_id, project.pdk);
     projects.set(project.id, cache);
-    return { ...project, backend_id: next.id, pdk, config: carryOver(project, next.id, saved?.config) };
+    return { ...project, backend_id: next.id, pdk,
+      backend_configs: { ...project.backend_configs, [project.backend_id]: project.config },
+      config: carryOver(project, next.id, saved) };
   };
 }

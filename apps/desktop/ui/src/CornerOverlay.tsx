@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ProjectManifest, WaveformInfo, WaveformOverlayResponse } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { cameraFor, clampRange, zoom } from "./waveformModel";
-import { bodeDefault, color, cornerArtifacts, cursorValue, drawOverlay, fmt, left, phaseId, right } from "./overlayModel";
+import { overlayDefault, color, cornerArtifacts, cursorValue, drawOverlay, fmt, left, phaseId, right } from "./overlayModel";
 
 type Props = {
   client: OpenHighwayClient; projectId: string; files: ReturnType<typeof cornerArtifacts>; bode: boolean;
@@ -28,11 +28,11 @@ export default function CornerOverlay({ client, projectId, files, bode, path, pr
   }, [client, corners]);
   const signals = info?.signals.filter(s => s.domain === "analog" && (!bode ||
     (s.id.includes(".db(") && info.signals.some(p => p.id === phaseId(s.id))))) ?? [];
-  const initial = bodeDefault(project, signals.map(s => s.id));
+  const initial = overlayDefault(project, kind, signals);
   const id = signals.find(s => s.id === signal)?.id ?? initial ?? signals[0]?.id;
   return <div className="ade ade-overlay">
     <div className="ade-row">
-      <select aria-label="Overlay analysis" value={kind} disabled={bode} onChange={e => choose(e.target.value)}>
+      <select aria-label="Overlay analysis" value={kind} disabled={bode} onChange={e => { select(""); choose(e.target.value); }}>
         {kinds.map(k => <option key={k} value={k}>{k.toUpperCase()}</option>)}
       </select>
       {id && <select aria-label="Overlay signal" value={id} onChange={e => select(e.target.value)}>

@@ -103,6 +103,24 @@ export function tapeoutRisks(outdated: boolean, stage?: string | null) {
   ];
 }
 
+function TapeoutSummary({ result }: { result: TapeoutExportResponse }) {
+  const issues = result.checklist.filter(item => !/^(pass|passed|succeeded|skipped)$/i.test(item.status));
+  const analog = (item: typeof issues[number]) => /analog|mixed.signal/i.test(item.name + " " + item.detail);
+  issues.sort((a, b) => Number(analog(b)) - Number(analog(a)));
+  const warnings = result.warnings?.filter(text => !issues.some(item => item.detail === text)) ?? [];
+  const blocked = !result.ready_for_tapeout || issues.some(item => /^(fail|failed|error)$/i.test(item.status));
+  const caveats = issues.length || warnings.length;
+  return <section className="tapeout-summary" role="status">
+    <h3 className={blocked ? "red" : caveats ? "amber" : "green"}>
+      {blocked ? "Signoff Issues Found" : caveats ? "Ready for Tapeout with warnings" : "Ready for Tapeout"}
+    </h3>
+    {issues.map(({ name, status, detail }, i) => <div key={i}>
+      <Badge status={status} /> <strong>{name}</strong> · {detail}
+    </div>)}
+    {warnings.map((text, i) => <div className="amber" key={i}>{text}</div>)}
+  </section>;
+}
+
 export function Tapeout({ project, client, locked, enabled, risks }: { enabled: boolean; risks: string[] } & Pick<DigitalProps, "project" | "locked"> & { client: OpenHighwayClient }) {
   const [shown, show] = useState(false);
   const [result, setResult] = useState<TapeoutExportResponse>();
@@ -151,9 +169,7 @@ export function Tapeout({ project, client, locked, enabled, risks }: { enabled: 
             <FileArchive />{busy ? "Exporting…" : "Export Tapeout ZIP"}
           </button></div>
         </form> : <>
-          <h3 role="status" className={result.ready_for_tapeout ? "green" : "red"}>
-            {result.ready_for_tapeout ? "Ready for Tapeout" : "Signoff Issues Found"}
-          </h3>
+          <TapeoutSummary result={result} />
           <div><code>{result.zip_path}</code>
             <small>{result.size_bytes.toLocaleString()} bytes · SHA-256</small><code>{result.archive_sha256}</code>
           </div>
@@ -161,7 +177,6 @@ export function Tapeout({ project, client, locked, enabled, risks }: { enabled: 
             <button className="report-link" onClick={() => reveal(result.zip_path)}><FolderOpen />Reveal ZIP in File Manager</button>
             {revealed && <small role="status">{client.mode === "mock" ? "Mock reveal complete" : "Revealed"}</small>}
           </div>
-          {result.warnings?.map((w, i) => <small className="amber" key={i}>{w}</small>)}
           <h3>Signoff Checklist</h3>
           <DigitalTable title="Signoff Checklist" columns={["Check", "Status", "Detail"]}
             rows={result.checklist.map(c => [c.name, <Badge status={c.status} />, c.detail])} />

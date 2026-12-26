@@ -1,3 +1,4 @@
+import { isAreaFix } from "./floorplan";
 import { friendlyError } from "./friendlyError";
 import { orfsLocation, orfsMissing } from "./orfsLocation";
 import { circuitSetting, type RunFailure } from "./runFailure";
@@ -7,7 +8,7 @@ import type { FlowDiagnostic, LogLine, ProjectManifest, QuickFixAction, RunMetri
 import type { OpenHighwayClient } from "./transport/client";
 
 export function useDiagnostics(client: OpenHighwayClient, project: ProjectManifest, logs: LogLine[],
-  metrics: RunMetrics | undefined, failed: string | undefined, running: boolean, demo: boolean) {
+  metrics: RunMetrics | undefined, failed: string | undefined, running: boolean, demo: boolean, loadingLogs: boolean) {
   const [items, setItems] = useState<FlowDiagnostic[]>([]);
   const [error, fail] = useState("");
   const [pending, wait] = useState(false);
@@ -16,7 +17,7 @@ export function useDiagnostics(client: OpenHighwayClient, project: ProjectManife
     setItems([]);
     fail("");
     wait(false);
-    if (running || (!logs.length && !metrics && !failed && !demo)) return;
+    if (running || loadingLogs || (!logs.length && !metrics && !failed && !demo)) return;
     const examples: LogLine[] = demo ? (project.backend_id === "spice" ? ["ngspice: timestep too small"] : [
       "Routing congestion near macro boundary",
       project.source_files[0] + ":3: missing port clk",
@@ -28,8 +29,8 @@ export function useDiagnostics(client: OpenHighwayClient, project: ProjectManife
         e => { if (active) fail(friendlyError(e)); })
       .finally(() => { if (active) wait(false); });
     return () => { active = false; };
-  }, [client, project, logs, metrics, failed, running, demo]);
-  return { items, error, demo, running, pending };
+  }, [client, project, logs, metrics, failed, running, demo, loadingLogs]);
+  return { items, error, demo, running, pending: pending || loadingLogs };
 }
 
 const plural = (count: number, name: string) => `${count.toLocaleString()} ${name}${count === 1 ? "" : "s"}`;
@@ -124,7 +125,7 @@ export function Diagnostics({ items, error, demo, running, pending, project, log
               {label}{action.kind === "set_config" && " · " + action.key + " = " + JSON.stringify(action.value)}
             </button>
             {action.kind === "set_config" && <button onClick={() => edit(action.key)}>Edit {action.key}</button>}
-            {action.kind === "set_config" && action.rerun_from_node &&
+            {action.kind === "set_config" && (action.rerun_from_node || isAreaFix(action.key)) &&
               <button disabled={locked} onClick={() => apply(action, true)}>Apply &amp; {runLabel}</button>}
           </>}
         </div>)}

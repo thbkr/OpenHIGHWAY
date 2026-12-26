@@ -382,17 +382,19 @@ export function Dock({ macros, fresh, cleared, restore, request, handled, pop, m
 }
 
 /** The outcome of a run that needs attention, with the fix that is most likely to help. */
-export function RunBanner({ result, items, disabled, locked, apply, again, diagnostics, dismiss }: {
+export function RunBanner({ result, config, items, disabled, locked, apply, again, diagnostics, dismiss }: {
   result: RunResult & { run: RunRecord };
+  config: Record<string, unknown>;
   items: FlowDiagnostic[];
   disabled: boolean;
   locked: boolean;
-  apply: (action: QuickFixAction) => void;
+  apply: (action: QuickFixAction) => false | void;
   again: () => void;
   diagnostics: () => void;
   dismiss: () => void;
 }) {
-  const [applied, setApplied] = useState("");
+  const [change, setChange] = useState<{ label: string; before?: typeof config }>();
+  const applied = change?.before !== config && change?.label;
   const found = useMemo(() => {
     for (const item of items) {
       const fix = item.quick_fixes.find(q => q.action.kind !== "run_command_hint");
@@ -404,8 +406,9 @@ export function RunBanner({ result, items, disabled, locked, apply, again, diagn
     {result.level === "error" ? <CircleX /> : <TriangleAlert />}
     <span><strong>{result.text}</strong>{applied ? " · Applied " + applied : title && " · " + title}</span>
     {found && !applied && <button className="purple" disabled={locked} title={found.fix.description} onClick={() => {
-      if (found.fix.action.kind !== "open_file") setApplied(found.fix.label);
-      apply(found.fix.action);
+      const { action, label } = found.fix;
+      if (apply(action) !== false && action.kind !== "open_file")
+        setChange({ label, before: action.kind === "set_config" ? config : undefined });
     }}>{found.fix.label}</button>}
     {applied && <button className="purple" disabled={disabled} onClick={again}>Run again</button>}
     <button onClick={diagnostics}>Open Diagnostics{items.length > 0 && " (" + items.length + ")"}</button>

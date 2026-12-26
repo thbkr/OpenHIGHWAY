@@ -5,7 +5,7 @@ import { Modal } from "./Modal";
 import type { PackageProps } from "./PackageMacro";
 import { layoutFile, LayoutPath } from "./PhysicalFields";
 import { attachMacro } from "./signoffModel";
-import { workspacePath } from "./transport/workspace";
+import { parentDir, workspacePath } from "./transport/workspace";
 
 const roles: Record<MacroPinRole, string> = {
   digital_in: "Digital In", digital_out: "Digital Out", digital_inout: "Digital Inout",
@@ -42,7 +42,7 @@ function OutputFiles({ result, client }: { result: PackageAnalogMacroResponse; c
   </>;
 }
 
-export default function MacroDialog({ client, project, locked, update, close }: PackageProps & { close: () => void }) {
+export default function MacroDialog({ client, project, locked, update, close, projectPath }: PackageProps & { close: () => void; projectPath: string }) {
   const [layout, setLayout] = useState(project.analog_setup?.layout_path ?? "");
   const [name, rename] = useState(project.backend_id === "spice" ? project.top_module : "");
   const [folder, setFolder] = useState<string>();
@@ -53,7 +53,8 @@ export default function MacroDialog({ client, project, locked, update, close }: 
   const [error, fail] = useState("");
   const [result, display] = useState<PackageAnalogMacroResponse>();
   const [stub, include] = useState(true);
-  const directory = folder ?? "macros/" + name;
+  const parent = parentDir(projectPath.replaceAll("\\", "/"));
+  const directory = folder ?? (parent && parent !== "." ? parent + "/" : "") + "macros/" + name;
   const duplicate = result && project.macros.some(m => m.name === result.macro_reference.name);
   function edit(index: number, change: Partial<MacroPinSpec>) {
     setPins(pins.map((p, i) => index === i ? { ...p, ...change } : p));
@@ -64,8 +65,11 @@ export default function MacroDialog({ client, project, locked, update, close }: 
     wait(true);
     try {
       if (new Set(pins.map(p => p.name.trim().toLowerCase())).size !== pins.length) throw new Error("Pin names must be unique.");
+      // Tauri opens absolute project paths. The native workspace resolves the derived folder
+      // relative to its root, which can be the project directory itself.
+      const output_dir = client.mode === "tauri" && folder === undefined ? directory : workspacePath(directory);
       const data = await client.packageAnalogMacro({ project, layout_path: workspacePath(layout), macro_name: name.trim(),
-        output_dir: workspacePath(directory), pins: pins.map(p => ({ ...p, name: p.name.trim() })),
+        output_dir, pins: pins.map(p => ({ ...p, name: p.name.trim() })),
         add_obstructions: obs, leakage_power_mw: +leakage });
       display(data);
     } catch (e) { fail(friendlyError(e)); }

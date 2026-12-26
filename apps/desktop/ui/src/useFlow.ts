@@ -343,7 +343,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   const review = switching ? undefined : reviewId;
   const { latest, selected, navigatorRun } = runSelection(runs, project, review, session.active);
   // Keep archived logs separate so a late response cannot replace the live stream.
-  const showSession = !review && (sampleSession || session.runId === selected?.run_id);
+  const showSession = !review && ((sampleSession && selected?.succeeded !== false) || session.runId === selected?.run_id);
   const archivedId = showSession ? undefined : selected?.run_id;
   const key = JSON.stringify([project.id, archivedId, logRevision]);
   useEffect(() => {
@@ -374,6 +374,10 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
   }, [client, project.id, unresolved]);
   const loaded = archive?.key === key ? archive : undefined;
   const logs = archivedId ? loaded?.lines ?? emptyLogs : session.logs;
+  // Wait for cancellation evidence before restoring a failure. Never replace a live result
+  // or offer a fix from a different run while browsing history.
+  const restoredFailure = !running && !review && latest?.succeeded === false && archivedId === latest.run_id &&
+    loaded && !(outcomes.get(latest.run_id) ?? runOutcome(latest)).stopped ? latest : undefined;
   // Clearing only moves the start of the view. Diagnostics and outcomes still read every line.
   const logSource = JSON.stringify([key, session.runId]);
   const hidden = cleared?.source === logSource ? cleared : undefined;
@@ -428,6 +432,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
     logsCleared: !!hidden,
     jobs,
     result,
+    banner: restoredFailure ? { ...runResult(restoredFailure), run: restoredFailure } : result,
     disconnected,
     logs, dockLogs, outcomes,
     sweeps: sweeps.filter(s => s.project_id === project.id && s.backend_id === project.backend_id && s.pdk === project.pdk),
