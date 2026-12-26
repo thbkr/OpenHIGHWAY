@@ -4,7 +4,8 @@ Run after npm run build: python -B tests/v086panels_browser.py.
 """
 from playwright.sync_api import expect
 from v035_browser import click, popup
-from v085_browser import load, main, rename, start
+from v084_browser import dialog, show, type_in
+from v085_browser import load, main, rename, rtl, start
 
 # Every project name that a page has rendered, however briefly. A new popup runs this only for its first blank document.
 names = """
@@ -68,28 +69,113 @@ def owners(page, url):
     print("Each panel shows, edits and saves the settings of the window that opened it")
 
 
-def reopened(page, url):
+def refresh(page):
+    page.reload()
+    expect(page.locator("footer")).to_contain_text("Ready")
+    click(page, "Flow Config")
+
+
+def owner(page):
+    return page.evaluate("openHighwayOwner")
+
+
+def reloaded(page, url):
+    """A main window is reloaded while its panels stay open."""
+    server, other = two(page, url)
+    ours, theirs = popup(page, "Flow Config"), popup(other, "Flow Config")
+    ids = owner(page), owner(other)
+    assert ids[0] != ids[1]
+    for turn in ("one", "two"):
+        # The panel has seen many states of the old page. The first ones of the new page still count.
+        for step in range(5):
+            name(ours).fill(f"First {turn} {step}")
+            expect(name(page)).to_have_value(f"First {turn} {step}")
+        refresh(page)
+        expect(name(page)).to_have_value("MyChip")
+        expect(name(ours)).to_have_value("MyChip")
+        rename(page, "From main " + turn)
+        expect(name(ours)).to_have_value("From main " + turn)
+        name(ours).fill("From panel " + turn)
+        expect(name(page)).to_have_value("From panel " + turn)
+        assert (owner(page), owner(other)) == ids
+    expect(name(other)).to_have_value("Second")
+    expect(name(theirs)).to_have_value("Second")
+    refresh(other)
+    rename(other, "Second again")
+    expect(name(theirs)).to_have_value("Second again")
+    expect(name(ours)).to_have_value("From panel two")
+    ours.keyboard.press("Control+s")
+    expect(page.get_by_label("Unsaved project")).to_have_count(0)
+    assert server.disk()["name"] == "From panel two"
+
+    # An edit that the main window missed while it loaded reaches it afterwards.
+    page.add_init_script("""
+      const send = window.fetch, ready = new Promise(resolve => { window.release = resolve; });
+      window.fetch = (...request) => ready.then(() => send(...request));""")
+    page.reload()
+    name(ours).fill("While loading")
+    page.wait_for_timeout(100)
+    expect(page.locator("footer")).to_have_count(0)
+    page.evaluate("release()")
+    expect(page.locator("footer")).to_contain_text("Ready")
+    click(page, "Flow Config")
+    expect(name(page)).to_have_value("While loading")
+    rename(page, "Loaded")
+    expect(name(ours)).to_have_value("Loaded")
+    print("Open panels follow their window again after it reloads, and send it the edit it missed")
+
+
+def drafts(page, url):
+    """The reloaded window still knows that a panel has an unsaved file."""
+    server = start(page, url)
+    click(page, "Sources")
+    show(page, rtl)
+    child = popup(page, "Sources")
+    show(child, rtl)
+    type_in(child, "// draft\n")
+    refresh(page)
+    click(page, "PPA & Timing")
+    click(page, "Run to GDSII")
+    ask = dialog(page, "Unsaved changes")
+    expect(ask).to_contain_text("open in another window")
+    click(ask, "Cancel")
+    assert not server.files[rtl].startswith("// draft")
+    print("A reloaded window asks about the unsaved files in its panels")
+
+
+def duplicated(page, url):
+    """window.open copies the session storage, as duplicating a tab does."""
+    _, other = two(page, url)
+    child = popup(page, "Flow Config")
+    with page.expect_popup() as opened:
+        page.evaluate("open(location.href)")
+    copy = opened.value
+    expect(copy.locator("footer")).to_contain_text("Ready")
+    ids = [owner(window) for window in (page, other, copy)]
+    assert len(set(ids)) == 3, ids
+    rename(copy, "Copy")
+    for window in (copy, page):
+        refresh(window)
+    assert [owner(window) for window in (page, other, copy)] == ids
+    rename(page, "Original")
+    rename(copy, "Copy")
+    expect(name(child)).to_have_value("Original")
+    name(child).fill("From panel")
+    expect(name(page)).to_have_value("From panel")
+    expect(name(copy)).to_have_value("Copy")
+    print("A duplicated window gets its own ID, and both keep theirs when they reload")
+
+
+def closed(page, url):
     _, other = two(page, url)
     child = popup(page, "Flow Config")
     expect(name(child)).to_have_value("First")
-
-    # The opener has a new ID after a reload.
-    page.reload()
-    expect(page.locator("footer")).to_contain_text("Ready")
-    rename(page, "First again")
-    child.reload()
-    expect(name(child)).to_have_value("First again")
-    name(child).fill("From panel")
-    expect(name(page)).to_have_value("From panel")
-    expect(name(other)).to_have_value("Second")
-
-    # Without its opener, a panel still finds another window of the project.
     page.close()
     child.reload()
     expect(name(child)).to_have_value("Second")
     name(child).fill("Adopted")
     expect(name(other)).to_have_value("Adopted")
-    print("Panels find their window again after it reloads, and another one once it is closed")
+    print("Once its window is closed, a reloaded panel finds another one of the project")
 
 
 def unreadable(page, url):
@@ -111,6 +197,6 @@ def unreadable(page, url):
     print("Panels that cannot read the project file start with the settings of their own window")
 
 
-cases = owners, reopened, unreadable
+cases = owners, reloaded, drafts, duplicated, closed, unreadable
 if __name__ == "__main__":
     main(cases)

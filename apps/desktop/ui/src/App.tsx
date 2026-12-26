@@ -64,7 +64,7 @@ import { Splitter, resetLayout } from "./Splitter";
 import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { circuitSetting, runFailure } from "./runFailure";
 import { useCosimResult } from "./cosimResult";
-import { channelName, openingOwner, usePanelLink, type Context, type Action } from "./panelSync";
+import { channelName, claimOwner, openingOwner, usePanelLink, type Context, type Action } from "./panelSync";
 import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
 import "./docking.css";
@@ -80,6 +80,7 @@ const AnalogSignoff = lazy(() => import("./AnalogSignoff"));
 
 const route = readWindow(window.location.search);
 const detached = route?.panel;
+if (!detached) claimOwner();
 const panelFor = (name: string) => (Object.keys(panelNames) as DetachedPanelKind[]).find(k => panelNames[k] === name)!;
 
 const Sources = lazy(() => import("./Sources"));
