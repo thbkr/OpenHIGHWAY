@@ -443,7 +443,11 @@ mod schematic {
 
         fn cache(&self) -> Vec<String> {
             let work = self.directory.0.join(".openhighway-work");
-            let project = std::fs::read_dir(work).unwrap().next().unwrap().unwrap();
+            let project = std::fs::read_dir(work)
+                .unwrap()
+                .map(|entry| entry.unwrap())
+                .find(|entry| !entry.file_name().to_string_lossy().starts_with('.'))
+                .unwrap();
             let files = std::fs::read_dir(project.path().join("schematic-cache")).unwrap();
             let names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
             names.collect()
