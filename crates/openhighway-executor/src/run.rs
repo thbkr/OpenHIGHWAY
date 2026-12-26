@@ -134,6 +134,8 @@ impl Run {
             sources_fingerprint: fingerprint,
             target_node_id: run.target_node_id.clone(),
             layout_snapshot_path: layout_snapshot,
+            report_snapshot_path: None,
+            sim_view: None,
         }
     }
 

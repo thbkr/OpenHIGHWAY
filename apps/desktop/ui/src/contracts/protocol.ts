@@ -188,6 +188,8 @@ export interface AnalogCornerMetrics {
   non_sat_mosfets?: number | null;
   passed: boolean;
   custom_specs: Record<string, number>;
+  failed_specs?: string[];
+  warnings?: string[];
 }
 
 export interface RunMetrics {
@@ -211,6 +213,8 @@ export interface RunRecord {
   sources_fingerprint?: string | null;
   target_node_id?: string | null;
   layout_snapshot_path?: string | null;
+  report_snapshot_path?: string | null;
+  sim_view?: AnalogSimView | null;
 }
 
 // crates/openhighway-viz-core/src/document.rs
@@ -1080,6 +1084,7 @@ export interface AnalogSetupConfig {
   layout_path?: string | null;
   pex_netlist_path?: string | null;
   pex_mode?: PexMode | null;
+  top_cell?: string | null;
 }
 
 export type AnalogDeviceType = "nmos" | "pmos" | "npn" | "pnp" | "diode" | "other";

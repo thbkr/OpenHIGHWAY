@@ -69,6 +69,8 @@ pub(crate) fn record(project: &ProjectManifest, run_id: &str) -> RunRecord {
         sources_fingerprint: None,
         target_node_id: None,
         layout_snapshot_path: None,
+        report_snapshot_path: None,
+        sim_view: None,
     }
 }
 

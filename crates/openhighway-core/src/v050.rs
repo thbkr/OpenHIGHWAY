@@ -130,6 +130,9 @@ pub struct AnalogSetupConfig {
     /// Last or preferred PEX extraction mode (`c_only` vs `rc`).
     #[serde(default)]
     pub pex_mode: Option<crate::PexMode>,
+    /// Optional analog subcircuit/schematic top cell name (kept distinct from digital `project.top_module` in mixed-signal projects).
+    #[serde(default)]
+    pub top_cell: Option<String>,
 }
 
 // --- 2. Per-Device DC Operating Point (`.op`) Inspector ---

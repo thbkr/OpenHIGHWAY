@@ -147,6 +147,8 @@ pub(crate) fn corner_metrics(
         non_sat_mosfets: outputs.devices.map(DeviceTable::non_saturated),
         passed: false,
         custom_specs: BTreeMap::new(),
+        failed_specs: Vec::new(),
+        warnings: Vec::new(),
     };
     metrics.custom_specs = specs;
     // A specification without a measurement is not known to be met.

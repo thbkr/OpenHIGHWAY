@@ -617,6 +617,8 @@ async fn lagging_subscriber_is_resynchronised() {
             sources_fingerprint: None,
             target_node_id: None,
             layout_snapshot_path: None,
+            report_snapshot_path: None,
+            sim_view: None,
         },
     });
     hub.publish(graph("live"));

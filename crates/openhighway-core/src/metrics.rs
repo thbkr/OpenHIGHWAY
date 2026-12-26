@@ -50,6 +50,12 @@ pub struct AnalogCornerMetrics {
     pub non_sat_mosfets: Option<u32>,
     pub passed: bool,
     pub custom_specs: BTreeMap<String, f64>,
+    /// Human-readable failed specification explanations (e.g. `"dc_gain_db: 52.1 < 60"`, `"gian_db: not measured (did you mean dc_gain_db?)"`).
+    #[serde(default)]
+    pub failed_specs: Vec<String>,
+    /// Corner-level warnings (e.g. fixed VDD supply ignoring corner voltage).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -84,4 +90,10 @@ pub struct RunRecord {
     /// Per-run archived/hardlinked layout artifact (`.gds`/`.def`) so historical runs open their own layout.
     #[serde(default)]
     pub layout_snapshot_path: Option<String>,
+    /// Per-run archived `design_report.json` path so selecting a historical run shows that run's Design Report.
+    #[serde(default)]
+    pub report_snapshot_path: Option<String>,
+    /// Simulation view (`schematic` vs `post_layout_pex`) recorded on analog runs for Pre/Post comparison badges.
+    #[serde(default)]
+    pub sim_view: Option<crate::AnalogSimView>,
 }

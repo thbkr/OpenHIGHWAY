@@ -142,6 +142,8 @@ impl Fixture {
             sources_fingerprint: None,
             target_node_id: None,
             layout_snapshot_path: None,
+            report_snapshot_path: None,
+            sim_view: None,
         };
         append_run(&self.root, &run).unwrap();
     }
