@@ -69,6 +69,8 @@ def serve(route):
     if path == "/api/viz/document":
         return route.fulfill(json=dict(document_id=parse_qs(url.query)["id"][0], top_cell="mychip", bounds_um=[0, 0, 200, 200],
                                        layers=[], overlay_markers=0))
+    if path.startswith(("/api/analog/verify/", "/api/ams/cosim/")):
+        return route.fulfill(json=responses.get(path))  # Null without an earlier result.
     route.fulfill(json=responses[path])
 
 
