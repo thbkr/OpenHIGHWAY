@@ -32,6 +32,14 @@ pub(super) struct Pin {
     pub(super) levels: Levels,
 }
 
+/// An output of the RTL that nothing in the circuit is connected to. Only its waveform is kept.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct Recorded {
+    pub(super) port: String,
+    /// Number of bits.
+    pub(super) width: usize,
+}
+
 /// Everything that connects both parts.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Bridge {
@@ -39,6 +47,7 @@ pub(super) struct Bridge {
     /// `NAME`, `VALUE`
     pub(super) parameters: Vec<(String, String)>,
     pub(super) pins: Vec<Pin>,
+    pub(super) recorded: Vec<Recorded>,
     /// Ports that are connected to nothing: inputs, which are 0, ...
     pub(super) open_inputs: Vec<String>,
     /// ... and others.
@@ -81,6 +90,24 @@ fn is_plain(node: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '.')
 }
 
+/// Names for the bits of a port, the lowest one first.
+pub(super) fn bit_names(prefix: &str, port: &str, width: usize) -> Vec<String> {
+    match width {
+        1 => vec![format!("{prefix}{port}")],
+        width => {
+            let bits = 0..width;
+            bits.map(|bit| format!("{prefix}{port}_{bit}")).collect()
+        }
+    }
+}
+
+impl Recorded {
+    /// Digital nodes of its bits, the lowest one first.
+    fn bits(&self) -> Vec<String> {
+        bit_names(&format!("{OWN}d_"), &self.port, self.width)
+    }
+}
+
 impl Pin {
     /// Digital nodes of its bits, the lowest one first.
     fn bits(&self) -> Vec<String> {
@@ -88,14 +115,7 @@ impl Pin {
     }
 
     fn named(&self, prefix: &str) -> Vec<String> {
-        let port = &self.port;
-        match self.nodes.len() {
-            1 => vec![format!("{prefix}{port}")],
-            width => {
-                let bits = 0..width;
-                bits.map(|bit| format!("{prefix}{port}_{bit}")).collect()
-            }
-        }
+        bit_names(prefix, &self.port, self.nodes.len())
     }
 
     fn is_input(&self) -> bool {
@@ -130,9 +150,25 @@ impl Pin {
 }
 
 impl Bridge {
-    fn bits_of(&self, inputs: bool) -> Vec<String> {
-        let pins = self.pins.iter().filter(|pin| pin.is_input() == inputs);
-        pins.flat_map(Pin::bits).collect()
+    /// The bits that the RTL takes, and those that it drives.
+    fn bits(&self) -> (Vec<String>, Vec<String>) {
+        let (inputs, outputs): (Vec<_>, Vec<_>) = self.pins.iter().partition(|pin| pin.is_input());
+        let recorded = self.recorded.iter().flat_map(Recorded::bits);
+        (
+            inputs.into_iter().flat_map(Pin::bits).collect(),
+            outputs
+                .into_iter()
+                .flat_map(Pin::bits)
+                .chain(recorded)
+                .collect(),
+        )
+    }
+
+    /// All ports with the names of their bits.
+    fn ports(&self) -> impl Iterator<Item = (&str, Vec<String>)> {
+        let pins = self.pins.iter().map(|pin| (pin.port.as_str(), pin.bits()));
+        let recorded = self.recorded.iter();
+        pins.chain(recorded.map(|output| (output.port.as_str(), output.bits())))
     }
 
     /// Name of the module around the RTL.
@@ -143,16 +179,15 @@ impl Bridge {
     /// The module around the RTL. Its ports are single bits in the same order as in the netlist, so that
     /// it does not matter in which order the bits of a bus are declared.
     pub(super) fn verilog(&self) -> String {
-        let (inputs, outputs) = (self.bits_of(true), self.bits_of(false));
+        let (inputs, outputs) = self.bits();
         let ports = inputs.iter().map(|name| format!("  input wire {name}"));
         let ports = ports.chain(outputs.iter().map(|name| format!("  output wire {name}")));
         let ports: Vec<String> = ports.collect();
-        let bridged = self.pins.iter().map(|pin| {
-            let mut bits = pin.bits();
+        let connected = self.ports().map(|(port, mut bits)| {
             bits.reverse();
             match &bits[..] {
-                [bit] => format!("    .{}({bit})", pin.port),
-                bits => format!("    .{}({{{}}})", pin.port, bits.join(", ")),
+                [bit] => format!("    .{port}({bit})"),
+                bits => format!("    .{port}({{{}}})", bits.join(", ")),
             }
         });
         let grounded = self
@@ -163,7 +198,7 @@ impl Bridge {
             .open_outputs
             .iter()
             .map(|port| format!("    .{port}()"));
-        let connections: Vec<String> = bridged.chain(grounded).chain(open).collect();
+        let connections: Vec<String> = connected.chain(grounded).chain(open).collect();
         let parameters = self.parameters.iter();
         let parameters: Vec<String> = parameters.map(|(n, v)| format!(".{n}({v})")).collect();
         let parameters = match parameters.is_empty() {
@@ -186,11 +221,11 @@ impl Bridge {
             bits: vec![],
             buses: vec![],
         };
-        for pin in &self.pins {
-            let bits = pin.named(&self.prefix);
+        for (port, bits) in self.ports() {
+            let bits = bit_names(&self.prefix, port, bits.len());
             // More do not fit into a number.
             if (2..=53).contains(&bits.len()) {
-                let name = format!("{}{}", self.prefix, pin.port);
+                let name = format!("{}{port}", self.prefix);
                 traces.buses.push((name, bits.clone()));
             }
             traces.bits.extend(bits);
@@ -214,7 +249,7 @@ impl Bridge {
         for pin in &self.pins {
             text += &pin.netlist(rise, fall);
         }
-        let (inputs, outputs) = (self.bits_of(true), self.bits_of(false));
+        let (inputs, outputs) = self.bits();
         text += &format!(
             "* The RTL\n\
              A{OWN}rtl {} {} null {OWN}m_rtl\n\
@@ -222,7 +257,7 @@ impl Bridge {
             array(&inputs),
             array(&outputs),
         );
-        let bits: Vec<String> = self.pins.iter().flat_map(Pin::bits).collect();
+        let bits: Vec<String> = self.ports().flat_map(|(_, bits)| bits).collect();
         text += &format!(
             "* Logic levels as voltages from 0 to 1, for the waveforms\n\
              A{OWN}traces {} {} {OWN}m_traces\n\
@@ -291,7 +326,7 @@ impl Bridge {
 pub(super) mod tests {
     use super::*;
 
-    fn pin(port: &str, is_input: bool, nodes: &[&str]) -> Pin {
+    pub(in super::super) fn pin(port: &str, is_input: bool, nodes: &[&str]) -> Pin {
         Pin {
             port: port.into(),
             direction: match is_input {
@@ -307,6 +342,11 @@ pub(super) mod tests {
         }
     }
 
+    fn recorded(port: &str, width: usize) -> Recorded {
+        let port = port.into();
+        Recorded { port, width }
+    }
+
     fn bridge() -> Bridge {
         Bridge {
             top: "sar_ctrl".into(),
@@ -316,8 +356,9 @@ pub(super) mod tests {
                 pin("comp", true, &["cmp_out"]),
                 pin("Trim", true, &["trim_0", "trim_1"]),
             ],
+            recorded: vec![recorded("result", 3), recorded("Done", 1)],
             open_inputs: vec!["scan_en".into()],
-            open_outputs: vec!["done".into()],
+            open_outputs: vec!["pad".into()],
             rise_ns: 0.1,
             fall_ns: 0.2,
             prefix: "dig_".into(),
@@ -333,14 +374,20 @@ module openhighway_cosim_sar_ctrl (
   input wire ohcs_d_Trim_0,
   input wire ohcs_d_Trim_1,
   output wire ohcs_d_code_0,
-  output wire ohcs_d_code_1
+  output wire ohcs_d_code_1,
+  output wire ohcs_d_result_0,
+  output wire ohcs_d_result_1,
+  output wire ohcs_d_result_2,
+  output wire ohcs_d_Done
 );
   sar_ctrl #(.W(2)) dut (
     .code({ohcs_d_code_1, ohcs_d_code_0}),
     .comp(ohcs_d_comp),
     .Trim({ohcs_d_Trim_1, ohcs_d_Trim_0}),
+    .result({ohcs_d_result_2, ohcs_d_result_1, ohcs_d_result_0}),
+    .Done(ohcs_d_Done),
     .scan_en('0),
-    .done()
+    .pad()
   );
 endmodule
 ";
@@ -361,10 +408,12 @@ Aohcs_comp [cmp_out] [ohcs_d_comp] ohcs_m_comp
 Aohcs_Trim [trim_0 trim_1] [ohcs_d_Trim_0 ohcs_d_Trim_1] ohcs_m_Trim
 .model ohcs_m_Trim adc_bridge(in_low=0.54 in_high=1.26 rise_delay=1p fall_delay=1p)
 * The RTL
-Aohcs_rtl [ohcs_d_comp ohcs_d_Trim_0 ohcs_d_Trim_1] [ohcs_d_code_0 ohcs_d_code_1] null ohcs_m_rtl
+Aohcs_rtl [ohcs_d_comp ohcs_d_Trim_0 ohcs_d_Trim_1] [ohcs_d_code_0 ohcs_d_code_1 ohcs_d_result_0 ohcs_d_result_1 ohcs_d_result_2 ohcs_d_Done] null ohcs_m_rtl
 .model ohcs_m_rtl d_cosim(simulation=\"./x.so\" delay=1p)
 * Logic levels as voltages from 0 to 1, for the waveforms
-Aohcs_traces [ohcs_d_code_0 ohcs_d_code_1 ohcs_d_comp ohcs_d_Trim_0 ohcs_d_Trim_1] [dig_code_0 dig_code_1 dig_comp dig_trim_0 dig_trim_1] ohcs_m_traces
+Aohcs_traces [ohcs_d_code_0 ohcs_d_code_1 ohcs_d_comp ohcs_d_Trim_0 ohcs_d_Trim_1 ohcs_d_result_0 ohcs_d_result_1 ohcs_d_result_2
++ ohcs_d_Done] [dig_code_0 dig_code_1 dig_comp dig_trim_0 dig_trim_1 dig_result_0 dig_result_1 dig_result_2
++ dig_done] ohcs_m_traces
 .model ohcs_m_traces dac_bridge(out_low=0 out_high=1 out_undef=0.5 t_rise=0.1n t_fall=0.2n)
 ";
         assert_eq!(netlist, expected);
@@ -385,34 +434,40 @@ Aohcs_traces [ohcs_d_code_0 ohcs_d_code_1 ohcs_d_comp ohcs_d_Trim_0 ohcs_d_Trim_
         let expected = [
             "dig_code",
             "dig_trim",
+            "dig_result",
             "v(dig_code_0)",
             "v(dig_code_1)",
             "v(dig_comp)",
             "v(dig_trim_0)",
             "v(dig_trim_1)",
+            "v(dig_result_0)",
+            "v(dig_result_1)",
+            "v(dig_result_2)",
+            "v(dig_done)",
         ];
         assert_eq!(signals, expected);
         let values = bridge.bus_values();
         let line = "let dig_code = dig_code + 1*v(dig_code_0) + 2*v(dig_code_1)\n";
         assert!(values.contains(line), "{values}");
+        let line = "1*v(dig_result_0) + 2*v(dig_result_1) + 4*v(dig_result_2)\n";
+        assert!(values.contains(line), "{values}");
         let cleanup = bridge.cleanup();
         for name in [
-            "aohcs_traces#branch_1_4",
+            "aohcs_traces#branch_1_8",
             "aohcs_code#branch_1_1",
             "vohcs_a_code_0#branch",
         ] {
             assert!(cleanup.contains(name), "{name} is not in {cleanup}");
         }
         assert!(!cleanup.contains("comp#"), "{cleanup}");
-        assert!(
-            bridge
-                .save()
-                .contains(".save v(dac[0]) v(dac[1]) v(cmp_out)")
-        );
+        let save = bridge.save();
+        assert!(save.contains(".save v(dac[0]) v(dac[1]) v(cmp_out)"));
+        assert!(save.contains(" v(dig_result_2) v(dig_done)\n"), "{save}");
         // Longer ones have several lines.
         let nodes: Vec<String> = (0..12).map(|i| format!("n{i}")).collect();
         assert_eq!(array(&nodes).lines().count(), 2);
         let mut wide = bridge;
+        wide.recorded.clear();
         let nodes: Vec<&str> = nodes.iter().map(String::as_str).collect();
         wide.pins = vec![pin("w", false, &nodes)];
         assert!(wide.bus_values().contains("dig_w + 256*v(dig_w_8) + 512*"));

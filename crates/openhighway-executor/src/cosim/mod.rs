@@ -8,7 +8,7 @@ use openhighway_core::{
 };
 use openhighway_reports::ngspice::{failed_measurement, is_fatal, measurement};
 use openhighway_rtl::lexer::is_identifier;
-use openhighway_rtl::{defines_module, module_ports};
+use openhighway_rtl::{defines_module, module_ports, output_widths};
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
 use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header, work_dir};
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,12 +29,14 @@ use crate::{DeviceModels, ExecutableBackend, RtlOptions};
 mod bridge;
 mod library;
 mod netlist;
+mod outputs;
 #[cfg(test)]
 mod tests;
 
 use bridge::{Bridge, Levels, Pin};
 use library::{Definition, Library, exported_cell, find_definition, without_cells};
 use netlist::{Changes, Contents, check_node, path_from};
+use outputs::{Outputs, lost_ports};
 
 /// Name of the log.
 pub(crate) const NODE: &str = "cosim";
@@ -106,6 +108,8 @@ pub(crate) struct Cosim {
     parameters: Vec<(String, String)>,
     /// Ports of the RTL. Empty if they cannot be told.
     ports: Vec<NetlistPortInfo>,
+    /// Number of bits of its outputs, as far as they can be recorded.
+    widths: BTreeMap<String, u32>,
     /// The netlist or schematic of the circuit.
     analog: String,
     /// The extracted netlist that takes the place of a schematic.
@@ -216,7 +220,23 @@ impl Cosim {
             true => rtl.parameters.clone(),
             false => vec![],
         };
+        // As if every file started with the defines of the project.
+        let defines = rtl.defines.iter().map(|define| {
+            let (name, value) = define.split_once('=').unwrap_or((define, "1"));
+            format!("`define {name} {value}\n")
+        });
+        let defines: String = defines.collect();
+        let mut texts = texts;
+        texts
+            .iter_mut()
+            .for_each(|(_, text)| text.insert_str(0, &defines));
         let mut ports = module_ports(&texts, &top);
+        // Constants of headers tell more sizes. Bridges are not checked with these, because several headers
+        // may define the same name, and a mistake would be an error there.
+        let included = rtl.headers(&workspace_root);
+        let all = headers.iter().chain(&included);
+        texts.extend(all.filter_map(|path| Some((path.clone(), workspace.read_lossy(path).ok()?))));
+        let widths = output_widths(&texts, &top, &parameters);
         if !parameters.is_empty() {
             // The parameters may change them.
             ports.iter_mut().for_each(|port| port.width = 1);
@@ -245,7 +265,7 @@ impl Cosim {
         }
 
         let mut inputs = files;
-        inputs.extend(rtl.headers(&workspace_root));
+        inputs.extend(included);
         inputs.extend(headers);
         inputs.sort();
         inputs.dedup();
@@ -318,6 +338,7 @@ impl Cosim {
             options,
             parameters,
             ports,
+            widths,
             analog,
             extracted,
             load,
@@ -468,12 +489,9 @@ impl Cosim {
             });
         }
         let is_open = |port: &&NetlistPortInfo| !pins.iter().any(|pin| pin.port == port.name);
-        let open = self.ports.iter().filter(is_open);
-        let (inputs, outputs): (Vec<_>, Vec<_>) = open.partition(|port| port.direction == "input");
-        let names = |ports: Vec<&NetlistPortInfo>| -> Vec<String> {
-            ports.into_iter().map(|port| port.name.clone()).collect()
-        };
-        let (open_inputs, open_outputs) = (names(inputs), names(outputs));
+        let inputs = self.ports.iter().filter(|port| port.direction == "input");
+        let open_inputs = inputs.filter(is_open).map(|port| port.name.clone());
+        let open_inputs: Vec<String> = open_inputs.collect();
         if !open_inputs.is_empty() {
             warnings.push(format!(
                 "Inputs of '{}' without a bridge are always 0: {}.",
@@ -481,6 +499,9 @@ impl Cosim {
                 open_inputs.join(", ")
             ));
         }
+        let steps = self.request.tran_stop_ns / self.request.tran_step_ns;
+        let outputs = Outputs::of(&self.ports, &self.widths, &pins, steps);
+        warnings.extend(outputs.warning(&self.request.digital_top));
         let mut prefixes =
             std::iter::once("dig_".to_string()).chain((2..).map(|n| format!("dig{n}_")));
         let is_free = |prefix: &String| !contents.names.iter().any(|name| name.starts_with(prefix));
@@ -488,8 +509,9 @@ impl Cosim {
             top: self.request.digital_top.clone(),
             parameters: self.parameters.clone(),
             pins,
+            recorded: outputs.recorded,
             open_inputs,
-            open_outputs,
+            open_outputs: outputs.open,
             rise_ns: self.request.t_rise_ns.unwrap_or(DEFAULT_EDGE_NS),
             fall_ns: self.request.t_fall_ns.unwrap_or(DEFAULT_EDGE_NS),
             prefix: prefixes.find(is_free).unwrap_or_default(),
@@ -654,6 +676,17 @@ impl Cosim {
                     finished.last_line()
                 )));
             }
+        }
+        let wrapper = format!("{}.v", self.library());
+        let lost = lost_ports(&finished.output, &wrapper);
+        if !lost.is_empty() {
+            let warning = format!(
+                "Verilator says that some ports of '{}' are not connected, or not with all bits, so that the waveforms lack them: {}.",
+                self.request.digital_top,
+                lost.into_iter().collect::<Vec<_>>().join(", ")
+            );
+            log.add(vec![(LogSeverity::Warning, warning.clone())]).await;
+            result.warnings.push(warning);
         }
         let traces: BTreeSet<String> = prepared.traces.into_iter().collect();
         self.evaluate(&*runtime, &finished, traces, result).await

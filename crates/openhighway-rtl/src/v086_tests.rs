@@ -1,8 +1,9 @@
 use openhighway_core::{PreflightRequest, PreflightResponse, QuickFixAction};
 use openhighway_workspace::Workspace;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 
-use crate::preflight;
+use crate::{output_widths, preflight};
 
 const COUNTER: &str = "module counter #(parameter N = 8) (
   input clk, input rst_n, input en, output reg [N-1:0] q
@@ -143,4 +144,45 @@ fn only_small_designs_with_a_calculated_core_are_warned_about() {
             .detail
             .contains("may even need a die area")
     );
+}
+
+#[test]
+fn outputs_have_widths_if_wires_fit() {
+    let package = "package p; typedef enum logic [1:0] {A, B} state_t;\n\
+                   typedef logic [3:0] list_t [2]; typedef struct { logic a; } loose_t;\n\
+                   typedef struct packed { logic [2:0] a; state_t b; } record_t; endpackage\n";
+    let defines = "`define WIDE 12\n";
+    let rtl = "module m import p::*; #(parameter W = 4, localparam N = W * 2) (\n\
+               input clk, output reg done, output [W-1:0] result, output logic signed [N:0] sum,\n\
+               output integer count, output state_t state, output p::record_t record,\n\
+               output [`WIDE-1:0] wide, output [`GONE:0] gone, output other_t other,\n\
+               output real level, output realtime t, output logic [1:0] pair [2],\n\
+               output list_t list, output p::loose_t loose, inout pad\n\
+               `ifdef SYNTHESIS , output netlist_only\n`else , output debug\n`endif\n);\nendmodule\n";
+    let files = [("p.sv", package), ("d.vh", defines), ("m.sv", rtl)];
+    let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+    let widths = |parameters: &[(&str, &str)]| {
+        let parameters = parameters.iter();
+        let parameters = parameters.map(|(name, value)| (name.to_string(), value.to_string()));
+        output_widths(&files, "m", &parameters.collect::<Vec<_>>())
+    };
+    let expected = [
+        ("count", 32),
+        ("debug", 1),
+        ("done", 1),
+        ("record", 5),
+        ("result", 4),
+        ("state", 2),
+        ("sum", 9),
+        ("wide", 12),
+    ];
+    let expected: BTreeMap<String, u32> = expected.map(|(name, w)| (name.into(), w)).into();
+    assert_eq!(widths(&[]), expected);
+    let set = widths(&[("W", "5'd16"), ("MODE", "\"fast\"")]);
+    assert_eq!((set["result"], set["sum"]), (16, 33));
+    assert!(output_widths(&files, "nothing", &[]).is_empty());
+    // Declared after the names, as in old Verilog.
+    let old = "module o (q, r);\noutput [2:0] q;\nreg [2:0] q;\noutput r;\nendmodule\n";
+    let found = output_widths(&[("o.v".into(), old.into())], "o", &[]);
+    assert_eq!(found, BTreeMap::from([("q".into(), 3), ("r".into(), 1)]));
 }

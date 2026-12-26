@@ -10,6 +10,7 @@
 //! - [`cdc_audit`]: finds signals that change their clock or reset domain without a synchronizer.
 //! - [`audit_constraints`]: finds what the timing constraints of a project miss.
 //! - [`module_ports`]: the ports of a module with their widths.
+//! - [`output_widths`]: the outputs of a module that wires can be connected to.
 //! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
 //! - [`macro_pins::macro_stub`]: the empty module that stands for a hard macro.
 //!
@@ -51,7 +52,7 @@ pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
 pub use selection::{defines_module, gate_level_sources, packages_first};
 pub use structure::{DesignInstances, Outline, outline};
-pub use top::{clock_names, module_ports};
+pub use top::{clock_names, module_ports, output_widths};
 
 #[cfg(test)]
 mod tests;
