@@ -883,6 +883,29 @@ fn every_analog_macro_needs_checks() {
 }
 
 #[test]
+fn a_macro_of_unknown_origin_is_analog_in_a_mixed_signal_project() {
+    let fixture = Fixture::new();
+    let mut project = fixture.mixed_signal();
+    let is_circuit = |file: &String| file.ends_with(".spice");
+    project.source_files.retain(|file| !is_circuit(file));
+    for name in ["ramp_gen", "sky130_sram_1kbyte_1rw1r_32x256_8"] {
+        fixture.write(&format!("macros/{name}.lef"), "MACRO", 60);
+        fixture.write(&format!("macros/{name}.gds"), "layout", 60);
+        project.macros.push(hard_macro(name));
+    }
+    let cells = project.macros.iter().map(|used| (used.name.as_str(), true));
+    fixture.replace_layout(&project, &cells.collect::<Vec<_>>());
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog DRC/LVS has not been verified for integrated macro 'ramp_gen'.";
+    assert!(detail.starts_with(expected), "{detail}");
+
+    // In a digital project, nobody expects an analog layout.
+    project.domain = DesignDomain::Digital;
+    assert!(fixture.is_ready(&project));
+}
+
+#[test]
 fn without_a_layout_the_rtl_tells_what_is_integrated() {
     let fixture = Fixture::new();
     let mut project = fixture.project("new", "orfs", "sky130hd");

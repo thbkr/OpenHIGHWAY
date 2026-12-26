@@ -40,6 +40,16 @@ fn listed<S: AsRef<str>>(names: impl IntoIterator<Item = S>) -> String {
     }
 }
 
+/// Whether a macro is a memory by its name, such as `sky130_sram_1kbyte_1rw1r_32x256_8`, `fakeram45_64x32` or
+/// `RM_IHPSG13_1P_256x48_c2_bm_bist`. In a mixed-signal project, all others may be analog.
+fn is_memory(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let mut words = name.split(|c: char| !c.is_ascii_alphabetic());
+    words.any(|word| {
+        word.ends_with("ram") || word.ends_with("rom") || ["rm", "regfile"].contains(&word)
+    })
+}
+
 impl Subject {
     /// Whether the project has more than its digital design.
     fn has_analog_circuits(&self, workspace: &Workspace) -> bool {
@@ -48,6 +58,7 @@ impl Subject {
             && (project.source_files.iter().any(|file| is_circuit(file))
                 || project.analog_setup.is_some()
                 || project.cosim_setup.is_some()
+                || project.macros.iter().any(|used| !is_memory(&used.name))
                 || self.packaged_macros(workspace).next().is_some())
     }
 
@@ -209,15 +220,20 @@ impl Subject {
     /// What DRC and LVS say about the layouts of the analog macros. A chip with one that nobody has checked is
     /// not ready, however clean the digital part is.
     ///
-    /// If it is not known which of the macros are analog, those that were checked are.
+    /// If it is not known which of the macros are analog, those that were checked are, or else all but
+    /// memories.
     fn judge_blocks(&self, mut macros: Vec<&str>, are_analog: bool) -> (Status, String) {
         let signoff = analog_signoff(&self.workspace_root, &self.project.id);
         if !are_analog {
             let is_checked =
                 |name: &&str| signoff.drc_of(name).is_some() || signoff.lvs_of(name).is_some();
             let checked: Vec<&str> = macros.iter().copied().filter(is_checked).collect();
+            let others = macros.iter().copied().filter(|name| !is_memory(name));
+            let others: Vec<&str> = others.collect();
             if !checked.is_empty() {
                 macros = checked;
+            } else if !others.is_empty() {
+                macros = others;
             }
         }
         let (mut missing, mut outdated) = (Findings::new(), Findings::new());
