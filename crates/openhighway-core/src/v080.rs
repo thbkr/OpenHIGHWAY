@@ -117,6 +117,9 @@ pub struct MixedSignalCosimResult {
     pub error: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
+    /// SHA-256 project/input fingerprint at co-simulation start so UI can show an Outdated badge after edits (`#113`).
+    #[serde(default)]
+    pub sources_fingerprint: Option<String>,
 }
 
 // --- 2. Full-Chip I/O Padring & Bondpad Planner ---

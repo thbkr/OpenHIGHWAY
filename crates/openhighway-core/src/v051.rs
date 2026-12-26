@@ -78,6 +78,9 @@ pub struct AnalogVerifyResult {
     pub passed: bool,
     pub duration_ms: u64,
     pub detail: String,
+    /// SHA-256 project/input fingerprint at verify start so UI can show an Outdated badge after edits (`#112`).
+    #[serde(default)]
+    pub sources_fingerprint: Option<String>,
 }
 
 // --- 3. Post-Layout Parasitic Extraction (Magic `ext2spice` + Port-Order Matching) ---

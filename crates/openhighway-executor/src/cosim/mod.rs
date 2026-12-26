@@ -598,6 +598,7 @@ impl Cosim {
             measurements: BTreeMap::new(),
             error: None,
             warnings: vec![],
+            sources_fingerprint: None,
         };
         match self.attempt(&mut result, cancel, log).await {
             Ok(()) => result.succeeded = true,

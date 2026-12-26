@@ -41,6 +41,7 @@ fn unsupported(request: AnalogVerifyRequest) -> AnalogVerifyResult {
         passed: false,
         duration_ms: 0,
         detail: format!("DRC and LVS are not possible. {UNSUPPORTED}"),
+        sources_fingerprint: None,
     }
 }
 
@@ -136,6 +137,7 @@ impl Verification {
             lvs,
             duration_ms: start.elapsed().as_millis() as u64,
             detail: detail.join(" "),
+            sources_fingerprint: None,
         })
     }
 

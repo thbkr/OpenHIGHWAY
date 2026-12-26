@@ -1295,6 +1295,7 @@ export interface AnalogVerifyResult {
   passed: boolean;
   duration_ms: number;
   detail: string;
+  sources_fingerprint?: string | null;
 }
 
 export interface AnalogPexRequest {
@@ -1709,6 +1710,7 @@ export interface MixedSignalCosimResult {
   measurements?: Record<string, number>;
   error?: string | null;
   warnings?: string[];
+  sources_fingerprint?: string | null;
 }
 
 export type PadRole =
