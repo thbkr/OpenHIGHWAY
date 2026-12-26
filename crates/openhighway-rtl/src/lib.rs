@@ -46,7 +46,7 @@ pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
 pub use macro_checks::{MacroProblem, has_own_connections, placement_problems};
 pub use macro_origins::place_origins;
-pub use preflight::{padring_problem, preflight};
+pub use preflight::{is_simulated_circuit, padring_problem, preflight};
 pub use scan::{scan, scan_files};
 pub use sdc::{generate_starter_sdc, platform_time_unit_ns};
 pub use selection::{defines_module, gate_level_sources, packages_first};

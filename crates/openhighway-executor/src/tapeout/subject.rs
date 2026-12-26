@@ -1,7 +1,7 @@
 //! What is known about the final layout of a project, for packages and for reports.
 
 use chrono::{DateTime, Utc};
-use openhighway_core::{DesignDomain, DesignReport, LecTargetStage, ProjectManifest, RunRecord};
+use openhighway_core::{DesignReport, LecTargetStage, ProjectManifest, RunRecord};
 use openhighway_reports::design_report;
 use openhighway_workspace::{Workspace, load_runs, work_dir};
 use serde_json::Value;
@@ -20,8 +20,6 @@ use crate::RtlOptions;
 use crate::lec::{rtl_digest, saved_lec};
 use crate::results::{netlists, newest};
 
-/// The backend of analog circuits.
-const SPICE: &str = "spice";
 /// Settings with constraints that someone wrote.
 const SDC_SETTINGS: [&str; 3] = ["custom_sdc_file", "PNR_SDC_FILE", "SIGNOFF_SDC_FILE"];
 /// Tools print their version soon after they start.
@@ -72,7 +70,7 @@ impl Subject {
 
     /// Whether the checks of analog circuits apply, instead of those of digital designs.
     pub(crate) fn is_analog(&self) -> bool {
-        self.project.domain == DesignDomain::Analog || self.project.backend_id == SPICE
+        openhighway_rtl::is_simulated_circuit(&self.project)
     }
 
     pub(crate) fn top(&self) -> &str {

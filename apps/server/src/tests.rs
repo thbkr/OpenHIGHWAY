@@ -1319,6 +1319,71 @@ async fn settings_of_analog_projects_are_checked_before_a_run() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn testbenches_run_without_a_top_module() {
+    let root = new_workspace("server-testbench-only");
+    let app = app_in(root.clone(), flow_backends());
+    let netlist = "* RC step\nV1 in 0 PULSE(0 1.8 1n 1n 1n 5u 10u)\nR1 in out 1k\nC1 out 0 1n\n\
+                   .tran 10n 10u\n.meas tran vmax max v(out)\n.end\n";
+    std::fs::write(root.join("bench.spice"), netlist).unwrap();
+    std::fs::write(
+        root.join("counter.v"),
+        "module counter(input clk); endmodule\n",
+    )
+    .unwrap();
+    let tools = fake_ngspice(&root);
+    let result = "echo '** ngspice-99 : test'; echo 'vmax                =  1.78788e+00'";
+    let script = format!("#!/bin/sh\n{result}\n");
+    std::fs::write(root.join("tools/bin/ngspice"), script).unwrap();
+
+    let mut project = project();
+    project["backend_id"] = json!("spice");
+    project["pdk"] = json!("sky130A");
+    project["top_module"] = json!("");
+    project["config"] = json!({ "ngspice_home": tools, "load_pdk_models": false });
+    let rtl_too = json!(["counter.v", "bench.spice"]);
+    for (id, domain, sources) in [
+        ("analog", "analog", json!(["bench.spice"])),
+        ("mixed", "mixed_signal", rtl_too.clone()),
+        ("other", "digital", json!(["bench.spice"])),
+        ("rtl", "digital", rtl_too),
+    ] {
+        project["id"] = json!(id);
+        project["domain"] = json!(domain);
+        project["source_files"] = sources;
+        let body = json!({ "project": project });
+        let (status, checked) = post_json(&app, "/api/project/preflight", body.clone()).await;
+        assert_eq!(status, StatusCode::OK, "{checked}");
+        assert_eq!(checked, json!({ "issues": [], "ready": true }), "{id}");
+        let (status, run) = post_json(&app, "/api/flow/run", body).await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{run}");
+        let uri = format!("/api/runs/{id}");
+        let mut runs = json!([]);
+        for _ in 0..2000 {
+            (_, runs) = call(&app, "GET", &uri, None).await;
+            if runs[0].is_object() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(runs[0]["succeeded"], true, "{runs}");
+        let corners = &runs[0]["metrics"]["analog_corners"];
+        assert_eq!(corners[0]["custom_specs"]["vmax"], 1.78788, "{runs}");
+    }
+
+    // A circuit without a testbench still has to be clear.
+    let cells = ".subckt a x\nR1 x 0 1\n.ends\n.subckt b x\nR1 x 0 1\n.ends\n";
+    std::fs::write(root.join("bench.spice"), cells).unwrap();
+    project["source_files"] = json!(["bench.spice"]);
+    let body = json!({ "project": project });
+    let (_, checked) = post_json(&app, "/api/project/preflight", body.clone()).await;
+    assert_eq!(checked["issues"][0]["code"], "invalid_config", "{checked}");
+    let (status, _) = post_json(&app, "/api/flow/run", body).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[tokio::test]
 async fn analog_layouts_are_verified_extracted_and_packaged() {
     let root = new_workspace("server-analog-layouts");

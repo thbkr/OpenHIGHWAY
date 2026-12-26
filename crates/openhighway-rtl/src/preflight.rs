@@ -58,6 +58,12 @@ fn keys(backend_id: &str) -> Option<Keys> {
     }
 }
 
+/// Whether the flow of a project simulates a circuit, whatever else the project has. Such a flow needs neither
+/// RTL nor a top module: a netlist can be a complete testbench.
+pub fn is_simulated_circuit(project: &ProjectManifest) -> bool {
+    project.domain == DesignDomain::Analog || project.backend_id == "spice"
+}
+
 struct Checks {
     issues: Vec<PreflightIssue>,
 }
@@ -147,12 +153,13 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
     let mut project = request.project.clone();
     let unused_origins = place_origins(workspace, &mut project);
     let project = &project;
-    // Digital blocks of mixed-signal projects go through the same flows.
-    let is_digital = match project.domain {
-        DesignDomain::Digital => true,
-        DesignDomain::MixedSignal => keys(&project.backend_id).is_some(),
-        DesignDomain::Analog => false,
-    };
+    let is_digital = !is_simulated_circuit(project)
+        && match project.domain {
+            DesignDomain::Digital => true,
+            // Their digital blocks go through the same flows.
+            DesignDomain::MixedSignal => keys(&project.backend_id).is_some(),
+            DesignDomain::Analog => false,
+        };
     let mut checks = Checks { issues: vec![] };
 
     let mut paths: Vec<&str> = Vec::new();
