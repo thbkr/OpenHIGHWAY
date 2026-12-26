@@ -1,3 +1,5 @@
+import { useOutdated } from "./runSnapshots";
+import { friendlyError } from "./friendlyError";
 import { createBackendSwitcher } from "./backendSwitch";
 import { needsSdc, sdcKey } from "./rtlTools";
 import { DeepScan, SdcButton } from "./RtlActions";
@@ -184,7 +186,7 @@ export function App() {
         }
       })
       .catch((e) => {
-        if (active) fail(String(e));
+        if (active) fail(friendlyError(e));
       });
     return () => {
       active = false;
@@ -207,7 +209,7 @@ export function App() {
     };
     if (route.path) services.client.openProject(route.path).then(value => {
       if (active) setInitial(value);
-    }, e => { if (active) { fail(String(e)); requestContext(); } });
+    }, e => { if (active) { fail(friendlyError(e)); requestContext(); } });
     else requestContext();
     return () => { active = false; link?.close(); };
   }, [services, initial]);
@@ -262,6 +264,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const [dockTab, openDockTab] = useState<number>();
   const sources = useRef<SourcesHandle>(null);
   const [cleanRevision, bumpCleanRevision] = useState(0);
+  const [cleanedRuns, setCleanedRuns] = useState(new Set<string>());
   const [rerun, queueRun] = useState<{ manifest: ProjectManifest; node: string }>();
   const [openedTarget, setOpenedTarget] = useState(first);
   const [allCheckpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
@@ -332,6 +335,15 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const live = useRef({ project, manifest, snapshot, projectPath });
   useLayoutEffect(() => { live.current = { project, manifest, snapshot, projectPath }; }, [project, manifest, snapshot, projectPath]);
   const backend = backends.find((b) => b.id === project.backend_id)!;
+  const [focusField, setFocusField] = useState<{ key: string }>();
+  function editConfig(key: string) {
+    if (detached && tab !== "Flow Config") return link.send({ type: "show", name: "Flow Config", configKey: key });
+    maximize(false);
+    setTab("Flow Config");
+    setFocusField({ key });
+  }
+  const invalidMeasurement = project.backend_id === "spice" && project.analog_setup?.measurements?.some(
+    m => !m.name.trim() || !m.expression.trim());
   const topError = topModuleError(project.top_module);
   const current = plan?.project === project;
   const lec = useLec(client, manifest, opened + ":" + cleanRevision);
@@ -369,15 +381,16 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const disabled = locked || !current || !flow.connected || !plan?.graph.nodes.length || !!error;
   // Sweeps, tuning and regressions share the tools and licenses of a flow run.
   const jobsActive = flow.jobs.length > 0;
-  const runDisabled = disabled || jobsActive;
+  const runDisabled = disabled || jobsActive || !!invalidMeasurement || !project.name.trim();
   const metrics = remote?.active ? remote.metrics : flow.metrics;
   const checkpoints = useMemo(() => checkpointsFor(allCheckpoints, flow.projectRuns, project, openedTarget),
     [allCheckpoints, flow.projectRuns, openedTarget, project.backend_id, project.pdk]);
-  const documentId = layoutDocument(metrics, sample && !!sampleSession);
+  const freshness = useOutdated(client, manifest, flow.latest, opened);
+  const documentId = ((!remote?.active || remote.review) && flow.selected?.layout_snapshot_path) || layoutDocument(metrics, sample && !!sampleSession);
   // Keep the dashboard preview tied to its run. The full viewer may also show
   // an earlier layout when the latest run ended before producing one.
   const layouts = useMemo(() => flow.runs.flatMap(run => {
-    const path = layoutDocument(run.metrics);
+    const path = run.layout_snapshot_path || layoutDocument(run.metrics);
     return path ? [{ path, run }] : [];
   }).reverse(), [flow.runs]);
   const existing = layouts.find(({ run }) => sameTarget(run, project));
@@ -388,6 +401,11 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const artifact = manual ?? (layoutResult ? undefined : fallback || layouts[0]?.path);
   const target = project.target;
   const destination = target.kind === "ssh_remote" ? target.host : target.kind === "docker" ? target.image || "Auto" : "";
+  // Cleaning can leave history and snapshots without the working files needed by signoff.
+  const built = !!flow.latest && !cleanedRuns.has(flow.latest.run_id);
+  const gdsReady = checkpoints.some(c => !!c.gds_path) ||
+    (built && /\.gds$/i.test(layoutDocument(flow.latest?.metrics)));
+  const synthReady = checkpoints.length > 0 || (built && !!flow.latest?.succeeded && project.backend_id !== "spice");
   const navigatorRun = flow.navigatorRun;
   const outcome = navigatorRun && flow.outcomes.get(navigatorRun.run_id);
   const nodes = useMemo(() => {
@@ -414,6 +432,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const link = usePanelLink(!!detached, context, dockLogs, verificationMode, flow.logsCleared, receive, dispatch,
     sourceDirty ? sourceDoc ?? "a source file" : undefined, {
       fileSaved(path, content) {
+        freshness.refresh();
         client.mirrorWorkspaceFile?.(path, content);
         sources.current?.fileSaved(path, content);
       },
@@ -455,6 +474,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
 
   // Keep the project object itself. Replacing it would plan the flow again and reconnect the events.
   function commit(saved: ProjectManifest, path: string) {
+    freshness.refresh();
     live.current = { ...live.current, snapshot: saved, projectPath: path };
     setSnapshot(saved);
     setSimEdits(prev => ({ ...prev, updated_at: saved.updated_at }));
@@ -525,7 +545,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         draft && !source ? fileName(draft) + " still has unsaved edits" : "",
       ].filter(Boolean).join(". ") + "." });
     } catch (e) {
-      setProjectError(e instanceof Error ? e.message : String(e));
+      setProjectError(friendlyError(e));
     }
     return true;
   }
@@ -562,7 +582,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     try { await persist({ path, value: saved }); }
     catch (e) {
       setProjectError((to ? "Renamed" : "Deleted") + " on disk, but the project file still lists the old path. " +
-        (e instanceof Error ? e.message : String(e)));
+        friendlyError(e));
     }
   }
   useEffect(() => {
@@ -609,6 +629,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         window.focus();
         break;
       case "show":
+        if (action.configKey) return editConfig(action.configKey);
         if (action.location) goTo(action.location);
         setTab(action.name);
         break;
@@ -652,18 +673,18 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       panel, title: windowTitle(manifest.name, false, panel), project_id: project.id, project_path: projectPath || undefined,
       document_id: panel === "layout" ? artifact ?? layoutResult :
         panel === "waveforms" ? waveform : panel === "sources" ? sourceDoc : undefined,
-    }).catch(e => setProjectError(String(e)));
+    }).catch(e => setProjectError(friendlyError(e)));
   }
   function dockBack() {
     if (!detached) return;
     link.send({ type: "dock", panel: detached });
-    const close = () => void client.closeDetachedWindow("panel-" + detached).catch(e => setProjectError(String(e)));
+    const close = () => void client.closeDetachedWindow("panel-" + detached).catch(e => setProjectError(friendlyError(e)));
     // Let the browser dispatch the dock action and finish the click before destroying the popup.
     if (client.mode === "tauri") close();
     else window.setTimeout(close, 50);
   }
   const title = windowTitle(project.name, dirty || sourceDirty, detached, flow.result?.text);
-  useEffect(() => { void client.setWindowTitle(title).catch(e => setProjectError(String(e))); }, [client, title]);
+  useEffect(() => { void client.setWindowTitle(title).catch(e => setProjectError(friendlyError(e))); }, [client, title]);
 
   useEffect(() => {
     if (!visible("Flow Config") || project.domain === "analog") return;
@@ -688,7 +709,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setCheckpointError("");
     client.listCheckpoints(project.id).then(
       (data) => { if (active) setCheckpoints(data); },
-      (e) => { if (active) setCheckpointError(String(e)); },
+      (e) => { if (active) setCheckpointError(friendlyError(e)); },
     );
     return () => { active = false; };
   }, [client, project.id, project.backend_id, opened, flow.running, checkpointRevision]);
@@ -729,10 +750,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   function loadProject({ project: next, path, runs }: OpenedProject) {
     if (!backends.some((b) => b.id === next.backend_id)) throw new Error("Unsupported project backend.");
     setTargets({});
+    setFocusField(undefined);
     setSynced(false);
     setCompareSync(false);
     remember(next, path);
     setOpenedTarget(next);
+    bumpCleanRevision(0);
+    setCleanedRuns(new Set());
     setSnapshot(next);
     goTo(undefined);
     setSourceDoc(undefined);
@@ -760,7 +784,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         if (active) setSchema(result);
       })
       .catch((e) => {
-        if (active) fail(String(e));
+        if (active) fail(friendlyError(e));
       });
     return () => {
       active = false;
@@ -784,7 +808,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           fail("");
         }
       } catch (e) {
-        if (active) fail(String(e));
+        if (active) fail(friendlyError(e));
       }
     }, 120);
     return () => {
@@ -835,7 +859,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       await client.previewConfig(next);
       loadProject({ project: next, path: "", runs: await client.listRuns(next.id).catch(() => []) });
     } catch (e) {
-      setProjectError("Could not import project.json. " + String(e));
+      setProjectError("Could not import project.json. " + friendlyError(e));
     } finally {
       setProjectBusy(false);
     }
@@ -863,7 +887,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       if (path) loadProject(await client.openProject(path));
       else loadProject({ project: next, path, runs: await client.listRuns(next.id) });
     } catch (e) {
-      setProjectError(String(e));
+      setProjectError(friendlyError(e));
     } finally {
       setProjectBusy(false);
     }
@@ -903,7 +927,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       const manifest = { ...project, config: { ...project.config, [action.key]: action.value } };
       change(manifest);
       if (rerun && action.rerun_from_node) queueRun({ manifest, node: action.rerun_from_node });
-      else setTab("Flow Config");
+      editConfig(action.key);
     }
   }
 
@@ -924,8 +948,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }, [rerun, project, error, flow.error, disabled, jobsActive]);
 
   function status() {
-    if (topError) return "Invalid Top Module";
-    if (error) return "Plan error";
+    if (topError) return project.source_files.length ? "Invalid Top Module" : "Add sources";
+    if (error) return !project.source_files.length ? "Add sources" : "Plan error";
     if (!current) return "Planning…";
     if (flow.disconnected) return "Server disconnected";
     if (!flow.connected) return "Connecting to events…";
@@ -965,7 +989,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           client={client} project={manifest} path={projectPath} dirty={dirty} locked={locked}
           preflight={() => check({ auto: false })}
           sweepActive={[...flow.sweeps, ...flow.mcRuns, ...flow.tunes, ...flow.regressions].some(s => !s.completed && !s.cancelled)}
-          cleaned={() => {
+          cleaned={keep => {
+            setCleanedRuns(new Set(flow.projectRuns.map(run => run.run_id)));
+            setCheckpoints([]);
+            if (!keep) flow.restoreRuns(project.id, []);
             setLayoutTarget({});
             flow.resetJobs();
             bumpCleanRevision(n => n + 1);
@@ -1056,7 +1083,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       {preflight && <Preflight generate={generate} clocks={clocks} client={client} project={project} {...preflight} disabled={runDisabled}
         close={() => check(undefined)} run={() => launch(preflight.target)} apply={fix} />}
       {editing && !flow.running && (
-        <TargetSettings
+        <TargetSettings client={client} backendId={project.backend_id}
           target={editing}
           close={() => edit(undefined)}
           apply={(target) => {
@@ -1068,7 +1095,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       {navHidden ?
         <button className="restore-nav" title="Expand Flow Navigator" onClick={() => hideNav(false)}><PanelLeftOpen /></button>
         : <>
-          <Navigator run={navigatorRun} pdk={project.pdk} live={flow.running}
+          <Navigator outdated={freshness.outdated} run={navigatorRun} pdk={project.pdk} live={flow.running}
             action={runName} cancelled={outcome?.stopped}
             collapse={() => hideNav(true)} lint={lint} locked={locked}
             {...selection} start={run} disabled={runDisabled} checkpoints={checkpoints} open={viewArtifact} />
@@ -1081,7 +1108,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         {disconnected}
         {!detached && <nav>
           {tabs.map(([name, Icon]) => (
-            <div className="tab-pair" key={name}>
+            <div className="tab-pair" key={name}
+              data-side={right ? tab === name ? right === name ? "L/R" : "L" : right === name ? "R" : undefined : undefined}>
               <button aria-pressed={tab === name} onClick={() => setTab(name)}>
                 <Icon />{name === "PPA & Timing" && project.backend_id === "spice" ? "PVT Corners" : name}
               </button>
@@ -1096,9 +1124,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             {tabs.map(([name]) => <option key={name} disabled={name === tab && name !== "Layout"}>{name}</option>)}
           </select>}
         </nav>}
-        {topError && tab !== "Flow Config" && (
+        {invalidMeasurement && <div role="alert" className="error">Run PVT requires a name and expression for every .meas entry.</div>}
+        {topError && project.source_files.length > 0 && tab !== "Flow Config" && (
           <div className="error" role="alert">
-            {topError} <button onClick={() => setTab("Flow Config")}>Edit Top Module</button>
+            {topError} <button onClick={() => editConfig("top_module")}>Edit Top Module</button>
           </div>
         )}
         {projectError && (
@@ -1107,7 +1136,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             <button onClick={() => setProjectError("")}>Dismiss</button>
           </div>
         )}
-        {error && (
+        {error && (project.source_files.length > 0 || tab === "Flow Config" || !schema) && (
           <div className="error" role="alert">
             {error}
             <button
@@ -1122,7 +1151,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         )}
         {flow.error && (
           <div className="error" role="alert">
-            {flow.error}
+            {friendlyError(flow.error)}
             <button onClick={flow.dismiss}>Dismiss</button>
           </div>
         )}
@@ -1137,6 +1166,14 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           {visited.current.has("PPA & Timing") && <Pane {...pane("PPA & Timing")}>
             <Dashboard
               project={manifest} locked={locked} lec={lecState}
+              outdated={freshness.outdated}
+              sources={() => setTab("Sources")} run={() => run()} runDisabled={runDisabled}
+              restore={record => {
+                if (!record.config_snapshot) return;
+                change({ ...project, pdk: record.pdk, config: { ...record.config_snapshot } });
+                selectRun(undefined);
+              }}
+              synthReady={synthReady} gdsReady={gdsReady}
               command={stage => {
                 const start = () => detached && remote ? link.send({ type: "lec", stage }) : runLec(stage);
                 if (stage === "cancel") start();
@@ -1155,7 +1192,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
                   }} />
               </Suspense>}
               lvs={lvs} lvsProgress={liveVerification ? displayLogs.at(-1)?.text : undefined}
-              lvsEnabled={!locked && hasFinalGds(checkpoints, layoutDocument(flow.latest?.metrics))}
+              lvsEnabled={!locked && gdsReady && hasFinalGds(checkpoints, layoutDocument(flow.latest?.metrics))}
               key={opened + project.id + project.backend_id + project.pdk}
               documentId={documentId}
               reportRevision={cleanRevision}
@@ -1219,7 +1256,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           {visited.current.has("Sources") && (
             <Pane {...pane("Sources")} live>
               <Suspense fallback="Loading editor…">
-                <Sources ref={sources} onSaved={link.fileSaved} relink={relink}
+                <Sources diagnostics={diagnostics.items} logs={flow.logs} ref={sources} onSaved={(path, content) => { freshness.refresh(); link.fileSaved(path, content); }} relink={relink}
                   references={path => projectReferences(manifest, path)}
                   key={opened} onDocument={setSourceDoc} location={location} client={client} active={visible("Sources")} project={project}
                   cleanRevision={cleanRevision}
@@ -1237,8 +1274,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             </Pane>
           )}
           {visited.current.has("Flow Config") && schema?.backend_id === project.backend_id && <Pane {...pane("Flow Config")}>
-            <Config
-              key={project.id + backend.id}
+            <Config client={client} focusField={focusField}
+              key={opened + project.id + backend.id}
               schema={schema}
               project={project}
               modules={scan?.detected_modules ?? []}
@@ -1270,7 +1307,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         pop={detached ? undefined : () => pop("logs")}
         maximized={maximized} maximize={() => { collapse(false); maximize(!maximized); }}
         {...selection}
-        diagnostics={<Diagnostics key={opened} {...diagnostics} locked={locked} apply={fix} />}
+        diagnostics={<Diagnostics edit={editConfig} key={opened} {...diagnostics} locked={locked} apply={fix} />}
         count={diagnostics.items.length}
         fresh={!liveVerification && !remote?.active && flow.fresh}
         cleared={link.remote ? link.remote.cleared : flow.logsCleared} restore={restoreLogs}

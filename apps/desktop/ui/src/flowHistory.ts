@@ -36,6 +36,7 @@ export function artifactTarget(paths: string[], runs: RunRecord[]): Scope | unde
   for (let i = runs.length - 1; i >= 0; i--) {
     const run = runs[i];
     if (libreLane && run.backend_id !== "librelane") continue;
+    if (run.layout_snapshot_path && files.includes(run.layout_snapshot_path.replaceAll("\\", "/"))) return run;
     const doc = run.metrics.extra.layout_document;
     if (typeof doc === "string" && files.includes(doc.replaceAll("\\", "/"))) return run;
     if (parts.has(run.run_id)) return run;
@@ -97,7 +98,7 @@ export function hydrateStages(nodes: FlowNode[], checkpoints: StageCheckpoint[],
     completed.add(id);
     return true;
   }
-  const target = run?.label.match(/\(to (.+)\)$/)?.[1];
+  const target = run?.target_node_id || run?.label.match(/\(to (.+)\)$/)?.[1];
   if (run?.succeeded) {
     if (target) complete(target);
     else nodes.forEach(n => complete(n.id));

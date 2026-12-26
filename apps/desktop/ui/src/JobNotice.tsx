@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { HttpError } from "./transport/client";
 
 export type JobNotice = {
@@ -18,7 +19,7 @@ export function isCancelled(value: unknown) {
 
 export function jobFailure(e: unknown): JobNotice {
   if (e instanceof HttpError && e.status === 409) return { status: "conflict" };
-  return isCancelled(e) ? { status: "cancelled" } : { error: String(e) };
+  return isCancelled(e) ? { status: "cancelled" } : { error: friendlyError(e) };
 }
 
 // After a conflict there is no pending run promise to deliver the final state.
@@ -26,7 +27,7 @@ export async function recoverJob(cancel: () => Promise<{ cancelled: boolean }>):
   try {
     return { status: (await cancel()).cancelled ? "cancelled" : "idle" };
   } catch (e) {
-    return isCancelled(e) ? { status: "cancelled" } : { status: "conflict", error: String(e) };
+    return isCancelled(e) ? { status: "cancelled" } : { status: "conflict", error: friendlyError(e) };
   }
 }
 

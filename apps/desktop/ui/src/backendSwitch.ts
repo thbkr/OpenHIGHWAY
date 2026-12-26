@@ -5,6 +5,22 @@ const aliases = new Map([
   ["sky130A", "sky130hd"], ["sky130hd", "sky130A"],
 ]);
 
+const equivalents = [
+  ["clock_period_ns", "CLOCK_PERIOD"], ["clock_port", "CLOCK_PORT"],
+  ["core_utilization", "FP_CORE_UTIL"], ["custom_sdc_file", "PNR_SDC_FILE"],
+  ["die_area", "DIE_AREA"], ["core_area", "CORE_AREA"],
+];
+
+function equivalentConfig({ backend_id, config }: ProjectManifest, next: string) {
+  if (![backend_id, next].every(id => id === "orfs" || id === "librelane")) return {};
+  const result: ProjectManifest["config"] = {};
+  for (const pair of equivalents) {
+    const [from, to] = backend_id === "orfs" ? pair : [pair[1], pair[0]];
+    if (Object.hasOwn(config, from)) result[to] = config[from];
+  }
+  return result;
+}
+
 type Settings = Pick<ProjectManifest, "pdk" | "config">;
 
 export function createBackendSwitcher() {
@@ -22,11 +38,11 @@ export function createBackendSwitcher() {
     const changes = [];
     if (!compatible) changes.push(`Change PDK from ${project.pdk} to ${pdk}?`);
     if (!saved && Object.keys(project.config).length)
-      changes.push(`Use default settings for ${next.display_name || next.id}? Your ${project.backend_id} settings will be kept in this workspace until you reload.`);
+      changes.push(`Carry over compatible settings and use defaults for other fields in ${next.display_name || next.id}? Your ${project.backend_id} settings will be kept in this workspace until you reload.`);
     if (changes.length && !confirm(changes.join("\n"))) return;
 
     cache.set(project.backend_id, { pdk: project.pdk, config: project.config });
     projects.set(project.id, cache);
-    return { ...project, backend_id: next.id, pdk, config: saved?.config ?? {} };
+    return { ...project, backend_id: next.id, pdk, config: saved?.config ?? equivalentConfig(project, next.id) };
   };
 }

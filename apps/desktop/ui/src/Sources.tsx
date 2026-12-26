@@ -1,11 +1,13 @@
+import { friendlyError } from "./friendlyError";
 import { SchematicPreview } from "./SchematicPreview";
 import type { GenerateSdc } from "./RtlActions";
 import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
 import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
-import { EditorState } from "@codemirror/state";
+import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
+  Decoration, type DecorationSet,
   EditorView,
   highlightActiveLine,
   highlightActiveLineGutter,
@@ -25,7 +27,7 @@ import { tcl } from "@codemirror/legacy-modes/mode/tcl";
 import { verilog } from "@codemirror/legacy-modes/mode/verilog";
 import { tags } from "@lezer/highlight";
 import { ArrowDown, ArrowUp, ChevronDown, FileCode2, FilePlus2, FolderPlus, Pencil, RefreshCw, Save, SaveAll, Trash2, X } from "lucide-react";
-import type { ProjectManifest, RtlScanReport, WorkspaceEntry } from "./contracts/protocol";
+import type { FlowDiagnostic, LogLine, RtlLintIssue, ProjectManifest, RtlScanReport, WorkspaceEntry } from "./contracts/protocol";
 import { inside, parentDir, workspacePath } from "./transport/workspace";
 import { SourceTools } from "./SourceTools";
 import { HttpError, saveFailure, type OpenHighwayClient } from "./transport/client";
@@ -73,7 +75,15 @@ export type SourcesHandle = {
 };
 type Action = "Add Sim Files" | "New File" | "New Folder" | "Rename / Move" | "Delete" | "Save File As";
 
-function Editor({ location, path, text, version, edit }: Pick<Buffer, "location" | "path" | "text" | "version"> & { edit: (text: string) => void }) {
+type Issues = { diagnostics: FlowDiagnostic[]; logs: LogLine[]; lintIssues?: RtlLintIssue[] };
+const markErrors = StateEffect.define<DecorationSet>();
+const inlineErrors = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update: (marks, transaction) => transaction.effects.find(e => e.is(markErrors))?.value ?? marks.map(transaction.changes),
+  provide: field => EditorView.decorations.from(field),
+});
+
+function Editor({ diagnostics, logs, lintIssues, location, path, text, version, edit }: Issues & Pick<Buffer, "location" | "path" | "text" | "version"> & { edit: (text: string) => void }) {
   const ref = useRef<HTMLDivElement>(null);
   const editor = useRef<EditorView | null>(null);
   const onEdit = useRef(edit);
@@ -83,6 +93,7 @@ function Editor({ location, path, text, version, edit }: Pick<Buffer, "location"
       parent: ref.current!,
       doc: text,
       extensions: [
+        inlineErrors,
         EditorState.tabSize.of(4),
         lineNumbers(),
         foldGutter(),
@@ -118,6 +129,34 @@ function Editor({ location, path, text, version, edit }: Pick<Buffer, "location"
   }, [version]);
   useEffect(() => {
     const view = editor.current;
+    if (!view) return;
+    const doc = view.state.doc;
+    const lines = new Map<number, Set<string>>();
+    function add(file: string | null | undefined, line: number | null | undefined, message: string) {
+      if (!file || !line || line < 1 || line > doc.lines) return;
+      const name = file.replaceAll("\\", "/").replace(/^\.\//, "");
+      if (name !== path && !name.endsWith("/" + path) && !path.endsWith("/" + name)) return;
+      const errors = lines.get(line) ?? new Set();
+      errors.add(message);
+      lines.set(line, errors);
+    }
+    for (const issue of lintIssues ?? []) if (issue.severity === "error") add(issue.file_path, issue.line, issue.message);
+    for (const issue of diagnostics) if (issue.severity === "error") add(issue.file_path, issue.line_number, issue.summary);
+    for (const { text, severity } of logs) {
+      if (severity !== "error" && !/error/i.test(text)) continue;
+      const match = text.match(/([^\s:]+):(\d+)(?::\d+)?[:\s]/);
+      if (match) add(match[1], Number(match[2]), text);
+    }
+    const ranges = [...lines].map(([line, errors]) => {
+      const { from, to } = doc.line(line);
+      const attributes = { title: [...errors].join("\n") };
+      return from === to ? Decoration.line({ class: "source-error", attributes }).range(from) :
+        Decoration.mark({ class: "source-error", attributes }).range(from, to);
+    });
+    view.dispatch({ effects: markErrors.of(Decoration.set(ranges, true)) });
+  }, [path, version, diagnostics, logs, lintIssues]);
+  useEffect(() => {
+    const view = editor.current;
     if (!view || !location) return;
     const line = Math.max(1, Math.min(location.line ?? 1, view.state.doc.lines));
     const { from, to } = view.state.doc.line(line);
@@ -135,10 +174,10 @@ function parents(path: string) {
 }
 
 function gone(e: unknown) {
-  return e instanceof HttpError ? e.status === 404 : /not found|no such file|does not exist|cannot find/i.test(String(e));
+  return e instanceof HttpError ? e.status === 404 : /not found|no such file|does not exist|cannot find/i.test(friendlyError(e));
 }
 
-export default function Sources({ ref, lint, onDocument, onSaved, location, client, active, project, apply, generate, clocks, cleanRevision, projectPath, locked, update, relocate, references, relink, dirtyChanged, busyChanged, openProject }: Pick<Verification, "lint"> & {
+export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSaved, location, client, active, project, apply, generate, clocks, cleanRevision, projectPath, locked, update, relocate, references, relink, dirtyChanged, busyChanged, openProject }: Issues & Pick<Verification, "lint"> & {
   ref?: Ref<SourcesHandle>;
   onSaved: (path: string, content: string) => void;
   references: (path: string) => ReturnType<typeof projectReferences>;
@@ -224,7 +263,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
       await fn();
       setAction(undefined);
     } catch (e) {
-      setError(String(e));
+      setError(friendlyError(e));
     } finally {
       setBusy(false);
     }
@@ -262,7 +301,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
     setBusy(true);
     client.readWorkspaceFile(path).then((file) => {
       if (active) open(file.path, file.content, location);
-    }, (e) => { if (active) setError(String(e)); })
+    }, (e) => { if (active) setError(friendlyError(e)); })
       .finally(() => { if (active) setBusy(false); });
     return () => { active = false; };
   }, [location]);
@@ -399,7 +438,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
     });
   }
 
-  async function submit(input: string) {
+  async function submit(input: string, add: boolean) {
     if (action === "Add Sim Files") {
       const paths = simPaths.split(/\r?\n/).map(p => p.trim()).filter(Boolean).map(p => workspacePath(p));
       if (!paths.length) throw new Error("Choose at least one simulation file.");
@@ -421,6 +460,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
         if (!existing.is_dir || part === path) throw new Error("Path already exists: " + part);
       }
       await write(path, action === "New File" ? "" : buffer!.text, true);
+      if (action === "New File" && add && !sources.includes(path)) update([...sources, path]);
       return;
     }
     if (action === "New Folder") {
@@ -448,7 +488,10 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
   }
 
   const used = action === "Delete" && entry ? references(entry.path) : [];
-  const initial = action === "Rename / Move" ? entry?.path :
+  const [filter, search] = useState("");
+  useEffect(() => search(""), [projectPath, project.id]);
+  const initial = action === "New File" ? root + (project.domain === "analog" ? "sources/analog/" : "sources/rtl/") :
+    action === "Rename / Move" ? entry?.path :
     action === "Save File As" ? buffer?.path : dir ? dir + "/" : workspace ? "" : root;
   return (
     <div className="sources">
@@ -458,6 +501,8 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
       </div>
       <aside>
         <WorkspaceHeader projectPath={projectPath} />
+        <input className="file-filter" type="search" placeholder="Filter files…" aria-label="Filter files"
+          value={filter} onChange={e => search(e.target.value)} />
         <details open className="compile-order">
           <summary><ChevronDown />Design Sources <small>({sources.length})</small></summary>
           {project.domain !== "analog" && <div className="order-tools">
@@ -516,7 +561,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
             <button title="Refresh tree" className="push" onClick={() => refresh(revision + 1)}><RefreshCw /></button>
           </div>
           <div className="file-tree">
-            <WorkspaceTree key={JSON.stringify([project.id, projectPath])} client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
+            <WorkspaceTree filter={filter} key={JSON.stringify([project.id, projectPath])} client={client} dir="" projectRoot={workspace ? "" : root.slice(0, -1)} onRoot={setEntries} revision={revision} expanded={expanded} selected={entry?.path}
               select={choose} sources={[...sources, ...simulation, ...constraints]} disabled={busy} />
           </div>
           {entry && (
@@ -562,15 +607,15 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
         </div>}
         {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
         {canPreview && schematic && <SchematicPreview key={buffer.saved} path={buffer.path} {...{ client, project, dirty }} />}
-        {buffer ? <Editor location={buffer.location} path={buffer.path} text={buffer.text} version={buffer.version} edit={(text) => setBuffer((b) => b && { ...b, text })} />
+        {buffer ? <Editor diagnostics={diagnostics} logs={logs} lintIssues={lint?.result?.issues} location={buffer.location} path={buffer.path} text={buffer.text} version={buffer.version} edit={(text) => setBuffer((b) => b && { ...b, text })} />
           : <p className="empty">{busy ? "Loading…" : "Select a text file or create one in the workspace."}</p>}
       </div>
       {action && (
         <Modal title={action} close={() => show()} busy={busy}>
           <form onSubmit={(e) => {
             e.preventDefault();
-            const input = String(new FormData(e.currentTarget).get("path") ?? "");
-            void perform(() => submit(input));
+            const data = new FormData(e.currentTarget);
+            void perform(() => submit(String(data.get("path") ?? ""), data.has("add")));
           }}>
             {action === "Add Sim Files" ? <>
               <label>Simulation paths (one per line)
@@ -596,6 +641,7 @@ export default function Sources({ ref, lint, onDocument, onSaved, location, clie
             </> : (
               <label>Workspace path<input name="path" required defaultValue={initial} spellCheck={false} /></label>
             )}
+            {action === "New File" && <label><input type="checkbox" name="add" defaultChecked />Add to Design Sources</label>}
             {error && <div className="error" role="alert">{error}</div>}
             <div className="actions">
               <button type="button" className="cancel" disabled={busy} onClick={() => show()}>Cancel</button>

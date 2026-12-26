@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { AutoTune, type TuneProps } from "./AutoTune";
 import { useState } from "react";
 import { useRunGuard } from "./SaveGuard";
@@ -44,7 +45,7 @@ function parse({ field, text }: Draft): SweepAxis {
       default: return raw;
     }
   });
-  return { key: field.key, label: field.label, values };
+  return { key: field.key, label: field.label, values: [...new Set(values)] };
 }
 
 const fmt = (n?: number | null) => n == null ? "—" : String(+n.toPrecision(5));
@@ -172,7 +173,7 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
         select(result.sweep_id);
       }
     } catch (e) {
-      fail(String(e));
+      fail(friendlyError(e));
     } finally {
       setBusy(false);
     }
@@ -210,7 +211,7 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
         {drafts.map(({ field, text }, i) => <div key={field.key}>
           <select aria-label={"Parameter " + (i + 1)} value={field.key}
             onChange={e => edit(drafts.map((d, j) => i === j ? draft(fields.find(f => f.key === e.target.value)!) : d))}>
-            {[field, ...unused].map(f => <option key={f.key} value={f.key}>{f.key}{f.unit ? " (" + f.unit + ")" : ""}</option>)}
+            {[field, ...unused].map(f => <option key={f.key} value={f.key}>{f.label || f.key}{f.unit ? " (" + f.unit + ")" : ""}</option>)}
           </select>
           <input aria-label={field.key + " values"} placeholder="Value, value…" value={text}
             aria-invalid={invalid?.key === field.key} onChange={e => edit(drafts.map((d, j) => i === j ? { field, text: e.target.value } : d))} />
@@ -219,6 +220,8 @@ export function Sweep({ tune, monteCarlo, project, client, schema, nodes, record
         <button type="button" disabled={!unused.length} onClick={() => edit([...drafts, draft(unused[0])])}><Plus />Add axis</button>
       </div>
     </form>
+    {!invalid && axes.some((axis, i) => axis.values.length < drafts[i].text.split(",").length) &&
+      <small role="status" className="amber">Duplicate values removed from the sweep.</small>}
     {invalid && <div className="error">Enter valid comma-separated values for {invalid.key}.</div>}
     {(error || listError) && <div className="error" role="alert">{error || listError}</div>}
     {sweep ? <>

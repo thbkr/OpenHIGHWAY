@@ -1,38 +1,57 @@
+import { useState } from "react";
+import { friendlyError } from "./friendlyError";
+import type { OpenHighwayClient } from "./transport/client";
 import { Box, Server } from "lucide-react";
 import { ModalClose, useDialog } from "./Modal";
 import type { ExecutionTargetConfig } from "./contracts/protocol";
 
 export type ConfigurableTarget = Exclude<ExecutionTargetConfig, { kind: "local" }>;
 
+export function validMount(line: string) {
+  return /^(?:[a-zA-Z]:[\\/])?[^:]+:\/[^:]*(?::(?:ro|rw))?$/.test(line);
+}
+
 export function TargetSettings({
+  client, backendId,
   target,
   apply,
   close,
 }: {
+  client: OpenHighwayClient;
+  backendId: string;
   target: ConfigurableTarget;
   apply: (target: ConfigurableTarget) => void;
   close: () => void;
 }) {
   const dialog = useDialog(close);
+  const [message, report] = useState("");
+  const [testing, test] = useState(false);
+  async function check(config: ConfigurableTarget) {
+    test(true);
+    try {
+      const doctor = await client.runDoctor(config, backendId);
+      const ssh = doctor.checks.find(c => c.id === "env.ssh_connection");
+      report(ssh ? [ssh.status === "ok" ? "SSH connection succeeded" : ssh.label, ssh.detail, ssh.hint].filter(Boolean).join(" · ") :
+        doctor.ready ? "SSH connection succeeded." : doctor.checks.filter(c => c.status === "error").map(c => c.detail).join(" ") || "SSH target is not ready.");
+    } catch (e) { report(friendlyError(e)); }
+    finally { test(false); }
+  }
 
   return (
     <dialog {...dialog} className="target-settings" aria-labelledby="target-title">
-      <form
+      <form onChange={() => report("")}
         onSubmit={(e) => {
           e.preventDefault();
           const data = new FormData(e.currentTarget);
           const value = (key: string) => String(data.get(key) ?? "").trim();
           if (target.kind === "docker") {
-            apply({
-              kind: "docker",
-              image: value("image"),
-              mounts: value("mounts")
-                .split("\n")
-                .map((line) => line.trim())
-                .filter(Boolean),
-            });
+            const mounts = value("mounts").split("\n").map(line => line.trim()).filter(Boolean);
+            if (!mounts.every(validMount)) return report("Invalid mount. Use host:container[:ro|rw] with an absolute container path.");
+            apply({ kind: "docker", image: value("image"), mounts });
           } else {
-            apply({
+            const submitter = (e.nativeEvent as SubmitEvent).submitter;
+            const submit = submitter?.id === "test-ssh" ? check : apply;
+            void submit({
               kind: "ssh_remote",
               host: value("host"),
               port: Number(value("port")),
@@ -44,6 +63,7 @@ export function TargetSettings({
           }
         }}
       >
+        <fieldset disabled={testing} style={{ display: "contents" }}>
         {target.kind === "ssh_remote" ? (
           <>
             <h2 id="target-title">
@@ -120,14 +140,19 @@ export function TargetSettings({
                 placeholder="/data/pdks:/pdks:ro"
               />
             </label>
-            <small>One bind mount per line · host:container[:options]</small>
+            <small>One bind mount per line · host:container[:ro|rw]</small>
           </>
         )}
+        </fieldset>
+        {message && <p role="status">{message}</p>}
         <div className="actions">
           <button className="cancel" type="button" onClick={close}>
             Cancel
           </button>
-          <button className="primary">Apply target</button>
+          <button className="primary" disabled={testing}>Apply target</button>
+          {target.kind === "ssh_remote" && <button id="test-ssh" disabled={testing}>
+            {testing ? "Testing…" : "Test SSH Connection"}
+          </button>}
         </div>
       </form>
     </dialog>

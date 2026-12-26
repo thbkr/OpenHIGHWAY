@@ -1,15 +1,20 @@
+import { FileBrowse } from "./FileBrowse";
+import { appendFiles, configSlot } from "./filePick";
+import type { OpenHighwayClient } from "./transport/client";
 import { sdcKey } from "./rtlTools";
 import { AnalogSetup } from "./AnalogSetup";
 import { Splitter } from "./Splitter";
-import { useState } from "react";
+import { useState, useLayoutEffect, useRef } from "react";
 import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
 import type { ConfigField, ConfigSchema, GeneratedConfigBundle, ProjectManifest } from "./contracts/protocol";
 
 function Field({
+  client,
   field: f,
   value,
   update,
 }: {
+  client: OpenHighwayClient;
   field: ConfigField;
   value: unknown;
   update: (v: unknown) => void;
@@ -39,19 +44,24 @@ function Field({
     );
   if (t.type === "integer" || t.type === "float") {
     const step = t.type === "integer" ? 1 : (t.step ?? "any");
+    const clock = ["clock_period_ns", "CLOCK_PERIOD"].includes(f.key) && Number(t.min) > 0;
+    const invalid = draft != null && draft !== "" &&
+      (+draft < (t.min ?? -Infinity) || +draft > (t.max ?? Infinity));
     const limits = { min: t.min ?? undefined, max: t.max ?? undefined };
     return (
       <div className="numeric">
         {value != null && t.min != null && t.max != null && (
           <input
             type="range"
-            {...limits}
-            step={step}
-            value={Number(value)}
+            {...(clock ? { min: Math.log(t.min), max: Math.log(t.max) } : limits)}
+            step={clock ? "any" : step}
+            value={clock ? Math.log(Math.max(t.min, Number(value))) : Number(value)}
+            aria-valuetext={clock ? value + " ns" : undefined}
             aria-label={f.label + " slider"}
             onChange={(e) => {
               setDraft(undefined);
-              update(e.target.valueAsNumber);
+              const n = e.target.valueAsNumber;
+              update(clock ? +Math.exp(n).toPrecision(4) : n);
             }}
           />
         )}
@@ -67,9 +77,11 @@ function Field({
             else if (e.target.validity.valid && Number.isFinite(e.target.valueAsNumber))
               update(e.target.valueAsNumber);
           }}
-          onBlur={() => setDraft(undefined)}
+          aria-invalid={invalid}
+          onBlur={() => { if (!invalid) setDraft(undefined); }}
         />
         {f.unit && <small>{f.unit}</small>}
+        {invalid && <small className="red range-error" role="alert">Allowed range: {t.min ?? "−∞"}–{t.max ?? "∞"}</small>}
       </div>
     );
   }
@@ -90,20 +102,18 @@ function Field({
         onBlur={() => setDraft(undefined)}
       />
     );
-  if (t.type === "file_list")
-    return (
-      <textarea
-        {...attrs}
-        placeholder="One path per line"
-        value={draft ?? (Array.isArray(value) ? value.join("\n") : "")}
-        onChange={(e) => {
-          setDraft(e.target.value);
-          update(e.target.value.split("\n").filter(Boolean));
-        }}
-        onBlur={() => setDraft(undefined)}
-      />
-    );
-  return <input {...attrs} value={String(value ?? "")} onChange={(e) => update(e.target.value)} />;
+  const slot = configSlot(f);
+  const input = <input {...attrs} value={String(value ?? "")} onChange={e => update(e.target.value)} />;
+  if (!slot) return input;
+  const files = Array.isArray(value) ? value : [];
+  return <div className="file-field">
+    {slot.multiple ? <textarea {...attrs} placeholder="One path per line"
+      value={draft ?? files.join("\n")} onChange={e => {
+        setDraft(e.target.value);
+        update(e.target.value.split("\n").filter(Boolean));
+      }} onBlur={() => setDraft(undefined)} /> : input}
+    <FileBrowse client={client} slot={slot} apply={paths => update(slot.multiple ? appendFiles(files, paths) : paths[0])} />
+  </div>;
 }
 
 function Preview({ name, text }: { name: string; text: string }) {
@@ -145,6 +155,8 @@ function Preview({ name, text }: { name: string; text: string }) {
 }
 
 export function Config({
+  focusField,
+  client,
   schema,
   project,
   bundle,
@@ -158,6 +170,8 @@ export function Config({
   disabled,
   pending,
 }: {
+  client: OpenHighwayClient;
+  focusField?: { key: string };
   schema: ConfigSchema;
   project: ProjectManifest;
   bundle: GeneratedConfigBundle | null;
@@ -173,9 +187,25 @@ export function Config({
 }) {
   const sdc = project.config[sdcKey(project)];
   const [advanced, setAdvanced] = useState(false);
+  const form = useRef<HTMLDivElement>(null);
+  const [blank, setBlank] = useState<string>();
+  const focused = useRef<typeof focusField>(undefined);
+  useLayoutEffect(() => {
+    if (!focusField || focused.current === focusField || disabled) return;
+    const key = focusField.key;
+    if (!advanced && schema.sections.some(s => s.fields.some(f => f.key === key && f.advanced))) {
+      setAdvanced(true);
+      return;
+    }
+    const input = form.current?.querySelector<HTMLElement>(key === "top_module" ? "#design-top" :
+      '[data-config-key="' + CSS.escape(key) + '"] :is(input:not([type=range]),textarea,select)');
+    input?.scrollIntoView({ block: "center" });
+    input?.focus();
+    focused.current = focusField;
+  }, [focusField, schema, advanced, disabled]);
   const [revision, reset] = useState(0);
   return (
-    <div className="config">
+    <div ref={form} className="config">
       <div>
         <div className="strip">
           <SlidersHorizontal /> Flow parameters
@@ -199,11 +229,17 @@ export function Config({
           <section className="top-module">
             <div className="field">
               <label htmlFor="project-name">Project Name</label>
-              <input id="project-name" value={project.name} onChange={e => rename(e.target.value)} />
+              <input id="project-name" required value={blank ?? project.name} aria-invalid={blank != null}
+                onChange={e => {
+                  const name = e.target.value;
+                  setBlank(name.trim() ? undefined : name);
+                  if (name.trim()) rename(name);
+                }} />
+              {blank != null && <small className="red" role="alert">Enter a project name.</small>}
             </div>
             <div className="field">
               <label htmlFor="design-top">Top Module <b aria-hidden="true">*</b></label>
-              <input id="design-top" list="detected-modules" required spellCheck={false} autoComplete="off"
+              <input id="design-top" autoFocus={focusField?.key === "top_module"} list="detected-modules" required spellCheck={false} autoComplete="off"
                 value={project.top_module} aria-invalid={!!topError}
                 aria-describedby={topError ? "design-top-error" : undefined}
                 onChange={e => updateTop(e.target.value)} />
@@ -221,12 +257,12 @@ export function Config({
               {section.fields
                 .filter((f) => advanced || !f.advanced)
                 .map((f) => (
-                  <div className="field" key={f.key}>
+                  <div className="field" key={f.key} data-config-key={f.key}>
                     <span title={f.description}>
                       {f.label}
                       {f.required && <b> *</b>}
                     </span>
-                    <Field
+                    <Field client={client}
                       field={f}
                       value={project.config[f.key] ?? f.default_value}
                       update={(v) => {

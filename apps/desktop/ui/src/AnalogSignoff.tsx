@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, RunRecord } from "./contracts/protocol";
 import { PackageMacro, type PackageProps } from "./PackageMacro";
-import { LayoutPath, layoutFile, SimulationView } from "./PhysicalFields";
+import { LayoutPath, layoutFile, SchematicPath, SimulationView } from "./PhysicalFields";
 import { compareCorners, layoutCellName, metrics, pinDifferences } from "./signoffModel";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 
@@ -106,6 +106,7 @@ export default function AnalogSignoff(props: Props) {
   const cell_name = cell.trim() || defaultCell;
   const [drc, setDrc] = useState(true);
   const [lvs, setLvs] = useState(true);
+  const [schematic, setSchematic] = useState("");
   const [mode, setMode] = useState<PexMode>(setup.pex_mode ?? "c_only");
   const [cap, setCap] = useState("0.01");
   const [res, setRes] = useState("10");
@@ -134,11 +135,13 @@ export default function AnalogSignoff(props: Props) {
     <div className="signoff-grid">
       <div className="ade-card">
         <h3>Analog DRC + LVS</h3>
+        {lvs && <SchematicPath client={client} value={schematic} update={setSchematic} disabled={locked} />}
         <div className="ade-row">
           <label><input type="checkbox" disabled={locked} checked={drc} onChange={e => setDrc(e.target.checked)} />DRC</label>
           <label><input type="checkbox" disabled={locked} checked={lvs} onChange={e => setLvs(e.target.checked)} />LVS</label>
           {state.active !== "verify" && <button className="primary" disabled={disabled || !(drc || lvs)}
-            onClick={() => run({ kind: "verify", cell_name, run_drc: drc, run_lvs: lvs })}>Run Verify</button>}
+            onClick={() => run({ kind: "verify", cell_name, run_drc: drc, run_lvs: lvs,
+              schematic_path: (lvs && schematic.trim()) || undefined })}>Run Verify</button>}
         </div>
         {state.active === "verify" && progress("verify")}
         {state.cancelled === "verify" && <span className="muted" role="status">Cancelled</span>}

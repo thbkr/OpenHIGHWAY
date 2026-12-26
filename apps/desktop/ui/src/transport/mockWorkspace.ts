@@ -1,7 +1,8 @@
+import { runInputs, signature } from "../runSnapshots";
 import { simulationMetrics } from "./mockPhysical";
 import { inspectLef, validate } from "./mockFloorplan";
 import type {
-  DeepScanRequest, ExternalViewerStatus, FloorplanValidationRequest, GenerateSdcRequest, InspectMacroLefRequest,
+  FingerprintRequest, FingerprintResponse, DeepScanRequest, ExternalViewerStatus, FloorplanValidationRequest, GenerateSdcRequest, InspectMacroLefRequest,
   CreateProjectRequest, ExtractOdbDefRequest, InspectTestbenchesRequest, LogLine, NetlistSummary,
   DesignReport, ImportFilesRequest, ImportFilelistRequest, PreflightRequest, RtlScanRequest,
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ProjectFileEnvelope,
@@ -529,8 +530,7 @@ END ram_pdn`);
     if (!template || !projectName.trim()) throw new Error("Select a template and enter a project name.");
     const dir = workspacePath(destinationDir);
     const base = projects[template.domain === "analog" ? 2 : 1];
-    const stem = projectName.toLowerCase().split(/[^a-z0-9-]+/).filter(Boolean).join("_").slice(0, 64);
-    const path = dir + "/" + (stem ? stem + ".ohw" : template.default_filename);
+    const path = dir + "/" + projectSlug(projectName) + ".ohw";
     const source = dir + "/" + base.source_files[0].split("/").slice(-2).join("/");
     if (this.entries.has(path) || this.entries.has(source)) throw new Error("Template files already exist.");
     const timestamp = now();
@@ -544,6 +544,17 @@ END ram_pdn`);
     this.put(path, envelope(project));
     this.seedCheckpoints(project.id, project.backend_id);
     return this.openProject(path);
+  }
+
+  async fingerprintProject({ project }: FingerprintRequest): Promise<FingerprintResponse> {
+    // Mock runs and comparisons both read the offline workspace, never editor drafts.
+    const paths = [...project.source_files, ...project.macros.flatMap(m => [m.lef_path, m.gds_path, m.lib_path]),
+      ...Object.values(project.config).flat()];
+    const files = Object.fromEntries(paths.filter((p): p is string => typeof p === "string")
+      .map(path => [path, this.entries.get(path)?.content]));
+    const data = new TextEncoder().encode(signature({ inputs: runInputs(project), files }));
+    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
+    return { sources_fingerprint: Array.from(hash, n => n.toString(16).padStart(2, "0")).join("") };
   }
 
   async runDoctor(target: ExecutionTargetConfig, backendId = "orfs") {

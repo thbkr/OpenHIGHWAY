@@ -1,3 +1,6 @@
+import { friendlyError } from "./friendlyError";
+import { FileBrowse } from "./FileBrowse";
+import { fileSlots } from "./filePick";
 import { PackageMacro } from "./PackageMacro";
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
@@ -35,7 +38,7 @@ function useValidation(client: OpenHighwayClient, project: ProjectManifest) {
     const timer = setTimeout(() => {
       client.validateFloorplan({ project }).then(
         value => { if (active) setResult(value); },
-        e => { if (active) fail(String(e)); },
+        e => { if (active) fail(friendlyError(e)); },
       );
     }, 200);
     return () => { active = false; clearTimeout(timer); };
@@ -107,7 +110,7 @@ function Bounds({ plan, client, documents, locked, patch, apply }: Pick<Props, "
     let active = true;
     client.describeLayout(request).then(info => {
       if (active) imported(info.bounds_um);
-    }).catch(e => { if (active) fail(String(e)); })
+    }).catch(e => { if (active) fail(friendlyError(e)); })
       .finally(() => { if (active) load(""); });
     return () => { active = false; };
   }, [request, client]);
@@ -274,7 +277,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
       if (active) setDetected(report.macro_instances ?? []);
     }, e => {
       if (active) {
-        setScanError(String(e));
+        setScanError(friendlyError(e));
         setDetected([]);
       }
     });
@@ -297,7 +300,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     fail("");
     client.listWorkspaceTree().then(files => {
       if (active) setPaths(files.filter(f => !f.is_dir && /\.(lef|gds|gdsii|lib(?:\.gz)?|def)$/i.test(f.path)).map(f => f.path));
-    }, e => { if (active) fail(String(e)); });
+    }, e => { if (active) fail(friendlyError(e)); });
     return () => { active = false; };
   }, [client, revision]);
 
@@ -311,7 +314,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
         client.inspectMacroLef({ lef_path }).then(info => {
           if (active) setAbstracts(prev => new Map(prev).set(lef_path, info));
         }, e => {
-          if (active) setAbstracts(prev => new Map(prev).set(lef_path, String(e)));
+          if (active) setAbstracts(prev => new Map(prev).set(lef_path, friendlyError(e)));
         });
       }
     }, 100);
@@ -347,14 +350,15 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     select(instances.length);
     show("Inspector");
   }
-  function pick(label: string, suffix: string, value: string, set: (path: string) => void) {
+  function pick(label: string, suffix: "lef" | "gds" | "lib", value: string, set: (path: string) => void) {
     const id = listId + suffix;
-    return <label>{label}<input list={id} value={value} placeholder={"Workspace path · ." + suffix}
-      onChange={e => set(e.target.value)} autoComplete="off" spellCheck={false} />
+    return <div><label>{label}<input list={id} value={value} placeholder={"Workspace path · ." + suffix}
+      onChange={e => set(e.target.value)} autoComplete="off" spellCheck={false} /></label>
+      <FileBrowse client={client} slot={fileSlots[suffix]} apply={([file]) => set(file)} />
       <datalist id={id}>{paths.filter(path => path.toLowerCase().endsWith("." + suffix)
         || (suffix === "lib" && /\.lib\.gz$/i.test(path))
         || (suffix === "gds" && /\.gdsii$/i.test(path))).map(path => <option key={path} value={path} />)}</datalist>
-    </label>;
+    </div>;
   }
   const duplicate = draft && typeof draft !== "string" && project.macros.some(m => m.name === draft.macro_name);
 
@@ -365,7 +369,13 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     if (locked || !current || current.locked || e.ctrlKey || e.metaKey || e.altKey || e.repeat ||
       (e.target as Element).closest("input,select,textarea")) return;
     const key = e.key.toLowerCase();
-    if (key === "r" || key === "h" || key === "v") {
+    const step = e.shiftKey ? 10 : 1;
+    const dx = key === "arrowleft" ? -step : key === "arrowright" ? step : 0;
+    const dy = key === "arrowdown" ? -step : key === "arrowup" ? step : 0;
+    if (dx || dy) {
+      e.preventDefault();
+      move(selected, { ...current, x_um: current.x_um + dx, y_um: current.y_um + dy });
+    } else if (key === "r" || key === "h" || key === "v") {
       e.preventDefault();
       move(selected, { ...current, orientation: orient(current.orientation, key) });
     }

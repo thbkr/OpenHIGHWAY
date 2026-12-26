@@ -57,7 +57,7 @@ function duration(ms: number) {
 
 type Selection = { nodes: FlowNode[]; selected?: FlowNode; select: (id?: string) => void };
 export function Navigator({
-  lint, locked, collapse, run, cancelled, pdk, action, live,
+  outdated, lint, locked, collapse, run, cancelled, pdk, action, live,
   nodes,
   selected,
   select,
@@ -66,6 +66,7 @@ export function Navigator({
   checkpoints,
   open,
 }: Selection & Pick<Verification, "lint"> & {
+  outdated: boolean;
   run?: RunRecord;
   pdk: string;
   action: string;
@@ -122,11 +123,14 @@ export function Navigator({
                   </button>
                   {checkpoints.filter((cp) => cp.node_id === n.id).map((cp) => (
                     <div className="stage-files" key={cp.label}>
-                      {[cp.def_path, cp.odb_path, cp.gds_path].map((path) => path && (
-                        <button key={path} title={path} onClick={() => open(path)}>
+                      {[cp.def_path, cp.odb_path, cp.gds_path].map(file => {
+                        if (!file) return null;
+                        const snapshot = run?.layout_snapshot_path;
+                        const path = snapshot?.endsWith("/" + file.split(/[\\/]/).pop()) ? snapshot : file;
+                        return <button key={path} title={path} onClick={() => open(path)}>
                           {path.split(".").pop()?.toUpperCase()}
-                        </button>
-                      ))}
+                        </button>;
+                      })}
                     </div>
                   ))}
                   {selected?.id === n.id && (
@@ -141,6 +145,8 @@ export function Navigator({
         ))}
       </div>
       <div className="progress">
+        {!live && outdated && <small className="amber">Outdated · inputs changed since latest run</small>}
+        {run?.target_node_id && <small className="purple">Partial ({run.target_node_id})</small>}
         {!run && !live && <p className="run-hint amber">No {pdk} run yet — click {action}</p>}
         <div>
           <span>{current ? "Running" : stopped ? "Cancelled" : failed ? "Flow failed" : complete ? "Flow complete" : "Flow progress"}</span>

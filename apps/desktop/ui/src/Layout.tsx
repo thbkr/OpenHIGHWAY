@@ -1,3 +1,5 @@
+import { FileBrowse } from "./FileBrowse";
+import { fileSlots } from "./filePick";
 import { drawSignoff, type SignoffScene } from "./signoffCanvas";
 import { useCamera, useInspection, useSignoff, type Camera, type ViewOptions } from "./LayoutSignoff";
 import type { LayoutInspectRequest, SignoffOverlayMarker } from "./contracts/protocol";
@@ -565,7 +567,7 @@ export function Layout({
   );
 
   const runLayouts = runs.flatMap((run, i) => {
-    const file = layoutDocument(run.metrics);
+    const file = run.layout_snapshot_path || layoutDocument(run.metrics);
     return file ? [{ file, label: "Run #" + (i + 1) + " · " + run.pdk + " · " + run.label }] : [];
   });
   const stage = checkpoints.find(cp => documentId && [cp.def_path, cp.odb_path, cp.gds_path].includes(documentId));
@@ -638,6 +640,7 @@ export function Layout({
           <button type="button" aria-label="Refresh checkpoints" title="Refresh checkpoints" onClick={refresh}><RefreshCw /></button>
           <input aria-label="Workspace artifact path" placeholder="Workspace path · .def, .gds or viewer artifact"
             value={path} onChange={(e) => setPath(e.target.value)} required spellCheck={false} />
+          <FileBrowse client={client} slot={fileSlots.layout} apply={([file]) => open(file)} />
           <button disabled={!path.trim()}>Open</button>
         </form>}
         <div className="strip viewer-actions">

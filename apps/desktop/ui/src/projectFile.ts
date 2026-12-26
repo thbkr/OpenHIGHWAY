@@ -93,8 +93,14 @@ export function exportProject(project: ProjectManifest) {
 export const projectFolders = ["sources", "sim", "constraints", "logs", "outputs"];
 
 export function projectSlug(name: string) {
-  return name.split(/[^a-z0-9-]+/i).map(word => word.replace(/^-+|-+$/g, "").toLowerCase())
-    .filter(Boolean).join("_").slice(0, 64) || "project";
+  const stem = name.split(/[^a-z0-9-]+/i).map(word => word.replace(/^-+|-+$/g, "").toLowerCase())
+    .filter(Boolean).join("_").slice(0, 64);
+  if (!name.trim()) return "project";
+  if (stem && !Array.from(name).some(c => c.charCodeAt(0) > 127 && /[\p{L}\p{N}]/u.test(c))) return stem;
+  // Match the workspace's FNV-1a over trimmed UTF-8, including mixed names.
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(name.trim())) hash = Math.imul(hash ^ byte, 0x01000193);
+  return (stem || "project") + "-" + (hash >>> 0).toString(16).padStart(8, "0");
 }
 
 function joinProjectPath(directory: string, child: string) {

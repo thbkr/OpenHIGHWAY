@@ -1,14 +1,15 @@
+import { friendlyError } from "./friendlyError";
 import { useEffect, useRef, useState } from "react";
 import { Brush, ClipboardCheck, ChevronDown, Copy, Download, FilePlus2, FolderOpen, History, Save, SaveAll, Stethoscope, Upload } from "lucide-react";
 import type {
-  DoctorReport, ExecutionTargetConfig, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry,
+  DoctorReport, ProjectTemplateInfo, ExecutionTargetConfig, OpenedProject, ProjectManifest, BackendInfo, RecentProjectEntry,
 } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { CreateProject, defaultTarget } from "./CreateProject";
 import { Modal, saveShortcut } from "./Modal";
 import { exportProject, saveDestination, suggestedSavePath } from "./projectFile";
 
-type Panel = "Create New Project" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
+type Panel = "Open Example Project" | "Create New Project" | "Open Project" | "Recent Projects" | "Save Project As" | "Environment Doctor" | "Clean Build";
 
 function Doctor({ report }: { report: DoctorReport }) {
   const [copied, setCopied] = useState("");
@@ -66,7 +67,7 @@ type Props = {
   project: ProjectManifest;
   path: string;
   dirty: boolean;
-  cleaned: () => void;
+  cleaned: (keepHistory: boolean) => void;
   resetLayout: () => void;
   toManager: () => void;
   sweepActive: boolean;
@@ -92,6 +93,10 @@ export function ProjectTools(props: Props) {
   const [doctor, setDoctor] = useState<DoctorReport>();
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [keepHistory, keep] = useState(true);
+  const [examples, setExamples] = useState<ProjectTemplateInfo[]>([]);
+  const [example, choose] = useState<ProjectTemplateInfo>();
+  const [directory, setDirectory] = useState("");
   const [removed, setRemoved] = useState<number>();
   const [retry, setRetry] = useState(0);
   // Unsaved input in the Create New Project form.
@@ -104,6 +109,8 @@ export function ProjectTools(props: Props) {
 
   function close() {
     setRemoved(undefined);
+    keep(true);
+    setDirectory("");
     setInspectTarget(undefined);
     setInspectBackend(undefined);
     setPanel(undefined);
@@ -117,6 +124,9 @@ export function ProjectTools(props: Props) {
       if (!panel || panel === "Recent Projects") {
         const data = await client.listRecentProjects();
         if (active) setRecent(data);
+      } else if (panel === "Open Example Project") {
+        const data = await client.listTemplates();
+        if (active) { setExamples(data); choose(data[0]); }
       } else if (panel === "Environment Doctor") {
         const data = await client.runDoctor(doctorTarget, doctorBackend);
         if (active) setDoctor(data);
@@ -126,7 +136,7 @@ export function ProjectTools(props: Props) {
     setError("");
     setDoctor(undefined);
     if (project) setRecent(undefined);
-    load().catch((e) => { if (active) setError(String(e)); })
+    load().catch((e) => { if (active) setError(friendlyError(e)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; };
   }, [client, panel, project?.target, project?.backend_id, inspectTarget, inspectBackend, retry]);
@@ -140,8 +150,8 @@ export function ProjectTools(props: Props) {
       await action();
       close();
     } catch (e) {
-      if (panel) setError(String(e));
-      else reportError(String(e));
+      if (panel) setError(friendlyError(e));
+      else reportError(friendlyError(e));
     } finally {
       setBusy(false);
       setSaving(false);
@@ -154,12 +164,12 @@ export function ProjectTools(props: Props) {
     setSaving(true);
     setError("");
     try {
-      const result = await client.cleanProjectWork(project.id, true);
+      const result = await client.cleanProjectWork(project.id, keepHistory);
       if (!result.cleaned) throw new Error("Build artifacts were not cleaned.");
       setRemoved(result.removed_bytes);
-      props.cleaned();
+      props.cleaned(keepHistory);
     } catch (e) {
-      setError(String(e));
+      setError(friendlyError(e));
     } finally {
       setBusy(false);
       setSaving(false);
@@ -215,7 +225,7 @@ export function ProjectTools(props: Props) {
     let active = true;
     const notify = () => { if (active) setLaunch((n) => n + 1); };
     const subscription = client.onLaunchProject(notify);
-    subscription.then(notify, (e) => { if (active) reportError(String(e)); });
+    subscription.then(notify, (e) => { if (active) reportError(friendlyError(e)); });
     return () => {
       active = false;
       void subscription.then((stop) => stop(), () => {});
@@ -272,6 +282,7 @@ export function ProjectTools(props: Props) {
             {recentList}
           </section>
         </div>
+        <button className="example-link" disabled={locked} onClick={() => setPanel("Open Example Project")}>Open Example Project…</button>
       </section> : <>
         <button className="file-button" popoverTarget="file-menu" title={path || "Unbound project"}>
           File {props.dirty && <span aria-label="Unsaved project" className="dirty">●</span>}<ChevronDown />
@@ -281,6 +292,7 @@ export function ProjectTools(props: Props) {
           <button onClick={props.resetLayout}>Reset Layout</button>
           <fieldset disabled={locked}>
             <button onClick={() => setPanel("Create New Project")}><FilePlus2 />Create New Project</button>
+            <button onClick={() => setPanel("Open Example Project")}><FolderOpen />Open Example Project…</button>
             <button onClick={openWithPicker}><FolderOpen />Open…</button>
             <button onClick={() => setPanel("Recent Projects")}><History />Recent Projects</button>
             <button onClick={() => { if (confirmSwitch()) props.toManager(); }}>Project Manager</button>
@@ -328,17 +340,36 @@ export function ProjectTools(props: Props) {
           {error && <div className="error" role="alert">{error}</div>}
           {project && panel === "Clean Build" && <>
             {removed == null ? <>
-              <p>Remove build artifacts for <strong>{project.name}</strong>? Sources, run history and sweep history are preserved.</p>
-              <p className="amber">On backends that support trial cleanup, cleaning without Keep history also removes saved Auto-Tune trial directories.</p>
+              <p>Remove build artifacts for <strong>{project.name}</strong>? Sources are preserved.</p>
+              <label><input type="checkbox" checked={keepHistory} disabled={saving} onChange={e => keep(e.target.checked)} />Keep run history</label>
+              <p className="amber">Clearing history also removes run snapshots and saved Auto-Tune trial directories.</p>
               <code>.openhighway-work/{project.id}/</code>
               <div className="actions">
                 <button disabled={saving} className="cancel" onClick={close}>Cancel</button>
                 <button className="danger" disabled={locked || props.sweepActive || saving} onClick={clean}>Clean Build</button>
               </div>
-            </> : <p role="status">Cleaned {removed.toLocaleString()} bytes. Run and sweep history retained.</p>}
+            </> : <p role="status">Cleaned {removed.toLocaleString()} bytes. History {keepHistory ? "retained" : "removed"}.</p>}
           </>}
           {doctor && <Doctor report={doctor} />}
           {panel === "Recent Projects" && recentList}
+          {panel === "Open Example Project" && !loading && (example ?
+            <form className="create-project" onSubmit={e => {
+              e.preventDefault();
+              if (directory.trim() && confirmSwitch()) void perform(async () =>
+                opened(await client.createFromTemplate(example.id, directory.trim(), example.name)));
+            }}>
+              <label>Example<select value={example.id} onChange={e => choose(examples.find(t => t.id === e.target.value))}>
+                {examples.map(t => <option key={t.id} value={t.id}>{t.name} · {t.pdk}</option>)}
+              </select></label>
+              <p>{example.description}</p>
+              <label>Destination directory<input required value={directory} onChange={e => setDirectory(e.target.value)} /></label>
+              {client.pickDirectory && <button type="button" onClick={async () => {
+                try { const path = await client.pickDirectory?.(); if (path) setDirectory(path); }
+                catch (e) { setError(friendlyError(e)); }
+              }}>Browse…</button>}
+              <small>Choose an empty directory for the example and its source files.</small>
+              <button className="primary" disabled={locked || saving || !directory.trim()}>Open Example Project</button>
+            </form> : !error && <p>No examples available.</p>)}
           {panel === "Create New Project" && <CreateProject {...{ client, backends }} close={dismiss} changed={setDraft} busy={locked || saving}
             create={req => {
               if (confirmSwitch()) void perform(async () => opened(await client.createProject(req)));

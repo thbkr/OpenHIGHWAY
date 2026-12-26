@@ -16,6 +16,7 @@ export function WorkspaceHeader({ projectPath }: { projectPath: string }) {
 type TreeProps = {
   client: WorkspaceClient;
   dir: string;
+  filter?: string;
   tree?: Map<string, WorkspaceEntry[]>;
   revision: number;
   projectRoot?: string;
@@ -35,7 +36,11 @@ export function WorkspaceTree(props: TreeProps) {
   const inherited = props.tree?.has(dir) ? props.tree : undefined;
   const [loaded, setLoaded] = useState<Map<string, WorkspaceEntry[]>>();
   const tree = inherited ?? loaded;
-  const entries = tree?.get(dir || props.projectRoot || "");
+  const query = props.filter?.trim().toLowerCase();
+  const entries = query && tree ? [...tree.values()].flat().filter(entry =>
+    !entry.is_dir && entry.name.toLowerCase().includes(query) &&
+    (!props.projectRoot || entry.path.startsWith(props.projectRoot + "/")))
+    : tree?.get(dir || props.projectRoot || "");
   const [error, setError] = useState("");
   useEffect(() => {
     if (inherited) return;
@@ -61,7 +66,7 @@ export function WorkspaceTree(props: TreeProps) {
 
   if (!inherited && error) return <p role="alert" className="red">{error}</p>;
   if (!entries) return <small>Loading…</small>;
-  if (!entries.length) return <small>Empty folder</small>;
+  if (!entries.length) return <small>{query ? "No matching files" : "Empty folder"}</small>;
   return (
     <ul>
       {entries.map((entry) => {
@@ -80,7 +85,7 @@ export function WorkspaceTree(props: TreeProps) {
               {is_dir ? (
                 open ? <><ChevronDown /><FolderOpen className="blue" /></> : <><ChevronRight /><Folder className="blue" /></>
               ) : included ? <FileCode2 className="purple" /> : <File />}
-              <span>{name}{is_dir && "/"}</span>
+              <span>{query ? path : name}{is_dir && "/"}</span>
               {included && <small title="Project source" className="purple">●</small>}
             </button>
             {is_dir && open && <WorkspaceTree {...props} dir={path} tree={tree} />}

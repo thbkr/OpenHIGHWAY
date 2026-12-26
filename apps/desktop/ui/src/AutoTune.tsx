@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { useEffect, useState } from "react";
 import { Play, Plus, X } from "lucide-react";
 import type { AutoTuneKnob, AutoTuneObjective, AutoTuneRecord, ConfigField, ProjectManifest } from "./contracts/protocol";
@@ -33,7 +34,9 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   const [busy, pending] = useState(false);
   const [error, fail] = useState("");
   const [listError, report] = useState("");
-  const numeric = fields.filter(f => ["float", "integer"].includes(f.field_type.type));
+  const [lockClock, lock] = useState(false);
+  const clock = (key: string) => key === "clock_period_ns" || key === "CLOCK_PERIOD";
+  const numeric = fields.filter(f => (!lockClock || !clock(f.key)) && ["float", "integer"].includes(f.field_type.type));
   const unused = numeric.filter(f => !knobs.some(k => k.key === f.key));
   const active = tunes.find(r => !r.completed && !r.cancelled);
   const runningTrial = active?.trials.find(t => t.status === "running");
@@ -41,13 +44,16 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
   const noValidTrial = run?.completed && !run.cancelled && !run.converged && run.best_trial_index == null;
   const best = noValidTrial ? undefined : run?.best_overrides;
   const compatible = run?.backend_id === project.backend_id && run.pdk === project.pdk;
-  const valid = validKnobs(knobs);
+  const utilization = numeric.find(f => f.key === "core_utilization" || f.key === "FP_CORE_UTIL");
+  // An empty knob list asks the backend to vary the clock too.
+  const effective = lockClock && !knobs.length && utilization ? [knobFor(utilization, project.config)] : knobs;
+  const valid = (!lockClock || effective.length > 0) && validKnobs(effective);
 
   useEffect(() => {
     let current = true;
     client.listAutoTunes(project.id).then(records => {
       if (current) { mergeTunes(records); report(""); }
-    }, e => { if (current) report(String(e)); });
+    }, e => { if (current) report(friendlyError(e)); });
     return () => { current = false; };
   }, [client, project.id, mergeTunes, connected]);
 
@@ -56,11 +62,11 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
     fail("");
     try {
       const record = cancel && active ? await client.cancelAutoTune(active.tune_id) :
-        await client.startAutoTune({ project, objective, max_trials: limit, knobs,
+        await client.startAutoTune({ project, objective, max_trials: limit, knobs: effective,
           require_timing_clean: timing, require_drc_clean: drc });
       mergeTunes([record]);
       select(record.tune_id);
-    } catch (e) { fail(String(e)); }
+    } catch (e) { fail(friendlyError(e)); }
     finally { pending(false); }
   }
 
@@ -68,6 +74,10 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
     <form className="ade-card" onSubmit={e => { e.preventDefault(); if (!locked && !jobsActive && !busy && !active && valid) guard("Auto-Tune", () => void submit(false)); }}>
       <h3>Adaptive PPA Auto-Tuner</h3>
       <div className="ade-fields">
+        <label><input type="checkbox" checked={lockClock} onChange={e => {
+          lock(e.target.checked);
+          if (e.target.checked) edit(knobs.filter(k => !clock(k.key)));
+        }} />Lock Clock Period</label>
         <label>Objective<select value={objective} onChange={e => choose(e.target.value as AutoTuneObjective)}>
           {Object.entries(objectives).map(([key, label]) => <option value={key} key={key}>{label}</option>)}
         </select></label>
@@ -77,8 +87,8 @@ export function AutoTune({ client, project, fields, locked, apply, tunes, mergeT
       </div>
       <div className="ade-row">
         <button type="button" disabled={!unused.length} onClick={() => edit([...knobs, knobFor(unused[0], project.config)])}><Plus />Add Knob</button>
-        {!knobs.length && <small>Using backend defaults</small>}
-        {!valid && <small className="red">Min must be below Max and Step must be positive.</small>}
+        {!knobs.length && <small>Default knobs · {lockClock ? "Core Utilization" : "Clock Period, Core Utilization"}</small>}
+        {!valid && <small className="red">{!effective.length ? "Add a non-clock knob to start." : "Min must be below Max and Step must be positive."}</small>}
       </div>
       {knobs.map(k => {
         const field = numeric.find(f => f.key === k.key)!;

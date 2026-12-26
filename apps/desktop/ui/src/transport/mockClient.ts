@@ -285,11 +285,13 @@ export class MockTransport extends MockLab implements OpenHighwayClient {
   };
   async runFlow(project: ProjectManifest, targetNodeId?: string) {
     const graph = await this.planFlow(project);
+    const { sources_fingerprint } = await this.fingerprintProject({ project });
     if (this.simulation) throw new Error("Simulation already running");
     this.simulation = simulate(project, graph, targetNodeId, (event) => {
       if (event.event === "log_batch") this.appendLogs(project.id, event.run_id, event.lines);
       if (event.event === "run_finished") {
         this.simulation = undefined;
+        event.record.sources_fingerprint = sources_fingerprint;
         this.recordRun(event.record);
       }
       this.listeners.forEach((listener) => listener(event));

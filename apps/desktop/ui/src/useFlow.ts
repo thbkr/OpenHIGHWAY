@@ -1,3 +1,4 @@
+import { friendlyError } from "./friendlyError";
 import { runOutcome, runSelection, sameTarget } from "./flowHistory";
 import { errorJob, eventJob, jobProgress, runResult } from "./jobStatus";
 import { mergeTunes } from "./autoTuneModel";
@@ -273,7 +274,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
             setMcError("");
             client.listMonteCarloRuns(project.id).then(
               records => { if (token === generation) mergeRuns(records); },
-              e => { if (token === generation) setMcError(String(e)); },
+              e => { if (token === generation) setMcError(friendlyError(e)); },
             );
           }
           setSweepError("");
@@ -282,7 +283,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
               records.forEach(r => claim(r.sweep_id, r.project_id));
               if (token === generation) setSweeps(merge(records));
             },
-            e => { if (token === generation) setSweepError(String(e)); },
+            e => { if (token === generation) setSweepError(friendlyError(e)); },
           );
         } else streamed.clear();
         setSubscribedGraph(ready ? graph : undefined);
@@ -319,7 +320,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       claim(await client.runFlow(manifest, targetNodeId), manifest.id);
     } catch (e) {
       setStarting(false);
-      setError(String(e));
+      setError(friendlyError(e));
     }
   }
 
@@ -331,7 +332,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
       await client.cancelRun(runId);
     } catch (e) {
       setSession((prev) => (prev.runId === runId ? { ...prev, cancelling: false } : prev));
-      setError(String(e));
+      setError(friendlyError(e));
     }
   }
 
@@ -355,7 +356,7 @@ export function useFlow(client: OpenHighwayClient, project: ProjectManifest, gra
         if (selected && !selected.succeeded)
           setOutcomes(prev => new Map(prev).set(archivedId, runOutcome(selected, lines)));
       },
-      e => { if (active) setArchive({ key, lines: [], error: String(e) }); },
+      e => { if (active) setArchive({ key, lines: [], error: friendlyError(e) }); },
     );
     return () => { active = false; };
   }, [client, project.id, archivedId, key]);

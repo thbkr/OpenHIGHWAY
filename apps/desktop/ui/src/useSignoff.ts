@@ -1,10 +1,11 @@
+import { friendlyError } from "./friendlyError";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isCancelled } from "./JobNotice";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 export type PhysicalCommand =
-  | { kind: "verify"; cell_name?: string; run_drc: boolean; run_lvs: boolean }
+  | { kind: "verify"; cell_name?: string; schematic_path?: string; run_drc: boolean; run_lvs: boolean }
   | { kind: "pex"; cell_name?: string; mode: PexMode; cthresh_ff: number; rthresh_ohm: number | null }
   | { kind: "cancel" };
 
@@ -42,7 +43,7 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
         if (current.kind === "verify") await client.cancelAnalogVerify(project.id);
         else await client.cancelAnalogPex(project.id);
       } catch (e) {
-        if (job.current === current) set(prev => ({ ...prev, error: String(e), cancelling: false }));
+        if (job.current === current) set(prev => ({ ...prev, error: friendlyError(e), cancelling: false }));
       }
       return;
     }
@@ -52,8 +53,8 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
     try {
       const request = { project, layout_path, cell_name: command.cell_name };
       if (command.kind === "verify") {
-        const { run_drc, run_lvs } = command;
-        const verify = await client.runAnalogVerify({ ...request, run_drc, run_lvs });
+        const { run_drc, run_lvs, schematic_path } = command;
+        const verify = await client.runAnalogVerify({ ...request, run_drc, run_lvs, schematic_path });
         if (job.current === command) set(prev => isCancelled(verify) ? { ...prev, cancelled: "verify" } : { ...prev, verify });
       } else {
         const { mode, cthresh_ff, rthresh_ohm } = command;
@@ -66,7 +67,7 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
         } });
       }
     } catch (e) {
-      if (job.current === command) set(prev => isCancelled(e) ? { ...prev, cancelled: command.kind } : { ...prev, error: String(e) });
+      if (job.current === command) set(prev => isCancelled(e) ? { ...prev, cancelled: command.kind } : { ...prev, error: friendlyError(e) });
     } finally {
       if (job.current === command) {
         job.current = undefined;
