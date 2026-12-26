@@ -34,7 +34,7 @@ export type Action =
   | { type: "show"; name: string; location?: SourceLocation; configKey?: string; cosim?: boolean }
   | { type: "cosim"; result?: MixedSignalCosimResult }
   | { type: "edit"; project: ProjectManifest }
-  | { type: "saved"; project: ProjectManifest; path: string }
+  | { type: "saved" | "reloaded"; project: ProjectManifest; path: string; fileHash?: string | null }
   | { type: "probe"; marker: SignoffOverlayMarker }
   | { type: "review"; id?: string }
   | { type: "layout" | "waveforms"; doc: string }
@@ -45,7 +45,7 @@ type Message = { id: string; owner?: string } & (
   { type: "hello" } | { type: "context"; value: Context } |
   { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } | { type: "action"; action: Action } |
   { type: "file_saved"; path: string; content: string } |
-  { type: "project_saved"; projectPath: string; project: ProjectManifest } |
+  { type: "project_saved"; projectPath: string; project: ProjectManifest; fileHash?: string | null } |
   { type: "draft"; window: string; path?: string } |
   { type: "save_drafts"; request: string } |
   { type: "drafts_saved"; request: string; window: string; error?: string }
@@ -54,7 +54,7 @@ type Message = { id: string; owner?: string } & (
 /** What the other windows need from this one. */
 export type WindowPeer = {
   fileSaved: (path: string, content: string) => void;
-  projectSaved: (path: string, project: ProjectManifest) => void;
+  projectSaved: (path: string, project: ProjectManifest, fileHash?: string | null) => void;
   /** Rejects when the draft is still unsaved. */
   saveDraft: () => Promise<void>;
 };
@@ -96,7 +96,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
       const id = current.context.project.id;
       // Workspace paths mean the same file in every window, whichever project it shows.
       if (data.type === "file_saved") return current.peer.fileSaved(data.path, data.content);
-      if (data.type === "project_saved") return current.peer.projectSaved(data.projectPath, data.project);
+      if (data.type === "project_saved") return current.peer.projectSaved(data.projectPath, data.project, data.fileHash);
       if (data.owner && owner.current && data.owner !== owner.current) return;
       if (!data.owner && data.id && data.id !== id) return;
       if (detached && !owner.current && data.id !== id) return;
@@ -163,8 +163,8 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
   function fileSaved(path: string, content: string) {
     channel.current?.postMessage({ type: "file_saved", id, path, content });
   }
-  function projectSaved(projectPath: string, project: ProjectManifest) {
-    channel.current?.postMessage({ type: "project_saved", id: project.id, projectPath, project });
+  function projectSaved(projectPath: string, project: ProjectManifest, fileHash?: string | null) {
+    channel.current?.postMessage({ type: "project_saved", id: project.id, projectPath, project, fileHash });
   }
   /** Ask the other windows to save their drafts. Rejects with the first problem. */
   function saveDrafts() {

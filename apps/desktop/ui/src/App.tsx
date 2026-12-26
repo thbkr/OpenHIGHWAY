@@ -34,7 +34,7 @@ import type {
   StageCheckpoint,
   SimProfile,
 } from "./contracts/protocol";
-import { createClient, saveFailure } from "./transport/client";
+import { createClient, projectConflict, saveFailure } from "./transport/client";
 import { topModuleError } from "./hdl";
 import { Config } from "./Config";
 import { Diagnostics, useDiagnostics } from "./Diagnostics";
@@ -342,10 +342,12 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const manifest = useMemo(() => simEdits ? { ...project, ...simEdits } : project, [project, simEdits]);
   const dirty = useMemo(() => signature(snapshot) !== signature(manifest), [snapshot, manifest]);
   // The project file as this window last read or wrote it, to notice changes made elsewhere.
-  const disk = useRef<{ path: string; baseline: Promise<DiskBaseline> } | undefined>(undefined);
+  // Servers without file hashes leave the comparison to this window, which needs the text for it.
+  const disk = useRef<{ path: string; hash?: string | null; baseline?: Promise<DiskBaseline> } | undefined>(undefined);
+  const [fileHash, shareHash] = useState(initial.file_hash);
   const saves = useRef<Promise<unknown>>(Promise.resolve());
   const [diskConflict, askDisk] = useState<{ path: string; settle: (choice: DiskChoice) => void }>();
-  const [externalSave, setExternalSave] = useState<{ path: string; project: ProjectManifest }>();
+  const [externalSave, setExternalSave] = useState<{ path: string; project: ProjectManifest; fileHash?: string | null }>();
   const [imported, markImported] = useState(false);
   const [copyOf, setCopyOf] = useState<string>();
   // Settings from before Restore Settings or Apply Config, for one step back.
@@ -451,11 +453,12 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   const verificationMode = !!flow.verificationLogs;
   const dockLogs = flow.dockLogs;
   const context = useMemo<Context>(() => ({
-    project: manifest, path: projectPath, saved: snapshot, copyOf, imported, runs: flow.runs, review: flow.review, stage,
+    project: manifest, path: projectPath, saved: snapshot, file_hash: isProjectFile(projectPath) ? fileHash : undefined,
+    copyOf, imported, runs: flow.runs, review: flow.review, stage,
     artifact, waveform, active: flow.running, nodes, metrics: flow.metrics, lvsBusy,
     lec: lec.state, physical: physical.state, lvs: verification.lvs?.result,
     lvsNotice: verification.lvs?.notice, lvsCancelling: verification.lvs?.cancelling, cosim: cosim.result,
-  }), [manifest, projectPath, snapshot, copyOf, imported, flow.runs, flow.review, stage, artifact, waveform, flow.running,
+  }), [manifest, projectPath, snapshot, fileHash, copyOf, imported, flow.runs, flow.review, stage, artifact, waveform, flow.running,
     nodes, flow.metrics, lec.state, physical.state, lvsBusy, verification.lvs?.result, verification.lvs?.notice, verification.lvs?.cancelling, cosim.result]);
   const link = usePanelLink(!!detached, context, dockLogs, verificationMode, flow.logsCleared, receive, dispatch,
     sourceDirty ? sourceDoc ?? "a source file" : undefined, {
@@ -465,18 +468,21 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         client.mirrorWorkspaceFile?.(path, content);
         sources.current?.fileSaved(path, content);
       },
-      projectSaved(path, saved) {
+      projectSaved(path, saved, fileHash) {
         client.mirrorWorkspaceFile?.(path, JSON.stringify({ format_version: 1, project: saved }, null, 2) + "\n");
         const { manifest, snapshot, projectPath } = live.current;
         if (path !== projectPath) return;
-        // The main window sends its detached windows the new state itself.
-        if (detached && remote) return trackDisk(path, saved.updated_at);
+        // The main window sends its detached windows the new state itself, together with its hash.
+        if (detached && remote) {
+          if (!fileHash) trackDisk(path, saved.updated_at);
+          return;
+        }
         // Keep the project object when the content is the same, as after a save in one of the detached windows.
-        if (sameProject(saved, manifest)) commit({ ...manifest, updated_at: saved.updated_at }, path);
+        if (sameProject(saved, manifest)) commit({ ...manifest, updated_at: saved.updated_at }, path, fileHash);
         else if (saved.id === manifest.id && sameProject(snapshot, manifest) && !locked) {
-          follow(saved);
+          follow(saved, fileHash);
           notify({ text: "Reloaded " + fileName(path) + ", which was saved in another window." });
-        } else setExternalSave({ path, project: saved });
+        } else setExternalSave({ path, project: saved, fileHash });
       },
       saveDraft: () => new Promise((resolve, reject) => {
         const conflict = () => reject(new Error((sourceDoc ?? "A file") + " changed on disk. Resolve it in its window, then run again."));
@@ -514,21 +520,23 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   useLayoutEffect(() => { latestGuard.current = guard; });
   const guardRun = useCallback<Guard>((label, run, scope) => latestGuard.current(label, run, scope), []);
 
-  function trackDisk(path: string, updated_at: string) {
-    disk.current = isProjectFile(path) ? { path, baseline: client.readWorkspaceFile(path)
+  // The hash always belongs to the version in the snapshot. Any newer version on disk is then a conflict.
+  function trackDisk(path: string, updated_at: string, hash?: string | null) {
+    shareHash(hash);
+    disk.current = isProjectFile(path) ? { path, hash, baseline: hash ? undefined : client.readWorkspaceFile(path)
       .then(file => diskBaseline(updated_at, file.content)).catch(() => diskBaseline(updated_at)) } : undefined;
   }
-  useEffect(() => trackDisk(initial.path, first.updated_at), []);
+  useEffect(() => trackDisk(initial.path, first.updated_at, initial.file_hash), []);
 
   // Keep the project object itself. Replacing it would plan the flow again and reconnect the events.
-  function commit(saved: ProjectManifest, path: string) {
+  function commit(saved: ProjectManifest, path: string, fileHash?: string | null) {
     const copied = saved.id !== live.current.project.id;
     freshness.refresh();
     live.current = { ...live.current, snapshot: saved, projectPath: path };
     setSnapshot(saved);
     setSimEdits(prev => ({ ...prev, updated_at: saved.updated_at }));
     remember(saved, path);
-    trackDisk(path, saved.updated_at);
+    trackDisk(path, saved.updated_at, fileHash);
     setExternalSave(undefined);
     markImported(false);
     if (copied) continueAs(saved);
@@ -554,13 +562,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   }
 
   // Take over the project file without closing tabs or source files.
-  function follow(saved: ProjectManifest) {
+  function follow(saved: ProjectManifest, fileHash?: string | null) {
     if (!sameTarget(saved, live.current.project)) setLayoutTarget({});
     adopt(saved);
     live.current = { ...live.current, project: saved, manifest: saved, snapshot: saved };
     setSnapshot(saved);
     remember(saved, live.current.projectPath);
-    trackDisk(live.current.projectPath, saved.updated_at);
+    trackDisk(live.current.projectPath, saved.updated_at, fileHash);
     setExternalSave(undefined);
     undoSettings(undefined);
     freshness.refresh();
@@ -568,19 +576,24 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
 
   async function reloadProject() {
     const opened = await client.openProject(live.current.projectPath);
-    if (opened.project.id === live.current.project.id && backends.some(b => b.id === opened.project.backend_id)) follow(opened.project);
-    else if (!sourceDirty || window.confirm("The project file now holds another project. Discard unsaved source changes and open it?"))
+    if (opened.project.id === live.current.project.id && backends.some(b => b.id === opened.project.backend_id)) {
+      follow(opened.project, opened.file_hash);
+      // The main window still has the settings that this replaced, and would send them back.
+      if (detached && remote) link.send({ type: "reloaded", project: opened.project, path: opened.path, fileHash: opened.file_hash });
+    } else if (!sourceDirty || window.confirm("The project file now holds another project. Discard unsaved source changes and open it?"))
       loadProject(opened);
   }
 
-  // Another window or a git pull may have changed the project file since it was read.
-  async function settleDisk(path: string): Promise<DiskChoice> {
-    if (disk.current?.path !== path) return "overwrite";
-    let text;
+  // Compares the project file here if the server did not send a hash that it can check during the save.
+  async function changedSinceRead(path: string) {
+    if (disk.current?.path !== path || !disk.current.baseline) return false;
     // A missing file is written again. The save itself reports a file that cannot be reached.
-    try { text = (await client.readWorkspaceFile(path)).content; }
-    catch { return "overwrite"; }
-    if (!changedOnDisk(await disk.current.baseline, text)) return "overwrite";
+    try { return changedOnDisk(await disk.current.baseline, (await client.readWorkspaceFile(path)).content); }
+    catch { return false; }
+  }
+
+  // Another window or a git pull has changed the project file since it was read.
+  async function settleDisk(path: string): Promise<DiskChoice> {
     const choice = await new Promise<DiskChoice>(settle => askDisk({ path, settle }));
     askDisk(undefined);
     if (choice === "reload") await reloadProject();
@@ -597,18 +610,30 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   async function write({ path = live.current.projectPath, value = live.current.manifest, as = false }: Save) {
     const bound = live.current.projectPath;
     if (path === bound) as = false;
-    const choice = as ? "overwrite" : await settleDisk(path);
-    if (choice !== "overwrite") return choice;
     // The first save of a new project is not a copy, so it keeps the runs made so far.
     const copy = as && (!!bound || imported);
     if (copy) value = { ...value, id: newProjectId(value.name) };
+    let conflict = !as && await changedSinceRead(path);
     let response;
-    try { response = await (as ? client.saveProjectAs(path, value) : client.saveProject(path, value)); }
-    catch (e) { throw new Error(saveFailure(e)); }
+    for (;;) {
+      if (conflict) {
+        const choice = await settleDisk(path);
+        if (choice !== "overwrite") return choice;
+      }
+      // Only the user's choice to overwrite the disk leaves out the hash.
+      const expected = conflict || disk.current?.path !== path ? undefined : disk.current.hash;
+      try {
+        response = await (as ? client.saveProjectAs(path, value) : client.saveProject(path, value, expected));
+        break;
+      } catch (e) {
+        if (!projectConflict(e)) throw new Error(saveFailure(e));
+        conflict = true;
+      }
+    }
     const saved = { ...value, updated_at: response.updated_at };
-    commit(saved, response.path);
-    if (detached && remote) link.send({ type: "saved", project: saved, path: response.path });
-    link.projectSaved(response.path, saved);
+    commit(saved, response.path, response.file_hash);
+    if (detached && remote) link.send({ type: "saved", project: saved, path: response.path, fileHash: response.file_hash });
+    link.projectSaved(response.path, saved, response.file_hash);
     return copy ? "copied" : "saved";
   }
 
@@ -732,16 +757,23 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     }
   }
   function receive(value: Context) {
-    if (value.project.id !== project.id && value.copyOf === project.id) commit(value.saved, value.path);
+    // The main window sent this before it heard of a save or reload made here. Its settings are the older ones.
+    const behind = !!value.file_hash && value.file_hash === remote?.file_hash && value.path === disk.current?.path &&
+      value.file_hash !== disk.current.hash;
+    if (value.project.id !== project.id && value.copyOf === project.id) commit(value.saved, value.path, value.file_hash);
     if (value.project.id !== live.current.project.id) {
       if (sourceDirty && !confirmSwitch()) return;
       loadProject(value);
     } else {
       if (value.path !== projectPath) bind(value.path);
-      if (JSON.stringify(value.project) !== JSON.stringify(manifest)) adopt(value.project);
+      if (!behind && JSON.stringify(value.project) !== JSON.stringify(manifest)) adopt(value.project);
       if (JSON.stringify(value.runs) !== JSON.stringify(flow.runs)) flow.setHistory(value.runs);
     }
-    setSnapshot(value.saved);
+    if (!behind) {
+      setSnapshot(value.saved);
+      if (value.file_hash && (value.file_hash !== disk.current?.hash || value.path !== disk.current.path))
+        trackDisk(value.path, value.saved.updated_at, value.file_hash);
+    }
     markImported(!!value.imported);
     setCopyOf(value.copyOf);
     setRemote(value);
@@ -778,7 +810,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           change(action.project);
         }
         break;
-      case "saved": commit(action.project, action.path); break;
+      case "saved": commit(action.project, action.path, action.fileHash); break;
+      case "reloaded": follow(action.project, action.fileHash); break;
       case "review": selectRun(action.id); break;
       case "lec": runLec(action.stage); break;
       case "physical": if (!locked || action.command.kind === "cancel") void physical.run(action.command); break;
@@ -903,7 +936,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     await persist({ value: { ...snapshot, sim_profiles } });
   }
 
-  function loadProject({ project: next, path, runs }: OpenedProject) {
+  function loadProject({ project: next, path, runs, file_hash }: OpenedProject) {
     if (!backends.some((b) => b.id === next.backend_id)) throw new Error("Unsupported project backend.");
     setTargets({});
     setFocusField(undefined);
@@ -911,7 +944,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     setCompareSync(false);
     live.current = { project: next, manifest: next, snapshot: next, projectPath: path };
     remember(next, path);
-    trackDisk(path, next.updated_at);
+    trackDisk(path, next.updated_at, file_hash);
     setExternalSave(undefined);
     markImported(false);
     setCopyOf(undefined);
@@ -1361,7 +1394,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             // The next save replaces this version, so it no longer counts as an unseen change.
             live.current = { ...live.current, snapshot: externalSave.project };
             setSnapshot(externalSave.project);
-            trackDisk(externalSave.path, externalSave.project.updated_at);
+            trackDisk(externalSave.path, externalSave.project.updated_at, externalSave.fileHash);
             setExternalSave(undefined);
           }} />}
         {undoable && <SettingsUndo source={undoable.source} edited={signature([project.pdk, project.config]) !== undoable.after}
