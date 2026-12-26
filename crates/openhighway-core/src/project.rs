@@ -50,6 +50,9 @@ pub struct ProjectManifest {
     pub target: ExecutionTargetConfig,
     /// Backend-specific typed configuration values (transformed into config.mk / config.json / spice deck).
     pub config: ConfigValues,
+    /// Per-backend saved configuration values persisted in `.ohw` so switching backends (e.g. ORFS ↔ SPICE in mixed-signal projects) never loses settings (`#127`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub backend_configs: BTreeMap<String, ConfigValues>,
     /// Optional external analog/hard macros integrated into a mixed-signal top-level design.
     pub macros: Vec<MacroReference>,
     /// Optional interactive macro & IO pin floorplan configuration persisted in `.ohw`.

@@ -817,6 +817,7 @@ impl ProjectStore {
             sim_profiles: vec![],
             target,
             config: configuration(request, clock_port, sdc)?,
+            backend_configs: Default::default(),
             macros: findings
                 .macros
                 .iter()

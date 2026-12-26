@@ -71,6 +71,7 @@ impl Workspace {
                 tool_root: Some(self.0.join("tools").to_str().unwrap().into()),
             },
             config: BTreeMap::new(),
+            backend_configs: Default::default(),
             macros: vec![],
             floorplan: None,
             analog_setup: None,

@@ -114,6 +114,7 @@ export interface ProjectManifest {
   sim_profiles?: SimProfile[];
   target: ExecutionTargetConfig;
   config: Record<string, unknown>;
+  backend_configs?: Record<string, Record<string, unknown>>;
   macros: MacroReference[];
   floorplan?: FloorplanPlan | null;
   analog_setup?: AnalogSetupConfig | null;

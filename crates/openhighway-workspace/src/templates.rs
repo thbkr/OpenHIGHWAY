@@ -161,6 +161,7 @@ pub(crate) fn create(
             mounts: vec![],
         },
         config,
+        backend_configs: Default::default(),
         macros: vec![],
         floorplan: None,
         analog_setup: None,

@@ -36,6 +36,7 @@ fn sample_project() -> ProjectManifest {
             ("vdd_v".into(), json!("1.8")),
             ("corners".into(), json!("tt_25c,ss_125c,ff_m40c")),
         ]),
+        backend_configs: Default::default(),
         macros: vec![],
         floorplan: None,
         analog_setup: None,

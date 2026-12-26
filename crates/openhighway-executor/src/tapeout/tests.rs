@@ -74,6 +74,7 @@ impl Fixture {
             sim_profiles: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::from([("custom_sdc_file".into(), "rtl/dut.sdc".into())]),
+            backend_configs: Default::default(),
             macros: vec![],
             floorplan: None,
             analog_setup: None,

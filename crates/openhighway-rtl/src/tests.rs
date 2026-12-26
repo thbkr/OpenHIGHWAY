@@ -560,6 +560,7 @@ fn project(backend_id: &str, sources: &[&str], config: Value) -> ProjectManifest
         sim_profiles: vec![],
         target: ExecutionTargetConfig::Local { tool_root: None },
         config,
+        backend_configs: Default::default(),
         macros: vec![],
         floorplan: None,
         analog_setup: None,

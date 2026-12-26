@@ -154,6 +154,7 @@ fn request(simulator: RtlSimulator) -> RtlSimRequest {
             sim_profiles: vec![],
             target: ExecutionTargetConfig::Local { tool_root: None },
             config: BTreeMap::new(),
+            backend_configs: Default::default(),
             macros: vec![],
             floorplan: None,
             analog_setup: None,

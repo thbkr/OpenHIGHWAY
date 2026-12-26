@@ -426,6 +426,7 @@ async fn orfs_flow_on_a_real_server() {
         config: BTreeMap::from([("flow_home".into(), "lab/fake-orfs".into())]),
         target,
         domain: DesignDomain::Digital,
+        backend_configs: Default::default(),
         macros: vec![],
         floorplan: None,
         analog_setup: None,

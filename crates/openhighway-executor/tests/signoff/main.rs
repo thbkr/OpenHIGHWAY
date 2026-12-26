@@ -116,6 +116,7 @@ impl Workspace {
                 ("clock_port".into(), "clk".into()),
                 ("clock_period_ns".into(), 10.0.into()),
             ]),
+            backend_configs: Default::default(),
             macros: vec![],
             floorplan: None,
             analog_setup: None,

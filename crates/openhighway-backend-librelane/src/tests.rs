@@ -29,6 +29,7 @@ fn sample_project() -> ProjectManifest {
             ("CLOCK_PORT".into(), json!("clk")),
             ("CLOCK_PERIOD".into(), json!("10")),
         ]),
+        backend_configs: Default::default(),
         macros: vec![],
         floorplan: None,
         analog_setup: None,
