@@ -67,7 +67,7 @@ pub fn append_run(workspace_root: &Path, record: &RunRecord) -> Result<()> {
     atomic::write_path(&path, &serde_json::to_vec(&kept)?)?;
     for run in runs {
         // Nobody can open it any more. If it cannot be deleted, it only takes up space.
-        if run.layout_snapshot_path.is_some() {
+        if run.layout_snapshot_path.is_some() || run.report_snapshot_path.is_some() {
             let _ = delete_snapshot(workspace_root, &record.project_id, &run.run_id);
         }
     }

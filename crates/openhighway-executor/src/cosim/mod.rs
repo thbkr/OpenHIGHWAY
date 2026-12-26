@@ -23,7 +23,7 @@ use crate::post_layout::{self, extracted_netlist};
 use crate::run::blocking;
 use crate::schematic::{FIND_XSCHEMRC, drawings, missing_symbols};
 use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
-use crate::spice::subcircuits;
+use crate::spice::{analog_top, subcircuits};
 use crate::{DeviceModels, ExecutableBackend, RtlOptions};
 
 mod bridge;
@@ -785,7 +785,7 @@ impl Cosim {
             dir: self.dir.clone(),
             models: self.models.clone(),
             load: self.load,
-            top: self.request.project.top_module.clone(),
+            top: analog_top(&self.request.project).into(),
             analog: self.analog.clone(),
             extracted: self.extracted.clone(),
         };

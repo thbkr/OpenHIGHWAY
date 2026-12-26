@@ -103,9 +103,10 @@ pub(crate) fn latest(work: &Path) -> Result<Option<(SystemTime, PathBuf, String)
     Ok(latest)
 }
 
-pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
+/// The latest reports of the stages that `is_wanted` accepts.
+pub(crate) fn find(work: &Path, is_wanted: &dyn Fn(&str) -> bool) -> Result<Option<Found>> {
     Ok(latest(work)?.map(|(modified, dir, platform)| {
-        let (report, paths) = read_report(&dir, &platform);
+        let (report, paths) = read_report(&dir, &platform, is_wanted);
         Found {
             modified,
             report,
@@ -131,7 +132,11 @@ pub(crate) fn key_reports(work: &Path, nodes: &[String]) -> Result<Vec<PathBuf>>
     Ok(names.into_iter().map(|name| dir.join(name)).collect())
 }
 
-fn read_report(dir: &Path, platform: &str) -> (DesignReport, Vec<CriticalPath>) {
+fn read_report(
+    dir: &Path,
+    platform: &str,
+    is_wanted: &dyn Fn(&str) -> bool,
+) -> (DesignReport, Vec<CriticalPath>) {
     let mut report = DesignReport {
         backend_id: "orfs".into(),
         ..DesignReport::default()
@@ -139,7 +144,7 @@ fn read_report(dir: &Path, platform: &str) -> (DesignReport, Vec<CriticalPath>) 
     // Reports older than those of an earlier stage are left from a previous run.
     let mut newest = SystemTime::UNIX_EPOCH;
     let mut current = None;
-    for (stage, files) in STAGES {
+    for (stage, files) in STAGES.into_iter().filter(|(stage, _)| is_wanted(stage)) {
         let time = files.iter().filter_map(|f| modified(&dir.join(f))).max();
         if let Some(time) = time.filter(|time| *time >= newest) {
             newest = time;

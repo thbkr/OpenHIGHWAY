@@ -4,7 +4,7 @@ use openhighway_core::{Result, StageCheckpoint};
 use serde::Deserialize;
 use std::fs::Metadata;
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use crate::work_dir;
@@ -63,7 +63,9 @@ struct LibreLaneProgress {
     stages: Vec<StageCheckpoint>,
 }
 
-/// Layouts of a project by stage, in the order of the flow. Stages without any are left out.
+/// Layouts of a project by stage, in the order of the flow. Stages without any are left out. Only looks
+/// into the run directory of the project, so one that has never run has none, whatever other projects
+/// left in the workspace.
 pub fn stage_checkpoints(workspace_root: &Path, project_id: &str) -> Result<Vec<StageCheckpoint>> {
     let work = PathBuf::from(work_dir(project_id));
     let search = Search { workspace_root };
@@ -76,7 +78,8 @@ pub fn stage_checkpoints(workspace_root: &Path, project_id: &str) -> Result<Vec<
         && let Ok(progress) = serde_json::from_slice::<LibreLaneProgress>(&progress)
     {
         let stages = progress.stages.into_iter();
-        return Ok(stages.filter_map(|stage| search.existing(stage)).collect());
+        let stages = stages.filter_map(|stage| search.existing(&work, stage));
+        return Ok(stages.collect());
     }
     match orfs {
         Some((_, checkpoints)) => Ok(checkpoints),
@@ -92,10 +95,18 @@ struct Search<'a> {
 type Found = (PathBuf, Metadata);
 
 impl Search<'_> {
-    /// Leaves out files that are gone, or that are still on a remote server.
-    fn existing(&self, stage: StageCheckpoint) -> Option<StageCheckpoint> {
+    /// Leaves out files that are gone, or that are still on a remote server. So are those outside of the
+    /// run directory `work`, which belong to something else.
+    fn existing(&self, work: &Path, stage: StageCheckpoint) -> Option<StageCheckpoint> {
+        let is_own = |path: &str| {
+            let path = Path::new(path);
+            path.starts_with(work) && !path.components().any(|c| c == Component::ParentDir)
+        };
         let existing = |path: Option<String>| {
             path.filter(|path| {
+                if !is_own(path) {
+                    return false;
+                }
                 let metadata = self.workspace_root.join(path).metadata();
                 metadata.is_ok_and(|m| m.is_file() && m.len() > 0)
             })

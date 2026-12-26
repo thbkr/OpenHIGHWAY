@@ -12,6 +12,7 @@ use crate::live_log::LiveLog;
 use crate::lvs::{MAGIC, WRITABLE_DIR, is_noise};
 use crate::pdk::{foundry_name, pdk_names};
 use crate::script::{self, Finished, IMAGES, Progress, Script, TOOL_MISSING};
+use crate::spice::analog_top;
 
 mod jobs;
 mod package;
@@ -59,10 +60,10 @@ struct Layout {
     dir: String,
 }
 
-/// The configured name of the circuit, or that of the project.
+/// The given name of the circuit, or that of the project.
 fn cell_name<'a>(project: &'a ProjectManifest, given: Option<&'a str>) -> &'a str {
     let given = given.map(str::trim).filter(|name| !name.is_empty());
-    given.unwrap_or(project.top_module.trim())
+    given.unwrap_or(analog_top(project))
 }
 
 fn is_supported(project: &ProjectManifest) -> bool {

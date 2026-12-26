@@ -581,6 +581,50 @@ fn finds_the_checkpoints_of_both_digital_flows() {
 }
 
 #[test]
+fn projects_only_have_checkpoints_of_their_own() {
+    let fixture = Fixture::new();
+    let sibling = ".openhighway-work/blinky";
+    for path in [
+        "results/sky130hd/blinky/base/2_floorplan.def",
+        "results/sky130hd/blinky/base/6_final.gds",
+        "runs/openhighway/final/gds/blinky.gds",
+    ] {
+        fixture.put(&format!("{sibling}/{path}"), "x");
+    }
+    fixture.put("blinky/outputs/run-1/blinky.gds", "x");
+    let find = |id: &str| stage_checkpoints(&fixture.root, id).unwrap();
+    assert_eq!(find("blinky").len(), 2);
+    // They have never run, whether they have a run directory or not.
+    std::fs::create_dir_all(fixture.root.join(".openhighway-work/fresh")).unwrap();
+    for id in ["fresh", "blink", "blinky2", "", ".", "..", "../blinky"] {
+        assert!(find(id).is_empty(), "{id}");
+    }
+
+    // Copied from the run directory of the other one.
+    let layout = |path: &str| {
+        format!(
+            r#"{{ "inputs": [], "stages": [
+                {{ "node_id": "floorplan", "label": "Floorplan", "def_path": "{path}" }}
+            ] }}"#
+        )
+    };
+    let own = ".openhighway-work/fresh/runs/openhighway/13-openroad-floorplan/top.def";
+    fixture.put(own, "x");
+    let foreign = format!("{sibling}/results/sky130hd/blinky/base/2_floorplan.def");
+    let around = format!(".openhighway-work/fresh/../../{foreign}");
+    let absolute = fixture.root.join(&foreign);
+    for (path, count) in [
+        (own, 1),
+        (&foreign, 0),
+        (&around, 0),
+        (absolute.to_str().unwrap(), 0),
+    ] {
+        fixture.put(".openhighway-work/fresh/stages.json", &layout(path));
+        assert_eq!(find("fresh").len(), count, "{path}");
+    }
+}
+
+#[test]
 fn sweeps_are_replaced_while_they_run() {
     let fixture = Fixture::new();
     let sweep = |id: &str, completed| openhighway_core::SweepRecord {

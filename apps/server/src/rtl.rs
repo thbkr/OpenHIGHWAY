@@ -10,7 +10,7 @@ use axum::{
 use openhighway_core::{
     ImportFilelistRequest, ImportFilesRequest, PreflightRequest, RtlScanRequest,
 };
-use openhighway_reports::design_report;
+use openhighway_reports::run_report;
 use openhighway_rtl::{import_filelist, scan};
 use openhighway_workspace::{FingerprintRequest, fingerprint_now, reveal};
 use serde::Deserialize;
@@ -32,10 +32,20 @@ pub(crate) fn routes() -> Router<Arc<AppState>> {
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
 }
 
-/// Empty as long as there are no results.
-async fn get_design_report(State(state): Shared, Path(project_id): Path<String>) -> Response {
+#[derive(Deserialize)]
+struct ReportQuery {
+    #[serde(default, alias = "runId")]
+    run_id: Option<String>,
+}
+
+/// The report that was kept of a run, or the latest one. Empty as long as there are no results.
+async fn get_design_report(
+    State(state): Shared,
+    Path(project_id): Path<String>,
+    Query(query): Query<ReportQuery>,
+) -> Response {
     with_projects(state, move |p| {
-        design_report(&p.workspace_root(), &project_id)
+        run_report(&p.workspace_root(), &project_id, query.run_id.as_deref())
     })
     .await
 }

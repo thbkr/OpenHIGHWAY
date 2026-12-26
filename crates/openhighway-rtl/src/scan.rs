@@ -19,7 +19,8 @@ pub(crate) fn is_rtl(path: &str) -> bool {
 }
 
 /// Finds the design files, testbenches and the top module below some paths, or in the whole
-/// workspace if there are none.
+/// workspace if there are none. A directory without RTL gives an empty report: nothing outside of the
+/// paths is looked at.
 pub fn scan(workspace: &Workspace, request: &RtlScanRequest) -> Result<RtlScanReport> {
     let given = request.paths.iter().map(|p| p.trim());
     let mut given: Vec<&str> = given.filter(|p| !p.is_empty()).collect();

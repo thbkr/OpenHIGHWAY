@@ -1,15 +1,16 @@
 //! Shows the output of a simulation, LVS or the like while it runs, and keeps it.
 
 use chrono::Utc;
-use openhighway_core::{LogLine, LogSeverity};
+use openhighway_core::{LogLine, LogSeverity, Result};
 use openhighway_workspace::RunLog;
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use crate::events::EventHub;
 use crate::manager::new_id;
+use crate::run::blocking;
 
 /// Simulations may print without end. Clients get this much at most, and the log files as well.
 const MAX_SHOWN_LINES: u64 = 50_000;
@@ -80,6 +81,27 @@ impl LiveLog {
             node_id: Some(self.node.into()),
             severity,
             text: format!("{}{text}", self.label),
+        }
+    }
+
+    /// Keeps a result, so that it is there after a restart. The work itself is done, so problems are only
+    /// shown.
+    pub(crate) async fn keep<T: Clone + Send + 'static>(
+        &mut self,
+        workspace_root: &Path,
+        project_id: &str,
+        result: &T,
+        save: fn(&Path, &str, &T) -> Result<()>,
+    ) {
+        let (root, id, result) = (
+            workspace_root.into(),
+            project_id.to_string(),
+            result.clone(),
+        );
+        let saved = blocking(move || save(PathBuf::as_path(&root), &id, &result));
+        if let Err(e) = saved.await {
+            let text = format!("The result could not be saved: {e}");
+            self.add(vec![(LogSeverity::Warning, text)]).await;
         }
     }
 

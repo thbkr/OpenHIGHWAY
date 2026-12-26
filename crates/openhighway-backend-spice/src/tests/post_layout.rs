@@ -81,6 +81,7 @@ async fn the_layout_takes_the_place_of_the_schematic() {
     let done = run(&ws, project.clone()).await;
     assert!(done.record.succeeded);
     assert_eq!(done.record.metrics.extra[SIM_VIEW_KEY], "post_layout_pex");
+    assert_eq!(done.record.sim_view, Some(AnalogSimView::PostLayoutPex));
     assert!(done.has_log(&format!("parasitics of its layout from {PEX}")));
 
     let extracted = ws.read(EXTRACTED);

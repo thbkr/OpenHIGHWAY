@@ -2,8 +2,9 @@
 
 use chrono::Utc;
 use openhighway_core::{
-    CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig, MacroReference,
-    OHW_EXTENSION, OpenedProject, ProjectFileEnvelope, ProjectManifest, Result, RtlScanReport,
+    AnalogSetupConfig, CoreError, CreateProjectRequest, DesignDomain, ExecutionTargetConfig,
+    MacroReference, OHW_EXTENSION, OpenedProject, ProjectFileEnvelope, ProjectManifest, Result,
+    RtlScanReport,
 };
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -13,7 +14,7 @@ use std::path::{Component, Path, PathBuf};
 use crate::files::{CLOSED_DIRS, Workspace, failed};
 use crate::import::{Copied, Plan, Planned, copy, resolve, resolve_absolute, same_content};
 use crate::logs::LOGS_DIR;
-use crate::macros::{self, find_macros, is_lef, is_macro_file};
+use crate::macros::{self, find_macros, is_layout, is_lef, is_macro_file};
 use crate::outputs::OUTPUTS_DIR;
 use crate::paths::{
     has_extension, is_circuit, is_legacy, is_plain_path, is_verilog, is_verilog_header, portable,
@@ -235,7 +236,7 @@ fn collect(store: &ProjectStore, request: &CreateProjectRequest) -> Result<Vec<I
         DesignDomain::MixedSignal => |name| is_rtl(name) || is_circuit(name),
     };
     let is_relevant: fn(&str) -> bool = match request.domain {
-        DesignDomain::Analog => |name| is_circuit(name) || is_constraint(name),
+        DesignDomain::Analog => |name| is_circuit(name) || is_constraint(name) || is_layout(name),
         DesignDomain::Digital => |name| is_rtl(name) || is_constraint(name) || is_macro_file(name),
         DesignDomain::MixedSignal => {
             |name| is_rtl(name) || is_circuit(name) || is_constraint(name) || is_macro_file(name)
@@ -307,8 +308,9 @@ fn keep(imports: &mut Vec<Import>, texts: &mut Vec<String>, kept: &[bool]) {
     texts.retain(|_| *keep.next().expect("one for each"));
 }
 
-/// Finds the hard macros that the design uses, and drops the files of all others. A directory may have a
-/// whole library of memories. Those that the user has chosen by themselves count as well.
+/// Finds the hard macros that the design uses. Those that the user has chosen by themselves count as well.
+/// Layouts are never dropped, and neither are the other views of macros that have one. What else is not
+/// used is: a directory may have whole libraries of cells.
 fn examine_macros(imports: &mut Vec<Import>, texts: &mut Vec<String>) -> Vec<macros::Found> {
     let files: Vec<(&str, &str)> = imports
         .iter()
@@ -319,6 +321,9 @@ fn examine_macros(imports: &mut Vec<Import>, texts: &mut Vec<String>) -> Vec<mac
         })
         .collect();
     let mut found = find_macros(&files);
+    let views = |m: &macros::Found| [Some(m.lef), m.gds, m.lib];
+    let with_layout = found.iter().filter(|m| m.gds.is_some());
+    let mut needed: HashSet<usize> = with_layout.flat_map(views).flatten().collect();
     let mut rtl = imports.iter().zip(texts.iter());
     let rtl: Vec<&String> = rtl
         .by_ref()
@@ -330,14 +335,16 @@ fn examine_macros(imports: &mut Vec<Import>, texts: &mut Vec<String>) -> Vec<mac
             || imports[found.lef].is_chosen
             || rtl.iter().any(|text| mentions(text, &found.name))
     });
-    let is_used = |i: usize| {
-        let mut found = found.iter();
-        found.any(|m| m.lef == i || m.gds == Some(i) || m.lib == Some(i))
-    };
+    needed.extend(found.iter().flat_map(views).flatten());
     let kept: Vec<bool> = imports
         .iter()
         .enumerate()
-        .map(|(i, import)| import.folder != Folder::Macros || import.is_chosen || is_used(i))
+        .map(|(i, import)| {
+            import.folder != Folder::Macros
+                || import.is_chosen
+                || is_layout(&import.inner)
+                || needed.contains(&i)
+        })
         .collect();
     // Positions among those that are left
     let position = |i: usize| kept[..i].iter().filter(|kept| **kept).count();
@@ -685,6 +692,21 @@ fn place(
     }
 }
 
+/// The layout to check and extract, if there is only one. None for digital projects, whose layouts are
+/// those of hard macros.
+fn analog_setup(imports: &[Import], domain: DesignDomain) -> Option<AnalogSetupConfig> {
+    let mut layouts = imports.iter().filter(|import| is_layout(&import.inner));
+    match (domain, layouts.next(), layouts.next()) {
+        (DesignDomain::Analog | DesignDomain::MixedSignal, Some(only), None) => {
+            Some(AnalogSetupConfig {
+                layout_path: Some(only.path.clone()),
+                ..AnalogSetupConfig::default()
+            })
+        }
+        _ => None,
+    }
+}
+
 fn configuration(
     request: &CreateProjectRequest,
     clock_port: Option<String>,
@@ -801,7 +823,7 @@ impl ProjectStore {
                 .map(|m| reference(m, &imports))
                 .collect(),
             floorplan: None,
-            analog_setup: None,
+            analog_setup: analog_setup(&imports, request.domain),
             cosim_setup: None,
             created_at: now,
             updated_at: now,

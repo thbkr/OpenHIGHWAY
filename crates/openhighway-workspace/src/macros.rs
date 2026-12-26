@@ -7,7 +7,12 @@ use crate::paths::has_extension;
 
 /// Views of hard macros: outlines, layouts and timing.
 pub(crate) fn is_macro_file(path: &str) -> bool {
-    is_lef(path) || has_extension(path, &["gds", "lib"])
+    is_lef(path) || is_layout(path) || has_extension(path, &["lib"])
+}
+
+/// Layouts, also those that are still being drawn with Magic.
+pub(crate) fn is_layout(path: &str) -> bool {
+    has_extension(path, &["gds", "mag"])
 }
 
 pub(crate) fn is_lef(path: &str) -> bool {

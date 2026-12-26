@@ -36,6 +36,7 @@ pub mod spice;
 mod svg;
 mod sweep;
 mod tapeout;
+mod testbench_output;
 mod trr;
 
 pub use backend::{

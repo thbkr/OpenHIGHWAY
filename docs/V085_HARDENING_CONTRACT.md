@@ -163,3 +163,43 @@ Branch from latest `origin/main` right after Batch 1 merges. Strict ownership: `
 - **Backend (`Claude`):** `RUSTFLAGS="-D warnings" cargo test --workspace` + `RUSTFLAGS="-D warnings" cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` + live verification (project-scoped checkpoints, `FAIL:` sim detection, per-run `report.json` + `?run_id=`, misspelled spec suggestion + `failed_specs`, fixed-VDD `corner.warnings`, SPICE diagnostic rules, `.gds` folder import, persisted `get_analog_verify` & `get_mixed_signal_cosim`).
 - **Frontend (`Batch 1` & `Batch 2`):** `npm run typecheck`, `npm run build` (ZERO Vite chunk-size warnings!), all existing + new Node tests, all existing + new Chromium regression suites (0px overflow at `1366×768` & `1440×900` & desktop/split/detached, 0 extra Layout renders for Ruler/Heatmap/Inspect, pan/zoom reprojection preserved).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be strictly in **English**.
+
+---
+
+## 5. Backend Notes
+
+What section 1 does not tell, and where the tools needed something else than planned. Checked with ORFS in `openroad/orfs`, and with ngspice, Xschem, Magic, Netgen, Icarus Verilog and Verilator in `hpretl/iic-osic-tools`.
+
+### 5.1 Projects and imports (§1.1)
+- **Checkpoints** come only from the run directory of the project. One that has never run has none. Paths that point out of that directory are left out as well.
+- **`scan_rtl`** already kept to the directory that is asked for. Without one, it still scans the whole workspace, so that a project-scoped scan has to send its directory.
+- **Layouts:** all `.gds` and `.mag` files of an imported folder are kept, in `macros/` for digital and mixed-signal projects, and in `sources/analog/` for analog ones. LEF and Liberty files next to a layout come along as the views of that macro.
+- `analog_setup.layout_path` is only set if there is **exactly one** layout. With several, the user has to choose.
+
+### 5.2 Simulations and reports (§1.2)
+- **Failures of testbenches (`#73`):** the first line that reports one is in `RtlSimResult.error`, as `the testbench reported an error: FAIL: ...`. These forms count: `FAIL: ...` and `ERROR: ...`, also after the time or the name of a module, `[FAIL]`, `*** FAIL`, a line that is only `FAIL`, and `TEST`, `ASSERTION` or `SIMULATION FAILED`. Summaries without failures do not, such as `FAILED: 0 of 12 tests`, `PASS/FAIL: 12/0` or `0 of 5 tests failed`.
+- **Not recognized**, since they can mean something else: counters such as `Errors: 3` or `FAIL_COUNT = 3`, and `UVM_ERROR`. A testbench that only prints these should use `$error` or `$fatal`.
+- **Report of a run (`#75`):** `report.json` has the stages that the run has reached, including one that failed. If a run ends before the first report, `report_snapshot_path` is empty.
+- `?run_id=` of a run without a snapshot, such as one from before this version, returns the latest report. An invalid ID is a `400`. `?runId=` works, too, and so do both spellings in the Tauri command.
+- `openhighway report project.json --run <run_id>` prints the report of a run.
+- Snapshots of reports are deleted together with those of layouts.
+
+### 5.3 Specifications (§1.3, `#84`, `#85`)
+- The issue has the code `unknown_spec`, with a Quick Fix that renames the specification if there is a similar name. It is an **error** if there is one, or if all netlists could be read. It is a **warning** if something else may still measure it: a schematic, whose symbols can bring measurements, or an included file that is not in the workspace.
+- Names that a netlist or schematic gives a value with `.meas`, `print`, `let` or `echo` count as known, so that own testbenches keep working.
+- Forms of `failed_specs`: `dc_gain_db: 52.1 < 60`, `power_mw: 2 > 1.5`, `gian_db: not measured (did you mean dc_gain_db?)`, `phase_margin_deg: not measured`, and `slew: the measurement failed` for a measurement without a limit. If the simulation itself fails, its problem comes first.
+
+### 5.4 Fixed supplies (`#87`)
+- The warning is `Fixed 1.8V supply ignored corner VDD (1.62V)`, and only corners whose supply differs have it. `passed` is still about the specifications, so a corner can have passed **and** have warnings. The log says how many corners that are.
+- The supply counts as fixed if a source connects a node with the name of a supply to the ground, and nothing in the circuit uses the `VDD` parameter of the corner. If its value cannot be told, because it is an expression for example, it is taken as the nominal supply, and the warning is `Fixed supply ignored corner VDD (1.62V)`.
+
+### 5.5 Circuit to simulate (`#88`)
+- **Order:** `analog_setup.top_cell`, `project.top_module`, and then the only subcircuit or schematic that no other one uses. The log says so if it was found in the last way. A `top_cell` that does not exist is an error, and never replaced by another circuit.
+- If it is not clear, Preflight has an `invalid_config` error that lists the names, and `POST /api/flow/run` is refused with a `400`.
+- Netlists that are complete testbenches need no top cell. The top module may be empty, as in new analog projects.
+- `top_cell` is also the default cell of DRC, LVS, parasitic extraction and co-simulation.
+
+### 5.6 Diagnostics and results (`#86`, `#97`, `#98`, `#101`)
+- **Rules:** `spice.missing_subcircuit`, `spice.subcircuit_ports`, `spice.unbalanced_subcircuit`, `spice.syntax_error`, `spice.convergence_or_model`, `spice.nothing_to_simulate`, `spice.unmeasured_spec` and `spice.spec_not_met`.
+- **`sim_view`** is empty for runs without a SPICE simulation.
+- **Latest DRC, LVS and co-simulation:** both endpoints return `null` as long as there is no result. Failed co-simulations are kept, too. Cancelled ones, and requests that were refused, leave the previous result as it is. If a file of a result was deleted, its path is `null`.

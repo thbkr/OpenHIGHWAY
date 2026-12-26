@@ -4,6 +4,7 @@ use openhighway_core::{
     AnalogPexRequest, AnalogPexResult, AnalogVerifyRequest, AnalogVerifyResult, CancelLvsResponse,
     CoreError, LogSeverity, PackageAnalogMacroRequest, PackageAnalogMacroResponse, Result,
 };
+use openhighway_workspace::save_analog_verify;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 
@@ -111,8 +112,14 @@ impl RunManager {
         let cancel = self.stopping.child_token();
         let _claim = self.claim_layout(&self.analog.verifying, &project_id, &cancel)?;
         let hub = Arc::clone(&self.hub);
-        let mut log = LiveLog::create(verify::NODE, hub, &project_id, root).await;
+        let mut log = LiveLog::create(verify::NODE, hub, &project_id, root.clone()).await;
         let result = verification.run(&cancel, &mut log).await;
+        if let Ok(result) = &result
+            && !cancel.is_cancelled()
+        {
+            log.keep(&root, &project_id, result, save_analog_verify)
+                .await;
+        }
         let summary = |result: &AnalogVerifyResult| {
             let (severity, outcome) = match result.passed {
                 true => (LogSeverity::Info, "passed"),

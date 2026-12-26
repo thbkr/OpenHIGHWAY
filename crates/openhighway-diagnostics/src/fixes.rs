@@ -52,6 +52,11 @@ const LIBRELANE: Knobs = Knobs {
 
 const IIC_OSIC_TOOLS: &str = "hpretl/iic-osic-tools:latest";
 
+/// Setting with the limits for simulations of circuits, such as `dc_gain_db >= 60`.
+const SPECS: &str = "specs";
+/// The step that compares all corners with them.
+const SUMMARY_NODE: &str = "summarize";
+
 const DEFAULT_CLOCK_PERIOD_NS: f64 = 10.0;
 const MAX_CLOCK_PERIOD_NS: f64 = 1000.0;
 
@@ -117,6 +122,37 @@ pub(crate) fn add_setting(
     let value = value.as_str().map_or(value.to_string(), String::from);
     let description = format!("Adds {name} = {value} to '{key}', and keeps the rest of it.");
     Some(set(id, label.into(), &description, key, all, from))
+}
+
+/// Corrects the name of a metric in the specifications of a circuit. None if they do not have it.
+pub fn rename_spec(project: &ProjectManifest, name: &str, meant: &str) -> Option<QuickFix> {
+    let specs = project.config.get(SPECS)?.as_str()?;
+    let mut is_changed = false;
+    // Everything else stays as it was written.
+    let corrected: String = specs
+        .split_inclusive([',', ';', '\n'])
+        .map(|spec| {
+            let end = spec.find(['<', '>', '=']).unwrap_or(spec.len());
+            let (metric, limit) = spec.split_at(end);
+            match metric.trim().eq_ignore_ascii_case(name) {
+                true => {
+                    is_changed = true;
+                    metric.replace(metric.trim(), meant) + limit
+                }
+                false => spec.into(),
+            }
+        })
+        .collect();
+    is_changed.then(|| {
+        set(
+            "rename_spec",
+            format!("Use '{meant}'"),
+            "Corrects the name in the specifications, and keeps the limit.",
+            SPECS,
+            json!(corrected),
+            SUMMARY_NODE,
+        )
+    })
 }
 
 /// More space for wires: a larger core area, and cells further apart.

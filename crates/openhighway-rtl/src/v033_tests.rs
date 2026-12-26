@@ -482,7 +482,13 @@ fn memories_come_with_all_their_files() {
         .map(|file| file.unwrap().file_name())
         .collect();
     copied.sort();
-    assert_eq!(copied.len(), 3, "{copied:?}");
+    // The macro that is not used yet is there as well, but no library without a layout.
+    let library = format!("{RAM}_TT_1p8V_25C.lib");
+    let own = ["gds", "lef"].map(|end| format!("{RAM}.{end}"));
+    assert_eq!(
+        copied,
+        [&own[0], &own[1], &library, "unused.gds", "unused.lef"]
+    );
     let workspace = Workspace::open(&fixture.root()).unwrap();
     let found = preflight(&workspace, &PreflightRequest { project }).unwrap();
     assert!(found.ready, "{found:?}");
@@ -551,6 +557,65 @@ fn mixed_signal_projects_have_rtl_and_circuits() {
     let project = fixture.create(&request).unwrap().project;
     assert_eq!(project.source_files, ["r/sources/analog/amp.spice"]);
     assert_eq!(project.top_module, "amp");
+}
+
+#[test]
+fn layouts_are_never_dropped() {
+    let files = [
+        ("a/top.v", "module top (input clk); endmodule\n"),
+        ("a/xschem/amp.sch", "v {xschem version=3.4.4}\n"),
+        ("a/xschem/amp.spice", ".subckt amp in out\n.ends\n"),
+        ("a/layout/amp.GDS", "gds"),
+        ("a/README.md", "# amp\n"),
+        ("b/amp.spice", ".subckt amp in out\n.ends\n"),
+        ("b/mag/amp.mag", "magic\n"),
+        ("b/mag/mirror.mag", "magic\n"),
+    ];
+    let fixture = Fixture::new(&files);
+    let create = |domain: DesignDomain, destination: &str, imports: &[&str]| {
+        let mut request = request(destination, imports);
+        request.domain = domain;
+        let project = fixture.create(&request).unwrap().project;
+        let mut files = files_in(&fixture, destination);
+        files.retain(|file| file.to_lowercase().ends_with(".gds") || file.ends_with(".mag"));
+        let setup = project.analog_setup.clone();
+        (project, files, setup.and_then(|setup| setup.layout_path))
+    };
+
+    let (project, layouts, path) = create(DesignDomain::Analog, "analog", &["a"]);
+    assert_eq!(layouts, ["sources/analog/layout/amp.GDS"]);
+    assert_eq!(
+        path.as_deref(),
+        Some("analog/sources/analog/layout/amp.GDS")
+    );
+    // Layouts are not simulated.
+    let mut sources = project.source_files;
+    sources.sort();
+    let dir = "analog/sources/analog/xschem";
+    assert_eq!(
+        sources,
+        ["amp.sch", "amp.spice"].map(|f| format!("{dir}/{f}"))
+    );
+
+    let (project, layouts, path) = create(DesignDomain::MixedSignal, "mixed", &["a"]);
+    assert_eq!(layouts, ["macros/amp.GDS"]);
+    assert_eq!(path.as_deref(), Some("mixed/macros/amp.GDS"));
+    // There is no LEF for a hard macro.
+    assert!(project.macros.is_empty());
+
+    let (project, layouts, path) = create(DesignDomain::Digital, "digital", &["a"]);
+    assert_eq!((layouts, path), (vec!["macros/amp.GDS".to_string()], None));
+    assert!(project.analog_setup.is_none());
+
+    // Nobody can tell which of several is meant.
+    let (_, layouts, path) = create(DesignDomain::Analog, "several", &["b"]);
+    let own = ["amp.mag", "mirror.mag"].map(|file| format!("sources/analog/mag/{file}"));
+    assert_eq!((layouts, path), (own.to_vec(), None));
+    // One that is chosen by itself.
+    let chosen = ["b/amp.spice", "b/mag/amp.mag"];
+    let (_, layouts, path) = create(DesignDomain::MixedSignal, "chosen", &chosen);
+    assert_eq!(layouts, ["macros/amp.mag"]);
+    assert_eq!(path.as_deref(), Some("chosen/macros/amp.mag"));
 }
 
 #[test]

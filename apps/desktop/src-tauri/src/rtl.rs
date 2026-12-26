@@ -6,17 +6,20 @@ use openhighway_core::{
     ImportFilesRequest, ImportFilesResponse, PreflightRequest, PreflightResponse,
     RevealPathResponse, RtlScanReport, RtlScanRequest,
 };
-use openhighway_reports::design_report;
+use openhighway_reports::run_report;
 use openhighway_rtl::scan;
 use openhighway_workspace::{FingerprintRequest, FingerprintResponse, fingerprint_now, reveal};
 
-use crate::workspace::{Answer, Desktop, answer};
+use tauri::ipc::Request;
 
-/// Empty as long as there are no results.
+use crate::workspace::{Answer, Desktop, answer, argument, project_id};
+
+/// The report that was kept of the run `run_id`, or the latest one. Empty as long as there are no results.
 #[tauri::command(async)]
-pub fn get_design_report(state: Desktop, project_id: String) -> Answer<DesignReport> {
+pub fn get_design_report(state: Desktop, request: Request) -> Answer<DesignReport> {
     let root = state.projects.workspace_root();
-    answer(design_report(&root, &project_id))
+    let run_id = argument(&request, "run_id");
+    answer(run_report(&root, project_id(&request)?, run_id))
 }
 
 #[tauri::command(async)]
@@ -140,6 +143,28 @@ mod tests {
 
         let work = root.join(".openhighway-work/p1");
         std::fs::create_dir_all(&work).unwrap();
+        let mut kept = report.clone();
+        kept["stage"] = json!("synth");
+        std::fs::create_dir_all(work.join("runs/run-1")).unwrap();
+        std::fs::write(work.join("runs/run-1/report.json"), kept.to_string()).unwrap();
+        for (args, expected) in [
+            (json!({ "projectId": "p1", "runId": "run-1" }), &kept),
+            (json!({ "projectId": "p1", "run_id": "run-1" }), &kept),
+            (json!({ "project_id": "p1", "run_id": "run-1" }), &kept),
+            (json!({ "projectId": "p1", "runId": "run-2" }), &report),
+            (json!({ "projectId": "p1", "runId": null }), &report),
+        ] {
+            assert_eq!(ok("get_design_report", args.clone()), *expected, "{args}");
+        }
+        let missing = invoke(&window, "get_design_report", json!({}));
+        assert!(
+            missing
+                .unwrap_err()
+                .as_str()
+                .unwrap()
+                .contains("project_id")
+        );
+
         std::fs::write(work.join("runs.json"), "[]").unwrap();
         std::fs::write(work.join("a.log"), "12345").unwrap();
         let cleaned = json!({ "cleaned": true, "removed_bytes": 5 });

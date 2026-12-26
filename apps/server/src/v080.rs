@@ -12,6 +12,7 @@ use openhighway_core::{
     SlurmStatusRequest,
 };
 use openhighway_viz_core::generate_padring;
+use openhighway_workspace::load_cosim_result;
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -21,6 +22,7 @@ use crate::{AppState, json_response};
 pub(crate) fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/api/ams/cosim", post(run_cosim))
+        .route("/api/ams/cosim/{project_id}", get(get_cosim))
         .route("/api/ams/cosim/cancel", post(cancel_cosim))
         .route("/api/floorplan/generate-padring", post(plan_padring))
         .route("/api/hpc/slurm/status", post(slurm_status))
@@ -39,6 +41,14 @@ struct ProjectId {
 /// Answers when the simulation has ended. It is stopped if the client disconnects.
 async fn run_cosim(State(state): Shared, Json(req): Json<MixedSignalCosimRequest>) -> Response {
     json_response(state.runs.run_mixed_signal_cosim(req).await)
+}
+
+/// The latest co-simulation, or `null`. Contract: `docs/V085_HARDENING_CONTRACT.md`.
+async fn get_cosim(State(state): Shared, Path(project_id): Path<String>) -> Response {
+    with_projects(state, move |p| {
+        load_cosim_result(&p.workspace_root(), &project_id)
+    })
+    .await
 }
 
 /// Answers when the simulation has stopped, or at once if there is none.

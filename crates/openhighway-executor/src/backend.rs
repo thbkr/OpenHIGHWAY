@@ -1,8 +1,8 @@
 use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::{
-    CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, MonteCarloRequest, ProjectManifest,
-    Result, RunMetrics,
+    CoreError, FlowBackend, FlowNode, LogLine, LogSeverity, MonteCarloRequest, PreflightIssue,
+    ProjectManifest, Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
 use openhighway_workspace::{Workspace, is_verilog, is_verilog_header, portable_path};
@@ -104,6 +104,15 @@ pub trait ExecutableBackend: FlowBackend {
     /// Checks files of the workspace that `generate_config` cannot look for, before anything starts.
     fn check_files(&self, _project: &ProjectManifest, _workspace: &Workspace) -> Result<()> {
         Ok(())
+    }
+
+    /// Looks for mistakes that do not keep a valid project from running, but that make its results useless.
+    fn find_mistakes(
+        &self,
+        _project: &ProjectManifest,
+        _workspace: &Workspace,
+    ) -> Vec<PreflightIssue> {
+        vec![]
     }
 
     /// How the synthesis reads the RTL. Fails with `Config` if the backend has none.

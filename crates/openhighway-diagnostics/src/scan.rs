@@ -30,6 +30,21 @@ pub(crate) enum Signal {
     /// The same if the simulation failed. ngspice may recover from these.
     MaybeConvergence,
     NoModel,
+    /// A netlist uses a subcircuit that none of them defines, ...
+    NoSubcircuit,
+    /// ... or connects it to another number of nodes.
+    SubcircuitPorts,
+    /// `.subckt` and `.ends` do not come in pairs.
+    UnbalancedSubcircuit,
+    /// What ngspice did not understand.
+    NetlistSyntax,
+    /// Only where that is. The lines after it have the reason.
+    NetlistLine,
+    /// The netlists have neither a testbench nor a circuit that one could be made for.
+    NoTestbench,
+    /// The same in the words of ngspice, which may also be a consequence of other errors.
+    NoCircuit,
+    NoMeasurement,
     Congestion,
     /// The core area is too small for the cells or the power grid.
     Overfull,
@@ -145,10 +160,38 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("could not find a valid modelname", Signal::NoModel),
     ("can't find model", Signal::NoModel),
     ("unable to find definition of model", Signal::NoModel),
-    ("unknown subckt", Signal::NoModel),
+    ("could not find a model for device", Signal::NoModel),
+    ("error, library file", Signal::NoModel),
     ("could not find include file", Signal::NoModel),
     ("could not find library file", Signal::NoModel),
     ("no such parameter on this device", Signal::NoModel),
+    ("unknown subckt", Signal::NoSubcircuit),
+    ("cannot find called subcircuit", Signal::NoSubcircuit),
+    (
+        "too few parameters for subcircuit type",
+        Signal::SubcircuitPorts,
+    ),
+    (
+        "too many nodes connected to instance",
+        Signal::SubcircuitPorts,
+    ),
+    ("mismatch of .subckt", Signal::UnbalancedSubcircuit),
+    (".subckt/.ends not balanced", Signal::UnbalancedSubcircuit),
+    ("unimplemented dot command", Signal::NetlistSyntax),
+    ("undefined parameter [", Signal::NetlistSyntax),
+    ("expression err: ", Signal::NetlistSyntax),
+    ("bad sytax in netlist line", Signal::NetlistSyntax),
+    ("instance line, ignored", Signal::NetlistSyntax),
+    ("error on line ", Signal::NetlistLine),
+    ("error in netlist line ", Signal::NetlistLine),
+    ("nothing to simulate", Signal::NoTestbench),
+    ("the simulation measured nothing", Signal::NoTestbench),
+    ("cannot generate a testbench", Signal::NoTestbench),
+    ("circuit to simulate is not clear", Signal::NoTestbench),
+    ("there aren't any circuits loaded", Signal::NoCircuit),
+    ("no circuit loaded", Signal::NoCircuit),
+    ("incomplete or empty netlist", Signal::NoCircuit),
+    ("failed measurements: ", Signal::NoMeasurement),
     ("finished with congestion", Signal::Congestion),
     ("finished with overflow", Signal::Congestion),
     ("congestion too high", Signal::Congestion),
@@ -195,6 +238,8 @@ const MAX_BYTES: usize = 1024 * 1024;
 const MAX_LINE_BYTES: usize = 1000;
 /// Evidence is shown in one line.
 const MAX_EVIDENCE_CHARS: usize = 300;
+/// How far apart lines may be that belong to the same message.
+const MAX_BETWEEN: usize = 100;
 /// Syntax errors tend to cause others.
 const MAX_POSITIONS: usize = 5;
 
@@ -236,7 +281,7 @@ pub(crate) fn scan(logs: &[LogLine]) -> Found {
 
     let mut found = Found::default();
     let mut positions = HashSet::new();
-    for line in &logs[start..] {
+    for (index, line) in logs.iter().enumerate().skip(start) {
         let text = truncated(&line.text, MAX_LINE_BYTES);
         let evidence = || Evidence {
             text: text.trim().chars().take(MAX_EVIDENCE_CHARS).collect(),
@@ -260,6 +305,17 @@ pub(crate) fn scan(logs: &[LogLine]) -> Found {
                     }
                 }
                 _ if found.first.contains_key(&signal) => {}
+                Signal::NetlistLine => {
+                    let mut evidence = evidence();
+                    // Lines of other corners may be between them.
+                    let lines = logs[index + 1..].iter().take(MAX_BETWEEN);
+                    let lines = lines.filter(|other| other.node_id == line.node_id);
+                    for line in lines.take(2) {
+                        evidence.text.push(' ');
+                        evidence.text += truncated(line.text.trim(), MAX_EVIDENCE_CHARS);
+                    }
+                    found.first.insert(signal, evidence);
+                }
                 _ if is_meant(signal, text, hit.start()) => {
                     found.first.insert(signal, evidence());
                 }

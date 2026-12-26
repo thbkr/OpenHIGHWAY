@@ -24,7 +24,7 @@ impl Context<'_> {
         &self.request.project
     }
 
-    fn failed(&self) -> bool {
+    pub(crate) fn failed(&self) -> bool {
         self.request.failed_node_id.is_some()
     }
 
@@ -59,7 +59,7 @@ impl Context<'_> {
         }
     }
 
-    fn source(&self, extensions: &[&str]) -> Option<&str> {
+    pub(crate) fn source(&self, extensions: &[&str]) -> Option<&str> {
         let mut sources = self.project().source_files.iter();
         let has = |path: &&String| {
             let extension = path.rsplit('.').next().unwrap_or_default();
@@ -221,7 +221,7 @@ pub(crate) fn environment(cx: &Context) -> Vec<FlowDiagnostic> {
     diagnostics
 }
 
-fn install_pdk(project: &ProjectManifest) -> Option<QuickFix> {
+pub(crate) fn install_pdk(project: &ProjectManifest) -> Option<QuickFix> {
     let families = ["sky130", "gf180mcu", "ihp-sg13"];
     let family = families.iter().find(|f| project.pdk.starts_with(**f))?;
     Some(fixes::command(
@@ -351,7 +351,7 @@ fn missing_module(project: &ProjectManifest, text: &str) -> Option<String> {
     })
 }
 
-trait InFile {
+pub(crate) trait InFile {
     fn in_file(self, path: String) -> Self;
 }
 
@@ -362,51 +362,6 @@ impl InFile for FlowDiagnostic {
             ..self
         }
     }
-}
-
-pub(crate) fn spice(cx: &Context) -> Vec<FlowDiagnostic> {
-    const RULE: &str = "spice.convergence_or_model";
-    let netlist = cx.source(&["spice", "sp", "cir", "ckt", "net", "sch"]);
-    let open = || netlist.map(|path| fixes::open_file(path, None));
-    let found = &cx.found;
-    let convergence = found.get(Signal::Convergence).or_else(|| {
-        let maybe = found.get(Signal::MaybeConvergence);
-        maybe.filter(|_| cx.failed())
-    });
-    let mut diagnostics = Vec::new();
-    if let Some(evidence) = found.get(Signal::NoModel) {
-        let summary = "ngspice did not find a model, subcircuit or library file. Check the names in the netlist, and that 'Load PDK Models' and the PDK are set correctly.";
-        let quick_fixes = open().into_iter().chain(install_pdk(cx.project()));
-        diagnostics.push(cx.diagnostic(
-            RULE,
-            "SPICE model is missing",
-            summary.into(),
-            Some(evidence),
-            quick_fixes.collect(),
-        ));
-    }
-    if let Some(evidence) = convergence {
-        let summary = "ngspice could not find a solution. Common reasons are floating nodes, missing supplies and steps without a rise time. Looser solver options may help as well.";
-        let options = fixes::command(
-            "relax_solver",
-            "Add solver options to the netlist",
-            "A line for the testbench, not for a terminal.",
-            ".options method=gear reltol=0.003 gmin=1e-10 itl1=500 itl4=100".into(),
-        );
-        let quick_fixes = open().into_iter().chain([options]);
-        diagnostics.push(cx.diagnostic(
-            RULE,
-            "Simulation does not converge",
-            summary.into(),
-            Some(evidence),
-            quick_fixes.collect(),
-        ));
-    }
-    if let Some(path) = netlist {
-        let diagnostics = diagnostics.into_iter();
-        return diagnostics.map(|d| d.in_file(path.into())).collect();
-    }
-    diagnostics
 }
 
 pub(crate) fn congestion(cx: &Context) -> Vec<FlowDiagnostic> {

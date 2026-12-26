@@ -10,8 +10,10 @@ mod fixes;
 mod macros;
 mod rules;
 mod scan;
+mod spice;
 mod ssh;
 
+pub use fixes::rename_spec;
 pub use ssh::{SshProblem, explain_ssh};
 
 /// Diagnostics in the order in which they should be solved: problems of the environment first,
@@ -43,7 +45,9 @@ fn analyze_with(
         rules::connection,
         rules::environment,
         rules::rtl,
-        rules::spice,
+        spice::netlists,
+        spice::simulations,
+        spice::specifications,
         macros::instances,
         macros::placement,
         macros::power_grid,

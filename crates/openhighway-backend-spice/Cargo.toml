@@ -8,6 +8,7 @@ license.workspace = true
 async-trait.workspace = true
 openhighway-backend-common.workspace = true
 openhighway-core.workspace = true
+openhighway-diagnostics.workspace = true
 openhighway-executor.workspace = true
 openhighway-reports.workspace = true
 openhighway-runtime.workspace = true

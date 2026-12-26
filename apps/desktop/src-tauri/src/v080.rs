@@ -8,7 +8,10 @@ use openhighway_core::{
     SlurmCancelResponse, SlurmClusterStatus, SlurmStatusRequest,
 };
 
-use crate::workspace::{Answer, Desktop, answer};
+use openhighway_workspace::load_cosim_result;
+use tauri::ipc::Request;
+
+use crate::workspace::{Answer, Desktop, answer, project_id};
 
 /// Answers when the simulation has ended. Its log is reported through `app-event`.
 #[tauri::command]
@@ -17,6 +20,16 @@ pub async fn run_mixed_signal_cosim(
     req: MixedSignalCosimRequest,
 ) -> Answer<MixedSignalCosimResult> {
     answer(state.runs.run_mixed_signal_cosim(req).await)
+}
+
+/// The latest co-simulation. Contract: `docs/V085_HARDENING_CONTRACT.md`.
+#[tauri::command(async)]
+pub fn get_mixed_signal_cosim(
+    state: Desktop,
+    request: Request,
+) -> Answer<Option<MixedSignalCosimResult>> {
+    let root = state.projects.workspace_root();
+    answer(load_cosim_result(&root, project_id(&request)?))
 }
 
 /// Answers when the simulation has stopped, or at once if there is none. `run_mixed_signal_cosim` then
@@ -101,6 +114,7 @@ mod tests {
             &root,
             tauri::generate_handler![
                 run_mixed_signal_cosim,
+                get_mixed_signal_cosim,
                 cancel_mixed_signal_cosim,
                 generate_padring,
                 get_slurm_status,
@@ -130,6 +144,20 @@ mod tests {
             req.as_object_mut().unwrap().extend(more);
             json!({ "req": req })
         };
+
+        let get = |args: Value| ok("get_mixed_signal_cosim", args);
+        assert_eq!(get(json!({ "project_id": "p1" })), Value::Null);
+        let simulated = json!({
+            "succeeded": false, "engine": "ngspice_d_cosim", "duration_ms": 1,
+            "waveform_path": null, "bridge_spice_path": null, "digital_signals": [],
+            "analog_signals": [], "measurements": {}, "error": "stopped", "warnings": [],
+        });
+        let work = root.join(".openhighway-work/p1");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("cosim_result.json"), simulated.to_string()).unwrap();
+        assert_eq!(get(json!({ "project_id": "p1" })), simulated);
+        assert_eq!(get(json!({ "projectId": "p1" })), simulated);
+        assert!(failed("get_mixed_signal_cosim", json!({})).contains("project_id"));
 
         for (command, wrong, expected) in [
             ("cancel_mixed_signal_cosim", "projectId", "project_id"),
