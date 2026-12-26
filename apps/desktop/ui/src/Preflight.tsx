@@ -1,3 +1,4 @@
+import { isAreaFix } from "./floorplan";
 import { friendlyError } from "./friendlyError";
 import { circuitSetting } from "./runFailure";
 import { orfsLocation, orfsMissing } from "./orfsLocation";
@@ -22,7 +23,7 @@ export function Preflight({ client, project, target, auto, applied, disabled, ge
   close: () => void;
   run: () => void;
   /** Applies a fix. One that changes the project also starts the next check. */
-  apply: (action: QuickFixAction, label: string) => void;
+  apply: (action: QuickFixAction, label: string, rerun: boolean) => void;
   edit: (key: string) => void;
 }) {
   const [result, setResult] = useState<PreflightResponse>();
@@ -46,7 +47,7 @@ export function Preflight({ client, project, target, auto, applied, disabled, ge
     if (auto && !multiClock && !disabled && result?.ready && !result.issues.length) run();
   }, [auto, disabled, result, run, multiClock]);
 
-  function fix({ action, label }: QuickFix) {
+  function fix({ action, label }: QuickFix, rerun = auto) {
     if (action.kind === "set_config" && action.key === "extra_json" && project.backend_id === "librelane") {
       // The streamout fix can carry serialized JSON. The schema field stores an object.
       try {
@@ -61,7 +62,7 @@ export function Preflight({ client, project, target, auto, applied, disabled, ge
         () => report("Copy the command manually."));
     } else {
       close();
-      apply(action, label);
+      apply(action, label, rerun);
     }
   }
   return <Modal title="Preflight" close={close}>
@@ -78,6 +79,8 @@ export function Preflight({ client, project, target, auto, applied, disabled, ge
         <p>{detail}</p>
         {quick?.action.kind === "run_command_hint" && <code>{quick.action.command}</code>}
         {quick && <button className="purple" title={quick.description} onClick={() => fix(quick)}>{quick.label}</button>}
+        {!auto && quick?.action.kind === "set_config" && isAreaFix(quick.action.key) &&
+          <button disabled={disabled} onClick={() => fix(quick, true)}>Apply &amp; run</button>}
         {orfsMissing(project, code, title, detail) &&
           <button onClick={() => { close(); edit(orfsLocation); }}>Open ORFS Location setting</button>}
         {circuit && <button onClick={() => { close(); edit(circuit.key); }}>{circuit.label}</button>}

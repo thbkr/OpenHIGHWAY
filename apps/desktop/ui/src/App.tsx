@@ -1,8 +1,9 @@
 import { signature, useOutdated } from "./runSnapshots";
 import { friendlyError } from "./friendlyError";
 import { createBackendSwitcher } from "./backendSwitch";
+import { ProjectPath } from "./PackageMacro";
 import { needsSdc, sdcKey } from "./rtlTools";
-import { updateConfig } from "./floorplan";
+import { configFix, isAreaFix, patchPlan, updateConfig } from "./floorplan";
 import { useCornerWaveform } from "./cornerWaveform";
 import { DeepScan, SdcButton } from "./RtlActions";
 import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useReducer, useRef, useState } from "react";
@@ -360,6 +361,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
   // Settings from before Restore Settings, Apply Config or a Preflight fix, for one step back.
   const [replaced, undoSettings] = useState<{
     source: string; before: Pick<ProjectManifest, "id" | "backend_id" | "pdk" | "config">; after: string;
+    resize?: { before: ProjectManifest["floorplan"]; after: ProjectManifest["floorplan"] };
   }>();
   // Saves can follow one another before the next render. Always start from the latest state.
   const live = useRef({ project, manifest, snapshot, projectPath });
@@ -394,11 +396,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     project.backend_id === demo.projects[0].backend_id && project.pdk === demo.projects[0].pdk ? demo.sampleSession : undefined;
   const flow = useFlow(client, project, sameDesign ? plan.graph : undefined, initial.runs, sampleSession, physical.onLog);
   const sample = !!demo && demo.projects.some(p => p.id === project.id);
-  const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics,
-    flow.nodes.find(n => n.status === "failed")?.id, flow.running,
-    sample && !flow.runId);
   const reviewed = flow.selected;
-  const stopped = !!reviewed && !!(flow.outcomes.get(reviewed.run_id) ?? runOutcome(reviewed)).stopped;
+  const reviewedOutcome = reviewed && (flow.outcomes.get(reviewed.run_id) ?? runOutcome(reviewed));
+  const stopped = !!reviewedOutcome?.stopped;
+  const failedNode = flow.archivedId ? reviewedOutcome?.failed.values().next().value
+    : flow.nodes.find(n => n.status === "failed")?.id;
+  const diagnostics = useDiagnostics(client, project, flow.logs, flow.metrics, failedNode,
+    flow.running, sample && !flow.runId && reviewed?.succeeded !== false, flow.loadingLogs);
   const macroNames = useMemo(() => project.macros.map(m => m.name), [project.macros]);
   const failure = useMemo(() => runFailure(reviewed, stopped, flow.metrics, flow.logs), [reviewed, stopped, flow.metrics, flow.logs]);
   function jump(location: SourceLocation) {
@@ -1067,9 +1071,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     change({ ...project, pdk, config });
     return true;
   }
-  function offerUndo(source: string, pdk: string, config: ProjectManifest["config"]) {
+  function offerUndo(source: string, pdk: string, config: ProjectManifest["config"], resized?: ProjectManifest["floorplan"]) {
     const { id, backend_id } = project;
-    undoSettings({ source, before: { id, backend_id, pdk: project.pdk, config: project.config }, after: signature([pdk, config]) });
+    const resize = resized ? { before: project.floorplan, after: resized } : undefined;
+    undoSettings({ source, resize, before: { id, backend_id, pdk: project.pdk, config: project.config }, after: signature([pdk, config]) });
   }
   const undoable = replaced?.before.id === project.id && replaced.before.backend_id === project.backend_id ? replaced : undefined;
   // A request that a hidden tab sent earlier can end after the project was edited elsewhere.
@@ -1164,8 +1169,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     if (window.confirm("Cancel the running flow? Work in the current stage is lost.")) void flow.cancel();
   }
   // A fix that Preflight offered continues with the same check and run.
-  async function continueCheck(next: ProjectManifest, applied: string) {
-    const pending = preflight;
+  async function continueCheck(next: ProjectManifest, applied: string, pending = preflight) {
     const clean = !unsavedWork("all").length;
     change(next);
     if (!pending) return;
@@ -1185,18 +1189,28 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     // The fix was this window's own edit, so it needs no second question about unsaved changes.
     check({ target: pending.target, auto: pending.auto && saved, unsaved: pending.unsaved || (clean && saved), applied });
   }
-  function fixPreflight(action: QuickFixAction, label: string) {
+  function fixPreflight(action: QuickFixAction, label: string, auto: boolean) {
     if (action.kind === "set_config") {
-      const next = configured(action);
-      offerUndo(label, next.pdk, next.config);
-      void continueCheck(next, label);
+      const next = configured(action, label);
+      if (next) void continueCheck(next.manifest, next.applied, { ...preflight, auto });
     } else if (action.kind === "switch_target") {
       setTargets({ ...targets, [target.kind]: target });
       void continueCheck({ ...project, target: action.target }, label);
     } else fix(action);
   }
-  const configured = (action: QuickFixAction & { kind: "set_config" }) =>
-    updateConfig(project, { ...project.config, [action.key]: action.value });
+  function configured({ key, value }: QuickFixAction & { kind: "set_config" }, label?: string) {
+    try {
+      const manifest = configFix(project, key, value);
+      const area = isAreaFix(key);
+      const bounds = manifest.floorplan;
+      const dimensions = area && bounds ? `Die ${bounds.die_area_um?.join(" ")} · Core ${bounds.core_area_um?.join(" ")} µm` : "";
+      const applied = [label, dimensions].filter(Boolean).join(" · ");
+      if (applied) offerUndo(applied, manifest.pdk, manifest.config, area ? bounds : undefined);
+      return { manifest, applied };
+    } catch (e) {
+      setProjectError(friendlyError(e));
+    }
+  }
   // What the user asked for in the run that these diagnostics are about. Undefined means the full flow.
   const requested = flow.selected?.target_node_id ?? undefined;
   function fix(action: QuickFixAction, rerun = false) {
@@ -1206,7 +1220,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
       setTargets({ ...targets, [target.kind]: target });
       change({ ...project, target: action.target });
     } else if (action.kind === "set_config") {
-      const manifest = configured(action);
+      const next = configured(action);
+      if (!next) return false;
+      const { manifest, applied } = next;
+      if (rerun && isAreaFix(action.key) && !jobsActive && !unsavedWork("all").length) {
+        void continueCheck(manifest, applied, { target: requested, auto: true });
+        return;
+      }
       change(manifest);
       if (rerun) queueRun({ manifest, target: requested });
       editConfig(action.key);
@@ -1260,9 +1280,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     Server disconnected — reconnecting…
     <small>Running jobs continue on the server. Unsaved changes stay in this window.</small>
   </div>;
-  const result = flow.result;
+  const result = flow.banner;
   const unclear = circuitSetting(project, flow.error);
   return (
+    <ProjectPath value={projectPath}>
     <RunGuard value={guardRun}>
     <div className={detached ? "detached" : "workbench"} data-nav-hidden={navHidden} data-dock={collapsed ? "collapsed" : maximized ? "maximized" : "normal"}>
       {detached ? <PanelBar panel={detached} name={project.name} path={projectPath}
@@ -1448,7 +1469,13 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           locked={!!locked} dismiss={() => undoSettings(undefined)}
           undo={() => {
             const { pdk, config } = undoable.before;
-            change({ ...project, pdk, config });
+            const { resize } = undoable;
+            // Restore an absent plan too, but keep placements and pin edits made after the fix.
+            let floorplan = project.floorplan;
+            if (resize) floorplan = floorplan === resize.after ? resize.before : patchPlan(project, {
+              die_area_um: resize.before?.die_area_um, core_area_um: resize.before?.core_area_um,
+            });
+            change({ ...project, pdk, config, floorplan });
             undoSettings(undefined);
           }} />}
         {flow.error && (
@@ -1459,7 +1486,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
           </div>
         )}
         {!detached && result && (result.level === "error" || result.level === "warning") && dismissed !== result.run.run_id &&
-          <RunBanner key={result.run.run_id} result={result} locked={locked} disabled={runDisabled}
+          <RunBanner key={result.run.run_id} config={project.config} result={result} locked={locked} disabled={runDisabled}
             items={flow.selected?.run_id === result.run.run_id ? diagnostics.items : []}
             apply={fix} again={() => run(result.run.target_node_id ?? undefined)}
             diagnostics={() => { collapse(false); openDockTab(4); }}
@@ -1665,5 +1692,6 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
         }} />}
     </div>
     </RunGuard>
+    </ProjectPath>
   );
 }

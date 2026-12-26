@@ -19,7 +19,8 @@ def package(page, name, mixed):
     else:
         expect(form.get_by_label("Layout file")).to_have_value("layouts/opamp_top.gds")
     form.get_by_label("Macro name").fill(name)
-    expect(form.get_by_label("Output folder")).to_have_value("macros/" + name)
+    directory = ("designs/bridge/" if mixed else "") + "macros/" + name
+    expect(form.get_by_label("Output folder")).to_have_value(directory)
     form.get_by_label("Leakage power").fill("0.4")
     form.get_by_label("Include OBS").uncheck()
     click(form, "+ Add pin")
@@ -30,7 +31,7 @@ def package(page, name, mixed):
     click(form, "Package Hard Macro")
     expect(form).to_contain_text("72 × 46 µm")
     expect(form.locator(".macro-file")).to_have_count(4)
-    stem = "macros/" + name + "/" + name
+    stem = directory + "/" + name
     for ext in [".gds", ".lib", ".bb.v", ".lef"]:
         expect(form).to_contain_text(stem + ext)
     click(form, "Open " + stem + ".lib")

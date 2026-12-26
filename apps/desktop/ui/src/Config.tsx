@@ -233,10 +233,10 @@ export function Config({
             <input type="checkbox" checked={advanced} onChange={() => setAdvanced(!advanced)} /> Advanced
           </label>
           <button
-            title="Reset every flow parameter to its default"
+            title="Reset this backend’s flow parameters to their defaults"
             disabled={disabled}
             onClick={() => {
-              if (!window.confirm("Reset all flow parameters to their defaults? This also clears linked constraint files.")) return;
+              if (!window.confirm("Reset this backend’s flow parameters to their defaults? This also clears its linked constraint files.")) return;
               update({});
               reset(revision + 1);
             }}

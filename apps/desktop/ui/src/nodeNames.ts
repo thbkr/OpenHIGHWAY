@@ -14,9 +14,10 @@ const outputs = ["out", "vout", "tb_out"];
 
 /** The output nodes that the project names, without `v(…)`. */
 export function outputNodes({ analog_setup, config }: Pick<ProjectManifest, "analog_setup" | "config">) {
-  const names = [...["ac", "noise"].flatMap(kind => (analog_setup?.analyses ?? []).flatMap(a =>
+  const direct = analog_setup && "output_node" in analog_setup ? analog_setup.output_node : undefined;
+  const names = [direct, ...["ac", "noise"].flatMap(kind => (analog_setup?.analyses ?? []).flatMap(a =>
     a.kind === kind && "output_node" in a ? [a.output_node] : [])), config.output_node];
-  return [...new Set(names.filter(name => typeof name === "string").map(bare).filter(Boolean))];
+  return [...new Set(names.filter((name): name is string => typeof name === "string").map(bare).filter(Boolean))];
 }
 
 /** Lower is a better start for a plot: an output, then other nodes, nodes inside of cells, inputs, and supplies. */

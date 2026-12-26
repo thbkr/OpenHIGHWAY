@@ -94,7 +94,8 @@ test("digital backend switches translate only equivalent keys in either directio
   const first = { id: "chip", pdk: "sky130hd", backend_id: "orfs", config: { ...a, PDN_TCL: "grid.tcl" } };
   const switched = createBackendSwitcher()(first, libre, () => true);
   assert.deepEqual(switched.config, b);
-  assert.deepEqual(createBackendSwitcher()(switched, orfs, () => true).config, a);
+  assert.deepEqual(createBackendSwitcher()(switched, orfs, () => true).config, first.config);
+  assert.deepEqual(createBackendSwitcher()({ ...switched, backend_configs: undefined }, orfs, () => true).config, a);
 });
 
 test("snapshot lookup, stable run numbering, partial stages and order-independent settings", () => {
