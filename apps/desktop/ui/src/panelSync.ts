@@ -43,7 +43,7 @@ export type Action =
 
 type Acknowledgements = Record<string, number>;
 type Message = { id: string; owner?: string } & (
-  { type: "hello" } | { type: "context"; value: Context; revision: number; acknowledged: Acknowledgements } |
+  { type: "hello" } | { type: "started" } | { type: "context"; value: Context; revision: number; acknowledged: Acknowledgements } |
   { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } |
   { type: "action"; action: Action; request?: { window: string; sequence: number } } |
   { type: "file_saved"; path: string; content: string } |
@@ -68,6 +68,34 @@ export function logOffset(previous: LogLine[], lines: LogLine[]) {
 
 const uuid = () => crypto.randomUUID?.() ?? String(Math.random());
 
+type MainWindow = Window & { openHighwayOwner?: string };
+const ownerKey = "openhighway.owner";
+/** Name this main window for the panels it opens. It keeps the ID when it is reloaded. */
+export function claimOwner() {
+  const main = window as MainWindow;
+  if (main.openHighwayOwner) return;
+  // A duplicated tab gets a copy of the storage. It must not find the ID of a window that is still open,
+  // so the ID is stored only while no page is there to use it.
+  function take() {
+    try {
+      const id = sessionStorage.getItem(ownerKey);
+      sessionStorage.removeItem(ownerKey);
+      return id;
+    } catch { return null; } // Without storage, a reloaded window gets a new ID.
+  }
+  const id = main.openHighwayOwner = take() ?? uuid();
+  window.addEventListener("pagehide", () => {
+    try { sessionStorage.setItem(ownerKey, id); } catch { /* See take. */ }
+  });
+  // The browser can bring this page back without loading it again.
+  window.addEventListener("pageshow", take);
+}
+/** The owner ID of the main window that opened this panel. Unknown for native panels, and once that window is closed. */
+export function openingOwner() {
+  try { return (window.opener as MainWindow | null)?.openHighwayOwner; }
+  catch { return; } // The opener shows another site now.
+}
+
 /** One detached window follows one owner's revisions, even across project switches. */
 export function createPanelOrder() {
   let sequence = 0;
@@ -85,10 +113,16 @@ export function createPanelOrder() {
       pendingProject = undefined;
       return true;
     },
+    /** The main window counts from the start again. Tells whether it never confirmed the last edit. */
+    restart() {
+      lastRevision = 0;
+      return pendingProject !== undefined;
+    },
   };
 }
 
-// A detached window follows one main window, even across project switches.
+// A detached window follows the main window that opened it, even across project switches.
+// It stays with that window after a reload. If the window is unknown, it follows the first one that answers for its project.
 // The native/WS subscription remains active when no opener is available.
 export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean, cleared: boolean,
   receive: (value: Context) => void, dispatch: (action: Action) => void, draft: string | undefined, peer: WindowPeer) {
@@ -100,6 +134,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
   const self = useRef("");
   const [order] = useState(createPanelOrder);
   const earlyEdit = useRef<ProjectManifest | undefined>(undefined);
+  const lastRequest = useRef<{ id: string; action: Action } | undefined>(undefined);
   const revision = useRef(0);
   // Batch acknowledgements with dispatch. A hello before React commits must still see the old pair.
   const [acknowledged, acknowledge] = useState<Acknowledgements>({});
@@ -115,7 +150,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     if (typeof BroadcastChannel === "undefined") return;
     const port = new BroadcastChannel(channelName);
     channel.current = port;
-    if (!detached) owner.current = uuid();
+    owner.current = detached ? openingOwner() : (window as MainWindow).openHighwayOwner;
     self.current = uuid();
     function postDraft(path = state.current.draft) {
       port.postMessage({ type: "draft", id: state.current.context.project.id, owner: owner.current, window: self.current, path });
@@ -147,6 +182,13 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
         // The window clears its draft only after it renders again. The job that waits for this reply must not ask twice.
         if (!data.error) setDrafts(({ [data.window]: _, ...rest }) => rest);
         return replies.current.get(data.request)?.(data.window, data.error);
+      }
+      if (data.type === "started") {
+        if (!detached || data.owner !== owner.current) return;
+        // The main window was reloaded. It missed an edit made meanwhile, and does not know the draft of this window.
+        if (order.restart() && lastRequest.current) request(lastRequest.current.id, lastRequest.current.action);
+        if (current.draft) postDraft();
+        return;
       }
       if (data.type === "hello" && current.draft) postDraft();
       if (detached) {
@@ -181,6 +223,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     const leave = () => { if (state.current.draft) postDraft(""); };
     window.addEventListener("pagehide", leave);
     if (detached) hello();
+    else port.postMessage({ type: "started", id: state.current.context.project.id, owner: owner.current });
     return () => {
       window.removeEventListener("pagehide", leave);
       port.close();
@@ -202,16 +245,21 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     channel.current?.postMessage({ id, owner: owner.current, type: "logs", lines: logs.slice(offset), verification, cleared, offset });
     previous.current = logs;
   }, [detached, id, logs, verification, cleared]);
+  /** Send a change that the main window has to confirm before its own state counts here again. */
+  function request(id: string, action: Action) {
+    lastRequest.current = { id, action };
+    channel.current?.postMessage({ id, owner: owner.current, type: "action", action,
+      request: { window: self.current, sequence: order.sent(id) } });
+  }
   function send(action: Action) {
     // The event stream can connect before hello identifies the main window.
     if (action.type === "edit" && !owner.current) {
       earlyEdit.current = action.project;
       return;
     }
-    const projectId = action.type === "edit" ? action.project.id : id;
-    const request = action.type === "edit" || action.type === "saved" || action.type === "reloaded"
-      ? { window: self.current, sequence: order.sent(projectId) } : undefined;
-    channel.current?.postMessage({ id: projectId, owner: owner.current, type: "action", action, request });
+    if (action.type === "edit") request(action.project.id, action);
+    else if (action.type === "saved" || action.type === "reloaded") request(id, action);
+    else channel.current?.postMessage({ id, owner: owner.current, type: "action", action });
   }
   function fileSaved(path: string, content: string) {
     channel.current?.postMessage({ type: "file_saved", id, path, content });
