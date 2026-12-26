@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::files::Workspace;
 use crate::is_plain_path;
+use crate::projects::content_hash;
 
 pub(crate) struct Template {
     id: &'static str,
@@ -125,7 +126,7 @@ pub(crate) fn create(
     workspace: &Workspace,
     destination: &str,
     project_name: &str,
-) -> Result<(String, ProjectManifest)> {
+) -> Result<(String, ProjectManifest, String)> {
     let destination = crate::paths::portable(&workspace.relative(destination)?);
     if !is_plain_path(&destination) {
         return Err(CoreError::Config(format!(
@@ -188,7 +189,8 @@ pub(crate) fn create(
     for (path, content) in &files {
         workspace.write(path, content, true)?;
     }
-    Ok((path, project))
+    let hash = content_hash(text.as_bytes());
+    Ok((path, project, hash))
 }
 
 /// File name for a project name: `My Chip (v2)` becomes `my_chip_v2`. Names with letters that a file name

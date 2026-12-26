@@ -19,7 +19,7 @@ use crate::outputs::OUTPUTS_DIR;
 use crate::paths::{
     has_extension, is_circuit, is_legacy, is_plain_path, is_verilog, is_verilog_header, portable,
 };
-use crate::projects::{ProjectScope, ProjectStore};
+use crate::projects::{ProjectScope, ProjectStore, content_hash};
 use crate::templates::{file_stem, unique_id};
 
 const SOURCES_DIR: &str = "sources";
@@ -855,13 +855,14 @@ impl ProjectStore {
         let mut text = serde_json::to_string_pretty(&ProjectFileEnvelope::new(project.clone()))?;
         text.push('\n');
         workspace.write(&path, &text, false)?;
+        let hash = content_hash(text.as_bytes());
 
         match self.scope {
-            ProjectScope::Workspace => self.opened(path, project),
+            ProjectScope::Workspace => self.opened(path, project, hash),
             ProjectScope::AnyLocation => {
                 let file = destination.root.join(path);
                 self.enter(destination.root);
-                self.opened(file.to_string_lossy().into_owned(), project)
+                self.opened(file.to_string_lossy().into_owned(), project, hash)
             }
         }
     }

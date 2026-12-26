@@ -656,6 +656,11 @@ fn applications_create_projects_anywhere() {
     assert_eq!(opened.project.source_files[0], "sources/include/defs.svh");
     assert_eq!(opened.project.sim_files, ["sim/tb_soc_top.sv"]);
     assert_eq!(store.recent()[0].path, opened.path);
+    assert!(opened.file_hash.is_some());
+    assert_eq!(
+        store.open(&opened.path).unwrap().file_hash,
+        opened.file_hash
+    );
 
     // Without copies, a local flow reads the sources where they are. Simulations need theirs.
     let destination = fixture.base.join("linked");

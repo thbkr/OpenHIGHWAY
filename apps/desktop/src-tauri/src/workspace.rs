@@ -27,6 +27,11 @@ pub(crate) fn answer<T>(result: CoreResult<T>) -> Answer<T> {
 /// Newer commands take `project_id`, and older ones `projectId`. This is for those that accept both.
 /// `name` is in snake case.
 pub(crate) fn argument<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    value(request, name)?.as_str()
+}
+
+/// Like [`argument`], of any type but `null`.
+fn value<'a>(request: &'a Request, name: &str) -> Option<&'a Value> {
     let InvokeBody::Json(arguments) = request.body() else {
         return None;
     };
@@ -36,8 +41,10 @@ pub(crate) fn argument<'a>(request: &'a Request, name: &str) -> Option<&'a str> 
         camel_case += &word[..1].to_ascii_uppercase();
         camel_case += &word[1..];
     }
-    let argument = arguments.get(name).or_else(|| arguments.get(camel_case));
-    argument?.as_str()
+    let mut given = [name, &camel_case]
+        .into_iter()
+        .filter_map(|name| arguments.get(name));
+    given.find(|value| !value.is_null())
 }
 
 pub(crate) fn project_id<'a>(request: &'a Request) -> Answer<&'a str> {
@@ -66,13 +73,21 @@ pub fn open_project(state: Desktop, path: String) -> Answer<OpenedProject> {
     state.entered(state.projects.open(&path))
 }
 
+/// With `expectedFileHash`, the file is only replaced if it is still the version with this `file_hash`.
 #[tauri::command(async)]
 pub fn save_project(
     state: Desktop,
+    request: Request,
     path: String,
     project: ProjectManifest,
 ) -> Answer<SaveProjectResponse> {
-    answer(state.projects.save(&path, project))
+    let expected = match value(&request, "expected_file_hash") {
+        None => None,
+        Some(Value::String(hash)) => Some(hash.as_str()),
+        // Without it, the file would be replaced in any case.
+        Some(_) => return Err("the argument expected_file_hash is not a string".into()),
+    };
+    answer(state.projects.save(&path, project, expected))
 }
 
 #[tauri::command(async)]
@@ -200,4 +215,84 @@ pub fn open_external_viewer(
             .and_then(|w| open_viewer(&w, viewer, &artifact_path)),
     )?;
     Ok(json!({ "launched": true, "command": command }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analysis::tests::{invoke, window};
+
+    /// The project is outside of the workspace, where the UI cannot read it by itself.
+    #[test]
+    fn changes_of_a_project_file_by_others_are_a_conflict() {
+        let name = format!("openhighway-desktop-conflicts-{}", std::process::id());
+        let base = std::env::temp_dir().join(name);
+        let root = base.join("workspace");
+        std::fs::create_dir_all(&root).unwrap();
+        let window = window(
+            &root,
+            tauri::generate_handler![
+                open_project,
+                save_project,
+                save_project_as,
+                create_from_template,
+            ],
+        );
+        let ok = |cmd: &str, args: Value| invoke(&window, cmd, args).unwrap();
+        let created = ok(
+            "create_from_template",
+            json!({ "templateId": "counter_sky130_orfs", "destinationDir": "", "projectName": "Chip" }),
+        );
+        assert_eq!(created["file_hash"].as_str().unwrap().len(), 64);
+        let project = &created["project"];
+        let file = base.join("chip.ohw");
+        let copied = ok(
+            "save_project_as",
+            json!({ "path": file, "project": project }),
+        );
+        let save = |name: &str, more: Value| {
+            let mut args = json!({ "path": file, "project": project });
+            args["project"]["name"] = json!(name);
+            let more = more.as_object().unwrap().clone();
+            args.as_object_mut().unwrap().extend(more);
+            invoke(&window, "save_project", args)
+        };
+        let read = || std::fs::read_to_string(&file).unwrap();
+
+        let first = save("First", json!({ "expectedFileHash": copied["file_hash"] })).unwrap();
+        let second = save(
+            "Second",
+            json!({ "expected_file_hash": first["file_hash"] }),
+        )
+        .unwrap();
+        let hash = &second["file_hash"];
+        let theirs = read().replace("Second", "Theirs");
+        std::fs::write(&file, &theirs).unwrap();
+        for more in [
+            json!({ "expectedFileHash": hash }),
+            json!({ "expected_file_hash": hash }),
+            json!({ "expectedFileHash": hash, "expected_file_hash": null }),
+        ] {
+            let error =
+                "conflict: PROJECT_CONFLICT: project file changed on disk since it was loaded";
+            assert_eq!(save("Mine", more).unwrap_err(), error);
+            assert_eq!(read(), theirs);
+        }
+        // Not a hash at all, which must not count as none.
+        assert!(save("Mine", json!({ "expectedFileHash": 1 })).is_err());
+        assert_eq!(read(), theirs);
+
+        for more in [json!({}), json!({ "expectedFileHash": null })] {
+            let forced = save("Mine", more).unwrap();
+            assert!(read().contains("\"Mine\""));
+            let opened = ok("open_project", json!({ "path": file }));
+            assert_eq!(opened["file_hash"], forced["file_hash"]);
+            std::fs::write(&file, &theirs).unwrap();
+        }
+
+        std::fs::remove_file(&file).unwrap();
+        assert!(save("Mine", json!({ "expectedFileHash": hash })).is_err());
+        assert!(!file.exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
 }

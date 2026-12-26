@@ -448,6 +448,64 @@ async fn projects_keep_their_run_history() {
 }
 
 #[tokio::test]
+async fn changes_of_a_project_file_by_others_are_a_conflict() {
+    let root = new_workspace("server-conflicts");
+    let app = app_in(root.clone(), []);
+    let create = json!({
+        "template_id": "counter_sky130_orfs", "destination_dir": "", "project_name": "Chip"
+    });
+    let (_, created) = post_json(&app, "/api/templates/create", create).await;
+    let (_, opened) = post_json(&app, "/api/project/open", json!({ "path": "chip.ohw" })).await;
+    let hash = opened["file_hash"].clone();
+    assert_eq!(hash.as_str().unwrap().len(), 64);
+    assert_eq!(created["file_hash"], hash);
+    let save = async |name: &str, key: &str, hash: &Value| {
+        let mut body = json!({ "path": "chip.ohw", "project": opened["project"] });
+        body["project"]["name"] = json!(name);
+        if !key.is_empty() {
+            body[key] = hash.clone();
+        }
+        post_json(&app, "/api/project/save", body).await
+    };
+    let file = root.join("chip.ohw");
+    let read = || std::fs::read_to_string(&file).unwrap();
+
+    let (status, first) = save("First", "expected_file_hash", &hash).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    let (status, second) = save("Second", "expectedFileHash", &first["file_hash"]).await;
+    assert_eq!(status, StatusCode::OK, "{second}");
+
+    let theirs = read().replace("Second", "Theirs");
+    std::fs::write(&file, &theirs).unwrap();
+    for key in ["expected_file_hash", "expectedFileHash"] {
+        let (status, body) = save("Mine", key, &second["file_hash"]).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let error = "conflict: PROJECT_CONFLICT: project file changed on disk since it was loaded";
+        assert_eq!(body, json!({ "error": error }));
+        assert_eq!(read(), theirs);
+    }
+    // Not a hash at all, which must not count as none.
+    let (status, _) = save("Mine", "expected_file_hash", &json!(1)).await;
+    assert!(status.is_client_error());
+    assert_eq!(read(), theirs);
+
+    for key in ["", "expected_file_hash"] {
+        let (status, forced) = save("Mine", key, &Value::Null).await;
+        assert_eq!(status, StatusCode::OK, "{forced}");
+        assert!(read().contains("\"Mine\""));
+        let (_, opened) = post_json(&app, "/api/project/open", json!({ "path": "chip.ohw" })).await;
+        assert_eq!(opened["file_hash"], forced["file_hash"]);
+        std::fs::write(&file, &theirs).unwrap();
+    }
+
+    std::fs::remove_file(&file).unwrap();
+    let (status, _) = save("Mine", "expected_file_hash", &second["file_hash"]).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(!file.exists());
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test]
 async fn files_are_managed_inside_the_workspace_only() {
     let root = new_workspace("server-files");
     let outside = new_workspace("server-outside");
@@ -844,6 +902,10 @@ async fn a_project_is_created_and_inspected() {
     let source = "projects/one/sources/rtl/counter.v";
     assert_eq!(project["source_files"], json!([source]));
     assert!(root.join(source).exists());
+    let open = json!({ "path": opened["path"] });
+    let (_, reopened) = post_json(&app, "/api/project/open", open).await;
+    assert_eq!(opened["file_hash"].as_str().unwrap().len(), 64);
+    assert_eq!(opened["file_hash"], reopened["file_hash"]);
     let (status, _) = post_json(&app, create, request.clone()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     for (field, value, expected) in [

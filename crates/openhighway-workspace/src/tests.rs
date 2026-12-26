@@ -353,7 +353,7 @@ fn projects_are_saved_and_opened_in_both_formats() {
     assert_eq!(store.open("old.json").unwrap().project.id, project.id);
     let mut renamed = project.clone();
     renamed.name = "Renamed".into();
-    store.save("old.json", renamed).unwrap();
+    store.save("old.json", renamed, None).unwrap();
     let text = std::fs::read_to_string(fixture.root.join("old.json")).unwrap();
     assert!(!text.contains("format_version"));
     assert_eq!(store.open("old.json").unwrap().project.name, "Renamed");
@@ -369,11 +369,11 @@ fn projects_are_saved_and_opened_in_both_formats() {
     // Nothing but projects is replaced or opened.
     fixture.put("package.json", r#"{"name": "ui"}"#);
     for path in ["package.json", "../x.ohw"] {
-        assert!(store.save(path, project.clone()).is_err(), "{path}");
+        assert!(store.save(path, project.clone(), None).is_err(), "{path}");
         assert!(store.save_as(path, project.clone()).is_err(), "{path}");
         assert!(store.open(path).is_err(), "{path}");
     }
-    assert!(store.save("top.v", project.clone()).is_err());
+    assert!(store.save("top.v", project.clone(), None).is_err());
     assert!(matches!(
         store.open("missing.ohw"),
         Err(CoreError::NotFound(_))
@@ -389,6 +389,165 @@ fn projects_are_saved_and_opened_in_both_formats() {
 
 fn text_with_version(project: &ProjectManifest, version: u32) -> String {
     serde_json::json!({ "format_version": version, "project": project }).to_string()
+}
+
+/// The hash of a file as other programs compute it.
+fn sha256(path: &Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    Some(format!(
+        "{:x}",
+        Sha256::digest(std::fs::read(path).unwrap())
+    ))
+}
+
+/// Saves a project at `path` with and without changes by others in between. `file` is where it is.
+fn check_conflicts(store: &ProjectStore, path: &str, file: &Path) {
+    let opened = store.open(path).unwrap();
+    assert_eq!(opened.file_hash, sha256(file));
+    assert_eq!(opened.file_hash.as_ref().unwrap().len(), 64);
+    let project = |name: &str| ProjectManifest {
+        name: name.into(),
+        ..opened.project.clone()
+    };
+    let save = |name: &str, hash: &Option<String>| store.save(path, project(name), hash.as_deref());
+    let name = || read_project(file).unwrap().name;
+    let refused = |hash: &Option<String>| {
+        let error = save("Refused", hash).unwrap_err();
+        assert!(matches!(&error, CoreError::Conflict(_)), "{error}");
+        assert_eq!(
+            error.to_string(),
+            "conflict: PROJECT_CONFLICT: project file changed on disk since it was loaded"
+        );
+    };
+
+    // One save after the other.
+    let first = save("First", &opened.file_hash).unwrap();
+    assert_eq!(first.file_hash, sha256(file));
+    assert_ne!(first.file_hash, opened.file_hash);
+    let second = save("Second", &first.file_hash).unwrap();
+    assert_eq!(second.file_hash, sha256(file));
+    assert_eq!(name(), "Second");
+
+    // The version before the last one is outdated, too.
+    refused(&first.file_hash);
+    refused(&Some(String::new()));
+    assert_eq!(name(), "Second");
+
+    // Somebody else changes the file, even if only its formatting, or damages it.
+    let text = std::fs::read_to_string(file).unwrap();
+    for other in [
+        text.replace("Second", "Theirs"),
+        format!("{text}\n"),
+        format!("<<<<<<< HEAD\n{text}"),
+        String::new(),
+    ] {
+        std::fs::write(file, &other).unwrap();
+        refused(&second.file_hash);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), other);
+        // The user wants to keep their own version.
+        let forced = save("Mine", &None).unwrap();
+        assert_eq!(forced.file_hash, sha256(file));
+        assert_eq!(name(), "Mine");
+        save("Second", &forced.file_hash).unwrap();
+    }
+
+    let last = store.open(path).unwrap().file_hash;
+    std::fs::remove_file(file).unwrap();
+    refused(&last);
+    assert!(!file.exists());
+    let forced = save("Mine", &None).unwrap();
+    assert_eq!(forced.file_hash, sha256(file));
+    no_leftovers(file.parent().unwrap());
+}
+
+#[test]
+fn changes_by_others_are_not_overwritten() {
+    let fixture = Fixture::new();
+    for scope in [ProjectScope::Workspace, ProjectScope::AnyLocation] {
+        let store = fixture.store(scope);
+        let dir = format!("{scope:?}");
+        let created = store
+            .create_from_template("counter_sky130_orfs", &dir, "Chip")
+            .unwrap();
+        let file = fixture.root.join(&dir).join("chip.ohw");
+        assert_eq!(created.file_hash, sha256(&file));
+        let copy = format!("{dir}/copy.ohw");
+        let copied = store.save_as(&copy, created.project.clone()).unwrap();
+        assert_eq!(copied.file_hash, sha256(&fixture.root.join(&copy)));
+
+        check_conflicts(&store, &created.path, &file);
+    }
+}
+
+#[test]
+fn changes_by_others_are_not_overwritten_outside_of_the_workspace() {
+    let fixture = Fixture::new();
+    let created = fixture
+        .store(ProjectScope::Workspace)
+        .create_from_template("counter_sky130_orfs", "", "Chip")
+        .unwrap();
+    let store = fixture.store(ProjectScope::AnyLocation);
+    let file = fixture.base.join("outside/chip.ohw");
+    let path = file.to_str().unwrap();
+    let saved = store.save_as(path, created.project.clone()).unwrap();
+    assert_eq!(saved.file_hash, sha256(&file));
+
+    // The workspace stays another directory than the one of the file.
+    assert_eq!(store.workspace_root(), fixture.root);
+    let error = store
+        .save(path, created.project.clone(), created.file_hash.as_deref())
+        .unwrap_err();
+    assert!(error.to_string().contains("PROJECT_CONFLICT:"), "{error}");
+    assert_eq!(saved.file_hash, sha256(&file));
+    let again = store.save(path, created.project, saved.file_hash.as_deref());
+    assert_eq!(again.unwrap().file_hash, sha256(&file));
+    assert_eq!(store.workspace_root(), fixture.root);
+
+    check_conflicts(&store, path, &file);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_project_is_compared_and_replaced_at_its_target() {
+    let fixture = Fixture::new();
+    let store = fixture.store(ProjectScope::AnyLocation);
+    let created = store
+        .create_from_template("counter_sky130_orfs", "", "Chip")
+        .unwrap();
+    let target = fixture.root.join("chip.ohw");
+    let link = fixture.base.join("outside/link.ohw");
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let path = link.to_str().unwrap();
+    let save = |hash: Option<&str>| store.save(path, created.project.clone(), hash);
+    let saved = save(created.file_hash.as_deref()).unwrap();
+    assert_eq!(saved.file_hash, sha256(&target));
+    assert!(save(created.file_hash.as_deref()).is_err());
+    save(None).unwrap();
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+}
+
+#[test]
+fn only_one_of_several_windows_can_save_the_same_version() {
+    let fixture = Fixture::new();
+    let store = fixture.store(ProjectScope::Workspace);
+    let created = store
+        .create_from_template("counter_sky130_orfs", "", "Chip")
+        .unwrap();
+    let start = std::sync::Barrier::new(8);
+    let saved = std::thread::scope(|scope| {
+        let windows: Vec<_> = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let project = created.project.clone();
+                    start.wait();
+                    store.save(&created.path, project, created.file_hash.as_deref())
+                })
+            })
+            .collect();
+        let results = windows.into_iter().map(|window| window.join().unwrap());
+        results.filter(|result| result.is_ok()).count()
+    });
+    assert_eq!(saved, 1);
 }
 
 #[test]
