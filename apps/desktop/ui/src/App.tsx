@@ -64,7 +64,6 @@ import { PanelBar } from "./PanelBar";
 import { Splitter, resetLayout } from "./Splitter";
 import { artifactTarget, checkpointPaths, checkpointsFor, clockWarning, hydrateStages, markUnclocked, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { circuitSetting, runFailure } from "./runFailure";
-import { ownFiles } from "./logWarnings";
 import { useCosimResult } from "./cosimResult";
 import { useRtlPorts } from "./rtlPorts";
 import { channelName, claimOwner, openingOwner, usePanelLink, type Context, type Action } from "./panelSync";
@@ -400,8 +399,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
     sample && !flow.runId);
   const reviewed = flow.selected;
   const stopped = !!reviewed && !!(flow.outcomes.get(reviewed.run_id) ?? runOutcome(reviewed)).stopped;
-  const projectFiles = useMemo(() => ownFiles({ source_files: project.source_files, macros: project.macros }),
-    [project.source_files, project.macros]);
+  const macroNames = useMemo(() => project.macros.map(m => m.name), [project.macros]);
   const failure = useMemo(() => runFailure(reviewed, stopped, flow.metrics, flow.logs), [reviewed, stopped, flow.metrics, flow.logs]);
   function jump(location: SourceLocation) {
     if (detached && detached !== "sources") return link.send({ type: "show", name: "Sources", location });
@@ -1621,7 +1619,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager }: Services 
             openDockTab(what === "errors" ? 2 : what === "warnings" ? 1 : 0);
           }}
           project={project} logs={flow.logs} stopped={stopped} runLabel={requested ? "run to " + requested : runName.replace("Run", "run")} />}
-        count={diagnostics.items.length} files={projectFiles}
+        count={diagnostics.items.length} macros={macroNames}
         fresh={!liveVerification && !remote?.active && flow.fresh}
         cleared={link.remote ? link.remote.cleared : flow.logsCleared} restore={restoreLogs}
         request={dockTab} handled={() => openDockTab(undefined)}

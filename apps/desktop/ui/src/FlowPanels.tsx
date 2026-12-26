@@ -181,13 +181,13 @@ type DockProps = Selection & {
   fresh: boolean; cleared: boolean; restore: () => void;
   /** Opens a tab from outside, such as Diagnostics from the failure banner. */
   request?: number; handled: () => void;
-  /** Files of the project. A warning that names one of them is about the design. */
-  files: string[];
+  /** Names of the hard macros of the project. A warning that names one of them is about the design. */
+  macros: string[];
   archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
 /** From this many on, the Warnings tab tells routine ones apart. */
 const manyWarnings = 10;
 const warningKinds = ["All", "To review", "Routine"];
-export function Dock({ files, fresh, cleared, restore, request, handled, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+export function Dock({ macros, fresh, cleared, restore, request, handled, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -220,9 +220,9 @@ export function Dock({ files, fresh, cleared, restore, request, handled, pop, ma
   const warnings = useMemo(() => {
     if (tab !== 1 || collapsed || filtered[1].length < manyWarnings) return;
     const [review, routine]: LogLine[][] = [[], []];
-    for (const line of filtered[1]) (isRoutine(line.text, files) ? routine : review).push(line);
+    for (const line of filtered[1]) (isRoutine(line.text, macros) ? routine : review).push(line);
     return [filtered[1], review, routine];
-  }, [tab, collapsed, filtered, files]);
+  }, [tab, collapsed, filtered, macros]);
   const rows = warnings?.[warningKind] ?? filtered[tab] ?? [];
   const [report, setReport] = useState("");
   useEffect(() => {

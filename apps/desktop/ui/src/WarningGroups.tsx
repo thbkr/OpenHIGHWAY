@@ -1,6 +1,6 @@
 import { useMemo } from "react";
 import type { LogLine, ProjectManifest } from "./contracts/protocol";
-import { groupWarnings, ownFiles, type WarningGroup } from "./logWarnings";
+import { groupWarnings, type WarningGroup } from "./logWarnings";
 
 const shown = 6;
 const plural = (count: number, name: string) => `${count.toLocaleString()} ${name}${count === 1 ? "" : "s"}`;
@@ -16,7 +16,7 @@ function Groups({ groups, tone }: { groups: WarningGroup[]; tone: string }) {
 
 /** Tells whether any warning of a run needs attention when no diagnostic rule explains them. */
 export function WarningGroups({ logs, project, open }: { logs: LogLine[]; project: ProjectManifest; open: () => void }) {
-  const { review, routine, toReview, ignorable } = useMemo(() => groupWarnings(logs, ownFiles(project)), [logs, project]);
+  const { review, routine, toReview, ignorable } = useMemo(() => groupWarnings(logs, project.macros.map(m => m.name)), [logs, project.macros]);
   const total = toReview + ignorable;
   if (!total) return null;
   return <article className="warning-summary" aria-label="Log warning summary">
