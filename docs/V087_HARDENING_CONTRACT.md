@@ -97,3 +97,49 @@ Strict ownership: `apps/desktop/ui/**` ONLY. Never modify Rust files, `protocol.
 - **Backend (`Claude`):** `RUSTFLAGS="-D warnings" cargo test --workspace` + `RUSTFLAGS="-D warnings" cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` + live/unit verification of `#112–116`, `#119` (mixed-signal without macro blocked from tapeout), `#120` (stale post-synth netlist warning), `#121` (domain-scoped fingerprints), `#123` (no analysis vs missing testbench), `#125` (`sar` vs `counter`), `#126` (LibreLane warning grouping).
 - **Frontend (`UI`):** `npm run typecheck`, `npm run build` (ZERO Vite chunk-size warnings!), all existing + new Node tests (`181+`), all existing + new Chromium regression suites (`25/25+`, 0px overflow, 0 extra Layout renders, pan/zoom preserved, 0 filename collisions).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be strictly in **English**.
+
+---
+
+## 4. Backend Notes
+
+What section 1 does not tell, and where the tools needed something else than planned. Checked with ORFS in `openroad/orfs`, and with LibreLane, ngspice and Icarus Verilog in `hpretl/iic-osic-tools`.
+
+### 4.1 Tapeout of mixed-signal projects (`#119`)
+- The item looks at the **cells of the final GDS**: a macro counts if another cell has an instance of it. If its cell is empty, the flow did not merge its layout, which is a `fail` as well. Without a layout, the instances in the RTL are used.
+- A macro that is only listed in Macros is a `fail`, and so is an analog macro that is left out while another one, such as a memory, is placed. If no macro is named like an analog circuit of the project, the item is a `warn` that lists the names of the circuits.
+- Analog DRC and LVS: `warn` if one of them has not been run for the macro or is outdated, and `fail` if it has errors.
+- Projects with the `spice` backend keep the checklist for analog layouts, which does not have this item.
+
+### 4.2 Outdated netlists (`#120`)
+- **Order:** if the run that wrote the netlist is known, its `sources_fingerprint` decides, so that files that were only written again (by Git, for example) are not a change. If it differs, all RTL sources and headers that were modified since the **start** of that run are named. Without a record of the run, the time of the netlist counts.
+- Only the sources that the top module needs are compared. Changes of testbenches do not matter.
+- With an SSH target, the age of the netlist is that on the server, and the sources are those of the workspace. Files that only exist on the server are not compared.
+- Regressions have no field for warnings: they write them to the log. `openhighway sim` prints them.
+- **ORFS kept old results after a change of a header**, because its makefile only knows `VERILOG_FILES`. Such a change now discards the previous results, so that "re-run Synthesis" really helps.
+
+### 4.3 Fingerprints (`#112`, `#113`, `#121`)
+- Runs, DRC, LVS and co-simulations keep the fingerprint of their **start**. Edits during a run make its result outdated.
+- `analog_verify_fingerprint` is left out if a project has neither circuits nor an analog layout, and `cosim_fingerprint` if it has no `cosim_setup`. Fields without a value are not in the JSON.
+- Settings of a co-simulation that are left out count as their defaults, and `sky130hd` is the same as `sky130A` for analog results. Neither saving a project nor changing its backend makes DRC, LVS or a co-simulation outdated.
+- Older versions had one fingerprint for everything. Their analog runs, and their layouts of projects with circuits or analog settings, are therefore shown as outdated until the next run. Purely digital projects keep their fingerprint.
+
+### 4.4 Runs without a clock (`#114`)
+- Forms of `clock_warning`: `Configured clock port 'clkk' was not found — timing metrics are unconstrained`, and others for constraints without any clock or path. `fmax_mhz`, `wns_ns`, `tns_ns` and `hold_wns_ns` are all empty then, since each of them is about a virtual clock. ORFS reported 372.9 MHz for a counter without a clock before.
+- Designs **without registers** have no warning: a virtual clock is all that they need. If only some registers have no clock, the results stay, and the audit of the constraints tells about it.
+- The item for static timing analysis in the Tapeout Checklist is a `fail` if there is a `clock_warning`. Diagnostics have the rule `timing.unconstrained`.
+
+### 4.5 SPICE checks (`#115`, `#116`, `#123`)
+- **`missing_include`** follows files that are included by included files, too. Absolute paths, paths with a `$`, those of a PDK and those outside of the workspace are not checked. With an SSH target it is a **warning**, since the file may exist on the server.
+- **`no_analysis`** is an error for netlists. It is a warning for schematics, whose symbols may bring an analysis. Analyses in included files and in `.control` blocks count. Runs that are started without Preflight fail at their netlist stage with the same text.
+- Circuits with sources of their own are no longer placed into the generated testbench of an amplifier.
+- **Names of devices:** full names keep their prefix in the suggestion (`sky130_fd_pr__nfet_01v9` → `sky130_fd_pr__nfet_01v8`), and similar subcircuits and models of the project's own netlists are suggested as well. Rules: `spice.missing_include`, `spice.unknown_model` and `spice.no_analysis`.
+
+### 4.6 Small designs (`#125`)
+- The estimate was compared with ORFS runs of 31 small designs. It now knows registers that hold their value, multiplexers, comparators, and bits that are chosen by a variable. It counts identical calculations once, like synthesis does.
+- At 40% on `sky130hd`, all designs with an estimate up to 104 gates fail (`PDN-0185`), and all from 108 on succeed. The limit is 106. A 6-bit SAR controller and the state machines of converters succeed, and have no warning anymore.
+- Two warnings from v0.8.6 are gone, because these runs succeed: an 8-bit counter at 30% on `sky130hd`, and one at 40% on `sky130hs`. A 6-bit counter at 30% still has one, and fails.
+
+### 4.7 Summary of warnings (`#126`)
+- Rule `flow.warning_summary`, for LibreLane and ORFS, if a run did not fail and has 10 warnings or more. Its severity is `info` if all of them are routine, and `warning` if some are about the design. Those are listed by kind, up to five.
+- An 8-bit counter with LibreLane on `sky130A` has exactly 605 warnings: `None of the 605 warnings is about the design`. With a wrong clock port, it is `97 of 719 warnings are about the design`.
+- Warnings that are not known count as warnings about the design, so that no new one is hidden.
