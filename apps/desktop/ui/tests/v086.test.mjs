@@ -5,7 +5,7 @@ import { createServer } from "vite";
 const vite = await createServer({ configFile: false, optimizeDeps: { noDiscovery: true },
   server: { middlewareMode: true, hmr: false, watch: null } });
 after(() => vite.close());
-const { createPanelOrder } = await vite.ssrLoadModule("/src/panelSync.ts");
+const { createPanelOrder, openingOwner } = await vite.ssrLoadModule("/src/panelSync.ts");
 
 test("a delayed context cannot undo a detached edit before or after its echo", () => {
   const order = createPanelOrder();
@@ -46,4 +46,14 @@ test("a project switch supersedes a pending edit and a late echo cannot switch b
   assert.equal(order.accept("copy", 3), true);
   assert.equal(order.accept("chip", 2, edit), false);
   assert.equal(order.accept("chip", 4), true);
+});
+
+test("a panel belongs to the window that opened it, as long as that window can be reached", () => {
+  const opener = (value) => { globalThis.window = value; return openingOwner(); };
+  try {
+    assert.equal(opener({ opener: { openHighwayOwner: "main" } }), "main");
+    assert.equal(opener({ opener: {} }), undefined);
+    assert.equal(opener({ opener: null }), undefined);
+    assert.equal(opener({ opener: { get openHighwayOwner() { throw new Error("cross-origin"); } } }), undefined);
+  } finally { delete globalThis.window; }
 });

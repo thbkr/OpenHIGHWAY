@@ -64,7 +64,7 @@ import { Splitter, resetLayout } from "./Splitter";
 import { artifactTarget, checkpointPaths, checkpointsFor, hydrateStages, pathPdk, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { circuitSetting, runFailure } from "./runFailure";
 import { useCosimResult } from "./cosimResult";
-import { channelName, usePanelLink, type Context, type Action } from "./panelSync";
+import { channelName, openingOwner, usePanelLink, type Context, type Action } from "./panelSync";
 import { panelNames, readWindow, splitTabs, windowTitle } from "./windows";
 import "./style.css";
 import "./docking.css";
@@ -203,17 +203,20 @@ export function App() {
   useEffect(() => {
     if (!services || !route || initial) return;
     let active = true;
+    // Another main window can show this project with other unsaved settings.
+    const owner = openingOwner();
     const link = typeof BroadcastChannel === "undefined" ? undefined : new BroadcastChannel(channelName);
     function requestContext() {
       if (!active) return;
       const project = services?.demo?.projects.find(p => p.id === route?.projectId) ??
         (!route?.projectId ? services?.demo?.projects[0] : undefined);
       if (project) setInitial({ project, path: "", runs: services!.demo!.runs });
-      else if (link) link.postMessage({ type: "hello", id: route?.projectId });
+      else if (link) link.postMessage({ type: "hello", id: route?.projectId, owner });
       else fail("Open a saved project to detach this panel.");
     }
     if (link) link.onmessage = ({ data }) => {
-      if (data.type === "context" && (!route.projectId || data.id === route.projectId)) setInitial(data.value);
+      if (data.type !== "context") return;
+      if (owner ? data.owner === owner : !route.projectId || data.id === route.projectId) setInitial(data.value);
     };
     if (route.path) services.client.openProject(route.path).then(value => {
       if (active) setInitial(value);

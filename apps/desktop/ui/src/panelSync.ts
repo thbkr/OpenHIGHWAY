@@ -68,6 +68,13 @@ export function logOffset(previous: LogLine[], lines: LogLine[]) {
 
 const uuid = () => crypto.randomUUID?.() ?? String(Math.random());
 
+type MainWindow = Window & { openHighwayOwner?: string };
+/** The owner ID of the main window that opened this panel. Unknown for native panels, and once that window is closed. */
+export function openingOwner() {
+  try { return (window.opener as MainWindow | null)?.openHighwayOwner; }
+  catch { return; } // The opener shows another site now.
+}
+
 /** One detached window follows one owner's revisions, even across project switches. */
 export function createPanelOrder() {
   let sequence = 0;
@@ -88,7 +95,8 @@ export function createPanelOrder() {
   };
 }
 
-// A detached window follows one main window, even across project switches.
+// A detached window follows the main window that opened it, even across project switches.
+// If that window is unknown, it follows the first one that answers for its project.
 // The native/WS subscription remains active when no opener is available.
 export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean, cleared: boolean,
   receive: (value: Context) => void, dispatch: (action: Action) => void, draft: string | undefined, peer: WindowPeer) {
@@ -115,7 +123,8 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     if (typeof BroadcastChannel === "undefined") return;
     const port = new BroadcastChannel(channelName);
     channel.current = port;
-    if (!detached) owner.current = uuid();
+    if (detached) owner.current = openingOwner();
+    else (window as MainWindow).openHighwayOwner = owner.current = uuid();
     self.current = uuid();
     function postDraft(path = state.current.draft) {
       port.postMessage({ type: "draft", id: state.current.context.project.id, owner: owner.current, window: self.current, path });
@@ -183,6 +192,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
     if (detached) hello();
     return () => {
       window.removeEventListener("pagehide", leave);
+      if (!detached) delete (window as MainWindow).openHighwayOwner;
       port.close();
       channel.current = undefined;
     };
