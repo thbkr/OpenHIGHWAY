@@ -218,6 +218,12 @@ pub(crate) fn metric_lines(metrics: &RunMetrics) -> Vec<String> {
             line += &format!(", {name} {}", short(*value));
         }
         lines.push(line);
+        lines.extend(
+            c.failed_specs
+                .iter()
+                .map(|spec| format!("  missed: {spec}")),
+        );
+        lines.extend(c.warnings.iter().map(|text| format!("  warning: {text}")));
     }
     if let Some(layout) = metrics
         .extra
@@ -265,13 +271,19 @@ mod tests {
                 temperature_c: 125.0,
                 dc_gain_db: Some(60.0),
                 custom_specs: [("slew".to_string(), 2.5)].into(),
+                failed_specs: vec!["dc_gain_db: 60 < 70".into()],
+                warnings: vec!["Fixed 1.8V supply ignored corner VDD (1.62V)".into()],
                 ..AnalogCornerMetrics::default()
             }],
             ..RunMetrics::default()
         };
         assert_eq!(
             metric_lines(&metrics),
-            ["ss_125c: failed, 1.62 V, 125 °C, gain 60 dB, slew 2.500"]
+            [
+                "ss_125c: failed, 1.62 V, 125 °C, gain 60 dB, slew 2.500",
+                "  missed: dc_gain_db: 60 < 70",
+                "  warning: Fixed 1.8V supply ignored corner VDD (1.62V)",
+            ]
         );
     }
 }

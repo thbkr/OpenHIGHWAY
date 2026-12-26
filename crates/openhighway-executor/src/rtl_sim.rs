@@ -32,6 +32,7 @@ use crate::manager::lock;
 use crate::pdk;
 use crate::script::{self, IMAGES};
 use crate::script_file;
+use crate::testbench_output::is_reported_error;
 
 /// Testbenches without `$finish` never end by themselves.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(600);
@@ -855,26 +856,6 @@ async fn record(
     (result.stdout, result.stderr) = (stdout.text(), stderr.text());
 }
 
-/// Whether a line is what `$error` or `$fatal` prints: `ERROR: <file>:<line>: <message>` in Icarus
-/// Verilog, and `[<time>] %Error: <file>:<line>: <message>` in Verilator.
-fn is_reported_error(line: &str) -> bool {
-    let starts = ["ERROR: ", "FATAL: ", "%Error: ", "%Fatal: "];
-    let start = |start: &&str| match line.split_once(*start) {
-        Some(("", rest)) => Some(rest),
-        Some((time, rest)) if time.starts_with('[') && time.ends_with("] ") => Some(rest),
-        _ => None,
-    };
-    let Some(rest) = starts.iter().find_map(start) else {
-        return false;
-    };
-    let mut parts = rest.splitn(3, ':');
-    let file = parts.next().unwrap_or_default();
-    let is_number = |number: &str| number.parse::<u32>().is_ok();
-    (is_verilog(file) || is_verilog_header(file))
-        && parts.next().is_some_and(is_number)
-        && parts.next().is_some()
-}
-
 /// A value in the output of a testbench that has unknown bits, such as `X045e3da`, `4'b1x0x` or `xx`.
 /// Short ones may be names as well, so that something in front of them has to tell that they are not.
 fn unknown_value(line: &str) -> Option<&str> {
@@ -1117,16 +1098,26 @@ mod tests {
             "FATAL: tb/tb_a.sv:12: ",
             "[6000] %Error: tb/tb_a.v:9: Assertion failed in tb_a: wrong",
             "%Error: tb/tb_a.v:9: Verilog $stop",
+            // Testbenches print their own, too.
+            "ERROR: no reply",
+            "ERROR: tb.v: wrong",
+            "FAIL: q is 3",
+            "[FAIL] adder",
+            "*** FAIL ***",
+            "TEST FAILED",
+            "ASSERTION FAILED",
         ] {
             assert!(is_reported_error(error), "{error}");
         }
         for other in [
-            "ERROR: no reply",
-            "ERROR: tb.v: wrong",
-            "ERROR: tb.v:x: wrong",
             "WARNING: tb.v:12: odd",
             "no ERROR: tb.v:12: at all",
             "%Error: Verilog $stop",
+            "PASS",
+            "NO ERRORS",
+            "0 failures",
+            "0 errors",
+            "FAIL_COUNT = 0",
         ] {
             assert!(!is_reported_error(other), "{other}");
         }

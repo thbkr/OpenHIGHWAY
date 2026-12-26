@@ -1,9 +1,21 @@
 //! Reads and edits SPICE netlists, as far as it takes to compare and replace subcircuits.
 
+use openhighway_core::ProjectManifest;
 use std::ops::Range;
 
 /// Longest line that is written. Netgen and older simulators cannot read much longer ones.
 const LINE_WIDTH: usize = 100;
+
+/// Name of the analog circuit that the project sets apart from the top module of its RTL.
+pub fn top_cell(project: &ProjectManifest) -> Option<&str> {
+    let name = project.analog_setup.as_ref()?.top_cell.as_deref()?.trim();
+    Some(name).filter(|name| !name.is_empty())
+}
+
+/// Name of the analog circuit of a project.
+pub fn analog_top(project: &ProjectManifest) -> &str {
+    top_cell(project).unwrap_or(project.top_module.trim())
+}
 
 /// A statement with its continuation lines, without comments.
 #[derive(Debug, Clone, PartialEq)]

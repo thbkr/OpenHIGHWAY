@@ -20,6 +20,9 @@ mod netlist;
 mod post_layout;
 mod results;
 mod setup;
+mod specs;
+mod supply;
+mod top;
 
 use config::{Corner, Sweep, node_id};
 

@@ -968,7 +968,7 @@ fn places_timing_markers_using_the_def() {
 #[cfg(unix)]
 mod flow {
     use super::*;
-    use openhighway_core::{AppEvent, LogLine, NodeStatus, RunRecord};
+    use openhighway_core::{AppEvent, DesignReport, LogLine, NodeStatus, RunRecord};
     use openhighway_executor::{ExecutableBackend, RunManager};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -1170,7 +1170,26 @@ mod flow {
         assert_eq!(first.target_node_id, None);
         let now = openhighway_workspace::sources_fingerprint(&ws.0, &project()).unwrap();
         assert_eq!(first.sources_fingerprint, Some(now));
-        let snapshot = first.layout_snapshot_path.unwrap();
+        let report = |record: &RunRecord| {
+            let path = record.report_snapshot_path.clone().unwrap();
+            let own = format!(
+                ".openhighway-work/proj-1/runs/{}/report.json",
+                record.run_id
+            );
+            assert_eq!(path, own);
+            let kept = serde_json::from_str::<DesignReport>(&read(&path)).unwrap();
+            let run_id = Some(record.run_id.as_str());
+            let served = openhighway_reports::run_report(&ws.0, "proj-1", run_id).unwrap();
+            assert_eq!(json!(served), json!(kept));
+            kept
+        };
+        let finished = report(&first);
+        assert_eq!(finished.stage.as_deref(), Some("finish"));
+        assert_eq!(
+            (&*finished.project_id, finished.critical_paths.is_empty()),
+            ("proj-1", false)
+        );
+        let snapshot = first.layout_snapshot_path.clone().unwrap();
         let dir = format!(".openhighway-work/proj-1/runs/{}", first.run_id);
         assert_eq!(snapshot, format!("{dir}/6_final.gds"));
         assert!(ws.0.join(format!("{snapshot}.markers.json")).is_file());
@@ -1180,6 +1199,8 @@ mod flow {
         let partial = run(&ws, project(), Some("place")).await.record;
         assert_eq!(partial.target_node_id.as_deref(), Some("place"));
         assert_eq!(partial.sources_fingerprint, first.sources_fingerprint);
+        // There is one of the last stage, which this run has not reached.
+        assert_eq!(partial.report_snapshot_path, None);
         let placed = partial.layout_snapshot_path.unwrap();
         assert!(placed.ends_with(&format!("{}/3_place.def", partial.run_id)));
         assert_eq!(read(&placed), "place database\n");
@@ -1206,6 +1227,8 @@ mod flow {
         assert_ne!(other.sources_fingerprint, first.sources_fingerprint);
         assert_eq!(other.config_snapshot, Some(changed.config));
         assert_eq!(other.layout_snapshot_path, None);
+        assert_eq!(other.report_snapshot_path, None);
+        assert_eq!(json!(report(&first)), json!(finished));
         assert_eq!(read(&snapshot), layout);
     }
 

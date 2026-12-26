@@ -10,7 +10,7 @@ use openhighway_core::{
 };
 use openhighway_executor::{RunManager, default_workspace_root};
 use openhighway_hw_probe::{DevicePreference, probe_hardware};
-use openhighway_reports::design_report;
+use openhighway_reports::run_report;
 use openhighway_rtl::scan;
 use openhighway_waveform::WaveformStore;
 use openhighway_workspace::{Workspace, read_project};
@@ -306,6 +306,9 @@ enum Commands {
     Report {
         /// Project file (.ohw, or .json of earlier versions)
         project: PathBuf,
+        /// Id of an earlier run whose report to print, if it was kept
+        #[arg(long)]
+        run: Option<String>,
         #[command(flatten)]
         workspace: WorkspaceArgs,
     },
@@ -458,9 +461,13 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             }
             println!("Ready to run");
         }
-        Commands::Report { project, workspace } => {
+        Commands::Report {
+            project,
+            run,
+            workspace,
+        } => {
             let project = read_project(&project)?;
-            let report = design_report(&workspace.root()?, &project.id)?;
+            let report = run_report(&workspace.root()?, &project.id, run.as_deref())?;
             println!("{}", serde_json::to_string_pretty(&report)?);
         }
         Commands::Plan { project } => {

@@ -53,9 +53,17 @@ pub(crate) fn steps(run: &Path) -> Result<Vec<Step>> {
     Ok(steps)
 }
 
-pub(crate) fn find(work: &Path) -> Result<Option<Found>> {
+/// The latest reports of the stages that `is_wanted` accepts.
+pub(crate) fn find(work: &Path, is_wanted: &dyn Fn(&str) -> bool) -> Result<Option<Found>> {
     let run = work.join(RUN_DIR);
-    let steps = steps(&run)?;
+    let mut steps = steps(&run)?;
+    let stages: Vec<Option<String>> = steps.iter().map(|step| stage_of(&steps, step)).collect();
+    let mut stages = stages.into_iter();
+    // Those before the first stage prepare it.
+    steps.retain(|_| {
+        let stage = stages.next().flatten();
+        stage.is_none_or(|stage| is_wanted(&stage))
+    });
     let mut report = DesignReport {
         backend_id: "librelane".into(),
         ..DesignReport::default()

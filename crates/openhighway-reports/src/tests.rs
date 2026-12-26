@@ -36,6 +36,14 @@ impl Fixture {
     fn report(&self) -> DesignReport {
         design_report(&self.0, "p").unwrap()
     }
+
+    /// The stage of what is kept of a run that has reached `nodes`.
+    fn stage(&self, backend: &str, nodes: &[&str]) -> Option<String> {
+        let nodes: Vec<String> = nodes.iter().map(|node| node.to_string()).collect();
+        let report = stages_report(&self.0, "p", backend, &nodes).unwrap()?;
+        assert_eq!((&*report.project_id, &*report.backend_id), ("p", backend));
+        report.stage
+    }
 }
 
 impl Drop for Fixture {
@@ -274,6 +282,17 @@ fn combines_the_reports_of_orfs() {
     );
     assert_eq!(worst.logic_levels, Some(15));
 
+    // A run of a part of the flow leaves the later reports as they were.
+    let stage = |nodes: &[&str]| ws.stage("orfs", nodes);
+    let all = ["synth", "floorplan", "place", "cts", "route", "finish"];
+    assert_eq!(stage(&all).as_deref(), Some("finish"));
+    assert_eq!(stage(&all[..4]).as_deref(), Some("cts"));
+    assert_eq!(stage(&all[..1]).as_deref(), Some("synth"));
+    assert_eq!(stage(&["floorplan"]), None);
+    // Nor are they of another backend.
+    assert_eq!(ws.stage("librelane", &all), None);
+    assert_eq!(ws.stage("spice", &all), None);
+
     // The flow was started again, and has reached the placement.
     ws.file(&format!("{dir}/3_detailed_place.rpt"), FINISH_RPT, 10);
     let report = ws.report();
@@ -328,6 +347,10 @@ fn combines_the_corners_of_librelane() {
         74,
     );
     assert_eq!(ws.report().stage.as_deref(), Some("cts"));
+    let stage = |nodes: &[&str]| ws.stage("librelane", nodes);
+    assert_eq!(stage(&["synth"]).as_deref(), Some("synth"));
+    assert_eq!(stage(&["synth", "cts"]).as_deref(), Some("cts"));
+    assert_eq!(stage(&["place"]), None);
 
     let last = format!("{run}/55-openroad-stapostpnr");
     ws.file(

@@ -6,12 +6,13 @@ use std::io;
 use std::path::Path;
 
 use crate::files::{Workspace, failed};
+use crate::latest::{ANALOG_VERIFY, COSIM};
 use crate::paths::{WORK_ROOT, project_slug, work_dir};
 use crate::snapshots::SNAPSHOTS_DIR;
 
 /// The run history, the sweeps, the Monte Carlo analyses, the regressions and the runs of the
-/// auto-tuner, including damaged versions that were set aside.
-const HISTORY_FILES: [&str; 10] = [
+/// auto-tuner, including damaged versions that were set aside, and the latest results of other checks.
+const HISTORY_FILES: [&str; 12] = [
     "runs.json",
     "runs.damaged.json",
     "sweeps.json",
@@ -22,6 +23,8 @@ const HISTORY_FILES: [&str; 10] = [
     "regressions.damaged.json",
     "autotune.json",
     "autotune.damaged.json",
+    ANALOG_VERIFY,
+    COSIM,
 ];
 
 /// Generated files that projects list among their sources.
@@ -62,8 +65,8 @@ fn is_trial(name: &str, project_id: &str) -> bool {
     })
 }
 
-/// Deletes the run directory of a project, by default except for its history with the layouts of earlier
-/// runs, and its generated sources.
+/// Deletes the run directory of a project, by default except for its history with the layouts and
+/// reports of earlier runs, and its generated sources.
 /// Without the history, nothing refers to the trials of the auto-tuner, so they are deleted as well.
 /// There must be no active run, which `RunManager::clean_project` of the executor makes sure of.
 pub fn clean_work_dir(

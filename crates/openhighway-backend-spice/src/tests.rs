@@ -10,6 +10,7 @@ use openhighway_reports::DeviceTable;
 mod analog;
 #[cfg(unix)]
 mod post_layout;
+mod trust;
 
 /// Log of ngspice 47 for the generated testbench with an amplifier in ihp-sg13g2.
 const LOG: &str = include_str!("fixtures/ngspice.log");
@@ -223,7 +224,6 @@ fn rejects_invalid_or_unsafe_settings() {
             p.source_files = vec!["a.spice\n.control".into()]
         }),
         ("top cell", |p| p.top_module = "a b".into()),
-        ("no top cell", |p| p.top_module = "".into()),
         ("top cell like an option", |p| p.top_module = "-n".into()),
         ("second card in the top cell", |p| {
             p.top_module = "ota\n.control".into()
@@ -270,6 +270,8 @@ fn rejects_invalid_or_unsafe_settings() {
 #[test]
 fn cells_may_have_a_hyphen_in_their_name() {
     let mut project = sample_project();
+    project.top_module.clear();
+    assert!(decks(&project)["sim_tt_25c/deck.spice"].starts_with("* circuit, corner"));
     project.top_module = "ota-5t".into();
     assert!(decks(&project)["sim_tt_25c/deck.spice"].starts_with("* ota-5t, corner tt_25c\n"));
     let netlist = ".subckt ota-5t vdd out inn inp vss\n.ends\n";
@@ -557,7 +559,8 @@ fn noise_and_bias_become_metrics() {
 mod flow {
     use super::*;
     use openhighway_core::{
-        AcSweepType, AnalogAnalysisSpec, AnalogSetupConfig, AppEvent, LogLine, RunRecord,
+        AcSweepType, AnalogAnalysisSpec, AnalogSetupConfig, AnalogSimView, AppEvent, LogLine,
+        RunRecord,
     };
     use openhighway_executor::{EventStream, RunManager};
     use std::path::{Path, PathBuf};
@@ -689,6 +692,12 @@ mod flow {
                 ("ff_m40c", Some(60.0), true)
             ]
         );
+        let reason = "dc_gain_db: 52.5 < 55";
+        assert_eq!(done.record.metrics.analog_corners[1].failed_specs, [reason]);
+        assert!(done.has_log(&format!(
+            "Corner ss_125c misses its specifications: {reason}"
+        )));
+        assert_eq!(done.record.sim_view, Some(AnalogSimView::Schematic));
         let summary = &done.record.metrics.extra[SUMMARY_KEY];
         assert_eq!(summary["failed_corners"], json!(["ss_125c"]));
         assert_eq!(summary["ranges"]["dc_gain_db"]["min_corner"], "ss_125c");
@@ -700,19 +709,30 @@ mod flow {
 
     #[tokio::test]
     async fn corners_warn_about_a_supply_that_stays_the_same() {
-        let warning = "The corners have different supplies (1.62 V, 1.8 V, 1.98 V), but the netlist does not use the parameter VDD";
+        let warning = "The corners have different supplies (1.62 V, 1.8 V, 1.98 V), but the netlist does not use the parameter VDD, so that the circuit has the same supply of 1.8 V in all of them.";
         let ws = Workspace::new("supply", FIXED_SUPPLY);
         let done = run(&ws, ws.project(&[])).await;
         assert!(done.record.succeeded, "{:#?}", done.logs);
-        for node in ["netlist", "sim_tt_25c", "sim_ss_125c", "sim_ff_m40c"] {
+        let low = "Fixed 1.8V supply ignored corner VDD (1.62V)";
+        let high = "Fixed 1.8V supply ignored corner VDD (1.98V)";
+        for (node, text) in [
+            ("netlist", warning),
+            ("sim_ss_125c", low),
+            ("sim_ff_m40c", high),
+            ("summarize", "3 of 3 corners passed, 2 with another supply"),
+        ] {
             let warned = NodeStatus::SucceededWithWarnings;
             assert_eq!(done.statuses[node], warned, "{node}");
-            let mut logs = done
-                .logs
-                .iter()
-                .filter(|l| l.node_id.as_deref() == Some(node));
-            assert!(logs.any(|l| l.text.starts_with(warning)), "{node}");
+            let logs = done.logs.iter();
+            let mut logs = logs.filter(|l| l.node_id.as_deref() == Some(node));
+            assert!(logs.any(|l| l.text.starts_with(text)), "{node}");
         }
+        // This corner has the supply that it should have.
+        assert_eq!(done.statuses["sim_tt_25c"], NodeStatus::Succeeded);
+        let corners = done.record.metrics.analog_corners.iter();
+        let warnings: Vec<_> = corners.map(|c| (c.passed, c.warnings.concat())).collect();
+        let expected = ["", low, high].map(|text| (true, text.to_string()));
+        assert_eq!(warnings, expected);
         let extra = &done.record.metrics.extra[SUPPLY_WARNING_KEY];
         assert!(extra.as_str().unwrap().starts_with(warning));
 
@@ -727,11 +747,13 @@ mod flow {
         std::fs::write(ws.0.join("spice/supply.inc"), varied).unwrap();
         std::fs::write(
             ws.0.join("spice/opamp_top.spice"),
-            "Vref ref 0 1.2\n.include supply.inc\n",
+            "Vref ref 0 1.2\n.include supply.inc\n.op\n",
         )
         .unwrap();
         let done = run(&ws, ws.project(&[])).await;
-        assert!(!done.has_log("different supplies"), "{:#?}", done.logs);
+        assert!(!done.has_log("supplies"), "{:#?}", done.logs);
+        let mut corners = done.record.metrics.analog_corners.iter();
+        assert!(corners.all(|corner| corner.warnings.is_empty()));
     }
 
     #[tokio::test]
@@ -807,6 +829,8 @@ mod flow {
             (failed.dc_gain_db, failed.non_sat_mosfets, failed.passed),
             (Some(52.5), Some(1), false)
         );
+        let reason = &failed.failed_specs[0];
+        assert!(reason.contains("Timestep too small"), "{reason}");
     }
 
     #[tokio::test]

@@ -1,14 +1,14 @@
 use chrono::Utc;
 use openhighway_core::{
-    AnalogCornerMetrics, AppEvent, CoreError, FlowGraph, LogLine, LogSeverity, NodeStatus,
-    ProjectManifest, Result, RunMetrics, RunRecord,
+    AnalogCornerMetrics, AnalogSimView, AppEvent, CoreError, FlowGraph, LogLine, LogSeverity,
+    NodeKind, NodeStatus, ProjectManifest, Result, RunMetrics, RunRecord,
 };
-use openhighway_reports::key_reports;
+use openhighway_reports::{key_reports, stages_report};
 use openhighway_rtl::{MacroProblem, place_origins};
 use openhighway_runtime::ExecutionRuntime;
 use openhighway_workspace::{
-    OUTPUTS_DIR, RunLog, Workspace, save_layout_snapshot, save_outputs, sources_fingerprint,
-    stage_checkpoints, work_dir,
+    OUTPUTS_DIR, RunLog, Workspace, save_layout_snapshot, save_outputs, save_report_snapshot,
+    sources_fingerprint, stage_checkpoints, work_dir,
 };
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -112,9 +112,9 @@ impl Run {
         }
 
         let finished_at = Utc::now();
-        let layout_snapshot = match run.saves_outputs {
+        let snapshots = match run.saves_outputs {
             true => run.save_outputs(&log, &statuses).await,
-            false => None,
+            false => Snapshots::default(),
         };
         RunRecord {
             run_id: run.run_id.clone(),
@@ -133,10 +133,20 @@ impl Run {
             config_snapshot: Some(config),
             sources_fingerprint: fingerprint,
             target_node_id: run.target_node_id.clone(),
-            layout_snapshot_path: layout_snapshot,
-            report_snapshot_path: None,
-            sim_view: None,
+            layout_snapshot_path: snapshots.layout,
+            report_snapshot_path: snapshots.report,
+            sim_view: run.sim_view(),
         }
+    }
+
+    /// Whether the schematic or the extracted layout is simulated. None for runs without a circuit.
+    fn sim_view(&self) -> Option<AnalogSimView> {
+        let mut nodes = self.graph.nodes.iter();
+        if !nodes.any(|node| node.kind == NodeKind::SpiceSimulation) {
+            return None;
+        }
+        let setup = self.project.analog_setup.as_ref();
+        Some(setup.map(|setup| setup.sim_view).unwrap_or_default())
     }
 
     /// The state of the sources before anyone can change them during the run.
@@ -165,18 +175,22 @@ impl Run {
         problems
     }
 
-    /// Copies the latest layout and the reports of the stages that succeeded. Returns the layout that stays
-    /// with the history.
+    /// Copies the latest layout and the reports of the stages that succeeded. Returns what stays with the
+    /// history.
     async fn save_outputs(
         &self,
         log: &LogFile,
         statuses: &HashMap<String, NodeStatus>,
-    ) -> Option<String> {
+    ) -> Snapshots {
         let succeeded = statuses.iter().filter(|(_, status)| is_success(**status));
         let nodes: Vec<String> = succeeded.map(|(id, _)| id.clone()).collect();
         if nodes.is_empty() {
-            return None;
+            return Snapshots::default();
         }
+        // Those that failed have reports as well, such as violated timing.
+        let has_run = |status: NodeStatus| is_success(status) || status == NodeStatus::Failed;
+        let reached = statuses.iter().filter(|(_, status)| has_run(**status));
+        let reached: Vec<String> = reached.map(|(id, _)| id.clone()).collect();
         let (root, run_id) = (self.workspace_root.clone(), self.run_id.clone());
         let project = Arc::clone(&self.project);
         let saved = blocking(move || {
@@ -186,13 +200,19 @@ impl Run {
             let snapshot = layouts
                 .primary()
                 .map(|layout| save_layout_snapshot(&root, &project.id, &run_id, layout));
-            Ok((outputs, snapshot.transpose()))
+            // After the layout, whose directory is deleted if it is incomplete.
+            let report = stages_report(&root, &project.id, &project.backend_id, &reached);
+            let report = report.and_then(|report| {
+                let save = |r| save_report_snapshot(&root, &project.id, &run_id, &r);
+                report.map(save).transpose()
+            });
+            Ok((outputs, snapshot.transpose(), report))
         });
         // The results themselves are complete, whatever happens here.
         let not_copied = |e| format!("Not all results were copied to {OUTPUTS_DIR}: {e}");
-        let (outputs, snapshot) = match saved.await {
+        let (outputs, layout, report) = match saved.await {
             Ok(saved) => saved,
-            Err(e) => (Err(e), Ok(None)),
+            Err(e) => (Err(e), Ok(None), Ok(None)),
         };
         let copied = match outputs {
             Ok(dir) => dir.map(|dir| {
@@ -201,13 +221,18 @@ impl Run {
             }),
             Err(e) => Some((LogSeverity::Warning, not_copied(e))),
         };
-        let (snapshot, not_kept) = match snapshot {
-            Ok(snapshot) => (snapshot, None),
-            Err(e) => {
+        let mut not_kept = Vec::new();
+        let mut kept = |what: &str, snapshot: Result<Option<String>>| {
+            snapshot.unwrap_or_else(|e| {
                 let text =
-                    format!("The layout of this run cannot be opened after the next one: {e}");
-                (None, Some((LogSeverity::Warning, text)))
-            }
+                    format!("The {what} of this run cannot be opened after the next one: {e}");
+                not_kept.push((LogSeverity::Warning, text));
+                None
+            })
+        };
+        let snapshots = Snapshots {
+            layout: kept("layout", layout),
+            report: kept("design report", report),
         };
         let lines = copied.into_iter().chain(not_kept);
         let lines = lines.map(|(severity, text)| LogLine {
@@ -221,7 +246,7 @@ impl Run {
         if !lines.is_empty() {
             log.add(&self.hub, &self.run_id, lines).await;
         }
-        snapshot
+        snapshots
     }
 
     async fn prepare(self: &Arc<Self>, log: &Arc<LogFile>) -> Result<()> {
@@ -478,6 +503,13 @@ async fn pump_logs(
         log.add(&hub, &run_id, lines).await;
         tokio::time::sleep(LOG_INTERVAL).await;
     }
+}
+
+/// Paths of what is kept of a run after the next one has replaced its results.
+#[derive(Default)]
+struct Snapshots {
+    layout: Option<String>,
+    report: Option<String>,
 }
 
 /// The layouts of the last stages that a run has reached, as paths in the workspace.

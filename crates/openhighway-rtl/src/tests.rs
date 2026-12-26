@@ -156,6 +156,30 @@ fn scan_sorts_files_and_finds_the_top_module() {
 }
 
 #[test]
+fn scans_of_a_directory_leave_out_other_projects() {
+    let module = |name: &str| format!("module {name} (input clk); endmodule\n");
+    let (counter, blinky, other) = (module("counter"), module("blinky"), module("other"));
+    let fixture = Fixture::new(&[
+        ("counter/sources/rtl/counter.v", counter.as_str()),
+        ("blinky/sources/rtl/blinky.v", &blinky),
+        // Begins with the name of a project.
+        ("counter2/sources/rtl/other.v", &other),
+        ("fresh/fresh.ohw", "{}"),
+    ]);
+    for dir in ["counter", "counter/", "./counter"] {
+        let report = fixture.scan(&[dir]).unwrap();
+        assert_eq!(report.rtl_files, ["counter/sources/rtl/counter.v"], "{dir}");
+        assert_eq!(report.detected_modules, ["counter"], "{dir}");
+        assert_eq!(report.suggested_top_module.as_deref(), Some("counter"));
+    }
+    // One that has no sources yet has none, and not those next to it.
+    let empty = fixture.scan(&["fresh"]).unwrap();
+    assert!(empty.rtl_files.is_empty() && empty.testbench_files.is_empty());
+    assert!(empty.detected_modules.is_empty() && empty.suggested_top_module.is_none());
+    assert_eq!(fixture.scan(&[]).unwrap().rtl_files.len(), 3);
+}
+
+#[test]
 fn scan_can_be_limited_to_paths() {
     let fixture = design();
     let report = fixture.scan(&["rtl/fifo.sv", "rtl/cell_ff.v", "rtl/fifo.sv", "notes.txt"]);

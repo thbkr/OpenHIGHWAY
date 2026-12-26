@@ -29,6 +29,7 @@ mod files;
 mod fingerprint;
 mod history;
 mod import;
+mod latest;
 mod lef;
 mod logs;
 mod macros;
@@ -55,6 +56,7 @@ pub use fingerprint::{
     FingerprintRequest, FingerprintResponse, fingerprint_now, sources_fingerprint,
 };
 pub use history::{append_run, load_runs, set_lvs_errors};
+pub use latest::{load_analog_verify, load_cosim_result, save_analog_verify, save_cosim_result};
 pub use lef::{find_macro, inspect_macro_lef, macro_size, pin_extents, pin_shapes};
 pub use logs::{LOGS_DIR, RunLog, load_run_log};
 pub use maps::{map_setting, parse_map};
@@ -68,7 +70,7 @@ pub use project_dirs::ProjectDirs;
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;
-pub use snapshots::save_layout_snapshot;
+pub use snapshots::{load_report_snapshot, save_layout_snapshot, save_report_snapshot};
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::{external_viewers, open_viewer};

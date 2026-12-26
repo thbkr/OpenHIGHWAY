@@ -6,7 +6,10 @@ use openhighway_core::{
     PackageAnalogMacroRequest, PackageAnalogMacroResponse,
 };
 
-use crate::workspace::{Answer, Desktop, answer};
+use openhighway_workspace::load_analog_verify;
+use tauri::ipc::Request;
+
+use crate::workspace::{Answer, Desktop, answer, project_id};
 
 /// Answers when the verification has ended. Its log is reported through `app-event`.
 #[tauri::command]
@@ -15,6 +18,13 @@ pub async fn run_analog_verify(
     req: AnalogVerifyRequest,
 ) -> Answer<AnalogVerifyResult> {
     answer(state.runs.run_analog_verify(req).await)
+}
+
+/// The latest verification. Contract: `docs/V085_HARDENING_CONTRACT.md`.
+#[tauri::command(async)]
+pub fn get_analog_verify(state: Desktop, request: Request) -> Answer<Option<AnalogVerifyResult>> {
+    let root = state.projects.workspace_root();
+    answer(load_analog_verify(&root, project_id(&request)?))
 }
 
 /// Answers when the verification has stopped, or at once if there is none. `run_analog_verify` then
@@ -73,6 +83,7 @@ mod tests {
             &root,
             tauri::generate_handler![
                 run_analog_verify,
+                get_analog_verify,
                 cancel_analog_verify,
                 extract_analog_pex,
                 cancel_analog_pex,
@@ -113,6 +124,20 @@ mod tests {
             let error = failed(command, request("sky130A"));
             assert!(error.contains("none.gds"), "{command}: {error}");
         }
+
+        let get = |args: Value| ok("get_analog_verify", args);
+        assert_eq!(get(json!({ "project_id": "p1" })), Value::Null);
+        let verified = json!({
+            "supported": true, "pdk_mapped": "sky130A", "cell_name": "stage",
+            "layout_path": "stage.gds", "drc": null, "lvs": null, "passed": true,
+            "duration_ms": 1, "detail": "No violations.",
+        });
+        let work = root.join(".openhighway-work/p1");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::write(work.join("analog_verify.json"), verified.to_string()).unwrap();
+        assert_eq!(get(json!({ "project_id": "p1" })), verified);
+        assert_eq!(get(json!({ "projectId": "p1" })), verified);
+        assert!(failed("get_analog_verify", json!({})).contains("project_id"));
         std::fs::remove_dir_all(root).unwrap();
     }
 }

@@ -1,6 +1,9 @@
 //! Tests of what is kept of each run: its layout, and the fingerprint of its inputs.
 
-use openhighway_core::{MacroReference, ProjectManifest};
+use openhighway_core::{
+    AnalogVerifyResult, CoreError, DesignReport, MacroReference, MixedSignalCosimResult,
+    ProjectManifest,
+};
 use serde_json::json;
 use std::path::PathBuf;
 
@@ -120,6 +123,98 @@ fn cleaning_keeps_layouts_with_the_history() {
     assert!(!runs.exists());
 }
 
+fn report(stage: &str) -> DesignReport {
+    DesignReport {
+        project_id: "p".into(),
+        stage: Some(stage.into()),
+        ..DesignReport::default()
+    }
+}
+
+#[test]
+fn runs_keep_their_own_report() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    let load = |project: &str, run_id: &str| load_report_snapshot(root, project, run_id);
+    assert!(load("p", "run-1").unwrap().is_none());
+    let path = save_report_snapshot(root, "p", "run-1", &report("synth")).unwrap();
+    assert_eq!(path, ".openhighway-work/p/runs/run-1/report.json");
+    save_report_snapshot(root, "p", "run-2", &report("finish")).unwrap();
+    let stage = |run_id: &str| load("p", run_id).unwrap().unwrap().stage.unwrap();
+    assert_eq!(
+        (stage("run-1"), stage("run-2")),
+        ("synth".into(), "finish".into())
+    );
+    // Those of other projects are none of its own.
+    assert!(load("p2", "run-1").unwrap().is_none());
+    for run_id in ["", "..", "../run-1", "a/b"] {
+        assert!(save_report_snapshot(root, "p", run_id, &report("synth")).is_err());
+        assert!(
+            matches!(load("p", run_id), Err(CoreError::Config(_))),
+            "{run_id}"
+        );
+    }
+    fixture.put(&path, "{");
+    assert!(load("p", "run-1").unwrap_err().to_string().contains(&path));
+
+    // They stay with the history, and go with it.
+    fixture.put(".openhighway-work/p/runs/openhighway/x", "x");
+    clean_work_dir(root, "p", true).unwrap();
+    assert_eq!(stage("run-2"), "finish");
+    clean_work_dir(root, "p", false).unwrap();
+    assert!(load("p", "run-2").unwrap().is_none());
+}
+
+#[test]
+fn the_latest_checks_are_kept_until_the_history_goes() {
+    let fixture = Fixture::new();
+    let root = &fixture.root;
+    assert!(load_analog_verify(root, "p").unwrap().is_none());
+    assert!(load_cosim_result(root, "p").unwrap().is_none());
+    let dir = ".openhighway-work/p";
+    let report = format!("{dir}/analog-verify/drc.rpt");
+    fixture.put(&report, "x");
+    let raw = format!("{dir}/cosim/cosim.raw");
+    fixture.put(&raw, "x");
+    let mut verified: AnalogVerifyResult = serde_json::from_value(json!({
+        "supported": true, "pdk_mapped": "sky130A", "cell_name": "amp", "layout_path": "amp.gds",
+        "drc": {
+            "passed": false, "violation_count": 1, "rules": [], "report_path": report,
+            "duration_ms": 1, "detail": "",
+        },
+        "lvs": null, "passed": false, "duration_ms": 1, "detail": "1 violation",
+    }))
+    .unwrap();
+    save_analog_verify(root, "p", &verified).unwrap();
+    let simulated: MixedSignalCosimResult = serde_json::from_value(json!({
+        "succeeded": true, "engine": "ngspice_d_cosim", "duration_ms": 1, "waveform_path": raw,
+        "bridge_spice_path": null, "error": null, "warnings": ["The port 'q' drives nothing"],
+    }))
+    .unwrap();
+    save_cosim_result(root, "p", &simulated).unwrap();
+    let verify = |id: &str| json!(load_analog_verify(root, id).unwrap());
+    let cosim = |id: &str| json!(load_cosim_result(root, id).unwrap());
+    assert_eq!(verify("p"), json!(verified));
+    assert_eq!(cosim("p"), json!(simulated));
+    assert_eq!((verify("p2"), cosim("p2")), (json!(null), json!(null)));
+    // Only the latest one stays.
+    verified.detail = "again".into();
+    save_analog_verify(root, "p", &verified).unwrap();
+    assert_eq!(verify("p")["detail"], "again");
+
+    // The files that they are about may be gone.
+    clean_work_dir(root, "p", true).unwrap();
+    assert_eq!(verify("p")["drc"]["violation_count"], 1);
+    assert_eq!(verify("p")["drc"]["report_path"], json!(null));
+    assert_eq!(cosim("p")["succeeded"], true);
+    assert_eq!(cosim("p")["waveform_path"], json!(null));
+    fixture.put(&format!("{dir}/cosim_result.json"), "{");
+    assert_eq!(cosim("p"), json!(null));
+    clean_work_dir(root, "p", false).unwrap();
+    assert_eq!(verify("p"), json!(null));
+    assert!(!root.join(dir).exists());
+}
+
 #[test]
 fn layouts_go_with_the_runs_that_leave_the_history() {
     let fixture = Fixture::new();
@@ -128,8 +223,11 @@ fn layouts_go_with_the_runs_that_leave_the_history() {
     let add = |index: u32| {
         let run_id = format!("run-{index}");
         let layout = save_layout_snapshot(&fixture.root, &project.id, &run_id, LAYOUT);
+        let kept = save_report_snapshot(&fixture.root, &project.id, &run_id, &report("route"));
         let mut run = record(&project, &run_id);
-        run.layout_snapshot_path = Some(layout.unwrap());
+        run.report_snapshot_path = Some(kept.unwrap());
+        // Some have only one of both.
+        run.layout_snapshot_path = (index != 1).then_some(layout.unwrap());
         append_run(&fixture.root, &run).unwrap();
     };
     (0..202).for_each(add);

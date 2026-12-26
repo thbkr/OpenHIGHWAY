@@ -1,7 +1,8 @@
-//! The layouts of earlier runs, in `runs/<run id>/` of the run directory. The next run replaces the results
-//! of a project, but these stay as long as its history.
+//! The layouts and design reports of earlier runs, in `runs/<run id>/` of the run directory. The next run
+//! replaces the results of a project, but these stay as long as its history.
 
-use openhighway_core::Result;
+use openhighway_core::{CoreError, DesignReport, Result};
+use std::io::BufReader;
 use std::path::Path;
 
 use crate::files::{Workspace, failed};
@@ -14,6 +15,8 @@ pub(crate) const SNAPSHOTS_DIR: &str = "runs";
 
 /// What the viewer looks for next to a layout: the sizes of the cells in a DEF, and violations.
 const COMPANIONS: [&str; 2] = [".cells", ".markers.json"];
+
+const REPORT: &str = "report.json";
 
 fn snapshot_dir(project_id: &str, run_id: &str) -> String {
     format!("{}/{SNAPSHOTS_DIR}/{run_id}", work_dir(project_id))
@@ -64,6 +67,41 @@ fn keep(workspace: &Workspace, file: &str, copy: &str, snapshot: &str) -> std::i
         return Ok(());
     }
     dir.copy(file, dir, snapshot).map(|_| ())
+}
+
+/// Keeps the design report of a run. Returns the path of the snapshot in the workspace.
+pub fn save_report_snapshot(
+    workspace_root: &Path,
+    project_id: &str,
+    run_id: &str,
+    report: &DesignReport,
+) -> Result<String> {
+    check_run_id(run_id)?;
+    let path = format!("{}/{REPORT}", snapshot_dir(project_id, run_id));
+    let text = serde_json::to_string(report)?;
+    Workspace::open(workspace_root)?.write(&path, &text, true)?;
+    Ok(path)
+}
+
+/// The design report that was kept of a run. None if there is none, such as for runs of earlier versions.
+pub fn load_report_snapshot(
+    workspace_root: &Path,
+    project_id: &str,
+    run_id: &str,
+) -> Result<Option<DesignReport>> {
+    check_run_id(run_id)?;
+    let workspace = Workspace::open(workspace_root)?;
+    let path = format!("{}/{REPORT}", snapshot_dir(project_id, run_id));
+    let file = match workspace.open_file(&path) {
+        Ok(file) => file,
+        Err(CoreError::NotFound(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let report = serde_json::from_reader(BufReader::new(file));
+    // Another report in its place would be taken for that of the run.
+    report
+        .map(Some)
+        .map_err(|e| CoreError::Runtime(format!("the design report '{path}' is damaged: {e}")))
 }
 
 /// Deletes the snapshot of a run that is no longer in the history.

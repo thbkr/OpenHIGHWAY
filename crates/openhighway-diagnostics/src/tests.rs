@@ -519,6 +519,196 @@ fn spice_problems() {
     assert_eq!(open["path"], "tb/ota.spice");
 }
 
+/// A run of the SPICE backend with what ngspice 47 prints.
+fn simulated(log: &str) -> AnalyzeDiagnosticsRequest {
+    let lines: Vec<&str> = log.lines().collect();
+    request("spice", &lines)
+}
+
+#[test]
+fn mistakes_in_netlists_are_explained() {
+    // What follows most errors.
+    const ABORTED: &str = "Simulation interrupted due to error!\n\
+        Error: incomplete or empty netlist\n\
+        or no \".plot\", \".print\", or \".fourier\" lines in batch mode;\n\
+        no simulations run!";
+    for (log, rule, title, summary) in [
+        (
+            "Error: unknown subckt: x1 a 0 OTA w=1\n    in line no. 3 from file tb.spice",
+            "spice.missing_subcircuit",
+            "Subcircuit is not defined",
+            "defines the subcircuit 'ota'",
+        ),
+        (
+            "Error: unknown subckt: xm1 d g s b sky130_fd_pr__nfet_01v8 l=0.5",
+            "spice.missing_subcircuit",
+            "Subcircuit is not defined",
+            "turn on 'Load PDK Models'",
+        ),
+        (
+            "Too few parameters for subcircuit type \"ota\" (instance: xx1)",
+            "spice.subcircuit_ports",
+            "Subcircuit has other ports",
+            "the subcircuit 'ota'",
+        ),
+        (
+            "Error: Mismatch of .subckt ... .ends statements!\n    in file tb.spice",
+            "spice.unbalanced_subcircuit",
+            "`.subckt` and `.ends` do not match",
+            "needs both",
+        ),
+        (
+            "Error on line 4 or its substitute:\n  .foo bar\n unimplemented dot command '.foo'",
+            "spice.syntax_error",
+            "Netlist has a syntax error",
+            "does not understand",
+        ),
+        (
+            "Error in netlist line no. 4, new internal line no. 3:\nUndefined parameter [vbias]\n\
+             Error in netlist line no. 4, new internal line no. 3:\nCannot compute substitute",
+            "spice.syntax_error",
+            "Parameter is not defined",
+            "`.param vbias=...`",
+        ),
+        (
+            "ERROR, library file a.lib, section definition qq not found",
+            "spice.convergence_or_model",
+            "SPICE model is missing",
+            "library file",
+        ),
+        (
+            "Error on line 3 or its substitute:\n  m1 d d 0 0 nch w=1u\ncould not find a valid modelname",
+            "spice.convergence_or_model",
+            "SPICE model is missing",
+            "find a model",
+        ),
+        (
+            "nothing to simulate: the netlists have neither an analysis (such as `.ac`) nor a subcircuit 'x'",
+            "spice.nothing_to_simulate",
+            "Testbench is missing",
+            "neither a testbench",
+        ),
+        (
+            "the circuit to simulate is not clear, because no netlist has a subcircuit 'sar'.",
+            "spice.nothing_to_simulate",
+            "The circuit to simulate is not clear",
+            "analog top cell",
+        ),
+        (
+            "Error: there aren't any circuits loaded.",
+            "spice.nothing_to_simulate",
+            "Netlist has no circuit",
+            "no circuit",
+        ),
+    ] {
+        let found = only(&simulated(&format!("{log}\n{ABORTED}")));
+        assert_eq!(
+            (found.rule_id.as_str(), found.title.as_str()),
+            (rule, title)
+        );
+        assert!(found.summary.contains(summary), "{}", found.summary);
+        assert_eq!(found.severity, DiagnosticSeverity::Error, "{log}");
+        assert_eq!(found.file_path.as_deref(), Some("tb/ota.spice"), "{log}");
+    }
+
+    // The reason is in the lines after the one that says where it is.
+    let log =
+        "Error on line 4 or its substitute:\n.tran\nTSTEP is invalid, must be greater than zero.";
+    let found = only(&simulated(log));
+    assert_eq!(
+        found.evidence.as_deref(),
+        Some(
+            "Error on line 4 or its substitute: .tran TSTEP is invalid, must be greater than zero."
+        )
+    );
+
+    // A device that was left out does not stop the simulation.
+    let mut request =
+        simulated("Warning: 'r1 d 0' is not a valid resistor instance line, ignored!");
+    request.failed_node_id = None;
+    let found = only(&request);
+    assert_eq!(found.title, "Device was ignored");
+    assert_eq!(found.severity, DiagnosticSeverity::Warning);
+}
+
+#[test]
+fn a_missing_subcircuit_opens_the_line_that_uses_it() {
+    let dir = std::env::temp_dir().join(format!("openhighway-subckt-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("tb")).unwrap();
+    let netlist = "* OTA\n.include \"ota.inc\"\nV1 a 0 1\nXdut a 0 OTA\n.op\n";
+    std::fs::write(dir.join("tb/ota.spice"), netlist).unwrap();
+    let workspace = Workspace::open(&dir).unwrap();
+    let request = simulated("Error: unknown subckt: xdut a 0 ota");
+    let found = analyze_in(Some(&workspace), &request).diagnostics.remove(0);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!(found.line_number, Some(4));
+    let open = json!(found.quick_fixes[0].action);
+    assert_eq!(
+        (&open["path"], &open["line"]),
+        (&json!("tb/ota.spice"), &json!(4))
+    );
+}
+
+#[test]
+fn failed_specifications_are_explained() {
+    let corner = |name: &str, failed: &[&str]| AnalogCornerMetrics {
+        corner_name: name.into(),
+        failed_specs: failed.iter().map(|text| text.to_string()).collect(),
+        ..Default::default()
+    };
+    let mut request = request("spice", &[]);
+    request.failed_node_id = None;
+    let specs = json!("gian_db >= 60, tphl <= 1e-9; dc_gain_db>=60");
+    request.project.config.insert("specs".into(), specs);
+    let typo = "gian_db: not measured (did you mean dc_gain_db?)";
+    request.metrics = Some(RunMetrics {
+        analog_corners: vec![
+            corner("tt_25c", &[typo]),
+            corner(
+                "ss_125c",
+                &[typo, "tphl: not measured", "dc_gain_db: 52.1 < 60"],
+            ),
+            corner("ff_m40c", &[typo, "dc_gain_db: 48 < 60"]),
+        ],
+        ..Default::default()
+    });
+    let found = analyze(&request).diagnostics;
+    let rules: Vec<&str> = found.iter().map(|d| d.rule_id.as_str()).collect();
+    assert_eq!(
+        rules,
+        [
+            "spice.unmeasured_spec",
+            "spice.unmeasured_spec",
+            "spice.spec_not_met"
+        ]
+    );
+    assert!(found[0].summary.contains("tt_25c, ss_125c, ff_m40c"));
+    let corrected = json!("dc_gain_db >= 60, tphl <= 1e-9; dc_gain_db>=60");
+    assert_eq!(settings(&found[0]), [("specs", &corrected, "summarize")]);
+    assert_eq!(found[1].title, "'tphl' has no value");
+    let summary = &found[2].summary;
+    assert!(
+        summary.contains("ss_125c (52.1 < 60), ff_m40c (48 < 60)"),
+        "{summary}"
+    );
+
+    // They are a consequence of what stopped the simulation, except for names that nothing has.
+    let log = "doAnalyses: TRAN:  Timestep too small; time = 1.2e-09";
+    request.logs = vec![line(log)];
+    request.failed_node_id = Some("sim_ss_125c".into());
+    let found = analyze(&request).diagnostics;
+    let titles: Vec<&str> = found.iter().map(|d| d.title.as_str()).collect();
+    assert_eq!(
+        titles,
+        ["Simulation does not converge", "Nothing measures 'gian_db'"]
+    );
+
+    request.metrics = None;
+    request.failed_node_id = None;
+    request.logs = vec![line("Failed measurements: tphl, tplh")];
+    assert_eq!(only(&request).title, "Measurements failed");
+}
+
 #[test]
 fn missing_tools_lead_to_docker() {
     let iic = "hpretl/iic-osic-tools:latest";

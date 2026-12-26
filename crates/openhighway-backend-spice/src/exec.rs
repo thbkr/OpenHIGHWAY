@@ -4,7 +4,8 @@ use async_trait::async_trait;
 use openhighway_backend_common::{read_if_exists, work_dir};
 use openhighway_core::{
     AnalogCornerMetrics, AnalogSimView, CoreError, ExecutionTargetConfig, FlowBackend, FlowNode,
-    LogSeverity, MonteCarloMode, MonteCarloRequest, ProjectManifest, Result, RunMetrics,
+    LogSeverity, MonteCarloMode, MonteCarloRequest, PreflightIssue, ProjectManifest, Result,
+    RunMetrics,
 };
 use openhighway_executor::post_layout::{check_file, extracted_netlist};
 use openhighway_executor::{
@@ -13,7 +14,7 @@ use openhighway_executor::{
 };
 use openhighway_reports::{DEVICE_PARAMETERS, DEVICE_TABLE, parse_device_table};
 use openhighway_runtime::DockerImageFamily;
-use openhighway_workspace::Workspace;
+use openhighway_workspace::{Workspace, is_circuit};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -21,12 +22,15 @@ use crate::config::{
     self, Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
 };
 use crate::netlist::{
-    Contents, EXPORTED, adapt_export, has_supply, is_netlist, path_from, testbench, uses_supply,
+    Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench, uses_supply,
 };
-use crate::post_layout::{self, Source};
+use crate::post_layout::{self, Readable, Source};
 use crate::results::{
     self, NON_SATURATED, Outputs, corner_metrics, field_of, missing_output, parse_log, quantities,
 };
+use crate::specs::unknown_specs;
+use crate::supply::FixedSupply;
+use crate::top;
 use crate::{
     NETLIST_NODE, SIM_VIEW_KEY, SUMMARIZE_NODE, SUMMARY_KEY, SUPPLY_WARNING_KEY, SpiceBackend,
 };
@@ -228,10 +232,49 @@ impl ExecutableBackend for SpiceBackend {
     }
 
     fn check_files(&self, project: &ProjectManifest, workspace: &Workspace) -> Result<()> {
-        match extracted_netlist(project)? {
-            Some(path) => check_file(workspace, &path),
-            None => Ok(()),
+        if let Some(path) = extracted_netlist(project)? {
+            check_file(workspace, &path)?;
         }
+        let sweep = self.sweep(project)?;
+        let schematics = project.source_files.iter().filter(|p| p.ends_with(".sch"));
+        let paths: Vec<&String> = netlists(project, &sweep).chain(schematics).collect();
+        let readable = Readable::of(workspace, &paths);
+        let Readable { files, sources, .. } = &readable;
+        // The run tells what is wrong with files that cannot be read here.
+        if *sources < paths.len() || top::schematic(project, &files[..*sources])?.is_some() {
+            return Ok(());
+        }
+        // What a schematic contains is only known after its export, and files on another computer may have
+        // more circuits.
+        if readable.is_complete {
+            top::find(project, files, *sources, None, &sweep.setup)?;
+        }
+        Ok(())
+    }
+
+    fn find_mistakes(
+        &self,
+        project: &ProjectManifest,
+        workspace: &Workspace,
+    ) -> Vec<PreflightIssue> {
+        let Ok(sweep) = self.sweep(project) else {
+            return vec![];
+        };
+        let sources: Vec<&String> = project.source_files.iter().collect();
+        let sources = sources.into_iter().filter(|path| is_circuit(path));
+        let readable = Readable::of(workspace, &sources.collect::<Vec<_>>());
+        // Symbols may bring measurements with them.
+        let has_symbols = readable
+            .files
+            .iter()
+            .any(|file| file.path.ends_with(".sch"));
+        unknown_specs(
+            project,
+            &sweep.limits,
+            sweep.setup.names(),
+            readable.files.iter().map(|file| file.text.as_str()),
+            readable.is_complete && !has_symbols,
+        )
     }
 
     fn max_parallel_nodes(&self, project: &ProjectManifest) -> Option<usize> {
@@ -378,6 +421,13 @@ impl ExecutableBackend for SpiceBackend {
     }
 }
 
+/// The netlists among the sources. The extracted one may be one of them as well.
+fn netlists<'a>(project: &'a ProjectManifest, sweep: &Sweep) -> impl Iterator<Item = &'a String> {
+    let is_extracted = |path: &String| sweep.extracted.as_ref() == Some(path);
+    let sources = project.source_files.iter();
+    sources.filter(move |path| is_netlist(path) && !is_extracted(path))
+}
+
 /// Files of the workspace that are needed on the execution target.
 fn inputs(project: &ProjectManifest, sweep: &Sweep) -> Vec<String> {
     let mut inputs = project.source_files.clone();
@@ -419,10 +469,7 @@ async fn write_testbench(
 
     let mut contents = Contents::default();
     let mut files: Vec<Source> = Vec::new();
-    // It may be one of the sources as well.
-    let is_extracted = |path: &&String| sweep.extracted.as_ref() == Some(path);
-    let sources = project.source_files.iter().filter(|path| is_netlist(path));
-    for source in sources.filter(|path| !is_extracted(path)) {
+    for source in netlists(project, sweep) {
         let text = match read_if_exists(ctx, source).await? {
             Some(text) => text,
             None => return Err(CoreError::NotFound(format!("source file '{source}'"))),
@@ -439,7 +486,14 @@ async fn write_testbench(
             text,
         });
     }
-    if let Some(schematic) = top_schematic(project)? {
+    let mut drawn = files.clone();
+    for path in project.source_files.iter().filter(|p| p.ends_with(".sch")) {
+        let text = read_if_exists(ctx, path).await?;
+        let path = path.clone();
+        drawn.extend(text.map(|text| Source { path, text }));
+    }
+    let schematic = top::schematic(project, &drawn)?;
+    if let Some(schematic) = schematic {
         ctx.log(LogSeverity::Info, format!("Exporting {schematic}"))
             .await;
         let args = [dir, &project.pdk, EXPORTED, schematic];
@@ -457,28 +511,35 @@ async fn write_testbench(
         });
     }
 
-    let has_fixed_supply = has_fixed_supply(ctx, &files).await?;
-    let top = &project.top_module;
+    let all = post_layout::with_included(ctx, &files).await?;
+    let texts: Vec<&str> = all.iter().map(|file| file.text.as_str()).collect();
+    let supply = FixedSupply::find(&texts, sweep.vdd_v);
+    let schematic = schematic.map(String::as_str);
+    let top::Top { name: top, note } =
+        top::find(project, &all, files.len(), schematic, &sweep.setup)?;
+    if let Some(note) = note {
+        ctx.log(LogSeverity::Info, note).await;
+    }
     let files = match &sweep.extracted {
         Some(extracted) => {
-            post_layout::replace_circuit(ctx, dir, extracted, files, &mut contents).await?
+            let circuit = (extracted.as_str(), top.as_str());
+            post_layout::replace_circuit(ctx, dir, circuit, files, &mut contents).await?
         }
         None => files
             .iter()
             .map(|file| path_from(dir, &file.path))
             .collect(),
     };
-    let (mut text, warning) = testbench(&files, &contents, top, sweep.load_cap_pf, &sweep.setup)?;
+    let (mut text, warning) = testbench(&files, &contents, &top, sweep.load_cap_pf, &sweep.setup)?;
     let mut warnings: Vec<String> = warning.into_iter().collect();
     if has_reduced_variation {
         warnings.push("The PDK has no models in libs.tech/ngspice, so that those of libs.tech/combined are used. The process varies much less there than in reality.".into());
     }
-    if has_fixed_supply
-        && !uses_supply(&text)
-        && let Some(warning) = Sweep::fixed_supply(corners)
+    if let Some(supply) = supply.filter(|_| !uses_supply(&text))
+        && let Some(warning) = supply.summary(corners, sweep.vdd_v)
     {
         // For the simulations.
-        text = format!("{SUPPLY_COMMENT}{warning}\n{text}");
+        text = format!("{SUPPLY_COMMENT}{warning}\n{}{text}", supply.comment());
         warnings.push(warning);
     }
     let path = format!("{dir}/{TESTBENCH}");
@@ -488,31 +549,6 @@ async fn write_testbench(
         ctx.log(LogSeverity::Warning, warning).await;
     }
     Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
-}
-
-/// Whether the netlists have a supply that is not the one of the corner.
-async fn has_fixed_supply(ctx: &ExecContext, files: &[Source]) -> Result<bool> {
-    let files = post_layout::with_included(ctx, files).await?;
-    let has = |what: fn(&str) -> bool| files.iter().any(|file| what(&file.text));
-    Ok(has(has_supply) && !has(uses_supply))
-}
-
-/// The schematic to export. Others are cells used by it, which Xschem finds itself.
-fn top_schematic(project: &ProjectManifest) -> Result<Option<&String>> {
-    let sources = project.source_files.iter();
-    let schematics: Vec<&String> = sources.filter(|path| path.ends_with(".sch")).collect();
-    let file_name = format!("{}.sch", project.top_module);
-    let top = schematics
-        .iter()
-        .find(|path| path.rsplit('/').next() == Some(&file_name));
-    match (top, &schematics[..]) {
-        (Some(top), _) => Ok(Some(top)),
-        (None, []) => Ok(None),
-        (None, [only]) => Ok(Some(only)),
-        (None, _) => Err(CoreError::Config(format!(
-            "there are several schematics, but none is named '{file_name}' after the top cell"
-        ))),
-    }
 }
 
 /// What a simulation has come to.
@@ -572,11 +608,24 @@ fn has_no_results(metrics: &AnalogCornerMetrics) -> bool {
     quantities.keys().all(|name| name == NON_SATURATED)
 }
 
+/// What all corners have in common.
+async fn read_testbench(ctx: &ExecContext) -> Result<String> {
+    let path = format!("{}/{TESTBENCH}", work_dir(&ctx.project));
+    Ok(read_if_exists(ctx, &path).await?.unwrap_or_default())
+}
+
+/// Tells that a corner was simulated with another supply than its own.
+fn supply_warnings(testbench: &str, sweep: &Sweep, corner: &Corner) -> Vec<String> {
+    let supply = FixedSupply::of_testbench(testbench);
+    let warning = supply.and_then(|supply| supply.warning(corner, sweep.vdd_v));
+    warning.into_iter().collect()
+}
+
 /// A `sim_<corner>` node.
 async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<NodeOutcome> {
     let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
     let Simulated {
-        metrics,
+        mut metrics,
         problem,
         warning,
         ..
@@ -585,7 +634,11 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
         let text = format!("{problem}. The results of the analyses before that are kept.");
         ctx.log(LogSeverity::Error, text).await;
     } else if !metrics.passed {
-        let text = format!("Corner {} misses its specifications", corner.name);
+        let reasons = metrics.failed_specs.join("; ");
+        let text = format!(
+            "Corner {} misses its specifications: {reasons}",
+            corner.name
+        );
         ctx.log(LogSeverity::Warning, text).await;
     }
     if let Some(warning) = &warning {
@@ -593,17 +646,18 @@ async fn simulate(ctx: &ExecContext, sweep: &Sweep, corner: &Corner) -> Result<N
     }
     show_results(ctx, &dir).await?;
     let mut extra = BTreeMap::from([sim_view(sweep)]);
-    let testbench = format!("{}/{TESTBENCH}", work_dir(&ctx.project));
-    let testbench = read_if_exists(ctx, &testbench).await?.unwrap_or_default();
-    let mut lines = testbench.lines();
-    let supply_warning = lines.find_map(|line| line.strip_prefix(SUPPLY_COMMENT));
-    if let Some(warning) = supply_warning {
+    let testbench = read_testbench(ctx).await?;
+    metrics.warnings = supply_warnings(&testbench, sweep, corner);
+    for warning in &metrics.warnings {
         ctx.log(LogSeverity::Warning, warning).await;
+    }
+    let mut lines = testbench.lines();
+    if let Some(warning) = lines.find_map(|line| line.strip_prefix(SUPPLY_COMMENT)) {
         extra.insert(SUPPLY_WARNING_KEY.into(), json!(warning));
     }
     Ok(NodeOutcome {
         failed: problem.is_some(),
-        warnings: !metrics.passed || supply_warning.is_some() || warning.is_some(),
+        warnings: !metrics.passed || !metrics.warnings.is_empty() || warning.is_some(),
         metrics: Some(RunMetrics {
             digital: None,
             analog_corners: vec![metrics],
@@ -687,7 +741,10 @@ async fn evaluate(
     };
     let node = &sweep.output_node;
     let mut metrics = corner_metrics(corner, &measurements, &outputs, node, &sweep.limits);
-    metrics.passed &= problem.is_none();
+    if let Some(problem) = &problem {
+        metrics.passed = false;
+        metrics.failed_specs.insert(0, problem.clone());
+    }
     // Testbenches that measure the gain on their own do not need the output, unless someone has chosen it.
     let needs_output = sweep.setup.output_node().is_some() || metrics.dc_gain_db.is_none();
     let warning = ac_raw.filter(|_| needs_output);
@@ -712,10 +769,13 @@ async fn evaluate(
 }
 
 async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
+    let testbench = read_testbench(ctx).await?;
     let mut corners = Vec::new();
     for corner in &sweep.corners {
         let dir = format!("{}/{}", work_dir(&ctx.project), node_id(corner));
-        corners.push(evaluate(ctx, sweep, corner, &dir, 0).await?.metrics);
+        let mut metrics = evaluate(ctx, sweep, corner, &dir, 0).await?.metrics;
+        metrics.warnings = supply_warnings(&testbench, sweep, corner);
+        corners.push(metrics);
     }
     let summary = results::summary(&corners);
     let path = format!("{}/{SUMMARY_JSON}", work_dir(&ctx.project));
@@ -723,13 +783,21 @@ async fn summarize(ctx: &ExecContext, sweep: &Sweep) -> Result<NodeOutcome> {
     ctx.runtime.write_text_file(&path, &text).await?;
 
     let passed = corners.iter().filter(|c| c.passed).count();
-    let warnings = passed < corners.len();
+    let warned = corners.iter().filter(|c| !c.warnings.is_empty()).count();
+    let warnings = passed < corners.len() || warned > 0;
     let severity = if warnings {
         LogSeverity::Warning
     } else {
         LogSeverity::Info
     };
-    let text = format!("{passed} of {} corners passed, see {path}", corners.len());
+    let note = match warned {
+        0 => String::new(),
+        count => format!(", {count} with another supply than their own"),
+    };
+    let text = format!(
+        "{passed} of {} corners passed{note}, see {path}",
+        corners.len()
+    );
     ctx.log(severity, text).await;
     Ok(NodeOutcome {
         failed: false,

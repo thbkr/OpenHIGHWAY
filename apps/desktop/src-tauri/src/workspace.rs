@@ -10,6 +10,7 @@ use openhighway_core::{
 };
 use openhighway_workspace::{Workspace, load_runs, open_viewer, stage_checkpoints, templates};
 use serde_json::{Value, json};
+use tauri::ipc::{InvokeBody, Request};
 use tauri::{Runtime, State, WebviewWindow};
 
 use crate::DesktopState;
@@ -21,6 +22,26 @@ pub(crate) type Answer<T> = Result<T, String>;
 
 pub(crate) fn answer<T>(result: CoreResult<T>) -> Answer<T> {
     result.map_err(|e| e.to_string())
+}
+
+/// Newer commands take `project_id`, and older ones `projectId`. This is for those that accept both.
+/// `name` is in snake case.
+pub(crate) fn argument<'a>(request: &'a Request, name: &str) -> Option<&'a str> {
+    let InvokeBody::Json(arguments) = request.body() else {
+        return None;
+    };
+    let mut words = name.split('_');
+    let mut camel_case = words.next().unwrap_or_default().to_string();
+    for word in words {
+        camel_case += &word[..1].to_ascii_uppercase();
+        camel_case += &word[1..];
+    }
+    let argument = arguments.get(name).or_else(|| arguments.get(camel_case));
+    argument?.as_str()
+}
+
+pub(crate) fn project_id<'a>(request: &'a Request) -> Answer<&'a str> {
+    argument(request, "project_id").ok_or_else(|| "the argument project_id is missing".into())
 }
 
 impl DesktopState {

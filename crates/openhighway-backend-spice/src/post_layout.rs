@@ -8,6 +8,7 @@ use openhighway_executor::post_layout::Circuit;
 use openhighway_executor::spice::{
     Subcircuit, included_file, resolve_include, statements, subcircuits,
 };
+use openhighway_workspace::Workspace;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::netlist::{Contents, path_from, unquoted};
@@ -34,8 +35,19 @@ struct Reference {
     section: Option<String>,
 }
 
+/// Whether a path does not lead to a file of the workspace.
+fn is_outside(path: &str) -> bool {
+    path.starts_with(['/', '~', '.']) || path.contains('$')
+}
+
 /// Files that a netlist loads. Those with an absolute path or a variable are not of the workspace.
 fn references(source: &Source) -> Vec<Reference> {
+    let mut references = all_references(source);
+    references.retain(|reference| !is_outside(&reference.path));
+    references
+}
+
+fn all_references(source: &Source) -> Vec<Reference> {
     let mut found = Vec::new();
     for statement in statements(&source.text) {
         let words: Vec<&str> = statement.text.split_whitespace().collect();
@@ -46,17 +58,59 @@ fn references(source: &Source) -> Vec<Reference> {
             }
             _ => continue,
         };
-        let path = resolve_include(&source.path, file);
-        if !path.starts_with(['/', '~', '.']) && !path.contains('$') {
-            found.push(Reference {
-                line: statement.lines.start,
-                file: file.into(),
-                path,
-                section,
-            });
-        }
+        found.push(Reference {
+            line: statement.lines.start,
+            file: file.into(),
+            path: resolve_include(&source.path, file),
+            section,
+        });
     }
     found
+}
+
+/// Sources of a project that are in the workspace, before anything runs.
+pub(crate) struct Readable {
+    /// The sources, followed by the netlists that they include.
+    pub(crate) files: Vec<Source>,
+    /// How many of them are sources.
+    pub(crate) sources: usize,
+    /// Whether these are all files that matter. Those of a PDK do not.
+    pub(crate) is_complete: bool,
+}
+
+impl Readable {
+    pub(crate) fn of(workspace: &Workspace, sources: &[&String]) -> Self {
+        let read = |path: &str| {
+            let text = workspace.read_lossy(path).ok()?;
+            let path = path.into();
+            Some(Source { path, text })
+        };
+        let mut files: Vec<Source> = sources.iter().filter_map(|path| read(path)).collect();
+        let mut readable = Self {
+            sources: files.len(),
+            is_complete: files.len() == sources.len(),
+            files: vec![],
+        };
+        let mut known: BTreeSet<String> = files.iter().map(|s| s.path.clone()).collect();
+        let mut index = 0;
+        while let Some(source) = files.get(index) {
+            index += 1;
+            let is_of_pdk = |path: &str| path.contains("libs.tech") || path.contains("libs.ref");
+            for reference in all_references(source) {
+                let path = reference.path;
+                if is_of_pdk(&path) || !known.insert(path.clone()) {
+                    continue;
+                }
+                let is_known = files.len() < MAX_FILES && !is_outside(&path);
+                match read(&path).filter(|_| is_known) {
+                    Some(file) => files.push(file),
+                    None => readable.is_complete = false,
+                }
+            }
+        }
+        readable.files = files;
+        readable
+    }
 }
 
 /// Netlists of the design with everything of the workspace that they include.
@@ -193,15 +247,14 @@ impl Design {
 }
 
 /// Writes what is needed to simulate an extracted netlist in place of the circuit with the same name in
-/// the sources. Returns the files that the testbench has to include, relative to `dir`.
+/// the sources, usually `top`. Returns the files that the testbench has to include, relative to `dir`.
 pub(crate) async fn replace_circuit(
     ctx: &ExecContext,
     dir: &str,
-    extracted: &str,
+    (extracted, top): (&str, &str),
     sources: Vec<Source>,
     contents: &mut Contents,
 ) -> Result<Vec<String>> {
-    let top = &ctx.project.top_module;
     let netlist = read_if_exists(ctx, extracted).await?;
     let netlist =
         netlist.ok_or_else(|| CoreError::NotFound(format!("post-layout netlist '{extracted}'")))?;

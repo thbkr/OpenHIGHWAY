@@ -320,11 +320,11 @@ fn run_analyses(analyses: &[String]) -> (String, Option<String>) {
 const INP: &str = "inp";
 const INN: &str = "inn";
 const OUT: &str = "out";
-const VDD: &str = "vdd";
-const GROUND: &str = "0";
+pub(crate) const VDD: &str = "vdd";
+pub(crate) const GROUND: &str = "0";
 
 /// Testbench node for a port of an amplifier.
-fn amplifier_node(port: &str) -> Option<&'static str> {
+pub(crate) fn amplifier_node(port: &str) -> Option<&'static str> {
     Some(match port {
         "inp" | "vinp" | "in_p" | "vin_p" | "ip" | "vip" | "vp" | "plus" | "in+" => INP,
         "inn" | "vinn" | "in_n" | "vin_n" | "vn" | "minus" | "in-" => INN,

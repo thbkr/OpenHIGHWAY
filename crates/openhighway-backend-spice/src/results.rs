@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 
 use crate::config::{Corner, Limit};
 use crate::setup::SETUP_MARK;
+use crate::specs::failed_specs;
 
 /// Names of internal quantities of the generated testbench.
 pub(crate) const INTERNAL_PREFIX: &str = "tb_";
@@ -66,7 +67,7 @@ pub(crate) fn parse_log(log: &str) -> Measurements {
 
 /// Common names of a quantity that `AnalogCornerMetrics` has a field for, each with the factor
 /// that converts it to the unit of the field.
-type Names = &'static [(&'static str, f64)];
+pub(crate) type Names = &'static [(&'static str, f64)];
 
 const GAIN: Names = &[("dc_gain_db", 1.0), ("gain_db", 1.0), ("dc_gain", 1.0)];
 const UGBW: Names = &[
@@ -152,10 +153,10 @@ pub(crate) fn corner_metrics(
     };
     metrics.custom_specs = specs;
     // A specification without a measurement is not known to be met.
-    metrics.passed = measurements.failed.is_empty()
-        && limits
-            .iter()
-            .all(|limit| value_of(&metrics, &limit.name).is_some_and(|v| limit.is_met(v)));
+    let value_of = |name: &str| value_of(&metrics, name);
+    let measured = metrics.custom_specs.keys().map(String::as_str);
+    metrics.failed_specs = failed_specs(limits, &measurements.failed, value_of, measured);
+    metrics.passed = metrics.failed_specs.is_empty();
     metrics
 }
 
@@ -182,6 +183,16 @@ pub(crate) fn quantities(metrics: &AnalogCornerMetrics) -> BTreeMap<String, f64>
     let own = own.filter_map(|(names, value, _)| Some((names[0].0.to_string(), value?)));
     let custom = metrics.custom_specs.iter().map(|(k, v)| (k.clone(), *v));
     own.chain(custom).collect()
+}
+
+/// All names of the quantities that have a field of their own, the one of the field first.
+pub(crate) fn built_in() -> [Names; 7] {
+    fields(&AnalogCornerMetrics::default()).map(|(names, ..)| names)
+}
+
+/// Whether a quantity has a name that does not have to be declared anywhere.
+pub(crate) fn is_built_in(name: &str) -> bool {
+    field_of(name).is_some() || NOISE_TOTALS.contains(&name)
 }
 
 /// Name and unit of the field for a quantity, and the factor that converts a value to it.

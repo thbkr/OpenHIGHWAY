@@ -2,6 +2,7 @@
 //! project, for every front end:
 //!
 //! - [`design_report`]: finds the latest reports of ORFS or LibreLane, and sums them up.
+//! - [`run_report`]: the same for an earlier run, as it was kept with the history.
 //! - [`netlist_summary`]: tells what the netlist after synthesis consists of.
 //! - [`analog_op_report`]: the operating point of every transistor of an analog circuit.
 //! - [`key_reports`]: the files that are worth keeping of a run.
@@ -28,7 +29,7 @@ mod units;
 pub mod yosys;
 
 use openhighway_core::{DesignReport, Result, TimingPath};
-use openhighway_workspace::work_dir;
+use openhighway_workspace::{load_report_snapshot, work_dir};
 use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::fs::Metadata;
@@ -65,9 +66,51 @@ pub fn design_report(workspace_root: &Path, project_id: &str) -> Result<DesignRe
     })
 }
 
+/// The design report that was kept of a run. If there is none, or if no run is given, this is the latest one
+/// of the project.
+pub fn run_report(
+    workspace_root: &Path,
+    project_id: &str,
+    run_id: Option<&str>,
+) -> Result<DesignReport> {
+    let run_id = run_id.map(str::trim).filter(|id| !id.is_empty());
+    let kept = run_id.map(|id| load_report_snapshot(workspace_root, project_id, id));
+    match kept.transpose()?.flatten() {
+        Some(report) => Ok(report),
+        None => design_report(workspace_root, project_id),
+    }
+}
+
+/// Timing, power and area after some stages of a backend, which are those that a run has reached. Others may
+/// have reports of earlier runs. None if there are no reports, or if the backend has none of this kind.
+pub fn stages_report(
+    workspace_root: &Path,
+    project_id: &str,
+    backend_id: &str,
+    nodes: &[String],
+) -> Result<Option<DesignReport>> {
+    let work = workspace_root.join(work_dir(project_id));
+    let is_wanted = |stage: &str| nodes.iter().any(|node| node == stage);
+    let found = match backend_id {
+        "orfs" => orfs::find(&work, &is_wanted)?,
+        "librelane" => librelane::find(&work, &is_wanted)?,
+        _ => None,
+    };
+    let report = found.map(|found| found.report);
+    Ok(report
+        .filter(|report| report.stage.is_some())
+        .map(|report| DesignReport {
+            project_id: project_id.into(),
+            ..report
+        }))
+}
+
 /// A project may have been moved from one backend to the other. The latest results count.
 fn latest(work: &Path) -> Result<Option<Found>> {
-    let found = [orfs::find(work)?, librelane::find(work)?];
+    let found = [
+        orfs::find(work, &|_| true)?,
+        librelane::find(work, &|_| true)?,
+    ];
     Ok(found.into_iter().flatten().max_by_key(|f| f.modified))
 }
 

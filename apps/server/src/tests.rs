@@ -771,7 +771,25 @@ async fn results_are_reported_and_cleaned() {
     assert_eq!(report, empty);
 
     let work = root.join(".openhighway-work/p1");
-    std::fs::create_dir_all(&work).unwrap();
+    let mut kept = empty.clone();
+    kept["stage"] = json!("synth");
+    std::fs::create_dir_all(work.join("runs/run-1")).unwrap();
+    std::fs::write(work.join("runs/run-1/report.json"), kept.to_string()).unwrap();
+    for (query, expected) in [
+        ("run_id=run-1", &kept),
+        ("runId=run-1", &kept),
+        ("run_id=run-2", &empty),
+        ("run_id=", &empty),
+    ] {
+        let uri = format!("/api/project/p1/report?{query}");
+        let (status, report) = call(&app, "GET", &uri, None).await;
+        assert_eq!((status, &report), (StatusCode::OK, expected), "{query}");
+    }
+    let uri = "/api/project/p1/report?run_id=../run-1";
+    assert_eq!(
+        call(&app, "GET", uri, None).await.0,
+        StatusCode::BAD_REQUEST
+    );
     std::fs::write(work.join("config.mk"), "12345").unwrap();
     std::fs::write(work.join("runs.json"), "[]").unwrap();
     let (status, run) = post_json(&app, "/api/flow/run", json!({ "project": project() })).await;
@@ -1271,6 +1289,30 @@ async fn analog_layouts_are_verified_extracted_and_packaged() {
             let (status, reply) = post_json(&app, path, request.clone()).await;
             assert_eq!(status.as_u16(), expected, "{path} {layout}: {reply}");
         }
+    }
+    // The latest results of checks, which are there after a restart.
+    let verified = json!({
+        "supported": true, "pdk_mapped": "sky130A", "cell_name": "stage", "layout_path": "stage.gds",
+        "drc": null, "lvs": null, "passed": true, "duration_ms": 1, "detail": "No violations.",
+    });
+    let simulated = json!({
+        "succeeded": true, "engine": "ngspice_d_cosim", "duration_ms": 1, "waveform_path": null,
+        "bridge_spice_path": null, "digital_signals": [], "analog_signals": [], "measurements": {},
+        "error": null, "warnings": ["The port 'q' drives nothing"],
+    });
+    let work = root.join(".openhighway-work/p1");
+    std::fs::create_dir_all(&work).unwrap();
+    for (path, file, saved) in [
+        (verify, "analog_verify.json", verified),
+        ("/api/ams/cosim", "cosim_result.json", simulated),
+    ] {
+        let uri = format!("{path}/p1");
+        let none = call(&app, "GET", &uri, None).await;
+        assert_eq!(none, (StatusCode::OK, Value::Null), "{uri}");
+        std::fs::write(work.join(file), saved.to_string()).unwrap();
+        assert_eq!(call(&app, "GET", &uri, None).await, (StatusCode::OK, saved));
+        let other = call(&app, "GET", &format!("{path}/p2"), None).await;
+        assert_eq!(other, (StatusCode::OK, Value::Null));
     }
     std::fs::remove_dir_all(root).unwrap();
 }

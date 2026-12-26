@@ -13,7 +13,9 @@ use openhighway_core::{
 };
 use openhighway_runtime::{DockerImageFamily, ExecutionRuntime, build_runtime};
 use openhighway_viz_core::LayoutStore;
-use openhighway_workspace::{Workspace, append_run, clean_work_dir, load_runs, set_lvs_errors};
+use openhighway_workspace::{
+    Workspace, append_run, clean_work_dir, load_runs, save_cosim_result, set_lvs_errors,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -729,13 +731,17 @@ impl RunManager {
         })
         .await?;
         let hub = Arc::clone(&self.hub);
-        let mut log = LiveLog::create(cosim::NODE, hub, &project_id, root).await;
+        let mut log = LiveLog::create(cosim::NODE, hub, &project_id, root.clone()).await;
         let result = cosim.run(&cancel, &mut log).await;
         // Whatever happens after it was cancelled is the consequence of that.
         let result = match cancel.is_cancelled() {
             true => Err(CoreError::Cancelled),
             false => result,
         };
+        if let Ok(result) = &result {
+            log.keep(&root, &project_id, result, save_cosim_result)
+                .await;
+        }
         let (severity, text) = match &result {
             Ok(result) => match &result.error {
                 None => {
@@ -1160,25 +1166,28 @@ fn check_project(
 ) -> Result<PreflightResponse> {
     let mut response = openhighway_rtl::preflight(workspace, request)?;
     let project = &request.project;
-    if !matches!(project.domain, DesignDomain::Digital)
-        && let Some(backend) = backend
-        && let Err(e) = backend
-            .generate_config(project)
-            .and_then(|_| backend.check_files(project, workspace))
-    {
-        let detail = match e {
-            CoreError::Config(detail) => detail,
-            e => e.to_string(),
-        };
-        response.ready = false;
-        response.issues.push(PreflightIssue {
+    let Some(backend) = backend.filter(|_| !matches!(project.domain, DesignDomain::Digital)) else {
+        return Ok(response);
+    };
+    let checked = backend
+        .generate_config(project)
+        .and_then(|_| backend.check_files(project, workspace));
+    let issues = match checked {
+        Ok(()) => backend.find_mistakes(project, workspace),
+        Err(e) => vec![PreflightIssue {
             severity: DiagnosticSeverity::Error,
             code: "invalid_config".into(),
             title: "Setting is not valid".into(),
-            detail,
+            detail: match e {
+                CoreError::Config(detail) => detail,
+                e => e.to_string(),
+            },
             quick_fix: None,
-        });
-    }
+        }],
+    };
+    let is_error = |issue: &PreflightIssue| issue.severity == DiagnosticSeverity::Error;
+    response.ready &= !issues.iter().any(is_error);
+    response.issues.extend(issues);
     Ok(response)
 }
 
