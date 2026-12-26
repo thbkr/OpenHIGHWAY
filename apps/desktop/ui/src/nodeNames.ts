@@ -8,9 +8,9 @@ export const isSupply = (name: string) =>
   /^v?_?(?:[a-z]{0,2}v(?:dd|cc|ss|ee)|(?:pwr|gnd|bat|sup|supply|power|ground)(?![a-z]))|^v[pn]b$/.test(bare(name));
 
 /** `in`, `vin`, `v_in`, `inp`, `in_n`, `vin1`. */
-export const isInput = (name: string) => /^v?_?in(?:p|n|put|m)?(?:$|[\d_+-])/.test(bare(name));
+export const isInput = (name: string) => /^(?:(?:[abd]|vi)$|v?_?in(?:p|n|put|m)?(?:$|[\d_+-]))/.test(bare(name));
 
-const outputs = ["out", "vout", "tb_out"];
+const outputs = ["out", "vout", "tb_out", "y", "q", "z", "vo"];
 
 /** The output nodes that the project names, without `v(…)`. */
 export function outputNodes({ analog_setup, config }: Pick<ProjectManifest, "analog_setup" | "config">) {
@@ -20,12 +20,12 @@ export function outputNodes({ analog_setup, config }: Pick<ProjectManifest, "ana
   return [...new Set(names.filter((name): name is string => typeof name === "string").map(bare).filter(Boolean))];
 }
 
-/** Lower is a better start for a plot: an output, then other nodes, nodes inside of cells, inputs, and supplies. */
-export function nodeRank(name: string, chosen: string[] = []) {
+/** A transient plot needs the input alongside the output. In a DC sweep the input is just a straight line. */
+export function nodeRank(name: string, chosen: string[] = [], analysis?: "tran") {
   const node = bare(name);
   if (chosen.includes(node)) return 0;
   if (outputs.includes(node)) return 1;
-  if (/[.#@]/.test(node)) return 4;
+  if (/[.#@]/.test(node)) return analysis === "tran" ? 7 : 4;
   if (isSupply(node)) return 6;
   if (isInput(node)) return 5;
   return /out/.test(node) ? 2 : 3;

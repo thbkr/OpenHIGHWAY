@@ -5,7 +5,7 @@ import { useRunGuard } from "./SaveGuard";
 import { Play, Plus, X } from "lucide-react";
 import type { ConfigField, ConfigSchema, FlowNode, ProjectManifest, SweepAxis, SweepPoint, SweepRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
-import { analogAxes, digitalAxes, frontier, type Objective } from "./pareto";
+import { analogAxes, defaultAxes, digitalAxes, frontier, type Objective } from "./pareto";
 
 type Draft = { field: ConfigField; text: string };
 const samples: Record<string, string> = {
@@ -64,7 +64,7 @@ function Scatter({ sweep, x, y, best, selected, choose }: {
   const data = sweep.points.flatMap(p => {
     if (!p.metrics || p.status !== "succeeded") return [];
     const a = x.value(p.metrics), b = y.value(p.metrics);
-    return a == null || b == null ? [] : [{ p, a, b }];
+    return a == null || b == null || !Number.isFinite(a) || !Number.isFinite(b) ? [] : [{ p, a, b }];
   });
   if (!data.length) return <div className="layout-message">
     {sweep.completed || sweep.cancelled
@@ -97,7 +97,8 @@ function Results({ sweep, apply, locked }: {
   sweep: SweepRecord; apply: (overrides: ProjectManifest["config"]) => void; locked: boolean;
 }) {
   const objectives = sweep.backend_id === "spice" ? analogAxes : digitalAxes;
-  const [axes, setAxes] = useState([0, 1]);
+  const [manualAxes, setAxes] = useState<number[]>();
+  const axes = manualAxes ?? defaultAxes(sweep.points, objectives);
   const [index, choose] = useState<number>();
   const [x, y] = axes.map(i => objectives[i]);
   const points = sweep.points;

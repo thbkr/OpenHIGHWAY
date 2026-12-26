@@ -88,8 +88,15 @@ export function sweptSignals(signals: Signal[], outputs: string[]) {
 }
 
 export const isDcSweep = (signals: Signal[]) => signals.some(s => /^dc\d*$/i.test(s.scope));
+export const isTransient = (signals: Signal[]) => signals.some(s => /^tran\d*$/i.test(s.scope)) && !signals.some(digital);
 
-/** `outputs` names the output nodes of the project, the ones that a DC sweep is about. */
+export function transientSignals(signals: Signal[], outputs: string[]) {
+  return signals.filter(s => voltage(s) && !digital(s))
+    .map(signal => ({ signal, rank: nodeRank(signal.name, outputs, "tran") }))
+    .sort((a, b) => a.rank - b.rank).slice(0, shown).map(s => s.signal);
+}
+
+/** `outputs` names the output nodes of the project. */
 export function initialSignals(signals: Signal[], top: string, outputs: string[] = []) {
   const eligible = signals.filter(signal => !constant(signal));
   const scopes = [...new Set(eligible.map(s => s.scope))];
@@ -102,6 +109,9 @@ export function initialSignals(signals: Signal[], top: string, outputs: string[]
   const mixed = eligible.some(s => digital(s) || s.scope === "cosim" || /^(?:v\()?(?:dac_|(?:result|done|clk)\b)/i.test(s.name));
   if (isDcSweep(eligible)) {
     const traces = sweptSignals(eligible, outputs);
+    if (traces.length) return { primary, ids: traces.map(s => s.id) };
+  } else if (isTransient(eligible)) {
+    const traces = transientSignals(eligible, outputs);
     if (traces.length) return { primary, ids: traces.map(s => s.id) };
   } else if (mixed && eligible.some(s => current(s) || voltage(s)))
     return { primary, ids: mixedSignals(eligible).map(s => s.id) };

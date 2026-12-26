@@ -33,7 +33,9 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
   const analog = useMemo(() => analogNodes(circuit?.files ?? []), [circuit]);
   const untimed = setup.tran_step_ns == null || setup.tran_stop_ns == null;
   const pins = setup.bridges;
-  const patch = (fields: MixedSignalCosimSetup) => updateCosim({ ...setup, ...fields });
+  // Editing another field must leave an inherited SPICE voltage free to follow later changes.
+  const patch = (fields: MixedSignalCosimSetup) => updateCosim({ ...setup, vdd_v: project.cosim_setup?.vdd_v, ...fields });
+  const [clearingVdd, clearVdd] = useState(false);
   const setPins = (bridges: MixedSignalBridgePin[]) => patch({ bridges });
   // Keep unfinished lines editable while the manifest contains only workspace paths.
   const [sources, editSources] = useState<string>();
@@ -130,8 +132,12 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
           ["tran_step_ns", "Tran Step (ns)"], ["tran_stop_ns", "Tran Stop (ns)"],
         ] as const).map(([key, label, placeholder]) =>
           <label key={key}>{label}<input name={key} type="number" min="0" step="any" required={!placeholder}
-            placeholder={placeholder} value={setup[key] ?? ""}
-            onChange={e => patch({ [key]: e.target.value === "" ? null : e.target.valueAsNumber })} /></label>)}
+            placeholder={placeholder} value={key === "vdd_v" && clearingVdd ? "" : setup[key] ?? ""}
+            onBlur={() => clearVdd(false)}
+            onChange={e => {
+              if (key === "vdd_v") clearVdd(e.target.value === "");
+              patch({ [key]: e.target.value === "" ? null : e.target.valueAsNumber });
+            }} /></label>)}
       </fieldset>
       <fieldset disabled={locked || busy}>
         <div className="ade-row"><h3>A/D &amp; D/A Bridge Pin Mapping</h3>
