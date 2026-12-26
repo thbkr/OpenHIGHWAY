@@ -253,6 +253,8 @@ impl Simulation {
             error: None,
             cache_hit: false,
             sim_mode_used: self.request.sim_mode,
+            stale_netlist: false,
+            warnings: Vec::new(),
         };
         let mut outcome = Outcome {
             result,

@@ -206,6 +206,12 @@ pub struct RtlSimResult {
     /// Abstraction level actually simulated.
     #[serde(default)]
     pub sim_mode_used: crate::SimMode,
+    /// True when simulating a post-synth/post-PnR netlist that predates newer RTL source edits (`#120`).
+    #[serde(default)]
+    pub stale_netlist: bool,
+    /// Non-fatal simulation warnings (such as stale gate-level netlist warnings).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // --- 2. Parameter Sweep & Pareto Front Explorer ---

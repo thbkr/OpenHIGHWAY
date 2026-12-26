@@ -496,6 +496,8 @@ export interface RtlSimResult {
   error?: string | null;
   cache_hit?: boolean;
   sim_mode_used?: SimMode;
+  stale_netlist?: boolean;
+  warnings?: string[];
 }
 
 export interface SweepAxis {
@@ -1880,5 +1882,7 @@ export interface FingerprintRequest {
 
 export interface FingerprintResponse {
   sources_fingerprint: string;
+  analog_verify_fingerprint?: string | null;
+  cosim_fingerprint?: string | null;
 }
 

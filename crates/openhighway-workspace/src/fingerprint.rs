@@ -27,8 +27,14 @@ pub struct FingerprintRequest {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FingerprintResponse {
-    /// Compares to the field of the same name in `RunRecord`.
+    /// Domain-scoped fingerprint for the active backend (`RunRecord.sources_fingerprint`).
     pub sources_fingerprint: String,
+    /// Analog DRC/LVS fingerprint (`AnalogVerifyResult.sources_fingerprint`, `#112`).
+    #[serde(default)]
+    pub analog_verify_fingerprint: Option<String>,
+    /// Mixed-signal Co-Simulation fingerprint (`MixedSignalCosimResult.sources_fingerprint`, `#113`).
+    #[serde(default)]
+    pub cosim_fingerprint: Option<String>,
 }
 
 /// Answers a [`FingerprintRequest`].
@@ -38,6 +44,8 @@ pub fn fingerprint_now(
 ) -> Result<FingerprintResponse> {
     Ok(FingerprintResponse {
         sources_fingerprint: sources_fingerprint(workspace_root, &request.project)?,
+        analog_verify_fingerprint: None,
+        cosim_fingerprint: None,
     })
 }
 
