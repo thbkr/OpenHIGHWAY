@@ -2,6 +2,7 @@ import { friendlyError } from "./friendlyError";
 import { useLayoutEffect, useState } from "react";
 import { FilePlus2, FolderOpen, FolderPlus } from "lucide-react";
 import type { BackendInfo, CreateProjectRequest, DesignDomain, ExecutionTargetConfig } from "./contracts/protocol";
+import { layoutFolder, layoutSummary, useLayoutImports, type LayoutImports } from "./layoutImports";
 import { effectiveDestination, projectFilePath, projectFolderPreview } from "./projectFile";
 import type { OpenHighwayClient } from "./transport/client";
 import { workspacePath } from "./transport/workspace";
@@ -40,6 +41,7 @@ export function CreateProject({ client, backends, busy, close, create, changed }
   const selected = backend?.supported_pdks.includes(pdk) ? pdk : backend?.supported_pdks[0];
   const location = (path: string) => client.mode === "tauri" ? path : workspacePath(path);
 
+  const imports = useLayoutImports(client, paths);
   const directoryLabel = subdirectory ? "Project location" : "Destination directory";
   let destination = "";
   let pathError = "";
@@ -121,8 +123,10 @@ export function CreateProject({ client, backends, busy, close, create, changed }
     <label>Initial files and folders (optional)
       <textarea rows={3} placeholder="One file or folder per line" value={paths} onChange={e => setPaths(e.target.value)} />
     </label>
+    {imports && <ImportedLayouts {...{ imports, domain, copy }} />}
     <small>When copying, Add Folder preserves subdirectories under sources/. Add Files groups files by role
-      in sources/rtl, sources/include, sources/analog, sim, constraints, or macros.</small>
+      in sources/rtl, sources/include, sources/analog, sim, constraints, or macros. Layouts (.gds, .mag) go
+      to {layoutFolder(domain)}.</small>
     {client.pickImportPaths ? <div className="input-row">
       <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("files")}><FilePlus2 />Add Files</button>
       <button type="button" className="browse" disabled={busy || picking} onClick={() => browse("folder")}><FolderPlus />Add Folder</button>
@@ -136,4 +140,22 @@ export function CreateProject({ client, backends, busy, close, create, changed }
       </button>
     </div>
   </form>;
+}
+
+/** The layouts that come along, and where the project keeps them. */
+function ImportedLayouts({ imports, domain, copy }: { imports: LayoutImports; domain: DesignDomain; copy: boolean }) {
+  const { files, notes } = layoutSummary(imports, domain, copy);
+  const shown = files.slice(0, 6);
+  if (!files.length && !imports.unread.length) return null;
+  return <div className="folder-preview" role="status" aria-label="Imported layouts">
+    {files.length > 0 && <>
+      <strong>{files.length} layout{files.length > 1 && "s"} {copy ? "will be imported" : "will be used"}</strong>
+      {shown.map(({ path, name, folder }) => <code key={path} title={path}>{copy ? name + " → " + folder : path}</code>)}
+      {files.length > shown.length && <small>+{files.length - shown.length} more</small>}
+      <small>{notes.join(" ")}</small>
+    </>}
+    {imports.unread.length > 0 && <small>
+      Layouts (.gds, .mag) inside {imports.unread.join(", ")} are imported to {layoutFolder(domain)} as well.
+    </small>}
+  </div>;
 }

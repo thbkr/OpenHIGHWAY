@@ -1,5 +1,6 @@
 import type { AnalogAnalysisSpec, AnalogOpReport, AnalogOpReportRequest, DeviceOpEntry, ProjectManifest } from "../contracts/protocol";
 import { corners } from "../demo";
+import { analogTop } from "../signoffModel";
 
 export function opReport({ project_id, corner = "tt_25c" }: AnalogOpReportRequest): AnalogOpReport {
   const c = corners.find(c => c.corner_name === (corner ?? "tt_25c"));
@@ -33,8 +34,9 @@ function command(a: AnalogAnalysisSpec) {
   }
 }
 
-export function mockDeck({ analog_setup: setup, top_module }: ProjectManifest, vdd: unknown) {
-  const lines = ["* Mock SPICE deck", ".title " + top_module, ".param VDD=" + vdd];
+export function mockDeck(project: ProjectManifest, vdd: unknown) {
+  const setup = project.analog_setup;
+  const lines = ["* Mock SPICE deck", ".title " + analogTop(project), ".param VDD=" + vdd];
   if (setup?.sim_view === "post_layout_pex") lines.push('.include "' + setup.pex_netlist_path + '"');
   if (setup?.analyses?.length) {
     lines.push(".control");

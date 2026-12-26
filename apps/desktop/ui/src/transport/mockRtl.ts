@@ -1,4 +1,5 @@
 import { extraSettings } from "../signoffModel";
+import { configuredNames, measuredNames, renameSpec, unknownSpecs } from "../specCheck";
 import { needsSdc } from "../rtlTools";
 import type {
   InspectTestbenchesRequest, TestbenchInfo,
@@ -111,6 +112,17 @@ export function preflight(files: Files, project: ProjectManifest) {
       code: "missing_pex", severity: "error", title: "Missing PEX netlist",
       detail: "Extract PEX or select a schematic simulation.",
     });
+  if (project.backend_id === "spice") {
+    const specs = String(config.specs ?? "");
+    const measured = sources.flatMap(path => measuredNames(files.get(path)?.content ?? "")).concat(configuredNames(project));
+    for (const { name, meant } of unknownSpecs(specs, measured)) issues.push({
+      code: "unknown_spec", severity: "error", title: `Nothing measures '${name}'`,
+      detail: `The specification '${name}' is neither a built-in metric nor the name of a measurement, so that every corner would fail it.`
+        + (meant ? ` Did you mean '${meant}'?` : ""),
+      quick_fix: meant ? { id: "rename_spec", label: "Use " + meant, description: "Correct the name in Specifications",
+        action: { kind: "set_config", key: "specs", value: renameSpec(specs, name, meant) } } : null,
+    });
+  }
   if (project.backend_id !== "spice") {
     const { report, modules } = analyze(sources.length ? files : new Map(), sources);
     for (const path of [...report.testbench_files, ...report.sim_helper_files]) issues.push({

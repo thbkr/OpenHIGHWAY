@@ -3,6 +3,7 @@ import type {
   MacroPinSpec, PackageAnalogMacroRequest, PackageAnalogMacroResponse, RunMetrics,
 } from "../contracts/protocol";
 import { corners } from "../demo";
+import { analogTop } from "../signoffModel";
 import { workspacePath, type WorkspaceClient } from "./workspace";
 
 export function simulationMetrics(sim_view: AnalogSimView = "schematic", succeeded = true): RunMetrics {
@@ -11,7 +12,9 @@ export function simulationMetrics(sim_view: AnalogSimView = "schematic", succeed
     phase_margin_deg: c.phase_margin_deg! - [4, 8, 3][i], gain_margin_db: c.gain_margin_db! - 1.5,
     power_mw: c.power_mw! * 1.025, integrated_noise_uvrms: c.integrated_noise_uvrms! * 1.07,
   }));
-  return { analog_corners, extra: { sim_view } };
+  // The sample limit that the slow corner misses.
+  const checked = analog_corners.map(c => c.passed ? c : { ...c, failed_specs: ["dc_gain_db: " + c.dc_gain_db!.toFixed(1) + " < 60"] });
+  return { analog_corners: checked, extra: { sim_view } };
 }
 
 type Job = "verify" | "pex";
@@ -19,6 +22,7 @@ const ports = ["INP", "INN", "OUT", "VDD", "VSS"];
 function layoutPorts(path: string) {
   return /missing_pin/i.test(path) ? ["INP", "OUT", "VDD", "VSS", "SUB"] : ports;
 }
+const verifyFile = (id: string) => ".openhighway-work/" + id + "/analog-verify/result.json";
 const supported = (pdk: string) => /^(sky130|gf180mcu|ihp-sg13g2)/i.test(pdk);
 
 export class MockPhysical {
@@ -68,7 +72,7 @@ export class MockPhysical {
   async verify({ project, layout_path, cell_name, run_drc = true, run_lvs = true }: AnalogVerifyRequest): Promise<AnalogVerifyResult> {
     if (!run_drc && !run_lvs) throw new Error("Select DRC or LVS.");
     const { id, pdk } = project;
-    const base = { cell_name: cell_name ?? project.top_module, layout_path, supported: supported(pdk) };
+    const base = { cell_name: cell_name ?? analogTop(project), layout_path, supported: supported(pdk) };
     if (!base.supported) return { ...base, passed: false, detail: "Unsupported PDK", duration_ms: 0 };
     const steps = ["Magic · Loading " + layout_path, ...(run_drc ? ["Magic · Checking design rules"] : []),
       ...(run_lvs ? ["Magic · Extracting devices", "Netgen · Comparing schematic and layout"] : [])];
@@ -86,16 +90,22 @@ export class MockPhysical {
         [drc.detail, ...rules.map(r => r.rule + " · " + r.count), "Violations: " + drc.violation_count].join("\n"), true);
       if (lvs) await this.workspace.writeWorkspaceFile(lvs.report_path,
         ["Netgen LVS", lvs.detail, ...lvs.mismatches.map(m => m.summary)].join("\n"), true);
-      return { ...base, drc, lvs, pdk_mapped: pdk, passed: !mismatch, duration_ms: steps.length * 280,
+      const result = { ...base, drc, lvs, pdk_mapped: pdk, passed: !mismatch, duration_ms: steps.length * 280,
         detail: mismatch ? "Review the layout reports." : "Requested checks passed." };
+      await this.workspace.writeWorkspaceFile(verifyFile(id), JSON.stringify(result), true);
+      return result;
     });
+  }
+
+  async latestVerify(id: string): Promise<AnalogVerifyResult | null> {
+    return this.workspace.readWorkspaceFile(verifyFile(id)).then(file => JSON.parse(file.content), () => null);
   }
 
   async extract({ project, layout_path, cell_name, mode = "c_only", cthresh_ff, rthresh_ohm, output_path }: AnalogPexRequest): Promise<AnalogPexResult> {
     const { id, pdk } = project;
     if ([cthresh_ff, rthresh_ohm].some(n => n != null && (!Number.isFinite(n) || n < 0)))
       throw new Error("Thresholds must be finite and non-negative.");
-    const cell = cell_name ?? project.top_module;
+    const cell = cell_name ?? analogTop(project);
     const base = { mode, cell_name: cell, supported: supported(pdk) };
     if (!base.supported) return { ...base, pex_netlist_path: "", parasitic_caps: 0, parasitic_resistors: 0,
       port_order_matched: false, warnings: ["Unsupported PDK"], duration_ms: 0 };
@@ -119,7 +129,7 @@ export class MockPhysical {
 
   async packageMacro(req: PackageAnalogMacroRequest): Promise<PackageAnalogMacroResponse> {
     const layout = await this.layout(req.layout_path);
-    const name = req.macro_name ?? req.project.top_module;
+    const name = req.macro_name ?? analogTop(req.project);
     const stem = workspacePath(req.output_dir ?? "macros/" + name) + "/" + name;
     const overrides = req.pins ?? [];
     const inferred: MacroPinSpec[] = layoutPorts(req.layout_path).filter(p => !overrides.some(o => o.name.toUpperCase() === p)).map(name => ({

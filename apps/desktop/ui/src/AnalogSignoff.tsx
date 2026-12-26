@@ -2,12 +2,15 @@ import { useMemo, useState } from "react";
 import type { AnalogPexResult, AnalogVerifyResult, PexMode, RunRecord } from "./contracts/protocol";
 import { PackageMacro, type PackageProps } from "./PackageMacro";
 import { LayoutPath, layoutFile, SchematicPath, SimulationView } from "./PhysicalFields";
-import { compareCorners, layoutCellName, metrics, pinDifferences } from "./signoffModel";
-import type { PhysicalCommand, PhysicalState } from "./useSignoff";
+import { engineering, measurementUnits } from "./engineering";
+import { compareCorners, layoutCell, pinDifferences, runView, simViews } from "./signoffModel";
+import type { ExtractedView, PhysicalCommand, PhysicalState } from "./useSignoff";
 
 type Props = PackageProps & {
   state: PhysicalState;
   runs: RunRecord[];
+  /** Changes the simulated view, and keeps it in the project file. */
+  saveView: (view: ExtractedView) => void;
   run: (command: PhysicalCommand) => void;
   open: (path: string) => void;
 };
@@ -69,26 +72,35 @@ function readings(pre: number | null | undefined, post: number | null | undefine
   return show(pre) + " → " + show(post) + " " + prefix + unit;
 }
 
-function DeltaTable({ runs }: Pick<Props, "runs">) {
+function ViewTag({ run, runs }: { run: RunRecord; runs: RunRecord[] }) {
+  const view = runView(run) ?? "schematic";
+  return <span className="view-tag" data-view={view} title={run.run_id}>
+    Run #{runs.indexOf(run) + 1} [{simViews[view]}]
+  </span>;
+}
+
+function DeltaTable({ runs, project }: Pick<Props, "runs" | "project">) {
   const comparison = useMemo(() => compareCorners(runs), [runs]);
   if (!comparison) return null;
   const { pre, post, rows } = comparison;
+  const unitFor = measurementUnits(project.analog_setup);
   return <div className="ade-card signoff-delta">
     <div className="ade-row">
       <h3>Pre-Layout vs Post-Layout</h3>
-      <small>{pre.run_id} → {post.run_id}</small>
+      <span className="ade-row"><ViewTag {...{ runs }} run={pre} /> → <ViewTag {...{ runs }} run={post} /></span>
     </div>
-    {!rows.length ? <small>No matching corners in these runs.</small> : <>
-      <div className="table-wrap"><table>
+    {!rows.length ? <small>No matching corners in these runs.</small> : !rows[0].values.length ?
+      <small>Neither run measured anything. Add a .meas entry in Flow Config to compare it here.</small> : <>
+      <div className="table-wrap"><table aria-label="Pre-Layout vs Post-Layout" data-dense={rows[0].values.length > 8}>
         <thead><tr><th>Corner</th>
-          {metrics.map(([key, label,, percent]) => <th key={key}>{label} Δ{percent && "%"}</th>)}
+          {rows[0].values.map(({ key, label, percent }) => <th key={key}>{label} Δ{percent && "%"}</th>)}
         </tr></thead>
         <tbody>{rows.map(row => <tr key={row.name}>
           <td data-label="Corner">{row.name}</td>
-          {row.values.map(({ key, label, pre, post, unit, delta, percent, degraded }) =>
+          {row.values.map(({ key, label, pre, post, unit, delta, percent, degraded, custom }) =>
             <td key={key} className={degraded ? "degraded" : ""} data-label={label + (percent ? " Δ%" : " Δ")}>
               <b>{delta == null ? "—" : (delta > 0 ? "+" : "") + format(delta) + (percent ? "%" : " " + unit)}</b>
-              <small>{readings(pre, post, unit)}</small>
+              <small>{custom ? engineering(pre, unitFor(key)) + " → " + engineering(post, unitFor(key)) : readings(pre, post, unit)}</small>
             </td>)}
         </tr>)}</tbody>
       </table></div>
@@ -98,11 +110,11 @@ function DeltaTable({ runs }: Pick<Props, "runs">) {
 }
 
 export default function AnalogSignoff(props: Props) {
-  const { project, client, locked, update, runs, state, run, open } = props;
+  const { project, client, locked, update, saveView, runs, state, run, open } = props;
   const setup = project.analog_setup ?? {};
   const path = setup.layout_path ?? "";
   const [cell, setCell] = useState("");
-  const defaultCell = layoutCellName(project.top_module, path);
+  const defaultCell = layoutCell(project, path);
   const cell_name = cell.trim() || defaultCell;
   const [drc, setDrc] = useState(true);
   const [lvs, setLvs] = useState(true);
@@ -129,6 +141,7 @@ export default function AnalogSignoff(props: Props) {
     <label>Layout Cell Name
       <input disabled={locked} spellCheck={false} value={cell} placeholder={defaultCell}
         onChange={e => setCell(e.target.value)} />
+      {!cell.trim() && setup.top_cell?.trim() && <small>From Analog Top Cell</small>}
     </label>
     {path && setup.pex_netlist_path && <small>Changing the layout clears the PEX selection and restores schematic simulation.</small>}
     {state.error && <div role="alert" className="ade-warning">{state.error}</div>}
@@ -163,7 +176,12 @@ export default function AnalogSignoff(props: Props) {
         {state.pex && <Extraction result={state.pex} open={open} />}
       </div>
     </div>
-    <SimulationView setup={setup} disabled={locked} update={analog_setup => update({ ...project, analog_setup })} />
-    <DeltaTable runs={runs} />
+    <SimulationView setup={setup} disabled={locked} update={next => {
+      const { layout_path, pex_netlist_path, pex_mode, sim_view } = next;
+      // Choosing a view is one step. A path is still being typed.
+      if (pex_netlist_path === setup.pex_netlist_path) saveView({ layout_path, pex_netlist_path, pex_mode, sim_view });
+      else update({ ...project, analog_setup: next });
+    }} />
+    <DeltaTable {...{ runs, project }} />
   </section>;
 }

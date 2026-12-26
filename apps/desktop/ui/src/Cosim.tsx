@@ -3,9 +3,12 @@ import { FileBrowse } from "./FileBrowse";
 import { appendFiles, fileSlots } from "./filePick";
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
 import { scanProjectTop } from "./rtlTools";
-import { useId, useEffect, useRef, useState } from "react";
-import { Play, Plus, X } from "lucide-react";
+import { useId, useEffect, useMemo, useRef, useState } from "react";
+import { Play, Plus, TriangleAlert, X } from "lucide-react";
 import type { RtlPortInfo, LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup } from "./contracts/protocol";
+import { cosimOutcome, type SavedCosim } from "./cosimResult";
+import { analogNodes, bridgeNodes, missingNodes } from "./netlistNodes";
+import { useCircuits } from "./useCircuits";
 import type { RunnerProps } from "./SimulationRunner";
 import { useRunGuard } from "./SaveGuard";
 
@@ -13,10 +16,13 @@ export type CosimStream = {
   cosimLogs: LogLine[];
   clearCosim: () => void;
   updateCosim: (setup: MixedSignalCosimSetup) => void;
+  savedCosim: SavedCosim;
+  /** Counts the source files saved here, whose nodes may have changed. */
+  sourceSaves: number;
 };
 const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
 
-export function Cosim({ visible, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, open }: CosimStream &
+export function Cosim({ visible, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, savedCosim, sourceSaves, open }: CosimStream &
   Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { visible: boolean; open: (path: string) => void }) {
   const guard = useRunGuard();
   const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
@@ -43,6 +49,10 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
     }, 250);
     return () => { current = false; clearTimeout(timer); };
   }, [visible, client, paths, setup.digital_top, project.id]);
+  const netlist = setup.analog_netlist?.trim() ?? "";
+  const circuit = useCircuits(client, [netlist], sourceSaves, visible);
+  const analog = useMemo(() => analogNodes(circuit?.files ?? []), [circuit]);
+  const untimed = setup.tran_step_ns == null || setup.tran_stop_ns == null;
   const pins = setup.bridges;
   const patch = (fields: MixedSignalCosimSetup) => updateCosim({ ...setup, ...fields });
   const setPins = (bridges: MixedSignalBridgePin[]) => patch({ bridges });
@@ -50,7 +60,7 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
   const [sources, editSources] = useState<string>();
   const [busy, running] = useState(false);
   const [stopping, stop] = useState(false);
-  const [result, finish] = useState<MixedSignalCosimResult>();
+  const { result, record: finish } = savedCosim;
   const [notice, setNotice] = useState<JobNotice>({});
   const [error, fail] = useState("");
   const log = useRef<HTMLPreElement>(null);
@@ -136,6 +146,12 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
           <button type="button" className="push" onClick={() => setPins([...pins, blankPin()])}><Plus />Add Bridge</button>
         </div>
         <datalist id={list}>{ports.map(p => <option key={p.name} value={p.name}>{p.direction} · {p.width ?? 1} bit</option>)}</datalist>
+        <datalist id={list + "-nodes"}>{analog.nodes.map(({ name, detail }) =>
+          <option key={detail + name} value={name}>{detail}</option>)}</datalist>
+        <small className="bus-hint">For multi-bit buses like <code>dac[3:0]</code>, connect analog nodes named <code>dac_0</code>, <code>dac_1</code>, …
+          {" "}Enter <code>dac</code> as the node and set the width to 4.</small>
+        {analog.pinsOnly && <small className="amber bus-hint">This netlist only defines subcircuits. Add an instance of the circuit
+          to it, because bridges connect to nodes outside of subcircuits.</small>}
         <div className="table-wrap"><table aria-label="Bridge Pin Mapping">
           <thead><tr><th>Port</th><th>Analog Node</th><th>Direction</th><th>Width</th><th /></tr></thead>
           <tbody>{pins.map((pin, i) => {
@@ -147,7 +163,14 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
                 patch(port ? { name, bit_width: port.width || 1, direction: port.direction === "input" ? "analog_to_digital"
                   : port.direction === "output" ? "digital_to_analog" : pin.direction } : { name });
               }} /></td>
-              <td data-label="Analog Node"><input aria-label="Analog Node" required pattern=".*\S.*" value={pin.analog_node} onChange={e => patch({ analog_node: e.target.value })} /></td>
+              <td data-label="Analog Node"><input aria-label="Analog Node" required pattern=".*\S.*" list={list + "-nodes"}
+                spellCheck={false} value={pin.analog_node} onChange={e => patch({ analog_node: e.target.value })}
+                onBlur={() => {
+                  // A bridge names the bus and its width instead of a range.
+                  const bus = /^\s*([^\s[]+)\[(\d+):(\d+)\]\s*$/.exec(pin.analog_node);
+                  if (bus) patch({ analog_node: bus[1], bit_width: Math.abs(+bus[2] - +bus[3]) + 1 });
+                }} />
+                <NodeHint pin={pin} circuit={circuit} /></td>
               <td data-label="Direction"><select aria-label="Direction" value={pin.direction}
                 onChange={e => patch({ direction: e.target.value as MixedSignalBridgePin["direction"] })}>
                 <option value="analog_to_digital">A→D</option><option value="digital_to_analog">D→A</option>
@@ -162,26 +185,53 @@ export function Cosim({ visible, client, project, locked, jump, busyChanged, cos
         </table></div>
       </fieldset>
       <div className="ade-row actions">
-        <button className="primary" disabled={locked || busy || stopping || !pins.length}><Play />Run Co-Sim</button>
+        <button className="primary" disabled={locked || busy || stopping || !pins.length || untimed}
+          aria-describedby={untimed ? list + "-untimed" : undefined}><Play />Run Co-Sim</button>
         <button type="button" className="cancel" disabled={!busy || stopping} onClick={() => void cancel()}>Cancel</button>
         {busy && <span role="status">{stopping ? "Cancelling…" : "Running…"}</span>}
+        {untimed && !busy && <small id={list + "-untimed"} className="amber" role="status">
+          Enter {[setup.tran_step_ns == null && "Tran Step", setup.tran_stop_ns == null && "Tran Stop"].filter(Boolean).join(" and ")} (ns) to run.
+        </small>}
       </div>
     </form>
     <JobNotice {...notice} job="Co-simulation" stopping={stopping} cancel={cancel} />
     {error && <div className="red" role="alert">{error}</div>}
     {!!cosimLogs.length && <pre ref={log} role="log">{cosimLogs.map(l => l.text).join("\n")}</pre>}
-    {result && <section className="ade-card">
+    {result && !busy && <Result {...{ result, open, jump }} />}
+  </div>;
+}
+
+/** The nodes that a bus connects, and those that are not in the netlist. */
+function NodeHint({ pin, circuit }: { pin: MixedSignalBridgePin; circuit: ReturnType<typeof useCircuits> }) {
+  const node = pin.analog_node.trim(), width = pin.bit_width ?? 1;
+  if (!node || /[[\]]/.test(node)) return null;
+  const missing = circuit ? missingNodes(circuit, node, width) : [];
+  const names = bridgeNodes(circuit?.files ?? [], node, width);
+  const list = (items: string[]) => items.length > 3 ? items[0] + " … " + items.at(-1) : items.join(", ");
+  return <>
+    {width > 1 && <small>{list(names)}</small>}
+    {missing.length > 0 && <small className="amber">Not in the netlist · {list(missing)}</small>}
+  </>;
+}
+
+function Result({ result, open, jump }: { result: MixedSignalCosimResult; open: (path: string) => void; jump: RunnerProps["jump"] }) {
+  const { tone, text, warnings } = cosimOutcome(result);
+  return <section className="ade-card" aria-label="Co-simulation result">
       <div className="ade-row">
-        <strong className={result.succeeded ? "green" : "red"}>{result.succeeded ? "Succeeded" : "Stopped"} · {result.engine} · {result.duration_ms} ms</strong>
+        <strong className={"cosim-badge " + tone}>{text}</strong>
+        <strong className={tone}>{result.engine} · {result.duration_ms} ms</strong>
         {result.waveform_path && <button className="purple" onClick={() => open(result.waveform_path!)}>Open Synchronized Waveform</button>}
         {result.bridge_spice_path && <button onClick={() => jump({ path: result.bridge_spice_path!, generated: true })}>Open Wrapper Deck</button>}
       </div>
       {result.error && <span className="red">{result.error}</span>}
-      {result.warnings?.map((w, i) => <span key={i} className="amber">{w}</span>)}
+      {!!warnings.length && <div className="ade-warning cosim-warnings" role="alert">
+        {warnings.map(({ text, unconnected }, i) => <div key={i}>
+          <TriangleAlert />{unconnected && <b>Unconnected bridge · </b>}{text}
+        </div>)}
+      </div>}
       <div>Analog · <code>{result.analog_signals?.join(", ") || "—"}</code></div>
       <div>Digital · <code>{result.digital_signals?.join(", ") || "—"}</code></div>
       <div className="ade-row"><b>.meas</b>{Object.entries(result.measurements ?? {}).map(([name, n]) =>
         <code className="green" key={name}>{name} = {n}</code>)}</div>
-    </section>}
-  </div>;
+    </section>;
 }

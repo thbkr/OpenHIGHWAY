@@ -1,8 +1,38 @@
-import type { AnalogCornerMetrics, AnalogPexResult, PackageAnalogMacroResponse, ProjectManifest, RunRecord } from "./contracts/protocol";
+import type { AnalogCornerMetrics, AnalogPexResult, AnalogSimView, PackageAnalogMacroResponse, ProjectManifest, RunRecord } from "./contracts/protocol";
+
+/** The analog circuit. The top module of a mixed-signal project is that of its RTL. */
+export function analogTop(project: Pick<ProjectManifest, "analog_setup" | "top_module">) {
+  return project.analog_setup?.top_cell?.trim() || project.top_module;
+}
+
+/** The cell that DRC, LVS and PEX look for in a layout, unless the user names another one. */
+export function layoutCell(project: ProjectManifest, path: string) {
+  const top = project.analog_setup?.top_cell?.trim();
+  if (top) return top;
+  // Without an analog top cell, the name of the layout is a better guess than the top of the RTL.
+  return project.domain === "mixed_signal" && layoutStem(path) || layoutCellName(project.top_module, path);
+}
+
+const layoutStem = (path: string) => path.split(/[\\/]/).at(-1)?.replace(/\.(gds|mag)$/i, "");
 
 export function layoutCellName(top: string, path: string) {
-  const stem = path.split(/[\\/]/).at(-1)?.replace(/\.(gds|mag)$/i, "");
+  const stem = layoutStem(path);
   return /_tb$/i.test(top) && stem ? stem : top;
+}
+
+export const simViews: Record<AnalogSimView, string> = { schematic: "Schematic", post_layout_pex: "Post-Layout PEX" };
+
+/** What a SPICE run simulated. Older records only have it among their metrics, or not at all. */
+export function runView(run: RunRecord): AnalogSimView | undefined {
+  if (run.backend_id !== "spice") return;
+  const view = run.sim_view ?? run.metrics.extra?.sim_view;
+  return view === "post_layout_pex" || view === "schematic" ? view : undefined;
+}
+
+/** `[Schematic]` or `[Post-Layout PEX]`, to tell runs with the same label apart. */
+export function viewTag(run: RunRecord) {
+  const view = runView(run);
+  return view ? "[" + simViews[view] + "]" : "";
 }
 
 export function extraSettings(value: unknown): Record<string, unknown> {
@@ -37,28 +67,38 @@ export const metrics = [
   ["integrated_noise_uvrms", "Noise", "µVrms", true],
 ] as const;
 
-export function cornerDelta(before: AnalogCornerMetrics, after: AnalogCornerMetrics) {
-  return metrics.map(([key, label, unit, percent]) => {
-    const pre = before[key], post = after[key];
+/** Changes from one corner result to another. `custom` are the measurements of the project, compared in percent. */
+export function cornerDelta(before: AnalogCornerMetrics, after: AnalogCornerMetrics, custom: string[] = []) {
+  const change = (key: string, label: string, unit: string, percent: boolean, pre?: number | null, post?: number | null) => {
     const delta = pre == null || post == null || (percent && pre === 0) ? null :
-      percent ? 100 * (post - pre) / pre : post - pre;
+      percent ? 100 * (post - pre) / Math.abs(pre) : post - pre;
     const degraded = delta != null && ((key === "ugbw_hz" && delta < -10) || (key === "phase_margin_deg" && delta < -5));
-    return { key, label, unit, percent, pre, post, delta, degraded };
-  });
+    return { key, label, unit, percent, custom: custom.includes(key), pre, post, delta, degraded };
+  };
+  return [
+    ...metrics.map(([key, label, unit, percent]) => change(key, label, unit, percent, before[key], after[key])),
+    ...custom.map(key => change(key, key, "", true, before.custom_specs?.[key], after.custom_specs?.[key])),
+  ];
 }
 
 // Run history can include legacy, unmarked schematic runs and partial corner lists.
 export function compareCorners(runs: RunRecord[]) {
   const history = runs.filter(r => r.backend_id === "spice" && r.metrics.analog_corners.length)
     .sort((a, b) => Date.parse(b.started_at) - Date.parse(a.started_at));
-  const post = history.find(r => r.metrics.extra.sim_view === "post_layout_pex");
+  const post = history.find(r => runView(r) === "post_layout_pex");
   if (!post) return;
   const pre = history.find(r => r.project_id === post.project_id && r.pdk === post.pdk &&
-    (r.metrics.extra.sim_view ?? "schematic") === "schematic");
+    (runView(r) ?? "schematic") === "schematic");
   if (!pre) return;
-  const rows = pre.metrics.analog_corners.flatMap(before => {
+  const pairs = pre.metrics.analog_corners.flatMap(before => {
     const after = post.metrics.analog_corners.find(c => c.corner_name === before.corner_name);
-    return after ? [{ name: before.corner_name, values: cornerDelta(before, after) }] : [];
+    return after ? [{ before, after }] : [];
   });
-  return { pre, post, rows };
+  const custom = [...new Set(pairs.flatMap(({ before, after }) =>
+    [...Object.keys(before.custom_specs ?? {}), ...Object.keys(after.custom_specs ?? {})]))]
+    .filter(key => !metrics.some(([name]) => name === key)).sort();
+  const rows = pairs.map(({ before, after }) => ({ name: before.corner_name, values: cornerDelta(before, after, custom) }));
+  // A digital or custom circuit has no gain or bandwidth. Leave out what no corner of either run has.
+  const measured = new Set(rows.flatMap(row => row.values).filter(v => v.pre != null || v.post != null).map(v => v.key));
+  return { pre, post, rows: rows.map(row => ({ ...row, values: row.values.filter(v => measured.has(v.key)) })) };
 }

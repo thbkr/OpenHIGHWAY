@@ -51,3 +51,15 @@
 .tuner .active-trial { padding: 10px; border-left: 3px solid var(--accent); overflow-wrap: anywhere }
 .tuner .active-trial code { display: block; margin-top: 5px; white-space: normal }
 .tuner .running-trial td:nth-child(2) { font-weight: 650 }
+.cosim-badge { background: #17342f; color: var(--mint); padding: 4px 8px; border-radius: 5px; font-size: 12px; font-weight: 600 }
+.cosim-badge.amber { background: #36281c; color: var(--amber) }
+.cosim-badge.red { background: #39202a; color: var(--red) }
+.cosim-warnings { font-size: 13px }
+.cosim-warnings svg { margin-right: 7px }
+.cosim .bus-hint { display: block; margin: 6px 0 }
+.cosim td small { display: block; text-align: left; margin-top: 4px; white-space: normal; overflow-wrap: anywhere }
+.cosim-summary { display: grid; gap: 8px; padding: 12px; min-width: 0; overflow-wrap: anywhere }
+.cosim-summary :is(h3, p) { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; margin: 0; min-width: 0 }
+.cosim-summary h3 button { margin-left: auto }
+.cosim-summary p > * { min-width: 0 }
+.cosim-summary svg { flex: none }

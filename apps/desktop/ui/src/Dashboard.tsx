@@ -5,10 +5,13 @@ import { TrrReport } from "./TrrReport";
 import { useOverlays } from "./LayoutSignoff";
 import { timingMarker } from "./signoffCanvas";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
-import { engineering as measurement, measurementUnits, power as formatPower } from "./engineering";
+import { measurementUnits, power as formatPower } from "./engineering";
 import { runOutcome } from "./flowHistory";
 import { Badge, DigitalTable } from "./DigitalTable";
 import { FormalLec, SignoffTables, StaCorners, Tapeout, tapeoutRisks, type DigitalProps } from "./DigitalSignoff";
+import { CornerMatrix, CornerOverview, Status, type CornerSummary } from "./AnalogCorners";
+import { CosimSummary } from "./CosimSummary";
+import { viewTag } from "./signoffModel";
 import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
 import { useEffect, useState } from "react";
@@ -17,7 +20,6 @@ import {
   Box,
   Check,
   ChevronDown,
-  CircleCheck,
   CircleX,
   Clock3,
   Cpu,
@@ -28,7 +30,7 @@ import {
   TriangleAlert,
   Zap,
 } from "lucide-react";
-import type { DesignReport, AnalogCornerMetrics, DigitalMetrics, RunMetrics, RunRecord } from "./contracts/protocol";
+import type { DesignReport, DigitalMetrics, MixedSignalCosimResult, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { LayoutPreview } from "./Layout";
 
@@ -208,18 +210,6 @@ function Trend({
   );
 }
 
-function Status({ pass }: { pass: boolean }) {
-  return pass ? (
-    <span className="green">
-      <CircleCheck /> Pass
-    </span>
-  ) : (
-    <span className="red">
-      <CircleX /> Fail
-    </span>
-  );
-}
-
 // Backend-specific entries in RunMetrics.extra.
 type Signoff = {
   route_drc: number | null;
@@ -227,13 +217,6 @@ type Signoff = {
   klayout_drc: number | null;
   lvs_errors: number | null;
   lvs_result: string | null;
-};
-
-type CornerSummary = {
-  corners: number;
-  passed: boolean;
-  failed_corners: string[];
-  ranges: Record<string, { min: number; min_corner: string; max: number; max_corner: string }>;
 };
 
 function SignoffChecks({ data }: { data: Signoff }) {
@@ -258,89 +241,9 @@ function SignoffChecks({ data }: { data: Signoff }) {
   );
 }
 
-const measurements = [
-  ["dc_gain_db", "DC gain", "dB"],
-  ["ugbw_hz", "UGBW", "Hz"],
-  ["phase_margin_deg", "Phase margin", "°"],
-  ["power_mw", "Power", "mW"],
-] as const;
-
-function CornerOverview({ summary, unitFor }: { summary: CornerSummary; unitFor: ReturnType<typeof measurementUnits> }) {
-  const { corners, passed, failed_corners, ranges } = summary;
-  const custom = Object.keys(ranges).filter((key) => !measurements.some(([name]) => name === key));
-  const fields = [
-    ...measurements.filter(([key]) => ranges[key]),
-    ...custom.map((key) => [key, key, unitFor(key)] as const),
-  ];
-  return (
-    <section className="corner-summary">
-      <h3>
-        Corner summary
-        <Status pass={passed} />
-        <small>{corners - failed_corners.length} of {corners} passed</small>
-        {failed_corners.length > 0 && <small className="red">Failed · {failed_corners.join(", ")}</small>}
-      </h3>
-      <div className="ranges">
-        {fields.map(([key, label, unit]) => {
-          const range = ranges[key];
-          return (
-            <div key={key} className="panel range">
-              <h3>{label}</h3>
-              {(["min", "max"] as const).map((bound) => (
-                <div key={bound}>
-                  <small>{bound}</small>
-                  <strong>{measurement(range[bound], unit)}</strong>
-                  <code>{range[`${bound}_corner`]}</code>
-                </div>
-              ))}
-            </div>
-          );
-        })}
-      </div>
-    </section>
-  );
-}
-
-function CornerMatrix({ corners, unitFor }: { corners: AnalogCornerMetrics[]; unitFor: ReturnType<typeof measurementUnits> }) {
-  const optional = [
-    ["gain_margin_db", "Gain Margin (dB)", ""], ["integrated_noise_uvrms", "Noise (µVrms)", "µVrms"],
-    ["non_sat_mosfets", "Non-Sat", ""],
-  ] as const;
-  const visible = [...measurements, ...optional.filter(([key]) => corners.some(c => c[key] != null))];
-  const custom = [...new Set(corners.flatMap((c) => Object.keys(c.custom_specs)))].sort();
-  return (
-    <table aria-label="PVT corner matrix">
-      <thead>
-        <tr>
-          <th>Corner</th>
-          <th>Status</th>
-          <th>Process</th>
-          <th>Voltage</th>
-          <th>Temp.</th>
-          {visible.map(([key, label]) => <th key={key}>{label}</th>)}
-          {custom.map((key) => <th key={key}>{key}</th>)}
-        </tr>
-      </thead>
-      <tbody>
-        {corners.map((c) => (
-          <tr key={c.corner_name}>
-            <td data-label="Corner">{c.corner_name}</td>
-            <td data-label="Status"><Status pass={c.passed} /></td>
-            <td data-label="Process">{c.process}</td>
-            <td data-label="Voltage">{measurement(c.voltage_v, "V")}</td>
-            <td data-label="Temp.">{measurement(c.temperature_c, "°C")}</td>
-            {visible.map(([key, label, unit]) => <td key={key} data-label={label}>{measurement(c[key], unit)}</td>)}
-            {custom.map((key) => <td key={key} data-label={key}>{measurement(c.custom_specs[key], unitFor(key))}</td>)}
-          </tr>
-        ))}
-      </tbody>
-    </table>
-  );
-}
-
 export function Dashboard({
   synthReady, gdsReady, restore, outdated, sources, run, runDisabled,
-  physical, jump, generate, probe,
+  physical, jump, generate, probe, cosim, openCosim,
   lvs, lvsEnabled, lvsProgress,
   client,
   open,
@@ -356,6 +259,8 @@ export function Dashboard({
 }: Pick<Verification, "lvs"> & DigitalProps & AuditProps & {
   probe: (marker: SignoffOverlayMarker) => void;
   physical?: React.ReactNode;
+  cosim?: MixedSignalCosimResult;
+  openCosim: () => void;
   synthReady: boolean;
   gdsReady: boolean;
   outdated: boolean;
@@ -416,6 +321,7 @@ export function Dashboard({
   const corners = metrics?.analog_corners ?? [];
   const signoff = metrics?.extra.signoff as Signoff | undefined;
   const summary = metrics?.extra.corner_summary as CornerSummary | undefined;
+  const cosimulation = project.domain === "mixed_signal" && cosim && <CosimSummary result={cosim} open={openCosim} />;
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
   const rows = comparisonRows(runs, filter, sort);
@@ -455,7 +361,8 @@ export function Dashboard({
             {runs
               .map((r, i) => (
                 <option value={i} key={r.run_id}>
-                  Run #{i + 1} · {r.pdk} · {r.label}
+                  {/* The view comes first, because a narrow selector cuts the end off. */}
+                  Run #{i + 1}{viewTag(r) && " " + viewTag(r)} · {r.pdk} · {r.label}
                 </option>
               ))
               .reverse()}
@@ -497,8 +404,9 @@ export function Dashboard({
       {analog ? (
         <>
           {digital && <FormalLec enabled={synthReady} {...{ lec, locked, progress, command, openReport }} />}
+          {cosimulation}
           {audits}
-          {summary && <CornerOverview summary={summary} unitFor={unitFor} />}
+          {summary && <CornerOverview {...{ summary, corners, unitFor }} />}
         </>
       ) : (
         <>
@@ -508,6 +416,7 @@ export function Dashboard({
             </div>}
             {latest && <LvsPanel lvs={lvs} />}
             {digital && <FormalLec enabled={synthReady} {...{ lec, locked, progress, command, openReport }} />}
+            {cosimulation}
             {audits}
             {missing && !selected ? <section className="panel onboarding">
               <h3>Start your first run</h3>
@@ -603,6 +512,7 @@ export function Dashboard({
                         </td>
                         <td className="snapshot">
                           <span className="pdk-pill">{run.pdk}</span> <span>{label}</span>
+                          {viewTag(run) && <strong className="view-tag"> {viewTag(run)}</strong>}
                           {run.target_node_id && <strong className="purple"> Partial ({run.target_node_id})</strong>}
                           <time dateTime={run.started_at} title={run.started_at}>{new Date(run.started_at).toLocaleString()}</time>
                           {run.config_snapshot && <>

@@ -28,7 +28,7 @@ export default function CornerOverlay({ client, projectId, files, bode, path, pr
   }, [client, corners]);
   const signals = info?.signals.filter(s => s.domain === "analog" && (!bode ||
     (s.id.includes(".db(") && info.signals.some(p => p.id === phaseId(s.id))))) ?? [];
-  const initial = bode ? bodeDefault(project, signals.map(s => s.id)) : signals.find(s => s.id.includes(".db("))?.id;
+  const initial = bodeDefault(project, signals.map(s => s.id));
   const id = signals.find(s => s.id === signal)?.id ?? initial ?? signals[0]?.id;
   return <div className="ade ade-overlay">
     <div className="ade-row">

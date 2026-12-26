@@ -1,7 +1,7 @@
 import { friendlyError } from "./friendlyError";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { isCancelled } from "./JobNotice";
-import type { AnalogPexResult, AnalogVerifyResult, PexMode, ProjectManifest } from "./contracts/protocol";
+import type { AnalogPexResult, AnalogSetupConfig, AnalogVerifyResult, PexMode, ProjectManifest } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
 export type PhysicalCommand =
@@ -19,8 +19,11 @@ export type PhysicalState = {
   pex?: AnalogPexResult;
 };
 
+/** What a post-layout simulation needs after a refresh. */
+export type ExtractedView = Pick<AnalogSetupConfig, "layout_path" | "pex_netlist_path" | "pex_mode" | "sim_view">;
+
 export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, revision: string,
-  change: (project: ProjectManifest) => void) {
+  extracted: (view: ExtractedView) => void) {
   const [state, set] = useState<PhysicalState>({});
   const job = useRef<PhysicalCommand | undefined>(undefined);
   const setup = project.analog_setup;
@@ -28,7 +31,17 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
   useEffect(() => {
     set({});
     return () => { job.current = undefined; };
-  }, [project.id, project.backend_id, project.top_module, project.pdk, layout_path, revision]);
+  }, [project.id, project.backend_id, project.top_module, setup?.top_cell, project.pdk, layout_path, revision]);
+  // The latest check of this layout outlives a refresh. Another top cell only clears it.
+  useEffect(() => {
+    if (project.domain === "digital" || !layout_path) return;
+    let active = true;
+    client.getAnalogVerify(project.id).then(verify => {
+      if (!active || verify?.layout_path !== layout_path) return;
+      set(prev => prev.active || prev.verify || prev.cancelled ? prev : { ...prev, verify });
+    }, () => { /* The checks still run without the previous result. */ });
+    return () => { active = false; };
+  }, [client, project.id, project.domain, project.backend_id, project.pdk, layout_path, revision]);
 
   const onLog = useCallback((kind: PhysicalState["active"], log?: string) => {
     if (log) set(prev => prev.active === kind ? { ...prev, log } : prev);
@@ -62,9 +75,9 @@ export function useSignoff(client: OpenHighwayClient, project: ProjectManifest, 
         if (job.current !== command) return;
         if (isCancelled(pex)) return set(prev => ({ ...prev, cancelled: "pex" }));
         set(prev => ({ ...prev, pex }));
-        if (pex.supported && pex.pex_netlist_path) change({ ...project, analog_setup: {
-          ...setup, pex_netlist_path: pex.pex_netlist_path, pex_mode: pex.mode,
-        } });
+        if (pex.supported && pex.pex_netlist_path) extracted({
+          layout_path, pex_netlist_path: pex.pex_netlist_path, pex_mode: pex.mode, sim_view: setup?.sim_view,
+        });
       }
     } catch (e) {
       if (job.current === command) set(prev => isCancelled(e) ? { ...prev, cancelled: command.kind } : { ...prev, error: friendlyError(e) });

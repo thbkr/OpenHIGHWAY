@@ -549,7 +549,7 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .file-tree button small { flex-shrink: 0 }
 .file-tree ul ul { margin-left: 0; padding-left: clamp(0px, 100% - 155px, 12px); border: 0; box-shadow: inset 1px 0 var(--line) }
 .sources .tree-selection button { height: auto; min-height: 32px; white-space: normal }
-.top-module .field + .field { margin-top: 10px }
+.top-module .field + .field, .top-module .field[data-config-key] { margin-top: 10px }
 .config .field > span, .config h3, .config p { overflow-wrap: anywhere }
 .config textarea { resize: vertical; min-height: 70px; font: 12px var(--mono) }
 .modal form, .modal label { grid-template-columns: minmax(0,1fr) }
@@ -560,7 +560,13 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .import-paths { padding: 12px 0; border-bottom: 1px solid var(--line) }
 .import-paths h3 { justify-content: space-between }
 .import-paths ol { max-height: 20vh; overflow: auto; margin: 6px 0 0; padding-left: 26px; color: #c1c8dc }
-.sdc-note { grid-column: 1 / -1; overflow-wrap: anywhere; white-space: normal }
+.sdc-note, .field-note { grid-column: 1 / -1; overflow-wrap: anywhere; white-space: normal }
+.top-note, .spec-names { display: grid; gap: 6px; line-height: 1.6 }
+.top-note { margin-top: 8px; overflow-wrap: anywhere }
+.top-note small { margin: 0 }
+.top-note button, .spec-names button {
+  white-space: normal; padding: 2px 8px; margin-left: 6px; color: #c6b5ff; border: 1px solid #514869; border-radius: 5px; background: #272337;
+}
 .preflight-issue { margin-top: 10px; padding: 10px; border: 1px solid var(--line); border-radius: 5px }
 .preflight-issue small { white-space: nowrap; flex-shrink: 0; text-transform: uppercase; font-weight: 600 }
 .preflight-issue p { margin: 5px 0; line-height: 1.5 }
@@ -627,6 +633,7 @@ main > .error, .waveforms > .error, .editor > .error { max-height: 25vh; overflo
 .project-options { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 12px }
 .folder-preview { border-left: 2px solid var(--accent); background: var(--bg); padding: 8px 12px }
 .folder-preview code { color: #c9beff }
+.folder-preview[role=status] { display: grid; gap: 4px; overflow-wrap: anywhere }
 .folder-preview small { white-space: pre-wrap }
 .create-project .browse { min-height: 30px }
 .create-project .inline-check { margin: 0 }
