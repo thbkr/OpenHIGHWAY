@@ -178,7 +178,7 @@ What section 1 does not tell, and where the tools needed something else than pla
 
 ### 5.2 Simulations and reports (§1.2)
 - **Failures of testbenches (`#73`):** the first line that reports one is in `RtlSimResult.error`, as `the testbench reported an error: FAIL: ...`. These forms count: `FAIL: ...` and `ERROR: ...`, also after the time or the name of a module, `[FAIL]`, `*** FAIL`, a line that is only `FAIL`, and `TEST`, `ASSERTION` or `SIMULATION FAILED`. Summaries without failures do not, such as `FAILED: 0 of 12 tests`, `PASS/FAIL: 12/0` or `0 of 5 tests failed`.
-- **Not recognized**, since they can mean something else: counters such as `Errors: 3` or `FAIL_COUNT = 3`, and `UVM_ERROR`. A testbench that only prints these should use `$error` or `$fatal`.
+- **Not recognized**, since they can mean something else: counters with another word in front, such as `Total errors: 3`. Counters at the start of a line and UVM messages count since the addendum, see 5.7.
 - **Report of a run (`#75`):** `report.json` has the stages that the run has reached, including one that failed. If a run ends before the first report, `report_snapshot_path` is empty.
 - `?run_id=` of a run without a snapshot, such as one from before this version, returns the latest report. An invalid ID is a `400`. `?runId=` works, too, and so do both spellings in the Tauri command.
 - `openhighway report project.json --run <run_id>` prints the report of a run.
@@ -203,6 +203,15 @@ What section 1 does not tell, and where the tools needed something else than pla
 - **Rules:** `spice.missing_subcircuit`, `spice.subcircuit_ports`, `spice.unbalanced_subcircuit`, `spice.syntax_error`, `spice.convergence_or_model`, `spice.nothing_to_simulate`, `spice.unmeasured_spec` and `spice.spec_not_met`.
 - **`sim_view`** is empty for runs without a SPICE simulation.
 - **Latest DRC, LVS and co-simulation:** both endpoints return `null` as long as there is no result. Failed co-simulations are kept, too. Cancelled ones, and requests that were refused, leave the previous result as it is. If a file of a result was deleted, its path is `null`.
+
+### 5.7 Addendum (§6.2)
+- **Conflicts (`#66`):** `expected_file_hash` is compared with the bytes of the file, so that a change of its formatting is a conflict, too. HTTP and Tauri both accept `expected_file_hash` and `expectedFileHash`. `null` is the same as leaving it out, and anything else that is not a string is an error instead of an overwrite.
+- If several windows save the same version at the same time, only the first one succeeds.
+- **Overwrite disk** also replaces an `.ohw` file that is not readable as a project anymore, for example because of the conflict markers of Git. A `.json` file that is not a project is still never replaced. `save_project_as` does not check a hash.
+- The HTTP server only opens and saves projects inside its workspace, so that conflicts outside of it can only occur in the desktop application.
+- **Counters (`#73`):** `Errors`, `Fails` and `Failures`, and `Error`, `Fail` or `Failure` with `count` or `cnt`, in any case and with spaces, `_` or nothing in between, followed by `:` or `=` and a whole number above 0. `Errors: 3 expected` and `Errors: 3 (expected 3)` do not count. Neither does `error = 1`, which can be a signal.
+- **UVM (`#73`):** `UVM_ERROR` in the forms of 6.2 only. A line that starts with `UVM_FATAL` counts in any form that does not say 0.
+- **Report of a run (`#75`):** checked with two ORFS runs of a counter, at 10 ns and 2 ns, started from the UI against the real server. Run #1 shows its own report with `?run_id=`, and the latest run shows the current one.
 
 ---
 
