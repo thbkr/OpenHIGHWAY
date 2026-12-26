@@ -8,6 +8,7 @@ import { RefreshCw } from "lucide-react";
 import type { WaveformArtifact, WaveformInfo } from "./contracts/protocol";
 import { SimulationRunner, type RunnerProps } from "./SimulationRunner";
 import { WavePanel } from "./WavePanel";
+import { outputNodes } from "./nodeNames";
 import { recallWaveform, rememberWaveform } from "./waveSession";
 
 const CornerOverlay = lazy(() => import("./CornerOverlay"));
@@ -16,7 +17,9 @@ const demo = "demo_waveform";
 export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
   /** The Co-Simulation page is in front of the waveforms. */
   cosim: boolean; showCosim: (show: boolean) => void;
-  sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void }) {
+  sample: boolean; active: boolean; doc?: string; onDocument: (path: string) => void;
+  /** The waveform of a run that has just ended. Its file can be one that was already open. */
+  result?: { path: string } }) {
   const { client, project, sample, active, cosim, showCosim } = props;
   const [suite, showSuite] = useState(false);
   const [files, setFiles] = useState<WaveformArtifact[]>([]);
@@ -65,19 +68,29 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
     });
     return () => { active = false; };
   }, [client, document]);
+  const latest = useRef(props.result);
   useEffect(() => {
-    if (props.doc && props.doc !== document.id) open(props.doc, undefined, true);
-  }, [props.doc]);
+    const { result } = props;
+    if (result && result !== latest.current) {
+      latest.current = result;
+      // The view stays the one that the user has chosen. An overlay reads the new files as well.
+      load(result.path);
+      refresh(n => n + 1);
+    } else if (props.doc && props.doc !== document.id) open(props.doc, undefined, true);
+  }, [props.doc, props.result]);
+  function load(id: string, bench?: string) {
+    if (!bench || (bench !== document.bench && id !== document.id)) { describe(undefined); newSession(n => n + 1); }
+    fail("");
+    setPath(id === demo ? "" : id);
+    setDocument({ id, bench });
+  }
   function open(id: string, bench?: string, synced = false) {
     showCosim(false);
     showSuite(false);
     switchMode("single");
     if (!synced) props.onDocument(id);
     if (id === demo && !sample) return fail("Choose a workspace waveform file.");
-    if (!bench || (bench !== document.bench && id !== document.id)) { describe(undefined); newSession(n => n + 1); }
-    fail("");
-    setPath(id === demo ? "" : id);
-    setDocument({ id, bench });
+    load(id, bench);
   }
   const cosimFile = document.id === props.savedCosim.result?.waveform_path || /(?:^|[\\/])cosim\.raw$/i.test(document.id);
   return <div className="waveforms" data-cosim={cosim} data-overlay={overlay} data-suite={suite}>
@@ -109,7 +122,7 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
       <button disabled={!path.trim()}>Open</button>
     </form>
     {(listError || (!overlay && error)) && <div className="error" role="alert">{listError || error}</div>}
-    {info ? <WavePanel key={session} projectId={project.id} path={document.id} info={info} client={client} top={project.top_module} active={active && !cosim && !overlay && !suite} /> : !overlay && !suite &&
+    {info ? <WavePanel key={session} outputs={outputNodes(project)} projectId={project.id} path={document.id} info={info} client={client} top={project.top_module} active={active && !cosim && !overlay && !suite} /> : !overlay && !suite &&
       <div className="layout-message">{!error && (document.id ? "Opening waveform…" : "Select a waveform or run a simulation.")}</div>}
   </div>;
 }

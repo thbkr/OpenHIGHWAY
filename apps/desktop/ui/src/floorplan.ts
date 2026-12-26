@@ -69,12 +69,15 @@ function areaKeys(backend: string) {
   return backend === "librelane" ? ["DIE_AREA", "CORE_AREA"] : ["die_area", "core_area"];
 }
 
-/** Show inherited die bounds without writing an override into the project. */
+export const isDieArea = (project: ProjectManifest, key: string) => key === areaKeys(project.backend_id)[0];
+
+/** Show inherited die and core bounds without writing an override into the project. */
 export function configValue(project: ProjectManifest, key: string) {
   const value = project.config[key];
-  if (key === areaKeys(project.backend_id)[0] && !String(value ?? "").trim())
-    return parseRect(project.floorplan?.die_area_um)?.join(" ") ?? value;
-  return value;
+  const index = areaKeys(project.backend_id).indexOf(key);
+  if (index < 0 || String(value ?? "").trim()) return value;
+  const { die, core } = flowBounds(project);
+  return (index ? core : die)?.join(" ") ?? value;
 }
 
 export function projectBounds({ floorplan, config, backend_id }: ProjectManifest) {
@@ -85,8 +88,50 @@ export function projectBounds({ floorplan, config, backend_id }: ProjectManifest
   };
 }
 
+/** The bounds that a run uses. The backend drops the floorplan's core if Flow Config sets another die. */
+function flowBounds({ floorplan, config, backend_id }: ProjectManifest) {
+  const [die, core] = areaKeys(backend_id).map(key => parseRect(config[key]));
+  const plan = { die: parseRect(floorplan?.die_area_um), core: parseRect(floorplan?.core_area_um) };
+  const sameDie = !die || !plan.die || sameRect(die, plan.die);
+  return { die: die ?? plan.die, core: core ?? (sameDie ? plan.core : undefined) };
+}
+
 const boundFields = [["Die area", "die_area_um"], ["Core area", "core_area_um"]] as const;
 const sameRect = (a: Rect, b: Rect) => a.every((n, i) => n === b[i]);
+const contains = (a: Rect, b: Rect) => a[0] <= b[0] && a[1] <= b[1] && a[2] >= b[2] && a[3] >= b[3];
+
+export interface Bounds { die?: Rect; core?: Rect }
+
+/**
+ * The core for a new die. One that no longer fits keeps its distance to each edge of the die, or takes the
+ * default inset where that would leave less than half of the width or height.
+ */
+export function coreFor(die: Rect, { die: old, core }: Bounds): Rect {
+  if (core && contains(die, core)) return core;
+  if (old && core && contains(old, core)) {
+    const moved = die.map((n, i) => +(n + core[i] - old[i]).toPrecision(12)) as Rect;
+    if ([0, 1].every(i => moved[i + 2] - moved[i] >= (die[i + 2] - die[i]) / 2)) return moved;
+  }
+  return insetCore(die);
+}
+
+/** The core that a smaller die has replaced. */
+export function replacedCore(before: Bounds, { die, core }: Bounds) {
+  if (die && core && before.core && !contains(die, before.core) && sameRect(core, coreFor(die, before)))
+    return before.core;
+}
+
+/** Move a core that is outside of the die, wherever it is set. */
+function fitCore(project: ProjectManifest, before: ProjectManifest): ProjectManifest {
+  const { die, core } = flowBounds(project);
+  if (!die || !core || contains(die, core)) return project;
+  const fitted = coreFor(die, projectBounds(before));
+  const { config, floorplan } = project;
+  const key = areaKeys(project.backend_id)[1];
+  return { ...project,
+    config: parseRect(config[key]) ? { ...config, [key]: fitted.join(" ") } : config,
+    floorplan: floorplan?.core_area_um ? { ...floorplan, core_area_um: fitted } : floorplan };
+}
 
 /** Bounds set in both places with different values. The flow then uses Flow Config. */
 export function boundsConflicts({ floorplan, config, backend_id }: ProjectManifest) {
@@ -100,20 +145,35 @@ export function boundsConflicts({ floorplan, config, backend_id }: ProjectManife
 /** Copy the bounds that differ from one place to the other. */
 export function syncBounds(project: ProjectManifest, from: "config" | "floorplan"): ProjectManifest {
   const conflicts = boundsConflicts(project);
-  if (from === "floorplan") return { ...project, config: { ...project.config,
-    ...Object.fromEntries(conflicts.map(({ key, plan }) => [key, plan.join(" ")])) } };
-  return { ...project, floorplan: patchPlan(project,
-    Object.fromEntries(conflicts.map(({ field, flow }) => [field, flow]))) };
+  if (from === "floorplan") return fitCore({ ...project, config: { ...project.config,
+    ...Object.fromEntries(conflicts.map(({ key, plan }) => [key, plan.join(" ")])) } }, project);
+  return fitCore({ ...project, floorplan: patchPlan(project,
+    Object.fromEntries(conflicts.map(({ field, flow }) => [field, flow]))) }, project);
 }
 
-/** Flow Config edits. A new die or core area also moves the bounds that the floorplan has already set. */
-export function updateConfig(project: ProjectManifest, config: ProjectManifest["config"]): ProjectManifest {
+/**
+ * Flow Config edits. A new die or core area also moves the bounds that the floorplan has already set, and a core
+ * that no longer fits follows the die. `before` is the project from before the die was edited: coordinates are
+ * often valid while they are half typed, and those must not leave their mark on the core.
+ */
+export function updateConfig(
+  project: ProjectManifest, config: ProjectManifest["config"], before = project,
+): ProjectManifest {
+  const [dieKey, coreKey] = areaKeys(project.backend_id);
+  const changed = (key: string) => JSON.stringify(config[key]) !== JSON.stringify(project.config[key]);
+  const resized = changed(dieKey);
   const next = { ...project, config };
-  const keys = areaKeys(project.backend_id);
-  const changed = new Set(keys.filter(key => JSON.stringify(config[key]) !== JSON.stringify(project.config[key])));
-  const moved = boundsConflicts(next).filter(({ key }) => changed.has(key));
-  return moved.length ? { ...next, floorplan: patchPlan(project,
-    Object.fromEntries(moved.map(({ field, flow }) => [field, flow]))) } : next;
+  if (resized && !changed(coreKey) && before !== project) {
+    const { [coreKey]: _, ...rest } = config;
+    const core = before.config[coreKey];
+    next.config = core === undefined ? rest : { ...rest, [coreKey]: core };
+    if (next.floorplan) next.floorplan = { ...next.floorplan,
+      die_area_um: before.floorplan?.die_area_um, core_area_um: before.floorplan?.core_area_um };
+  }
+  const moved = boundsConflicts(next).filter(({ key }) => changed(key));
+  if (moved.length) next.floorplan = patchPlan(next,
+    Object.fromEntries(moved.map(({ field, flow }) => [field, flow])));
+  return resized ? fitCore(next, before) : next;
 }
 
 export function applyBounds(project: ProjectManifest, die: Rect, core: Rect): ProjectManifest {

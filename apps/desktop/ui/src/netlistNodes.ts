@@ -1,5 +1,6 @@
 import type { OpenHighwayClient } from "./transport/client";
 import { parentDir } from "./transport/workspace";
+import { isInput, isSupply } from "./nodeNames";
 
 /** Reads SPICE netlists and Xschem schematics as far as input suggestions need it. */
 export type CircuitFile = { path: string; text: string };
@@ -111,6 +112,17 @@ export function ambiguousTops(files: CircuitFile[], analyses: boolean) {
 export function circuitSources(files: CircuitFile[]) {
   return unique(files.flatMap(file => schematic.test(file.path) ? [] : parse(file.text).devices
     .filter(words => words.length >= 3 && /^[vi]/i.test(words[0])).map(words => words[0])));
+}
+
+/**
+ * The source that a new DC sweep starts with: an input, or else a voltage source that is no supply. A source that
+ * is only numbered is told by its node, as in `V1 vdd 0 1.8`. Current sources need another range than the default.
+ */
+export function sweepSource(files: CircuitFile[]) {
+  const rank = ([name, node]: string[]) => isInput(name) ? 0 : isSupply(name) ? 3 : isInput(node) ? 1 : isSupply(node) ? 3 : 2;
+  const sources = files.flatMap(file => schematic.test(file.path) ? [] : parse(file.text).devices)
+    .filter(words => words.length >= 3 && /^v/i.test(words[0]));
+  return sources.sort((a, b) => rank(a) - rank(b))[0]?.[0] ?? "";
 }
 
 export type AnalogNode = { name: string; detail: string };

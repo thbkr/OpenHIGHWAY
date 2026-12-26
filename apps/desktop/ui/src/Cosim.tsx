@@ -2,11 +2,12 @@ import { friendlyError } from "./friendlyError";
 import { FileBrowse } from "./FileBrowse";
 import { appendFiles, fileSlots } from "./filePick";
 import { JobNotice, isCancelled, jobFailure, recoverJob } from "./JobNotice";
-import { scanProjectTop } from "./rtlTools";
+import { matchPorts, portFields, type RtlPorts } from "./rtlPorts";
 import { useId, useEffect, useMemo, useRef, useState } from "react";
 import { Play, Plus, TriangleAlert, X } from "lucide-react";
-import type { RtlPortInfo, LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup, WaveformInfo } from "./contracts/protocol";
-import { cosimOutcome, missingOutputs, type SavedCosim } from "./cosimResult";
+import type { LogLine, MixedSignalBridgePin, MixedSignalCosimResult, MixedSignalCosimSetup, WaveformInfo } from "./contracts/protocol";
+import { blankPin, cosimInputs, cosimOutcome, cosimSetup, missingOutputs, type SavedCosim } from "./cosimResult";
+import { Outdated } from "./Outdated";
 import { analogNodes, bridgeNodes, missingNodes } from "./netlistNodes";
 import { useCircuits } from "./useCircuits";
 import type { RunnerProps } from "./SimulationRunner";
@@ -19,37 +20,14 @@ export type CosimStream = {
   savedCosim: SavedCosim;
   /** Counts the source files saved here, whose nodes may have changed. */
   sourceSaves: number;
+  rtl: RtlPorts;
 };
-const blankPin = (): MixedSignalBridgePin => ({ name: "", analog_node: "", direction: "analog_to_digital", bit_width: 1 });
-
-export function Cosim({ visible, waveform, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, savedCosim, sourceSaves, open }: CosimStream &
+export function Cosim({ visible, waveform, client, project, locked, jump, busyChanged, cosimLogs, clearCosim, updateCosim, savedCosim, sourceSaves, rtl, open }: CosimStream &
   Pick<RunnerProps, "client" | "project" | "locked" | "jump" | "busyChanged"> & { visible: boolean; waveform?: WaveformInfo; open: (path: string) => void }) {
   const guard = useRunGuard();
-  const tran = project.analog_setup?.analyses?.find(a => a.kind === "tran");
-  const setup = {
-    digital_top: project.domain === "mixed_signal" ? project.top_module : "",
-    digital_sources: project.source_files.filter(f => /\.s?v$/i.test(f)),
-    analog_netlist: project.source_files.find(f => /\.(spice|sp|cir|sch)$/i.test(f)) ?? "",
-    bridges: [blankPin()],
-    vdd_v: Number(project.config.vdd_v ?? 1.8),
-    tran_step_ns: tran?.step_ns,
-    tran_stop_ns: tran?.stop_ns,
-    ...project.cosim_setup,
-  };
+  const setup = cosimSetup(project);
   const list = useId();
-  const [ports, setPorts] = useState<RtlPortInfo[]>([]);
-  const paths = setup.digital_sources.join("\n");
-  const scan = visible || !!waveform;
-  useEffect(() => {
-    if (!scan) return;
-    setPorts([]);
-    let current = true;
-    const timer = setTimeout(() => {
-      void scanProjectTop(client, { ...project, top_module: setup.digital_top || project.top_module, source_files: paths.split("\n").filter(Boolean) })
-        .then(report => { if (current) setPorts(report.top_ports ?? []); }, () => { /* Manual entry remains available. */ });
-    }, 250);
-    return () => { current = false; clearTimeout(timer); };
-  }, [scan, client, paths, setup.digital_top, project.id, sourceSaves]);
+  const { ports } = rtl;
   const netlist = setup.analog_netlist?.trim() ?? "";
   const circuit = useCircuits(client, [netlist], sourceSaves, visible);
   const analog = useMemo(() => analogNodes(circuit?.files ?? []), [circuit]);
@@ -61,7 +39,17 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
   const [sources, editSources] = useState<string>();
   const [busy, running] = useState(false);
   const [stopping, stop] = useState(false);
-  const { result, record: finish } = savedCosim;
+  const { result, record: finish, outdated } = savedCosim;
+  const scanned = useRef<typeof ports>([]);
+  const [completed, complete] = useState<string[]>([]);
+  useEffect(() => {
+    // Only a page in view edits its bridges, so opening a project does not leave it unsaved.
+    if (!visible || locked || busy || !ports.length || ports === scanned.current) return;
+    const { pins: bridges, matched } = matchPorts(pins, ports, scanned.current);
+    scanned.current = ports;
+    complete(matched);
+    if (matched.length) setPins(bridges);
+  }, [visible, locked, busy, ports]);
   const [notice, setNotice] = useState<JobNotice>({});
   const [error, fail] = useState("");
   const log = useRef<HTMLPreElement>(null);
@@ -85,12 +73,7 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
       // The run request carries its setup at the top level.
       const { cosim_setup: _, ...manifest } = project;
       const response = await client.runMixedSignalCosim({
-        project: manifest, digital_top: setup.digital_top?.trim() ?? "", analog_netlist: setup.analog_netlist?.trim() ?? "",
-        digital_sources: setup.digital_sources,
-        bridges: pins.map(p => ({ ...p, name: p.name.trim(), analog_node: p.analog_node.trim() })),
-        vdd_v, v_il_v: v_il_v ?? null, v_ih_v: v_ih_v ?? null,
-        t_rise_ns: setup.t_rise_ns ?? null, t_fall_ns: setup.t_fall_ns ?? null,
-        tran_step_ns, tran_stop_ns, corner: setup.corner?.trim() || null,
+        project: manifest, ...cosimInputs(project), vdd_v, tran_step_ns, tran_stop_ns,
       });
       if (isCancelled(response)) setNotice({ status: "cancelled" });
       else finish(response);
@@ -152,6 +135,8 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
       </fieldset>
       <fieldset disabled={locked || busy}>
         <div className="ade-row"><h3>A/D &amp; D/A Bridge Pin Mapping</h3>
+          <small className="port-scan" aria-live="polite">{rtl.loading ? "Scanning RTL ports…" :
+            completed.length > 0 && "Direction and width set from RTL · " + completed.join(", ")}</small>
           <button type="button" className="push" onClick={() => setPins([...pins, blankPin()])}><Plus />Add Bridge</button>
         </div>
         <datalist id={list}>{ports.map(p => <option key={p.name} value={p.name}>{p.direction} · {p.width ?? 1} bit</option>)}</datalist>
@@ -169,8 +154,7 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
               <td data-label="Port"><input aria-label="Port" required pattern=".*\S.*" list={list} value={pin.name} onChange={e => {
                 const name = e.target.value;
                 const port = ports.find(p => p.name === name);
-                patch(port ? { name, bit_width: port.width || 1, direction: port.direction === "input" ? "analog_to_digital"
-                  : port.direction === "output" ? "digital_to_analog" : pin.direction } : { name });
+                patch({ name, ...(port && portFields(port)) });
               }} /></td>
               <td data-label="Analog Node"><input aria-label="Analog Node" required pattern=".*\S.*" list={list + "-nodes"}
                 spellCheck={false} value={pin.analog_node} onChange={e => patch({ analog_node: e.target.value })}
@@ -206,7 +190,7 @@ export function Cosim({ visible, waveform, client, project, locked, jump, busyCh
     <JobNotice {...notice} job="Co-simulation" stopping={stopping} cancel={cancel} />
     {error && <div className="red" role="alert">{error}</div>}
     {!!cosimLogs.length && <pre ref={log} role="log">{cosimLogs.map(l => l.text).join("\n")}</pre>}
-    {result && !busy && <Result {...{ result, open, jump }} missing={visible && outputNotice} />}
+    {result && !busy && <Result {...{ result, open, jump, outdated }} missing={visible && outputNotice} />}
   </div>;
   return <>{panel}{waveform && !visible && outputNotice}</>;
 }
@@ -224,17 +208,19 @@ function NodeHint({ pin, circuit }: { pin: MixedSignalBridgePin; circuit: Return
   </>;
 }
 
-function Result({ result, open, jump, missing }: {
-  missing: React.ReactNode; result: MixedSignalCosimResult; open: (path: string) => void; jump: RunnerProps["jump"];
+function Result({ result, open, jump, missing, outdated }: {
+  outdated?: boolean; missing: React.ReactNode; result: MixedSignalCosimResult; open: (path: string) => void; jump: RunnerProps["jump"];
 }) {
   const { tone, text, warnings } = cosimOutcome(result);
   return <section className="ade-card" aria-label="Co-simulation result">
       <div className="ade-row">
+        {outdated && <Outdated />}
         <strong className={"cosim-badge " + tone}>{text}</strong>
-        <strong className={tone}>{result.engine} · {result.duration_ms} ms</strong>
+        <strong className={outdated ? "amber" : tone}>{result.engine} · {result.duration_ms} ms</strong>
         {result.waveform_path && <button className="purple" onClick={() => open(result.waveform_path!)}>Open Synchronized Waveform</button>}
         {result.bridge_spice_path && <button onClick={() => jump({ path: result.bridge_spice_path!, generated: true })}>Open Wrapper Deck</button>}
       </div>
+      {outdated && <small className="amber">Sources or settings changed since this co-simulation. Run Co-Sim again to update it.</small>}
       {missing}
       {result.error && <span className="red">{result.error}</span>}
       {!!warnings.length && <div className="ade-warning cosim-warnings" role="alert">

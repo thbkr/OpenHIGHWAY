@@ -71,6 +71,8 @@ def serve(route):
                                        layers=[], overlay_markers=0))
     if path.startswith(("/api/analog/verify/", "/api/ams/cosim/")):
         return route.fulfill(json=responses.get(path))  # Null without an earlier result.
+    if path == "/api/rtl/deep-scan" and path not in responses:
+        return route.fulfill(json=dict(report=dict(top_ports=[])))  # A mixed-signal project scans when it opens.
     route.fulfill(json=responses[path])
 
 

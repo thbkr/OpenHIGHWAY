@@ -1,6 +1,7 @@
 import { cloneElement, isValidElement, useEffect, useLayoutEffect, useState, type ComponentProps, type ReactElement, type ReactNode } from "react";
 import { SignalBrowser, type SignalBrowserProps } from "./SignalBrowser";
 import { recallWaveform, rememberWaveform } from "./waveSession";
+import { initialSignals, isDcSweep } from "./waveformModel";
 import { WaveViewer } from "./WaveViewer";
 
 type Parent = ReactElement<{ className?: string; children: ReactNode[] }>;
@@ -19,16 +20,21 @@ function parts(view: Parent) {
  * that were selected before a reload. WaveViewer keeps the selection to itself and its file is
  * left as it is, so this takes the rendered tree and exchanges the browser in it.
  */
-export function WavePanel({ projectId, path, ...props }: ComponentProps<typeof WaveViewer> & { projectId: string; path: string }) {
+export function WavePanel({ projectId, path, outputs, ...props }: ComponentProps<typeof WaveViewer> & {
+  projectId: string; path: string;
+  /** Output nodes that the project names. The viewer itself only knows the names in the file. */
+  outputs: string[];
+}) {
   const view = WaveViewer(props) as Parent;
   const found = parts(view);
   const [saved] = useState(() => recallWaveform(projectId));
   const ids = found?.browser.ids;
   useLayoutEffect(() => {
-    if (saved?.path !== path) return;
-    const known = new Set(props.info.signals.map(s => s.id));
-    const kept = saved.ids.filter(id => known.has(id));
+    const { signals } = props.info;
+    const known = new Set(signals.map(s => s.id));
+    const kept = saved?.path === path ? saved.ids.filter(id => known.has(id)) : [];
     if (kept.length) found?.browser.select(kept);
+    else if (outputs.length && isDcSweep(signals)) found?.browser.select(initialSignals(signals, props.top, outputs).ids);
   }, []);
   useEffect(() => {
     if (ids) rememberWaveform(projectId, { path, ids });

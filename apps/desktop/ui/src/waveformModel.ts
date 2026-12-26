@@ -1,5 +1,6 @@
 import type { WaveformInfo, WaveformSignalInfo as Signal } from "./contracts/protocol";
 import type { Camera } from "./waveformCanvas";
+import { nodeRank } from "./nodeNames";
 
 const digital = (s: Signal) => s.domain === "digital" || /^(?:v\()?dig\d*_/i.test(s.name);
 const voltage = (s: Signal) => s.kind === "voltage" || /^v\(/i.test(s.name);
@@ -24,7 +25,72 @@ export function findSignals(signals: Signal[], query: string, hide: boolean) {
 
 const outputName = /(?:^|_)(?:o|out|output|dout|q|count|cnt|counter|sum|result|done)(?:_|\d|$)/;
 
-export function initialSignals(signals: Signal[], top: string) {
+const shown = 6;
+/** Room for the clock, a few small buses that are always shown whole, and the results. */
+const most = 16;
+
+/** The signals of a co-simulation: ports and the buses to the analog side first, then voltages, then currents. */
+function mixedSignals(signals: Signal[]) {
+  const port = (s: Signal) => s.name.toLowerCase().replace(/^v\((.*)\)$/, "$1").replace(/^dig\d*_/, "").replace(/\s*\[\d+:\d+\]$/, "");
+  const bit = (name: string) => /^(.+?)(?:_(\d+)|\[(\d+)\])$/.exec(name);
+  const logic = signals.filter(digital);
+  const nodes = signals.filter(s => !digital(s) && !current(s));
+  const nodeNames = new Set(nodes.map(port));
+  // Without a digital counterpart, the nodes of the converter are the bus.
+  const ports = logic.some(s => /^dac/.test(port(s))) ? logic : [...logic, ...nodes.filter(s => /^dac(?:$|_|\[)/.test(port(s)))];
+  const groups = new Map<string, { bits: Signal[]; whole?: Signal }>();
+  const names = new Set(ports.map(port));
+  for (const signal of ports) {
+    const name = port(signal), match = bit(name);
+    // A lone "stage_2" is a name and not a bit.
+    const isBus = match && (names.has(match[1]) || [0, 1].some(i => i !== +(match[2] ?? match[3]) &&
+      (names.has(`${match[1]}_${i}`) || names.has(`${match[1]}[${i}]`))));
+    const key = isBus ? match[1] : name;
+    const group = groups.get(key) ?? { bits: [] };
+    if (isBus) group.bits.push(signal);
+    else group.whole ??= signal;
+    groups.set(key, group);
+  }
+  const bridge = (name: string) => /^dac/.test(name) || nodeNames.has(name + "_0") || nodeNames.has(name + "[0]");
+  const rank = (name: string, small: boolean) => /^(clk|clock)$/.test(name) ? 0 : small && bridge(name) ? 1 :
+    name === "result" ? 2 : name === "done" ? 3 : 4;
+  const index = (s: Signal) => +(bit(port(s))?.slice(2).find(Boolean) ?? 0);
+  const buses = [...groups].map(([name, { bits, whole }]) => {
+    const small = bits.length > 0 && bits.length <= 8;
+    const traces = whole && !(small && bridge(name)) ? [whole] : bits.sort((a, b) => index(a) - index(b));
+    return { traces, rank: rank(name, traces.length <= 8) };
+  }).sort((a, b) => a.rank - b.rank);
+
+  const used = new Set(ports);
+  // The analog end of a bridge repeats its port.
+  const twin = (s: Signal) => names.has(port(s)) || names.has(bit(port(s))?.[1] ?? "");
+  const order = (s: Signal) => (voltage(s) ? 0 : 20) + (twin(s) ? 10 : 0) + nodeRank(s.name);
+  const voltages = nodes.filter(s => !used.has(s)).sort((a, b) => order(a) - order(b));
+  // Reserve one trace for an analog voltage even when the bridge is a wide bus.
+  const reserved = voltages.slice(0, 1);
+  const chosen: Signal[] = [];
+  for (const { traces, rank } of buses) {
+    const room = (rank < 4 ? most : shown) - chosen.length - reserved.length;
+    // Part of a small bus says nothing about its value.
+    if (traces.length <= Math.max(room, 0)) chosen.push(...traces);
+    else if (traces.length > 8 && room > 0) chosen.push(...traces.slice(0, room));
+  }
+  chosen.push(...reserved);
+  const rest = [...voltages.slice(1), ...signals.filter(s => current(s) && !digital(s))];
+  return [...chosen, ...rest.slice(0, Math.max(0, shown - chosen.length))];
+}
+
+/** The output of a DC sweep. The swept input is a straight line, and supplies are flat. */
+function sweptSignals(signals: Signal[], outputs: string[]) {
+  const ranked = signals.filter(s => voltage(s) && !digital(s)).map(signal => ({ signal, rank: nodeRank(signal.name, outputs) }));
+  const best = Math.min(...ranked.map(s => s.rank));
+  return best < 4 ? ranked.filter(s => s.rank === best).slice(0, shown).map(s => s.signal) : [];
+}
+
+export const isDcSweep = (signals: Signal[]) => signals.some(s => /^dc\d*$/i.test(s.scope));
+
+/** `outputs` names the output nodes of the project, the ones that a DC sweep is about. */
+export function initialSignals(signals: Signal[], top: string, outputs: string[] = []) {
   const eligible = signals.filter(signal => !constant(signal));
   const scopes = [...new Set(eligible.map(s => s.scope))];
   const dut = scopes.find(scope => /(?:^|\.)(?:u_?)?dut(?:_|$)/i.test(scope.split(".").at(-1)!))
@@ -34,20 +100,11 @@ export function initialSignals(signals: Signal[], top: string) {
   const primary = dut ?? scopes.find(s => /(^|\.)tb[_\w]*$/i.test(s)) ?? scopes[0] ?? "";
   // Co-simulation raw files often list every internal branch current before the ports.
   const mixed = eligible.some(s => digital(s) || s.scope === "cosim" || /^(?:v\()?(?:dac_|(?:result|done|clk)\b)/i.test(s.name));
-  if (mixed && eligible.some(s => current(s) || voltage(s))) {
-    const priority = (s: Signal) => {
-      const name = leaf(s).replace(/^v\((.*)\)$/, "$1").replace(/^dig\d*_/, "");
-      if (current(s)) return 5;
-      if (/^(clk|clock|done|result)$/.test(name)) return 0;
-      if (/^dac(?:$|_|\[)/.test(name)) return 1;
-      return digital(s) ? 2 : voltage(s) ? 3 : 4;
-    };
-    const traces = eligible.sort((a, b) => priority(a) - priority(b)).slice(0, 6);
-    // Reserve one trace for an analog voltage even when the bridge is a wide bus.
-    const analog = eligible.find(s => voltage(s) && !digital(s));
-    if (analog && !traces.includes(analog)) traces[traces.length - 1] = analog;
-    return { primary, ids: traces.map(s => s.id) };
-  }
+  if (isDcSweep(eligible)) {
+    const traces = sweptSignals(eligible, outputs);
+    if (traces.length) return { primary, ids: traces.map(s => s.id) };
+  } else if (mixed && eligible.some(s => current(s) || voltage(s)))
+    return { primary, ids: mixedSignals(eligible).map(s => s.id) };
   const outside = new Set(eligible.filter(s => primary.startsWith(s.scope + ".")).map(leaf));
   // Waveforms do not record port directions. A register that is also visible outside drives an output.
   const output = (signal: Signal) => signal.domain !== "analog" && signal.scope === primary &&
@@ -65,7 +122,7 @@ export function initialSignals(signals: Signal[], top: string) {
   const resets = ranked.filter(s => rank(s) >= 3 && rank(s) < 6);
   const deferred = new Set(resets.slice(2));
   const ordered = [...ranked.filter(s => !deferred.has(s)), ...deferred];
-  return { primary, ids: ordered.slice(0, 6).map(s => s.id) };
+  return { primary, ids: ordered.slice(0, shown).map(s => s.id) };
 }
 
 export type Scope = { path: string; children: Map<string, Scope>; signals: Signal[] };

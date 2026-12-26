@@ -7,8 +7,9 @@ import { AnalogTopCell, hasAnalogTop } from "./AnalogTopCell";
 import { SpecNames } from "./SpecNames";
 import { useCircuits } from "./useCircuits";
 import { requiresTopModule } from "./hdl";
-import { configValue } from "./floorplan";
+import { configValue, isDieArea, projectBounds } from "./floorplan";
 import { BoundsSync } from "./BoundsSync";
+import { CoreNotice } from "./CoreNotice";
 import { Splitter } from "./Splitter";
 import { useState, useLayoutEffect, useRef } from "react";
 import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
@@ -191,7 +192,8 @@ export function Config({
   rename: (name: string) => void;
   modules: string[];
   scanTools?: React.ReactNode;
-  update: (config: ProjectManifest["config"]) => void;
+  /** `before` is the project from before the field was edited, if that matters to the edit. */
+  update: (config: ProjectManifest["config"], before?: ProjectManifest) => void;
   /** Settle die and core bounds that differ from the floorplan. */
   sync: (project: ProjectManifest) => void;
   disabled: boolean;
@@ -216,6 +218,7 @@ export function Config({
     focused.current = focusField;
   }, [focusField, schema, advanced, disabled]);
   const [revision, reset] = useState(0);
+  const [resizing, setResizing] = useState<ProjectManifest>();
   const spice = project.backend_id === "spice";
   const circuits = useCircuits(client, project.source_files, sourceSaves, spice);
   // Clearing the name must not take the field away.
@@ -276,7 +279,8 @@ export function Config({
               {section.fields
                 .filter((f) => advanced || !f.advanced)
                 .map((f) => (
-                  <div className="field" key={f.key} data-config-key={f.key}>
+                  <div className="field" key={f.key} data-config-key={f.key}
+                    onFocus={isDieArea(project, f.key) ? () => setResizing(project) : undefined}>
                     <span title={f.description}>
                       {f.label}
                       {f.required && <b> *</b>}
@@ -287,9 +291,11 @@ export function Config({
                       update={(v) => {
                         const next = { ...project.config, [f.key]: v };
                         if (v === undefined) delete next[f.key];
-                        update(next);
+                        update(next, isDieArea(project, f.key) ? resizing : undefined);
                       }}
                     />
+                    {isDieArea(project, f.key) && resizing?.id === project.id &&
+                      <CoreNotice before={projectBounds(resizing)} now={projectBounds(project)} />}
                     {["CLOCK_PERIOD", "clock_period_ns"].includes(f.key) && typeof sdc === "string" && sdc.trim() &&
                       <small className="amber sdc-note">Clock Period is overridden by the custom SDC file · {sdc}</small>}
                     {spice && f.key === "specs" && <SpecNames {...{ project, circuits }} specs={project.config.specs}

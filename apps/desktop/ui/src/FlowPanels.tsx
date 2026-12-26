@@ -1,5 +1,6 @@
 import { runDuration, runOutcome } from "./flowHistory";
 import { logLevel, logText, logTime } from "./logText";
+import { isRoutine } from "./logWarnings";
 import { download } from "./projectFile";
 import type { Verification } from "./Verification";
 import { useEffect, useMemo, useRef, useState } from "react";
@@ -180,8 +181,13 @@ type DockProps = Selection & {
   fresh: boolean; cleared: boolean; restore: () => void;
   /** Opens a tab from outside, such as Diagnostics from the failure banner. */
   request?: number; handled: () => void;
+  /** Files of the project. A warning that names one of them is about the design. */
+  files: string[];
   archivedId?: string; loading: boolean; diagnostics: React.ReactNode; count: number; logs: LogLine[]; clear: () => void; collapsed: boolean; toggle: () => void };
-export function Dock({ fresh, cleared, restore, request, handled, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
+/** From this many on, the Warnings tab tells routine ones apart. */
+const manyWarnings = 10;
+const warningKinds = ["All", "To review", "Routine"];
+export function Dock({ files, fresh, cleared, restore, request, handled, pop, maximize, maximized, archivedId, loading, diagnostics, count, logs, clear, nodes, selected, select, collapsed, toggle }: DockProps) {
   const [tab, setTab] = useState(0);
   const [query, search] = useState("");
   const [follow, setFollow] = useState(true);
@@ -210,7 +216,14 @@ export function Dock({ fresh, cleared, restore, request, handled, pop, maximize,
     return [lines, warnings, errors];
   }, [logs, query, selected]);
   const artifacts = (selected ? [selected] : nodes).flatMap((n) => n.produced_artifacts);
-  const rows = filtered[tab] ?? [];
+  const [warningKind, showWarnings] = useState(0);
+  const warnings = useMemo(() => {
+    if (tab !== 1 || collapsed || filtered[1].length < manyWarnings) return;
+    const [review, routine]: LogLine[][] = [[], []];
+    for (const line of filtered[1]) (isRoutine(line.text, files) ? routine : review).push(line);
+    return [filtered[1], review, routine];
+  }, [tab, collapsed, filtered, files]);
+  const rows = warnings?.[warningKind] ?? filtered[tab] ?? [];
   const [report, setReport] = useState("");
   useEffect(() => {
     if (!report) return;
@@ -318,6 +331,11 @@ export function Dock({ fresh, cleared, restore, request, handled, pop, maximize,
       {!collapsed && tab === 4 && diagnostics}
       {!collapsed && fresh && !archivedId && !cleared && !tab && !selected && !query && <div className="session-note">
         No live logs yet in this session.
+      </div>}
+      {warnings && <div className="warning-kinds" role="group" aria-label="Kinds of warnings">
+        {warningKinds.map((name, i) => <button key={name} aria-pressed={warningKind === i} onClick={() => showWarnings(i)}>
+          {name} <small>{warnings[i].length.toLocaleString()}</small></button>)}
+        <small>Routine warnings are PDK and tool messages that repeat for every design.</small>
       </div>}
       {!collapsed && tab !== 4 && (
         <div className="logs" ref={parent} onScroll={tab < 3 ? e => scrolled(e.currentTarget) : undefined}>

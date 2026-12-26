@@ -105,6 +105,8 @@ export abstract class MockLab extends MockSignoff {
       throw new Error("Enter bridge ports, nodes and widths from 1 to 4096.");
     if (!(tran_stop_ns >= tran_step_ns && tran_step_ns > 0 && vdd_v > 0)) throw new Error("Invalid transient or supply.");
     this.cosims.add(id);
+    const { project: _, ...setup } = req;
+    const { cosim_fingerprint } = await this.fingerprintProject({ project: { ...project, cosim_setup: setup } });
     const start = Date.now();
     const engine = "ngspice_d_cosim";
     const dir = ".openhighway-work/" + id + "/cosim/";
@@ -144,6 +146,7 @@ export abstract class MockLab extends MockSignoff {
       await this.writeWorkspaceFile(bridge_spice_path, deck.join("\n"), true);
       await this.writeWorkspaceFile(waveform_path, JSON.stringify({ info, vdd_v }), true);
       const result = { succeeded: true, engine, duration_ms: Date.now() - start, waveform_path, bridge_spice_path, warnings,
+        sources_fingerprint: cosim_fingerprint,
         digital_signals: info.signals.filter(s => s.domain === "digital").map(s => s.name),
         analog_signals: info.signals.filter(s => s.domain === "analog").map(s => s.name),
         measurements: { peak_v: vdd_v, rise_ns: req.t_rise_ns ?? .1 } };

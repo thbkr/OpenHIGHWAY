@@ -1,7 +1,8 @@
 import { friendlyError } from "./friendlyError";
 import { orfsLocation, orfsMissing } from "./orfsLocation";
 import { circuitSetting, type RunFailure } from "./runFailure";
-import { useEffect, useState } from "react";
+import { WarningGroups } from "./WarningGroups";
+import { useEffect, useMemo, useState } from "react";
 import type { FlowDiagnostic, LogLine, ProjectManifest, QuickFixAction, RunMetrics } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 
@@ -68,11 +69,15 @@ function relatedSetting(project: ProjectManifest, d: FlowDiagnostic) {
   return circuitSetting(project, d.title, d.evidence);
 }
 
-export function Diagnostics({ items, error, demo, running, pending, project, runLabel, locked, apply, edit, failure, open }: ReturnType<typeof useDiagnostics> & {
+export function Diagnostics({ items, error, demo, running, pending, project, logs, stopped, runLabel, locked, apply, edit, failure, open }: ReturnType<typeof useDiagnostics> & {
   project: ProjectManifest;
+  /** The log of the run under review. */
+  logs: LogLine[];
+  /** The user has stopped the run. */
+  stopped: boolean;
   /** Set if the run under review failed. */
   failure?: RunFailure;
-  open: (what: "errors" | "logs" | "corners") => void;
+  open: (what: "errors" | "warnings" | "logs" | "corners") => void;
   /** What a rerun does: the target that the user asked for, not only the failed stage. */
   runLabel: string;
   locked: boolean; edit: (key: string) => void; apply: (action: QuickFixAction, rerun?: boolean) => void;
@@ -86,6 +91,8 @@ export function Diagnostics({ items, error, demo, running, pending, project, run
       report("Clipboard unavailable. Select and copy the command manually.");
     }
   }
+  const settled = !items.length && !running && !pending && !stopped;
+  const warned = useMemo(() => settled && logs.some(line => line.severity === "warning"), [settled, logs]);
   return <div className="fix-list">
     {demo && <small>Mock examples · Actions modify this project</small>}
     {copy && <small role="status">{copy}</small>}
@@ -93,6 +100,7 @@ export function Diagnostics({ items, error, demo, running, pending, project, run
     {!items.length && (running ? <p>Diagnostics will update when the run finishes.</p>
       : pending ? <p role="status">Checking this run…</p>
       : failure ? <FailureSummary {...{ failure, open }} /> : !error && <p>No diagnostics for this run.</p>)}
+    {warned && <WarningGroups {...{ logs, project }} open={() => open("warnings")} />}
     {items.map(d => {
       const config = d.quick_fixes.find(f => f.action.kind === "set_config")?.action;
       const setting = relatedSetting(project, d);
@@ -122,6 +130,9 @@ export function Diagnostics({ items, error, demo, running, pending, project, run
         </div>)}
         {orfsMissing(project, d.rule_id, d.evidence, d.summary) && <div className="fix">
           <button onClick={() => edit(orfsLocation)}>Open ORFS Location setting</button>
+        </div>}
+        {d.rule_id === "flow.warning_summary" && <div className="fix">
+          <button onClick={() => open("warnings")}>Open Warnings</button>
         </div>}
         {setting && <div className="fix"><button onClick={() => edit(setting.key)}>{setting.label}</button></div>}
       </div>
