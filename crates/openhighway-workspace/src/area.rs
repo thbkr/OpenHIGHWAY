@@ -39,10 +39,9 @@ pub fn die_size(
             "'{}' needs '{}' to be set as well",
             core.0, die.0
         ))),
-        (Some(outer), Some(inner)) if !contains_area(outer, inner) => Err(CoreError::Config(format!(
-            "'{}' must be inside of '{}'",
-            core.0, die.0
-        ))),
+        (Some(outer), Some(inner)) if !contains_area(outer, inner) => Err(CoreError::Config(
+            format!("'{}' must be inside of '{}'", core.0, die.0),
+        )),
         (Some(die), core) => Ok(Some(DieSize { die, core })),
     }
 }
