@@ -6,7 +6,8 @@ import type {
 
 export interface WorkspaceClient {
   openProject(path: string): Promise<OpenedProject>;
-  saveProject(path: string, project: ProjectManifest): Promise<SaveProjectResponse>;
+  /** With the `file_hash` that this window last saw, a file that changed since then is refused as a conflict. */
+  saveProject(path: string, project: ProjectManifest, expectedFileHash?: string | null): Promise<SaveProjectResponse>;
   saveProjectAs(path: string, project: ProjectManifest): Promise<SaveProjectResponse>;
   listRecentProjects(): Promise<RecentProjectEntry[]>;
   listRuns(projectId: string): Promise<RunRecord[]>;

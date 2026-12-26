@@ -186,8 +186,8 @@ class TauriTransport implements OpenHighwayClient {
   openProject(path: string) {
     return invoke<OpenedProject>("open_project", { path });
   }
-  saveProject(path: string, project: ProjectManifest) {
-    return invoke<SaveProjectResponse>("save_project", { path, project });
+  saveProject(path: string, project: ProjectManifest, expectedFileHash?: string | null) {
+    return invoke<SaveProjectResponse>("save_project", { path, project, expectedFileHash });
   }
   saveProjectAs(path: string, project: ProjectManifest) {
     return invoke<SaveProjectResponse>("save_project_as", { path, project });
@@ -496,6 +496,11 @@ export function saveFailure(e: unknown) {
     : e instanceof Error ? e.message : String(e);
 }
 
+/** The project file is not the version that this window last read or wrote. HTTP and Tauri share the token. */
+export function projectConflict(e: unknown) {
+  return (e instanceof Error ? e.message : String(e)).includes("PROJECT_CONFLICT:");
+}
+
 export class HttpTransport implements OpenHighwayClient {
   mode = "http" as const;
 
@@ -523,8 +528,8 @@ export class HttpTransport implements OpenHighwayClient {
   openProject(path: string) {
     return this.json<OpenedProject>("/api/project/open", "POST", { path });
   }
-  saveProject(path: string, project: ProjectManifest) {
-    return this.json<SaveProjectResponse>("/api/project/save", "POST", { path, project });
+  saveProject(path: string, project: ProjectManifest, expectedFileHash?: string | null) {
+    return this.json<SaveProjectResponse>("/api/project/save", "POST", { path, project, expected_file_hash: expectedFileHash });
   }
   saveProjectAs(path: string, project: ProjectManifest) {
     return this.json<SaveProjectResponse>("/api/project/save-as", "POST", { path, project });

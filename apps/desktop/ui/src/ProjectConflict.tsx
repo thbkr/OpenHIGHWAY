@@ -6,7 +6,7 @@ export type DiskChoice = "overwrite" | "reload" | "cancel";
 /** Saving would replace a version of the project file that this window has not seen. */
 export function ProjectConflict({ path, settle }: { path: string; settle: (choice: DiskChoice) => void }) {
   return <Modal title="Project changed on disk" close={() => settle("cancel")}>
-    <p><strong>{path}</strong> was changed by another window or program since this window last read it.</p>
+    <p><strong>{path}</strong> was changed or deleted by another window or program since this window last read it.</p>
     <p>Overwrite disk replaces those changes with the settings shown here. Reload from disk drops the unsaved
       settings in this window. Open source files keep their edits.</p>
     <div className="actions">

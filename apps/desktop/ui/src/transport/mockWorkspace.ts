@@ -32,6 +32,14 @@ const templates: ProjectTemplateInfo[] = [
   },
 ];
 
+async function sha256(text: string) {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+  return Array.from(hash, n => n.toString(16).padStart(2, "0")).join("");
+}
+
+// Browsers only hash in secure contexts. Without a hash, the window compares the file itself.
+const fileHash = async (text: string) => crypto.subtle ? sha256(text) : undefined;
+
 type Entry = WorkspaceEntry & { content?: string };
 
 function envelope(project: ProjectManifest) {
@@ -402,22 +410,30 @@ END ram_pdn`);
     const project = await this.parse(file.content);
     this.tops.set(project.id, project.top_module);
     this.remember(file.path, project);
-    return { path: file.path, project, runs: await this.listRuns(project.id) };
+    return { path: file.path, project, runs: await this.listRuns(project.id), file_hash: await fileHash(file.content) };
   }
 
-  async saveProject(path: string, project: ProjectManifest) {
+  async saveProject(path: string, project: ProjectManifest, expectedFileHash?: string | null) {
     path = workspacePath(path);
     if (!/\.ohw$/i.test(path)) throw new Error("Save the project with an .ohw extension.");
-    const existing = this.entries.get(path)?.content;
-    if (existing?.trim()) await this.parse(existing);
+    if (expectedFileHash) {
+      const existing = this.entries.get(path)?.content;
+      if (existing === undefined || await fileHash(existing) !== expectedFileHash)
+        throw new Error("conflict: PROJECT_CONFLICT: project file changed on disk since it was loaded");
+    }
     const updated_at = now();
-    this.put(path, envelope({ ...project, updated_at }));
+    const text = envelope({ ...project, updated_at });
+    this.put(path, text);
     this.remember(path, project);
-    return { path, updated_at };
+    return { path, updated_at, file_hash: await fileHash(text) };
   }
 
   async saveProjectAs(path: string, project: ProjectManifest) {
-    return this.saveProject(/\.ohw$/i.test(path) ? path : path + ".ohw", project);
+    if (!/\.ohw$/i.test(path)) path += ".ohw";
+    // Only an explicit overwrite of the open project replaces a file that is not a project.
+    const existing = this.entries.get(workspacePath(path))?.content;
+    if (existing?.trim()) await this.parse(existing);
+    return this.saveProject(path, project);
   }
   async listRecentProjects() {
     return structuredClone(this.recent);
@@ -555,9 +571,7 @@ END ram_pdn`);
       ...Object.values(project.config).flat()];
     const files = Object.fromEntries(paths.filter((p): p is string => typeof p === "string")
       .map(path => [path, this.entries.get(path)?.content]));
-    const data = new TextEncoder().encode(signature({ inputs: runInputs(project), files }));
-    const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", data));
-    return { sources_fingerprint: Array.from(hash, n => n.toString(16).padStart(2, "0")).join("") };
+    return { sources_fingerprint: await sha256(signature({ inputs: runInputs(project), files })) };
   }
 
   async runDoctor(target: ExecutionTargetConfig, backendId = "orfs") {
