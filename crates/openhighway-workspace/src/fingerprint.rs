@@ -30,10 +30,10 @@ pub struct FingerprintResponse {
     /// Domain-scoped fingerprint for the active backend (`RunRecord.sources_fingerprint`).
     pub sources_fingerprint: String,
     /// Analog DRC/LVS fingerprint (`AnalogVerifyResult.sources_fingerprint`, `#112`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analog_verify_fingerprint: Option<String>,
     /// Mixed-signal Co-Simulation fingerprint (`MixedSignalCosimResult.sources_fingerprint`, `#113`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosim_fingerprint: Option<String>,
 }
 

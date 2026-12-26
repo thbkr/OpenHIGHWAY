@@ -118,7 +118,7 @@ pub struct MixedSignalCosimResult {
     #[serde(default)]
     pub warnings: Vec<String>,
     /// SHA-256 project/input fingerprint at co-simulation start so UI can show an Outdated badge after edits (`#113`).
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_fingerprint: Option<String>,
 }
 
