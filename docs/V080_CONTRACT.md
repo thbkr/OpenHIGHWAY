@@ -146,7 +146,7 @@ What the types do not tell, and where the tools needed something else than plann
 - **The circuit is a testbench:** it has the sources, and may have `.param`, `.meas`, `.ic` and `.options`. The request says what to simulate, so an own `.tran` is not run, and `.control` sections are left out with a warning.
 - **Schematics** (`.sch`) are exported with Xschem first.
 - **Bus bits** are the nodes `<node>[i]` if the circuit has such nodes, and `<node>_<i>` otherwise.
-- **Inputs of the RTL without a bridge** are 0, and `warnings` names them. Outputs without one are left open.
+- **Inputs of the RTL without a bridge** are 0, and `warnings` names them. **Outputs without a bridge** are still recorded into the Co-Sim waveforms (since v0.8.6 `#106`); any digital output that cannot be recorded (such as `real`, `inout`, or oversized ports) is named in `warnings` with the reason.
 - **PDK models:** `load_pdk_models` turns them on or off. A project without this setting (such as an ORFS one) loads them only if the circuit uses devices that it does not define. If the circuit loads the models of the PDK itself, those of the chosen corner replace them.
 - **`corner`** also sets the temperature. If it has a supply (`ss_125c_1v62`), that one replaces `vdd_v` for the bridges and for the parameter `VDD`. `vdd_v` of a pin scales its thresholds as well.
 - **Edges** of `dac_bridge` take 0.1 ns by default. The bridges themselves delay a signal by 1 ps.
