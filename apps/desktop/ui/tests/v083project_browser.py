@@ -82,7 +82,7 @@ def exercise(page, url):
     click(page, "Sources")
     check_tree(page, first, "counter.v")
     expect(page.locator(".file-tree")).not_to_contain_text("picorv32.v")
-    # Save As changes the path while keeping the project ID and editor mounted.
+    # Save As opens the copy under its own project ID and keeps the editor mounted.
     click(page, "Show full workspace")
     page.locator('.file-tree button[title="apps"]').click()
     expect(page.locator(".tree-selection code")).to_have_text("apps")
@@ -93,6 +93,7 @@ def exercise(page, url):
     dialog.get_by_label("New project path").fill(copy)
     click(dialog, "Save As")
     expect(page.locator(".file-button")).to_have_attribute("title", copy)
+    expect(selector).not_to_have_value(first_id)
     check_tree(page, first, "counter.v")
     click(page, "Show full workspace")
     expect(page.locator('.file-tree button[title="apps"]')).to_have_attribute("aria-expanded", "false")

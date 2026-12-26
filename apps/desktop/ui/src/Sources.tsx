@@ -3,7 +3,7 @@ import { SchematicPreview } from "./SchematicPreview";
 import type { GenerateSdc } from "./RtlActions";
 import { Splitter } from "./Splitter";
 import { LintPanel, type Verification } from "./Verification";
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useEffectEvent, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { createPortal } from "react-dom";
 import { EditorState, StateEffect, StateField } from "@codemirror/state";
 import {
@@ -36,6 +36,7 @@ import { projectFolders } from "./projectFile";
 import { packagesFirst } from "./hdl";
 import { WorkspaceHeader, WorkspaceTree } from "./WorkspaceTree";
 import { Modal, saveShortcut } from "./Modal";
+import { LeaveFile, type LeaveChoice } from "./LeaveFile";
 
 const theme = EditorView.theme(
   {
@@ -223,8 +224,10 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
   const [busy, setBusy] = useState(false);
   const [action, setAction] = useState<Action>();
   const [conflict, settleConflict] = useState<Conflict>();
-  // A newer copy saved by another window while this one has unsaved edits.
-  const [external, setExternal] = useState<{ path: string; content: string }>();
+  const [leaving, askLeave] = useState<{ path: string; settle: (choice: LeaveChoice) => void }>();
+  // A newer copy from another window or program while this one has unsaved edits.
+  const [external, setExternal] = useState<{ path: string; content: string; window?: boolean }>();
+  const [reloaded, announce] = useState<{ path: string }>();
   const [error, setError] = useState("");
   const dirty = !!buffer && buffer.text !== buffer.saved;
   const dir = entry?.is_dir ? entry.path : parentDir(entry?.path ?? "");
@@ -234,7 +237,11 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
   const latest = useRef({ buffer, locked, entries });
   useLayoutEffect(() => { latest.current = { buffer, locked, entries }; });
   const pending = useRef<Conflict | undefined>(undefined);
-  useEffect(() => () => pending.current?.settle("cancel"), []);
+  const pendingLeave = useRef<typeof leaving>(undefined);
+  useEffect(() => () => {
+    pending.current?.settle("cancel");
+    pendingLeave.current?.settle("cancel");
+  }, []);
 
   useEffect(() => { dirtyChanged(dirty); }, [dirty, dirtyChanged]);
 
@@ -294,21 +301,65 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
       setBuffer({ ...buffer, location });
       return;
     }
-    if (!discard()) return;
     setError("");
     let active = true;
-    reveal({ path, name: path.split("/").pop()!, is_dir: false });
     setBusy(true);
-    client.readWorkspaceFile(path).then((file) => {
+    async function follow(path: string) {
+      if (!(await leave()) || !active) return;
+      reveal({ path, name: path.split("/").pop()!, is_dir: false });
+      const file = await client.readWorkspaceFile(path);
       if (active) open(file.path, file.content, location);
-    }, (e) => { if (active) setError(friendlyError(e)); })
+    }
+    follow(path).catch(e => { if (active) setError(friendlyError(e)); })
       .finally(() => { if (active) setBusy(false); });
-    return () => { active = false; };
+    return () => {
+      active = false;
+      pendingLeave.current?.settle("cancel");
+    };
   }, [location]);
 
-  function discard() {
-    return !dirty || window.confirm("Discard unsaved changes to " + buffer!.path + "?");
+  // Resolves to false when the open file has to stay.
+  async function leave() {
+    const file = latest.current.buffer;
+    if (!file || file.text === file.saved) return true;
+    const choice = await new Promise<LeaveChoice>(settle => {
+      pendingLeave.current = { path: file.path, settle };
+      askLeave(pendingLeave.current);
+    });
+    pendingLeave.current = undefined;
+    askLeave(undefined);
+    return choice === "save" ? store() : choice === "discard";
   }
+
+  // Another editor or a git pull may change the open file while this window is in the background.
+  const recheck = useEffectEvent(async () => {
+    const open = latest.current.buffer;
+    if (!active || !open || busy) return;
+    let disk: string;
+    // Saving reports a file that is gone.
+    try { disk = (await client.readWorkspaceFile(open.path)).content; }
+    catch { return; }
+    const now = latest.current.buffer;
+    if (now?.path !== open.path || now.saved !== open.saved || disk === now.saved || disk === external?.content) return;
+    const clean = now.text === now.saved;
+    if (now.text === disk) setBuffer({ ...now, saved: disk });
+    else if (clean) {
+      setBuffer({ ...now, saved: disk, text: disk, version: now.version + 1 });
+      announce({ path: now.path });
+    } else setExternal({ path: now.path, content: disk });
+  });
+  useEffect(() => {
+    if (!active) return;
+    void recheck();
+    const listener = () => void recheck();
+    window.addEventListener("focus", listener);
+    return () => window.removeEventListener("focus", listener);
+  }, [active]);
+  useEffect(() => {
+    if (!reloaded) return;
+    const timer = setTimeout(() => announce(undefined), 4000);
+    return () => clearTimeout(timer);
+  }, [reloaded]);
 
   function choose(item: WorkspaceEntry) {
     if (item.is_dir) {
@@ -321,8 +372,8 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
       select(item);
     } else if (/\.ohw$/i.test(item.path)) {
       select(item);
-    } else if (discard()) {
-      void perform(() => read(item), true);
+    } else {
+      void perform(async () => { if (await leave()) await read(item); }, true);
     }
   }
 
@@ -400,7 +451,7 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
         const clean = open.text === open.saved;
         if (open.text === content) setBuffer({ ...open, saved: content });
         else if (clean) setBuffer({ ...open, saved: content, text: content, version: open.version + 1 });
-        setExternal(clean || open.text === content ? undefined : { path, content });
+        setExternal(clean || open.text === content ? undefined : { path, content, window: true });
       }
       if (!entries.some(e => e.path === path)) refresh(n => n + 1);
     },
@@ -448,7 +499,7 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
     const path = action === "Delete" ? "" : workspacePath(input.trim());
     if (action === "New File" || action === "Save File As") {
       if (path === buffer?.path) throw new Error("Choose a new path or use Save.");
-      if (action === "New File" && !discard()) return;
+      if (action === "New File" && !(await leave())) return;
       // Check the destination even in trees that omit large subdirectories.
       for (const part of [...parents(path).reverse(), path]) {
         const files = await client.listWorkspaceTree(parentDir(part));
@@ -496,7 +547,7 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
   return (
     <div className="sources">
       <div className="source-header">
-        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, disabled, apply, generate, clocks }} selected={entry?.path} refresh={() => refresh(n => n + 1)} reading={busy} />
+        <SourceTools lint={lint} sourceDir={root + "sources"} {...{ client, project, projectPath, disabled, apply, generate, clocks }} selected={entry?.path} refresh={() => refresh(n => n + 1)} reading={busy} />
         <LintPanel lint={lint} />
       </div>
       <aside>
@@ -594,16 +645,18 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
             <button aria-pressed={schematic} onClick={() => showSchematic(true)}>Schematic</button>
           </>}
           {dirty && <span aria-label="Unsaved file" className="dirty">●</span>}
+          {reloaded?.path === buffer?.path && reloaded && <small className="green" role="status">Reloaded external change</small>}
           <button className="push" disabled={disabled || !buffer} onClick={() => save(false)} title="Save file (Ctrl+S)"><Save />Save</button>
           <button disabled={disabled || !buffer} onClick={() => save(true)} title="Save file as (Ctrl+Shift+S)"><SaveAll />Save As…</button>
         </div>
         {external && external.path === buffer?.path && <div className="error notice" role="alert">
-          {external.path} was saved in another window. This window has different unsaved edits.
+          {external.window ? external.path + " was saved in another window. This window has different unsaved edits."
+            : "File changed on disk. " + external.path + " has different unsaved edits here."}
           <button onClick={() => open(external.path, external.content)}>Reload</button>
           <button onClick={() => {
             setBuffer(prev => prev && { ...prev, saved: external.content });
             setExternal(undefined);
-          }}>Keep my edits</button>
+          }}>{external.window ? "Keep my edits" : "Keep mine"}</button>
         </div>}
         {!action && error && <div className="error" role="alert">{error}<button onClick={() => setError("")}>Dismiss</button></div>}
         {canPreview && schematic && <SchematicPreview key={buffer.saved} path={buffer.path} {...{ client, project, dirty }} />}
@@ -652,6 +705,7 @@ export default function Sources({ ref, diagnostics, logs, lint, onDocument, onSa
           </form>
         </Modal>
       )}
+      {leaving && createPortal(<LeaveFile {...leaving} locked={locked} />, document.body)}
       {conflict && createPortal(
         <Modal title="File changed on disk" close={() => conflict.settle("cancel")}>
           <p><strong>{conflict.path}</strong> {conflict.missing

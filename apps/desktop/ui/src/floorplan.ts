@@ -77,6 +77,37 @@ export function projectBounds({ floorplan, config, backend_id }: ProjectManifest
   };
 }
 
+const boundFields = [["Die area", "die_area_um"], ["Core area", "core_area_um"]] as const;
+const sameRect = (a: Rect, b: Rect) => a.every((n, i) => n === b[i]);
+
+/** Bounds set in both places with different values. The flow then uses Flow Config. */
+export function boundsConflicts({ floorplan, config, backend_id }: ProjectManifest) {
+  const keys = areaKeys(backend_id);
+  return boundFields.flatMap(([label, field], i) => {
+    const plan = parseRect(floorplan?.[field]), flow = parseRect(config[keys[i]]);
+    return plan && flow && !sameRect(plan, flow) ? [{ label, field, key: keys[i], plan, flow }] : [];
+  });
+}
+
+/** Copy the bounds that differ from one place to the other. */
+export function syncBounds(project: ProjectManifest, from: "config" | "floorplan"): ProjectManifest {
+  const conflicts = boundsConflicts(project);
+  if (from === "floorplan") return { ...project, config: { ...project.config,
+    ...Object.fromEntries(conflicts.map(({ key, plan }) => [key, plan.join(" ")])) } };
+  return { ...project, floorplan: patchPlan(project,
+    Object.fromEntries(conflicts.map(({ field, flow }) => [field, flow]))) };
+}
+
+/** Flow Config edits. A new die or core area also moves the bounds that the floorplan has already set. */
+export function updateConfig(project: ProjectManifest, config: ProjectManifest["config"]): ProjectManifest {
+  const next = { ...project, config };
+  const keys = areaKeys(project.backend_id);
+  const changed = new Set(keys.filter(key => JSON.stringify(config[key]) !== JSON.stringify(project.config[key])));
+  const moved = boundsConflicts(next).filter(({ key }) => changed.has(key));
+  return moved.length ? { ...next, floorplan: patchPlan(project,
+    Object.fromEntries(moved.map(({ field, flow }) => [field, flow]))) } : next;
+}
+
 export function applyBounds(project: ProjectManifest, die: Rect, core: Rect): ProjectManifest {
   const config = { ...project.config };
   const [dieKey, coreKey] = areaKeys(project.backend_id);
@@ -94,6 +125,19 @@ export function layoutSources(documents: string[], workspace: string[]) {
   // Project checkpoints come before loose workspace artifacts. Exclude library GDS files.
   return [...new Set([...documents.filter(path => layout.test(path)).sort(latest),
     ...workspace.filter(path => stage.test(path)).sort(latest)])];
+}
+
+/**
+ * The layout that Bounds suggests. Checkpoints carry no project, so accept only those in the work folder of
+ * this project, or elsewhere if it has run at all. A new project gets no layout of its neighbor.
+ */
+export function ownLayout(documents: string[], projectId: string, hasRuns: boolean) {
+  const slug = projectId.replace(/[^\w-]/g, "_");
+  return layoutSources(documents, []).find(path => {
+    const owner = path.match(/(?:^|[\\/])\.openhighway-work[\\/]([^\\/]+)[\\/]/)?.[1];
+    return owner === undefined ? hasRuns
+      : owner === slug || (slug !== projectId && owner.startsWith(slug + "-"));
+  }) ?? "";
 }
 
 export function detectedPower(info: MacroLefInfo): MacroPowerConfig | undefined {

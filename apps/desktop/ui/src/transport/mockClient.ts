@@ -194,6 +194,10 @@ export class MockTransport extends MockLab implements OpenHighwayClient {
       ],
     });
     schema.sections.push(proControls(orfs));
+    if (orfs) schema.sections.push({
+      id: "tools", title: "Tool Setup",
+      fields: [{ ...field("flow_home", "ORFS Location", "", { type: "string" }), required: false, advanced: true }],
+    });
     return schema;
   }
 

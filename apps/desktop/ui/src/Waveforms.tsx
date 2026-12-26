@@ -2,12 +2,13 @@ import { FileBrowse } from "./FileBrowse";
 import { fileSlots } from "./filePick";
 import { Cosim, type CosimStream } from "./Cosim";
 import type { RegressionProps } from "./Regression";
-import { lazy, Suspense, useEffect, useMemo, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { cornerArtifacts } from "./overlayModel";
 import { RefreshCw } from "lucide-react";
 import type { WaveformArtifact, WaveformInfo } from "./contracts/protocol";
 import { SimulationRunner, type RunnerProps } from "./SimulationRunner";
-import { WaveViewer } from "./WaveViewer";
+import { WavePanel } from "./WavePanel";
+import { recallWaveform, rememberWaveform } from "./waveSession";
 
 const CornerOverlay = lazy(() => import("./CornerOverlay"));
 const demo = "demo_waveform";
@@ -21,8 +22,12 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
   const [mode, switchMode] = useState<"single" | "overlay" | "bode">("single");
   const ac = corners.some(f => f.analysis === "ac");
   const overlay = corners.length > 0 && mode !== "single" && (mode !== "bode" || ac);
-  const [path, setPath] = useState(props.doc ?? "");
-  const [document, setDocument] = useState<{ id: string; bench?: string }>({ id: props.doc ?? (sample ? demo : "") });
+  const fallback = sample ? demo : "";
+  const [document, setDocument] = useState<{ id: string; bench?: string }>(
+    () => ({ id: props.doc || recallWaveform(project.id)?.path || fallback }));
+  const [path, setPath] = useState(document.id === demo ? "" : document.id);
+  // A file from before a reload can be gone. That is no error of the user's.
+  const restoring = useRef(!props.doc && document.id !== fallback ? document.id : undefined);
   const [info, describe] = useState<WaveformInfo>();
   const [session, newSession] = useState(0);
   const [error, fail] = useState("");
@@ -46,7 +51,16 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
       if (!active) return;
       if (!(data.x_bounds[1] > data.x_bounds[0]) || (data.x_is_log && data.x_bounds[0] <= 0)) fail("Invalid waveform range.");
       else describe(data);
-    }, e => { if (active) fail(String(e)); });
+      if (restoring.current === document.id) props.onDocument(document.id);
+      restoring.current = undefined;
+    }, e => {
+      if (!active) return;
+      if (restoring.current !== document.id) return fail(String(e));
+      restoring.current = undefined;
+      rememberWaveform(project.id);
+      setPath("");
+      setDocument({ id: fallback });
+    });
     return () => { active = false; };
   }, [client, document]);
   useEffect(() => {
@@ -90,7 +104,7 @@ export function Waveforms(props: CosimStream & RunnerProps & RegressionProps & {
       <button disabled={!path.trim()}>Open</button>
     </form>
     {(listError || (!overlay && error)) && <div className="error" role="alert">{listError || error}</div>}
-    {info ? <WaveViewer key={session} info={info} client={client} top={project.top_module} active={active && !cosim && !overlay && !suite} /> : !overlay && !suite &&
+    {info ? <WavePanel key={session} projectId={project.id} path={document.id} info={info} client={client} top={project.top_module} active={active && !cosim && !overlay && !suite} /> : !overlay && !suite &&
       <div className="layout-message">{!error && (document.id ? "Opening waveform…" : "Select a waveform or run a simulation.")}</div>}
   </div>;
 }

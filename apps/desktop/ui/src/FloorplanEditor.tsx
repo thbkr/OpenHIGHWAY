@@ -2,13 +2,14 @@ import { friendlyError } from "./friendlyError";
 import { FileBrowse } from "./FileBrowse";
 import { fileSlots } from "./filePick";
 import { PackageMacro } from "./PackageMacro";
+import { BoundsSync } from "./BoundsSync";
 import { lazy, Suspense, useEffect, useEffectEvent, useId, useRef, useState } from "react";
 import { ArrowDown, ArrowUp, RefreshCw, X } from "lucide-react";
 import type {
   FloorplanPlan, FloorplanValidationResponse, IoPinGroup, MacroInstancePlacement, MacroLefInfo, MacroPowerConfig, PinEdge, ProjectManifest, RtlMacroInstance,
 } from "./contracts/protocol";
 import {
-  applyBounds, availableInstances, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations,
+  applyBounds, availableInstances, detectedPower, edges, editorPlan, insetCore, layoutSources, orient, orientations, ownLayout,
   parseRect, patchPlan, projectBounds, reorder, seedPower, snap, transform, type Rect,
 } from "./floorplan";
 import { scanProjectTop } from "./rtlTools";
@@ -26,6 +27,8 @@ type Props = {
   update: (project: ProjectManifest) => void;
   locked: boolean;
   documents: string[];
+  /** This project has a run of its own. */
+  hasRuns: boolean;
 };
 
 function useValidation(client: OpenHighwayClient, project: ProjectManifest) {
@@ -77,7 +80,9 @@ function NumberField({ name, value, change, min }: {
     }} onBlur={() => setDraft(undefined)} /></label>;
 }
 
-function Bounds({ plan, client, documents, locked, patch, apply }: Pick<Props, "client" | "documents" | "locked"> & {
+function Bounds({ plan, client, documents, suggested, locked, patch, apply }: Pick<Props, "client" | "documents" | "locked"> & {
+  /** Latest layout of this project. Empty until it has run. */
+  suggested: string;
   plan: ReturnType<typeof editorPlan>;
   patch: (p: Partial<FloorplanPlan>) => void;
   apply: (die: Rect, core: Rect) => void;
@@ -87,7 +92,7 @@ function Bounds({ plan, client, documents, locked, patch, apply }: Pick<Props, "
   const [chosen, choose] = useState<string>();
   const [request, load] = useState("");
   const [error, fail] = useState("");
-  const path = chosen ?? documents[0] ?? "";
+  const path = chosen ?? suggested;
   const listId = useId();
   const d = parseRect(die ?? plan.die_area_um), c = parseRect(core ?? plan.core_area_um);
   const valid = d && c && d[0] <= c[0] && d[1] <= c[1] && d[2] >= c[2] && d[3] >= c[3];
@@ -250,7 +255,7 @@ function Inspector({ instances, detected, selected, select, change, remove }: {
 
 const panels = ["Library", "Inspector", "IO pins", "Bounds"] as const;
 
-export function FloorplanEditor({ client, project, update, locked, documents }: Props) {
+export function FloorplanEditor({ client, project, update, locked, documents, hasRuns }: Props) {
   const editor = useRef<HTMLDivElement>(null);
   const [ring, showRing] = useState(false);
   const [panel, show] = useState<typeof panels[number]>("Library");
@@ -286,6 +291,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
 
   const plan = editorPlan(project);
   const layouts = layoutSources(documents, paths);
+  const suggested = ownLayout(documents, project.id, hasRuns);
   const instances = plan.macro_placements;
   const current = instances[selected];
   const draft = abstracts.get(lef);
@@ -328,11 +334,11 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     if (macros.some((m, i) => m !== project.macros[i])) update({ ...project, macros });
   }, [abstracts, project, locked, update]);
 
-  function patch(changes: Partial<FloorplanPlan>, removed?: string) {
-    undo.edit({ ...project, floorplan: patchPlan(project, changes) }, removed);
+  function patch(changes: Partial<FloorplanPlan>, removed?: string, held = false) {
+    undo.edit({ ...project, floorplan: patchPlan(project, changes) }, removed, held);
   }
-  function move(index: number, p: MacroInstancePlacement) {
-    patch({ macro_placements: instances.map((m, i) => i === index ? p : m) });
+  function move(index: number, p: MacroInstancePlacement, held = false) {
+    patch({ macro_placements: instances.map((m, i) => i === index ? p : m) }, undefined, held);
   }
   function place(name: string, info: MacroLefInfo) {
     const [x, y, right, top] = plan.core_area_um;
@@ -366,7 +372,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     <Padring {...{ project, client, locked, undo }} save={(padring, removed) => patch({ padring }, removed)} close={() => showRing(false)} />
   </Suspense>;
   return <div className="floorplan" ref={editor} tabIndex={-1} onKeyDown={e => {
-    if (locked || !current || current.locked || e.ctrlKey || e.metaKey || e.altKey || e.repeat ||
+    if (locked || !current || current.locked || e.ctrlKey || e.metaKey || e.altKey ||
       (e.target as Element).closest("input,select,textarea")) return;
     const key = e.key.toLowerCase();
     const step = e.shiftKey ? 10 : 1;
@@ -374,8 +380,9 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
     const dy = key === "arrowdown" ? -step : key === "arrowup" ? step : 0;
     if (dx || dy) {
       e.preventDefault();
-      move(selected, { ...current, x_um: current.x_um + dx, y_um: current.y_um + dy });
-    } else if (key === "r" || key === "h" || key === "v") {
+      // Holding an arrow key keeps nudging. Undo takes the whole move back.
+      move(selected, { ...current, x_um: current.x_um + dx, y_um: current.y_um + dy }, e.repeat);
+    } else if (!e.repeat && (key === "r" || key === "h" || key === "v")) {
       e.preventDefault();
       move(selected, { ...current, orientation: orient(current.orientation, key) });
     }
@@ -385,7 +392,8 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
         <span className="green">┄ Core</span><span className="amber">■ IO</span>
         <span>{instances.length} {instances.length === 1 ? "instance" : "instances"}</span>
         {current && <code className="purple">{current.instance_name} · {current.orientation}{current.locked && " · Locked"}</code>}
-        <UndoControls {...undo} /></div>
+        <UndoControls {...undo} />
+        <BoundsSync project={project} disabled={locked} apply={undo.edit} /></div>
       <FloorplanCanvas {...{ plan, library, selected, locked, move }} issues={validation.result?.issues ?? []}
         select={i => { select(i); show("Inspector"); }} />
     </div>
@@ -396,9 +404,9 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
           {project.domain !== "digital" && <PackageMacro {...{ client, project, locked }} update={undo.edit} />}
           <h3>Macro library<button className="push" title="Refresh workspace and LEFs"
             onClick={() => { setAbstracts(new Map()); refresh(r => r + 1); }}><RefreshCw /></button></h3>
-          {!projectBounds(project).die && layouts.length > 0 &&
-            <button className="purple" title={layouts[0]} onClick={() => show("Bounds")}>
-              Use {layouts[0].split(/[\\/]/).pop()} in Bounds
+          {!projectBounds(project).die && suggested &&
+            <button className="purple" title={suggested} onClick={() => show("Bounds")}>
+              Use {suggested.split(/[\\/]/).pop()} in Bounds
             </button>}
           {hasMacros && !detected && <small role="status">Scanning RTL instances…</small>}
           {scanError && <small className="amber" role="alert">RTL scan failed. Enter names manually. {scanError}</small>}
@@ -438,7 +446,7 @@ export function FloorplanEditor({ client, project, update, locked, documents }: 
           change={fields => move(selected, { ...current, ...fields })}
           remove={() => { patch({ macro_placements: instances.filter((_, i) => i !== selected) }, "Removed " + current.instance_name); select(0); show("Library"); }} />}
         {panel === "IO pins" && <PinEditor groups={plan.io_pin_groups} save={(io_pin_groups, removed) => patch({ io_pin_groups }, removed)} />}
-        {panel === "Bounds" && <Bounds {...{ plan, patch, client, locked }} documents={layouts}
+        {panel === "Bounds" && <Bounds {...{ plan, patch, client, locked, suggested }} documents={layouts}
           apply={(die, core) => undo.edit(applyBounds(project, die, core))} />}
       </fieldset>
     </div>

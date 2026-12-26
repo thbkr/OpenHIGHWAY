@@ -1,4 +1,5 @@
 import { friendlyError } from "./friendlyError";
+import { orfsLocation, orfsMissing } from "./orfsLocation";
 import { extraSettings } from "./signoffModel";
 import { SdcButton, type GenerateSdc } from "./RtlActions";
 import { needsSdc } from "./rtlTools";
@@ -7,7 +8,7 @@ import type { PreflightResponse, ProjectManifest, QuickFixAction } from "./contr
 import type { OpenHighwayClient } from "./transport/client";
 import { Modal } from "./Modal";
 
-export function Preflight({ client, project, target, auto, disabled, generate, clocks, close, run, apply }: {
+export function Preflight({ client, project, target, auto, disabled, generate, clocks, close, run, apply, edit }: {
   client: OpenHighwayClient;
   project: ProjectManifest;
   target?: string;
@@ -18,12 +19,16 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
   close: () => void;
   run: () => void;
   apply: (action: QuickFixAction) => void;
+  edit: (key: string) => void;
 }) {
   const [result, setResult] = useState<PreflightResponse>();
   const [error, fail] = useState("");
   const [copied, report] = useState("");
   useEffect(() => {
     let active = true;
+    // The previous answer was about other settings.
+    setResult(undefined);
+    fail("");
     client.preflightProject({ project }).then(check => {
       if (active) setResult(check);
     }, e => { if (active) fail(friendlyError(e)); });
@@ -67,6 +72,8 @@ export function Preflight({ client, project, target, auto, disabled, generate, c
         <p>{detail}</p>
         {quick?.action.kind === "run_command_hint" && <code>{quick.action.command}</code>}
         {quick && <button className="purple" title={quick.description} onClick={() => fix(quick.action)}>{quick.label}</button>}
+        {orfsMissing(project, code, title, detail) &&
+          <button onClick={() => { close(); edit(orfsLocation); }}>Open ORFS Location setting</button>}
       </section>)}
     {multiClock && !clockIssue && <p className="amber">Multiple clocks without a custom SDC · {clocks.join(", ")}</p>}
     {multiClock && <SdcButton {...{ generate, disabled }} />}

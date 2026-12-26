@@ -1,4 +1,5 @@
 import { friendlyError } from "./friendlyError";
+import { orfsLocation, orfsMissing } from "./orfsLocation";
 import { useEffect, useState } from "react";
 import type { FlowDiagnostic, LogLine, ProjectManifest, QuickFixAction, RunMetrics } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
@@ -25,7 +26,10 @@ export function useDiagnostics(client: OpenHighwayClient, project: ProjectManife
   return { items, error, demo, running };
 }
 
-export function Diagnostics({ items, error, demo, running, locked, apply, edit }: ReturnType<typeof useDiagnostics> & {
+export function Diagnostics({ items, error, demo, running, project, runLabel, locked, apply, edit }: ReturnType<typeof useDiagnostics> & {
+  project: ProjectManifest;
+  /** What a rerun does: the target that the user asked for, not only the failed stage. */
+  runLabel: string;
   locked: boolean; edit: (key: string) => void; apply: (action: QuickFixAction, rerun?: boolean) => void;
 }) {
   const [copy, report] = useState("");
@@ -64,9 +68,12 @@ export function Diagnostics({ items, error, demo, running, locked, apply, edit }
             </button>
             {action.kind === "set_config" && <button onClick={() => edit(action.key)}>Edit {action.key}</button>}
             {action.kind === "set_config" && action.rerun_from_node &&
-              <button disabled={locked} onClick={() => apply(action, true)}>Apply &amp; run to {action.rerun_from_node}</button>}
+              <button disabled={locked} onClick={() => apply(action, true)}>Apply &amp; {runLabel}</button>}
           </>}
         </div>)}
+        {orfsMissing(project, d.rule_id, d.evidence, d.summary) && <div className="fix">
+          <button onClick={() => edit(orfsLocation)}>Open ORFS Location setting</button>
+        </div>}
       </div>
     </article>;
     })}

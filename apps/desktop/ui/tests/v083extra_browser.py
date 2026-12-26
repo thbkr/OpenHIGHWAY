@@ -40,6 +40,9 @@ def exercise(page, url, console_errors):
 
     def files(route):
         path = parse_qs(urlsplit(route.request.url).query)["path"][0]
+        if path.endswith(".ohw"):
+            # The version on disk, which later saves are compared with.
+            return route.fulfill(json=dict(path=path, content=json.dumps(dict(format_version=1, project=chip))))
         reads.append(path)
         for stage, result in saved.items():
             if path == f".openhighway-work/mychip/lec/lec_{stage}.json":

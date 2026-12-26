@@ -3,6 +3,7 @@ import { appendFiles, configSlot } from "./filePick";
 import type { OpenHighwayClient } from "./transport/client";
 import { sdcKey } from "./rtlTools";
 import { AnalogSetup } from "./AnalogSetup";
+import { BoundsSync } from "./BoundsSync";
 import { Splitter } from "./Splitter";
 import { useState, useLayoutEffect, useRef } from "react";
 import { Copy, FileCode2, RotateCcw, SlidersHorizontal } from "lucide-react";
@@ -167,6 +168,7 @@ export function Config({
   modules,
   scanTools,
   update,
+  sync,
   disabled,
   pending,
 }: {
@@ -182,6 +184,8 @@ export function Config({
   modules: string[];
   scanTools?: React.ReactNode;
   update: (config: ProjectManifest["config"]) => void;
+  /** Settle die and core bounds that differ from the floorplan. */
+  sync: (project: ProjectManifest) => void;
   disabled: boolean;
   pending: boolean;
 }) {
@@ -225,6 +229,7 @@ export function Config({
           </button>
         </div>
         {scanTools}
+        <BoundsSync project={project} disabled={disabled} apply={sync} />
         <fieldset disabled={disabled} key={revision}>
           <section className="top-module">
             <div className="field">

@@ -1,5 +1,5 @@
-import type { BackendInfo, DesignDomain, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile } from "./contracts/protocol";
-import { workspacePath } from "./transport/workspace";
+import type { BackendInfo, DesignDomain, ExecutionTargetConfig, MacroReference, ProjectManifest, SimProfile, WorkspaceEntry } from "./contracts/protocol";
+import { inside, parentDir, workspacePath } from "./transport/workspace";
 
 function strings(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((v) => typeof v === "string");
@@ -82,10 +82,13 @@ export function parseProject(text: string, backends: BackendInfo[]): ProjectMani
 }
 
 export function exportProject(project: ProjectManifest) {
+  download("project.json", JSON.stringify(project, null, 2) + "\n", "application/json");
+}
+
+export function download(name: string, text: string, type: string) {
   const link = document.createElement("a");
-  const file = new Blob([JSON.stringify(project, null, 2) + "\n"], { type: "application/json" });
-  link.href = URL.createObjectURL(file);
-  link.download = "project.json";
+  link.href = URL.createObjectURL(new Blob([text], { type }));
+  link.download = name;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 1000);
 }
@@ -151,4 +154,60 @@ export function saveDestination(input: string, native: boolean) {
   if (!input.trim()) throw new Error("Enter a project file name.");
   const path = isProjectFile(input.trim()) ? input.trim() : input.trim() + ".ohw";
   return native ? path : workspacePath(path);
+}
+
+/** Runs, checkpoints and reports are stored by project ID, so a copy needs an ID of its own. */
+export function newProjectId(name: string) {
+  const random = crypto.getRandomValues(new Uint8Array(6));
+  return projectSlug(name) + "-" + Array.from(random, n => n.toString(16).padStart(2, "0")).join("");
+}
+
+// Ignores key order, because every save writes the config keys in a different order.
+const canonical = (value: unknown) => JSON.stringify(value, (key, item) => key === "updated_at" ? undefined :
+  item && typeof item === "object" && !Array.isArray(item)
+    ? Object.fromEntries(Object.keys(item).sort().map(name => [name, item[name]])) : item);
+
+export const sameProject = (a: ProjectManifest, b: ProjectManifest) => canonical(a) === canonical(b);
+
+export function savedProject(text: string): ProjectManifest | undefined {
+  try {
+    const value = JSON.parse(text);
+    return value?.project ?? value ?? undefined;
+  } catch { /* Not a project. Compare the text itself. */ }
+}
+
+/** The project file as this window last read or wrote it. The text is missing when it could not be read. */
+export type DiskBaseline = { updated_at: string; text?: string };
+
+/** Keeps the text only if it is the version with this save time. Another window may have written in between. */
+export function diskBaseline(updated_at: string, text?: string): DiskBaseline {
+  const saved = text === undefined ? undefined : savedProject(text);
+  return { updated_at, text: saved && Date.parse(saved.updated_at) !== Date.parse(updated_at) ? undefined : text };
+}
+
+/** Whether another window or program changed the project file since then. */
+export function changedOnDisk(baseline: DiskBaseline, text: string) {
+  const disk = savedProject(text);
+  if (baseline.text === undefined) return !disk || Date.parse(disk.updated_at) !== Date.parse(baseline.updated_at);
+  const saved = savedProject(baseline.text);
+  return disk && saved ? !sameProject(disk, saved) : text !== baseline.text;
+}
+
+/** The folder of a project, without the folders inside of it that belong to other projects. */
+export function projectScope(projectPath: string, entries: Pick<WorkspaceEntry, "path" | "is_dir">[]) {
+  const files = entries.filter(e => !e.is_dir && isProjectFile(e.path)).map(e => e.path);
+  const path = projectPath.replaceAll("\\", "/").replace(/^\.\//, "");
+  // The desktop app binds absolute paths, but the workspace lists relative ones.
+  const own = /^(\/|[a-z]:)/i.test(path)
+    ? files.filter(file => path.endsWith("/" + file)).sort((a, b) => b.length - a.length)[0] : path;
+  const dir = parentDir(own ?? "");
+  const within = (file: string) => !dir || inside(file, dir);
+  const others = files.filter(file => file !== own && within(file));
+  const nested = others.map(parentDir).filter(other => other !== dir);
+  return {
+    dir, nested: nested.length > 0,
+    /** Project files next to this one. Any of them can own the loose files around it. */
+    neighbors: others.filter(file => parentDir(file) === dir),
+    has: (file: string) => within(file) && !nested.some(other => inside(file, other)),
+  };
 }

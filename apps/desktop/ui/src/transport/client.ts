@@ -87,7 +87,8 @@ export interface OpenHighwayClient extends WorkspaceClient {
   runSdcAudit(req: SdcAuditRequest): Promise<SdcAuditResponse>;
   generateTrrReport(req: TrrReportRequest): Promise<TrrReportResponse>;
   exportTapeoutPackage(req: TapeoutExportRequest): Promise<TapeoutExportResponse>;
-  getDesignReport(projectId: string): Promise<DesignReport>;
+  /** The report archived with a run, or the latest one of the project. */
+  getDesignReport(projectId: string, runId?: string): Promise<DesignReport>;
   inspectMacroLef(req: InspectMacroLefRequest): Promise<MacroLefInfo>;
   validateFloorplan(req: FloorplanValidationRequest): Promise<FloorplanValidationResponse>;
   generateStarterSdc(req: GenerateSdcRequest): Promise<GenerateSdcResponse>;
@@ -340,8 +341,8 @@ class TauriTransport implements OpenHighwayClient {
   exportTapeoutPackage(req: TapeoutExportRequest) {
     return invoke<TapeoutExportResponse>("export_tapeout_package", { req });
   }
-  getDesignReport(projectId: string) {
-    return invoke<DesignReport>("get_design_report", { projectId });
+  getDesignReport(projectId: string, runId?: string) {
+    return invoke<DesignReport>("get_design_report", runId ? { projectId, runId } : { projectId });
   }
   inspectMacroLef(req: InspectMacroLefRequest) {
     return invoke<MacroLefInfo>("inspect_macro_lef", { req });
@@ -695,8 +696,9 @@ export class HttpTransport implements OpenHighwayClient {
   exportTapeoutPackage(req: TapeoutExportRequest) {
     return this.json<TapeoutExportResponse>("/api/digital/tapeout-export", "POST", req);
   }
-  getDesignReport(projectId: string) {
-    return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report");
+  getDesignReport(projectId: string, runId?: string) {
+    return this.json<DesignReport>("/api/project/" + encodeURIComponent(projectId) + "/report" +
+      (runId ? "?run_id=" + encodeURIComponent(runId) : ""));
   }
   inspectMacroLef(req: InspectMacroLefRequest) {
     return this.json<MacroLefInfo>("/api/floorplan/inspect-lef", "POST", req);

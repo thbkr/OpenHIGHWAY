@@ -147,7 +147,7 @@ def tune(page):
     click(panel, "Start Auto-Tune")
     expect(panel.get_by_role("status")).to_have_text("Converged")
     expect(panel).to_contain_text("Relax clock period")
-    expect(panel).to_contain_text("clock_period_ns = 10.5")
+    expect(panel).to_contain_text("Clock Period = 10.5")
     panel.get_by_label("Auto-Tune history").select_option(index=1)
     expect(panel.get_by_role("status")).to_have_text("Cancelled")
     panel.get_by_label("Auto-Tune history").select_option(index=0)

@@ -139,10 +139,18 @@ export function useSignoff(client: OpenHighwayClient, options: ViewOptions, fall
   hit: LayoutInspectHit | undefined, focus: (marker: SignoffOverlayMarker) => void, linked: boolean) {
   const { projectId, synced, setSynced } = options;
   const { data, error } = useOverlays(client, projectId);
-  const [hidden, hide] = useState<OverlayKind[]>([]);
+  // Paths cross most of the die, so they stay off until someone asks for them.
+  const [hidden, hide] = useState<OverlayKind[]>(["timing_path"]);
   const [show, setShow] = useState(true);
   const [mapIndex, choose] = useState("");
   const [path, isolate] = useState<string>();
+  const target = options.focus;
+  useEffect(() => {
+    if (target?.kind !== "timing_path") return;
+    hide(prev => prev.filter(kind => kind !== "timing_path"));
+    isolate(target.id);
+    setShow(true);
+  }, [target]);
   const markers = data?.markers.length ? data.markers : fallback;
   const heatmap = mapIndex === "" ? undefined : data?.heatmaps?.[Number(mapIndex)];
   const filtered = useMemo(() => markers.filter(m => !hidden.includes(m.kind)), [markers, hidden]);

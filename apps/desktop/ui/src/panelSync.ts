@@ -7,6 +7,10 @@ import type { SourceLocation } from "./Sources";
 
 export type Context = OpenedProject & {
   saved: ProjectManifest;
+  /** The project that Save As copied into this one. */
+  copyOf?: string;
+  /** Came from project.json, which can be an export of another project here. */
+  imported?: boolean;
   review?: string;
   stage?: string;
   artifact?: string;
@@ -39,14 +43,16 @@ type Message = { id: string; owner?: string } & (
   { type: "hello" } | { type: "context"; value: Context } |
   { type: "logs"; offset: number; lines: LogLine[]; verification: boolean; cleared: boolean } | { type: "action"; action: Action } |
   { type: "file_saved"; path: string; content: string } |
+  { type: "project_saved"; projectPath: string; project: ProjectManifest } |
   { type: "draft"; window: string; path?: string } |
   { type: "save_drafts"; request: string } |
   { type: "drafts_saved"; request: string; window: string; error?: string }
 );
 
-/** What the other windows need from this one's Sources editor. */
-export type SourcePeer = {
+/** What the other windows need from this one. */
+export type WindowPeer = {
   fileSaved: (path: string, content: string) => void;
+  projectSaved: (path: string, project: ProjectManifest) => void;
   /** Rejects when the draft is still unsaved. */
   saveDraft: () => Promise<void>;
 };
@@ -61,7 +67,7 @@ const uuid = () => crypto.randomUUID?.() ?? String(Math.random());
 // A detached window follows one main window, even across project switches.
 // The native/WS subscription remains active when no opener is available.
 export function usePanelLink(detached: boolean, context: Context, logs: LogLine[], verification: boolean, cleared: boolean,
-  receive: (value: Context) => void, dispatch: (action: Action) => void, draft: string | undefined, peer: SourcePeer) {
+  receive: (value: Context) => void, dispatch: (action: Action) => void, draft: string | undefined, peer: WindowPeer) {
   const [remote, setRemote] = useState<{ lines: LogLine[]; verification: boolean; cleared: boolean }>();
   const channel = useRef<BroadcastChannel | undefined>(undefined);
   const owner = useRef<string | undefined>(undefined);
@@ -88,6 +94,7 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
       const id = current.context.project.id;
       // Workspace paths mean the same file in every window, whichever project it shows.
       if (data.type === "file_saved") return current.peer.fileSaved(data.path, data.content);
+      if (data.type === "project_saved") return current.peer.projectSaved(data.projectPath, data.project);
       if (data.owner && owner.current && data.owner !== owner.current) return;
       if (!data.owner && data.id && data.id !== id) return;
       if (detached && !owner.current && data.id !== id) return;
@@ -154,6 +161,9 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
   function fileSaved(path: string, content: string) {
     channel.current?.postMessage({ type: "file_saved", id, path, content });
   }
+  function projectSaved(projectPath: string, project: ProjectManifest) {
+    channel.current?.postMessage({ type: "project_saved", id: project.id, projectPath, project });
+  }
   /** Ask the other windows to save their drafts. Rejects with the first problem. */
   function saveDrafts() {
     const waiting = new Set(Object.keys(drafts));
@@ -176,5 +186,5 @@ export function usePanelLink(detached: boolean, context: Context, logs: LogLine[
       channel.current?.postMessage({ type: "save_drafts", id, owner: owner.current, request });
     });
   }
-  return { remote, send, fileSaved, drafts: Object.values(drafts), saveDrafts };
+  return { remote, send, fileSaved, projectSaved, drafts: Object.values(drafts), saveDrafts };
 }

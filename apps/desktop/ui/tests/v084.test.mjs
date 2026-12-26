@@ -92,8 +92,8 @@ test("undo and redo walk the history and never revert unrelated project settings
   assert.equal(history.past.length, 100);
 
   const edited = { ...project, source_files: ["new.v"], config: { die_area: "0 0 9 9", clock_port: "clk" }, macros: [{ name: "x" }] };
-  const back = restore(edited, { macros: [], floorplan: undefined, bounds: {} });
-  assert.deepEqual([back.macros, back.source_files, back.config], [[], ["new.v"], { clock_port: "clk" }]);
+  const back = restore(edited, { macros: [], floorplan: undefined });
+  assert.deepEqual([back.macros, back.source_files, back.config], [[], ["new.v"], edited.config]);
 
   const key = (key, more = {}) => undoKey({ key, ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, ...more });
   assert.deepEqual([key("z"), key("Z", { shiftKey: true }), key("y"), key("z", { ctrlKey: false }), key("z", { altKey: true })],
