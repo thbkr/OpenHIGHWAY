@@ -2,15 +2,15 @@
 
 use openhighway_core::{FlowDiagnostic, MacroInstancePlacement, QuickFix};
 use openhighway_rtl::MacroRoom;
+use openhighway_workspace::map_setting;
 use serde_json::json;
 
 use crate::fixes;
 use crate::rules::Context;
 use crate::scan::Signal;
 
-/// Of the horizontal straps of sky130 in LibreLane, which are pairs of 1.6 um with 1.7 um between them.
-const STRAP_PITCH_UM: f64 = 153.0;
-const MIN_STRAP_PITCH_UM: f64 = 10.0;
+/// Horizontal straps of sky130 for both nets in LibreLane: 1.6 um each, and 1.7 um between them.
+const STRAP_PAIR_UM: f64 = 4.9;
 
 impl Context<'_> {
     fn is_librelane(&self) -> bool {
@@ -40,17 +40,19 @@ impl Context<'_> {
         Some((advice, room.fixes(die, Some("floorplan"))))
     }
 
-    /// Brings the horizontal straps of LibreLane so close together that they cross every macro. None if they
-    /// are not further apart than the macros are long. Tried with sky130 only.
+    /// Brings the horizontal straps of LibreLane so close together that they cross every macro, if the
+    /// project has a distance of its own. The backend takes care of the default one. Tried with sky130 only.
     fn closer_straps(&self) -> Option<QuickFix> {
         let project = self.project();
         if !self.is_librelane() || !project.pdk.starts_with("sky130") {
             return None;
         }
+        let set = map_setting(project, "extra_json")?;
+        let set = set.get("PDN_HPITCH")?.as_f64()?;
         let side = MacroRoom::new(self.workspace?, project)?.shortest_side();
-        // One for each net, wherever the macro is.
-        let pitch = (side * 0.9).floor();
-        if !(MIN_STRAP_PITCH_UM..STRAP_PITCH_UM).contains(&pitch) {
+        // The pins of a macro may not reach to its edges.
+        let pitch = (side * 0.9 - STRAP_PAIR_UM).floor();
+        if pitch < 2.0 * STRAP_PAIR_UM || pitch >= set {
             return None;
         }
         fixes::add_setting(

@@ -1271,17 +1271,20 @@ fn a_floorplan_that_is_too_small_for_a_macro_gets_a_die_area() {
     let larger = json!("0 0 190 190");
     assert_eq!(settings(&found), [("die_area", &larger, "floorplan")]);
 
-    // Straps of LibreLane are further apart than a small macro is long.
+    // Straps that the project has put further apart than a small macro is long.
     let unpowered = "[ERROR PDN-0233] Failed to generate full power grid.";
-    let config = json!({ "DIE_AREA": enough, "extra_json": { "PDN_VPITCH": 50 } });
+    let config =
+        json!({ "DIE_AREA": enough, "extra_json": { "PDN_VPITCH": 50, "PDN_HPITCH": 90 } });
     let mut request = failed("librelane", unpowered, config);
     let found = explain(&request);
-    let closer = json!({ "PDN_VPITCH": 50, "PDN_HPITCH": 36 });
+    let closer = json!({ "PDN_VPITCH": 50, "PDN_HPITCH": 31 });
     assert_eq!(settings(&found), [("extra_json", &closer, "floorplan")]);
     request.project.config.insert("extra_json".into(), closer);
     assert!(explain(&request).quick_fixes.is_empty());
-    let found = explain(&failed("orfs", unpowered, json!({})));
-    assert!(found.quick_fixes.is_empty());
+    for backend in ["librelane", "orfs"] {
+        let found = explain(&failed(backend, unpowered, json!({})));
+        assert!(found.quick_fixes.is_empty());
+    }
 
     // Without the size of the macro, or without macros, there is only the utilization.
     let request = failed("orfs", NO_STRAPS, json!({}));
