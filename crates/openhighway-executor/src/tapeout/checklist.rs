@@ -53,10 +53,25 @@ impl Evidence {
             Check::required("DRC Clean", count(violations, "DRC", self.drc_tools())),
             Check::required("LVS Clean", count(mismatches, "LVS", None)),
             Check::required("Antenna Clean", count(antennas, "antenna check", None)),
-            Check::required("Timing Signoff (STA)", timing(corners)),
+            Check::required("Timing Signoff (STA)", self.timing(corners)),
             Check::optional("IR Drop (PSM <= 5%)", ir_drop(supplies)),
             Check::required("Formal LEC", self.equivalence()),
         ]
+    }
+
+    /// Paths of a virtual clock can meet all constraints although no register was checked.
+    fn timing(&self, corners: &[StaCornerSummary]) -> (Status, String) {
+        let extra = self.run.as_ref().map(|run| &run.metrics.extra);
+        let warning = extra.and_then(|extra| extra.get("clock_warning")?.as_str());
+        match warning {
+            Some(warning) => (
+                Status::Fail,
+                format!(
+                    "{warning}. Correct the clock in the project settings or constraints, and run the flow again."
+                ),
+            ),
+            None => timing(corners),
+        }
     }
 
     fn layout(&self) -> (Status, String) {
@@ -461,6 +476,36 @@ mod tests {
         let (status, detail) = timing(&[setup_only]);
         assert_eq!(status, Status::Warn);
         assert!(detail.contains("The hold was not checked."), "{detail}");
+    }
+
+    #[test]
+    fn timing_without_a_clock_is_no_signoff() {
+        let run = |extra: serde_json::Value| -> RunRecord {
+            serde_json::from_value(json!({
+                "run_id": "r", "label": "r", "project_id": "p", "backend_id": "orfs",
+                "pdk": "sky130hd", "started_at": "2026-01-01T00:00:00Z", "succeeded": true,
+                "finished_at": null, "duration_secs": null,
+                "metrics": { "digital": null, "analog_corners": [], "extra": extra },
+            }))
+            .unwrap()
+        };
+        let good = [corner("tt", 5.2, 0.1)];
+        let warning =
+            "Configured clock port 'clkk' was not found — timing metrics are unconstrained";
+        for corners in [&good[..], &[]] {
+            let evidence = Evidence {
+                run: Some(run(json!({ "clock_warning": warning }))),
+                ..Evidence::default()
+            };
+            let (status, detail) = evidence.timing(corners);
+            assert_eq!(status, Status::Fail);
+            assert!(detail.starts_with(warning), "{detail}");
+        }
+        let evidence = Evidence {
+            run: Some(run(json!({}))),
+            ..Evidence::default()
+        };
+        assert_eq!(evidence.timing(&good).0, Status::Pass);
     }
 
     #[test]

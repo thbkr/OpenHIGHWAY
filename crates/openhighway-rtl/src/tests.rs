@@ -594,6 +594,33 @@ fn preflight_passes_a_good_project() {
 }
 
 #[test]
+fn design_sources_are_those_that_a_module_needs() {
+    let files = [
+        ("defines.vh", "`define FAST"),
+        ("tb_defs.vh", "`define PERIOD 10"),
+        ("width.vh", "`define WIDTH 4"),
+        ("pkg.sv", "package pkg; endpackage"),
+        ("alu.sv", "`include \"width.vh\"\nmodule alu; endmodule"),
+        (
+            "top.sv",
+            "module top import pkg::*; (); alu u (); endmodule",
+        ),
+        ("unused.sv", "module unused; endmodule"),
+        (
+            "tb.sv",
+            "`include \"tb_defs.vh\"\nmodule tb; top u (); endmodule",
+        ),
+    ];
+    let files = files.map(|(path, text)| (path.to_string(), text.to_string()));
+    let found = crate::design_sources(&files, "top").unwrap();
+    assert_eq!(
+        found,
+        ["defines.vh", "width.vh", "pkg.sv", "alu.sv", "top.sv"]
+    );
+    assert_eq!(crate::design_sources(&files, "missing"), None);
+}
+
+#[test]
 fn preflight_finds_problems_of_sources() {
     let fixture = design();
     let config = json!({"clock_port": "sys_clk"});

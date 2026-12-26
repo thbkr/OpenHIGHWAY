@@ -30,6 +30,8 @@ pub(crate) enum Signal {
     /// The same if the simulation failed. ngspice may recover from these.
     MaybeConvergence,
     NoModel,
+    /// A file that a netlist loads does not exist.
+    NoInclude,
     /// A netlist uses a subcircuit that none of them defines, ...
     NoSubcircuit,
     /// ... or connects it to another number of nodes.
@@ -42,6 +44,8 @@ pub(crate) enum Signal {
     NetlistLine,
     /// The netlists have neither a testbench nor a circuit that one could be made for.
     NoTestbench,
+    /// There is a circuit, but nothing tells what to simulate.
+    NoAnalysis,
     /// The same in the words of ngspice, which may also be a consequence of other errors.
     NoCircuit,
     NoMeasurement,
@@ -95,6 +99,9 @@ impl Signal {
         Self::ManyTopCells,
     ];
 }
+
+/// Has two meanings: there is no such file, or it has no such section.
+const LIBRARY: &str = "error, library file";
 
 /// Case does not matter.
 const PATTERNS: &[(&str, Signal)] = &[
@@ -161,9 +168,10 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("can't find model", Signal::NoModel),
     ("unable to find definition of model", Signal::NoModel),
     ("could not find a model for device", Signal::NoModel),
-    ("error, library file", Signal::NoModel),
-    ("could not find include file", Signal::NoModel),
-    ("could not find library file", Signal::NoModel),
+    (LIBRARY, Signal::NoModel),
+    ("could not find include file", Signal::NoInclude),
+    ("could not find library file", Signal::NoInclude),
+    (LIBRARY, Signal::NoInclude),
     ("no such parameter on this device", Signal::NoModel),
     ("unknown subckt", Signal::NoSubcircuit),
     ("cannot find called subcircuit", Signal::NoSubcircuit),
@@ -184,6 +192,7 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("instance line, ignored", Signal::NetlistSyntax),
     ("error on line ", Signal::NetlistLine),
     ("error in netlist line ", Signal::NetlistLine),
+    ("no analysis is enabled", Signal::NoAnalysis),
     ("nothing to simulate", Signal::NoTestbench),
     ("the simulation measured nothing", Signal::NoTestbench),
     ("cannot generate a testbench", Signal::NoTestbench),
@@ -350,6 +359,13 @@ fn is_meant(signal: Signal, text: &str, start: usize) -> bool {
         // `sh: 1: yosys: not found`
         Signal::NoTool if text[start..].starts_with("sh: 1: ") => text.ends_with("not found"),
         Signal::NoPdk => contains(text, "not found") && is_error(text),
+        // `ERROR, library file a.lib, section definition tt not found`
+        Signal::NoModel | Signal::NoInclude
+            if text[start..].len() >= LIBRARY.len()
+                && text[start..start + LIBRARY.len()].eq_ignore_ascii_case(LIBRARY) =>
+        {
+            contains(text, "section definition") == (signal == Signal::NoModel)
+        }
         // `port 'clk' not found`
         Signal::NoPort => contains(&text[start..], "' not found"),
         // `ERROR: Module `top' not found!`

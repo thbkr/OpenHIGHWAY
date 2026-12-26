@@ -6,13 +6,16 @@
 use openhighway_core::{AnalyzeDiagnosticsRequest, AnalyzeDiagnosticsResponse, FlowDiagnostic};
 use openhighway_workspace::Workspace;
 
+mod devices;
 mod fixes;
 mod macros;
 mod rules;
 mod scan;
 mod spice;
 mod ssh;
+mod warnings;
 
+pub use devices::{distance, is_pdk_file};
 pub use fixes::rename_spec;
 pub use ssh::{SshProblem, explain_ssh};
 
@@ -45,6 +48,7 @@ fn analyze_with(
         rules::connection,
         rules::environment,
         rules::rtl,
+        spice::includes,
         spice::netlists,
         spice::simulations,
         spice::specifications,
@@ -54,8 +58,10 @@ fn analyze_with(
         macros::repair,
         macros::streamout,
         rules::congestion,
+        rules::unconstrained,
         rules::setup,
         rules::drc,
+        warnings::summary,
     ]
     .iter()
     .flat_map(|rule| rule(&context))

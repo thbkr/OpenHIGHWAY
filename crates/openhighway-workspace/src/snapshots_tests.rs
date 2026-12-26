@@ -360,22 +360,25 @@ fn fingerprints_cover_included_files_that_are_not_listed() {
     fixture.put("rtl/unrelated.vh", "");
     let sources = ["rtl/top.sv", "inc/listed.vh", "ana/amp.spice"];
     project.source_files = sources.map(String::from).into();
-    let now = || sources_fingerprint(&fixture.root, &project).unwrap();
+    let mut simulated = project.clone();
+    simulated.backend_id = "spice".into();
+    let of = |project: &ProjectManifest| sources_fingerprint(&fixture.root, project).unwrap();
+    let now = || of(&project);
     let before = now();
-    for file in [
-        "rtl/near.svh",
-        "rtl/next.vh",
-        "inc/bus/deep.vh",
-        "inc/up.vh",
-        "rom.hex",
-        "ana/my devices.sp",
-        "models.lib",
+    for (project, file) in [
+        (&project, "rtl/near.svh"),
+        (&project, "rtl/next.vh"),
+        (&project, "inc/bus/deep.vh"),
+        (&project, "inc/up.vh"),
+        (&project, "rom.hex"),
+        (&simulated, "ana/my devices.sp"),
+        (&simulated, "models.lib"),
     ] {
-        let content = read(&fixture, file);
+        let (before, content) = (of(project), read(&fixture, file));
         fixture.put(file, &format!("{content}\n"));
-        assert_ne!(now(), before, "{file}");
+        assert_ne!(of(project), before, "{file}");
         fixture.put(file, &content);
-        assert_eq!(now(), before, "{file}");
+        assert_eq!(of(project), before, "{file}");
     }
     fixture.put("rtl/unrelated.vh", "`define X");
     assert_eq!(now(), before);

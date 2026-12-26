@@ -441,6 +441,28 @@ pub(crate) fn setup(cx: &Context) -> Vec<FlowDiagnostic> {
     }]
 }
 
+/// The backends say in the metrics if the registers have no clock.
+pub(crate) fn unconstrained(cx: &Context) -> Vec<FlowDiagnostic> {
+    let metrics = cx.request.metrics.as_ref();
+    let warning = metrics.and_then(|m| m.extra.get("clock_warning")?.as_str());
+    let Some(warning) = warning else {
+        return vec![];
+    };
+    let diagnostic = cx.diagnostic(
+        "timing.unconstrained",
+        "Timing was not checked",
+        format!(
+            "{warning}. Without a clock, no path between registers can fail, so the run says nothing about the speed of the design. Correct the clock port in the project settings or the constraints, and run the flow again."
+        ),
+        None,
+        vec![],
+    );
+    vec![FlowDiagnostic {
+        severity: DiagnosticSeverity::Warning,
+        ..diagnostic
+    }]
+}
+
 pub(crate) fn drc(cx: &Context) -> Vec<FlowDiagnostic> {
     let digital = cx.request.metrics.as_ref().and_then(|m| m.digital.as_ref());
     let drc = digital.and_then(|m| m.drc_violations);

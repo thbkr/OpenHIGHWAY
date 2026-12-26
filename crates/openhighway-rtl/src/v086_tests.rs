@@ -83,19 +83,12 @@ fn small_designs_need_a_lower_utilization() {
 
     let config = |config: Value| dir.suggested(json!({ "config": config }));
     // Forms send numbers as text as well.
-    for utilization in [
-        json!(30),
-        json!(40),
-        json!("40"),
-        json!(70),
-        json!(null),
-        json!(""),
-    ] {
+    for utilization in [json!(40), json!("40"), json!(70), json!(null), json!("")] {
         let suggested = config(json!({ "core_utilization": utilization }));
         assert_eq!(suggested, Some(json!(15)), "{utilization}");
     }
-    // The quick fix is enough.
-    for utilization in [json!(29), json!(15), json!("15"), json!(5)] {
+    // The quick fix is enough, and so is 30%.
+    for utilization in [json!(30), json!(29), json!(15), json!("15"), json!(5)] {
         let suggested = config(json!({ "core_utilization": utilization }));
         assert_eq!(suggested, None, "{utilization}");
     }
@@ -126,7 +119,7 @@ fn only_small_designs_with_a_calculated_core_are_warned_about() {
     let wide = json!({ "verilog_top_params": "N=16" });
     for (pdk, narrow_fix, wide_fix) in [
         ("sky130hd", Some(15), None),
-        ("sky130hs", Some(15), None),
+        ("sky130hs", None, None),
         ("ihp-sg13g2", Some(15), Some(15)),
         ("gf180", Some(10), Some(15)),
         ("nangate45", Some(5), Some(10)),

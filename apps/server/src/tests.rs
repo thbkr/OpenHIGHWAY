@@ -790,11 +790,15 @@ async fn rtl_is_scanned_imported_and_checked() {
     let (_, checked) = check(&project).await;
     assert_eq!(checked, json!({ "issues": [], "ready": true }), "{checked}");
 
-    let fingerprint = async || {
+    let fingerprints = async |project: &Value| {
         let body = json!({ "project": project });
         let (status, answer) = post("/api/project/fingerprint", body).await;
         assert_eq!(status, StatusCode::OK, "{answer}");
-        assert_eq!(answer.as_object().unwrap().len(), 1);
+        answer
+    };
+    let fingerprint = async || {
+        let answer = fingerprints(&project).await;
+        assert_eq!(answer.as_object().unwrap().len(), 1, "{answer}");
         answer["sources_fingerprint"].as_str().unwrap().to_string()
     };
     let before = fingerprint().await;
@@ -804,6 +808,12 @@ async fn rtl_is_scanned_imported_and_checked() {
     assert_ne!(fingerprint().await, before);
     std::fs::write(root.join("rtl/counter.v"), source).unwrap();
     assert_eq!(fingerprint().await, before);
+    // Co-simulations have a fingerprint of their own, and do not make a layout outdated.
+    let mut mixed = project.clone();
+    mixed["cosim_setup"] = json!({ "analog_netlist": "tb.spice", "digital_sources": [] });
+    let answer = fingerprints(&mixed).await;
+    assert_eq!(answer["sources_fingerprint"], before);
+    assert_eq!(answer["cosim_fingerprint"].as_str().unwrap().len(), 64);
 
     for (path, expected) in [("none.v", 404), ("../", 400), ("/etc", 400)] {
         let (status, _) = post("/api/files/reveal", json!({ "path": path })).await;
@@ -1421,6 +1431,7 @@ async fn analog_layouts_are_verified_extracted_and_packaged() {
     let verified = json!({
         "supported": true, "pdk_mapped": "sky130A", "cell_name": "stage", "layout_path": "stage.gds",
         "drc": null, "lvs": null, "passed": true, "duration_ms": 1, "detail": "No violations.",
+        "sources_fingerprint": "f1",
     });
     let simulated = json!({
         "succeeded": true, "engine": "ngspice_d_cosim", "duration_ms": 1, "waveform_path": null,

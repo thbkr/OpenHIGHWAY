@@ -27,6 +27,7 @@ mod archive;
 mod audits;
 mod checklist;
 mod files;
+mod mixed_signal;
 mod readiness;
 mod subject;
 

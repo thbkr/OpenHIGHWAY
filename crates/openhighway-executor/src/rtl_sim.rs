@@ -23,13 +23,15 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{OwnedMutexGuard, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::live_log::{LiveLog, Output};
 use crate::manager::lock;
+use crate::netlist_age;
 use crate::pdk;
+use crate::run::blocking;
 use crate::script::{self, IMAGES};
 use crate::script_file;
 use crate::testbench_output::is_reported_error;
@@ -124,6 +126,8 @@ struct Report {
     running: bool,
     timed_out: bool,
     missing: Option<String>,
+    /// The netlist that was chosen, and its age in seconds.
+    netlist: Option<(String, Option<u64>)>,
     /// A cell of the netlist, if there are no models.
     cell: Option<String>,
     waveform: Option<String>,
@@ -413,6 +417,21 @@ impl Simulation {
         outcome.result.cache_hit = report.cached;
         outcome.reported = report.reported.take();
         outcome.unknown = report.unknown.take();
+        // Also if it has failed, since that may be the reason.
+        let checked = match report.netlist.take() {
+            Some((netlist, age)) => self.stale_netlist(netlist, age).await,
+            None => Ok(None),
+        };
+        outcome.result.stale_netlist = matches!(checked, Ok(Some(_)));
+        let warning = checked.unwrap_or_else(|e| {
+            Some(format!(
+                "It is not known whether the netlist was made from the current RTL: {e}"
+            ))
+        });
+        outcome.result.warnings = warning.into_iter().collect();
+        let warnings = outcome.result.warnings.iter();
+        let warnings = warnings.map(|text| (LogSeverity::Warning, text.clone()));
+        log.add(warnings.collect()).await;
         let code = match finished {
             Some(Ok(output)) => output.exit_code,
             Some(Err(CoreError::Cancelled)) => return Err(CoreError::Cancelled),
@@ -487,6 +506,32 @@ impl Simulation {
             code => format!("the simulation could not be started (exit code {code})"),
         };
         Err(CoreError::Runtime(problem))
+    }
+
+    /// The warning about a netlist that is older than the RTL.
+    async fn stale_netlist(&self, netlist: String, age: Option<u64>) -> Result<Option<String>> {
+        let RtlSimRequest {
+            project,
+            testbench_file,
+            extra_sources,
+            ..
+        } = self.request.clone();
+        let root = self.workspace_root.clone();
+        blocking(move || {
+            let is_remote = matches!(project.target, ExecutionTargetConfig::SshRemote { .. });
+            let local = root.join(&netlist).metadata().and_then(|m| m.modified());
+            let made = match local {
+                Ok(time) if !is_remote => Some(time),
+                // The clock of the server may show another time.
+                _ => age.and_then(|age| SystemTime::now().checked_sub(Duration::from_secs(age))),
+            };
+            let Some(made) = made else {
+                return Ok(None);
+            };
+            let others: Vec<&String> = extra_sources.iter().chain([&testbench_file]).collect();
+            netlist_age::warning(&root, &project, &netlist, made, &others)
+        })
+        .await
     }
 
     fn no_simulator(&self) -> CoreError {
@@ -789,6 +834,10 @@ impl Report {
             }
             "timeout" => self.timed_out = true,
             "missing" => drop(self.missing.get_or_insert(value.into())),
+            "netlist" => {
+                let (age, path) = value.split_once(':').unwrap_or(("", value));
+                self.netlist = Some((path.trim_start_matches("./").into(), age.parse().ok()));
+            }
             "cell" => self.cell = Some(value.into()).filter(|cell: &String| !cell.is_empty()),
             "waveform" => self.waveform = Some(value.into()),
             "coverage" => self.coverage = Some(value.into()),

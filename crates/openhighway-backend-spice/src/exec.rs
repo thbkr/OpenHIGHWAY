@@ -22,8 +22,9 @@ use std::io::ErrorKind;
 use crate::config::{
     self, Corner, DECK, PDK_LINK, Sweep, TESTBENCH, Variation, deck, is_model_file, node_id,
 };
+use crate::mistakes::{missing_analysis, missing_includes};
 use crate::netlist::{
-    Contents, EXPORTED, adapt_export, is_netlist, path_from, testbench, uses_supply,
+    Contents, EXPORTED, NO_ANALYSIS, adapt_export, is_netlist, path_from, testbench, uses_supply,
 };
 use crate::post_layout::{self, Readable, Source};
 use crate::results::{
@@ -247,7 +248,7 @@ impl ExecutableBackend for SpiceBackend {
         }
         // What a schematic contains is only known after its export, and files on another computer may have
         // more circuits.
-        if readable.is_complete {
+        if readable.is_complete && !readable.contents().lacks_analysis(&sweep.setup) {
             top::find(project, files, *sources, None, &sweep.setup)?;
         }
         Ok(())
@@ -269,13 +270,16 @@ impl ExecutableBackend for SpiceBackend {
             .files
             .iter()
             .any(|file| file.path.ends_with(".sch"));
-        unknown_specs(
+        let mut issues = missing_includes(project, &readable);
+        issues.extend(missing_analysis(&readable, &sweep.setup));
+        issues.extend(unknown_specs(
             project,
             &sweep.limits,
             sweep.setup.names(),
             readable.files.iter().map(|file| file.text.as_str()),
             readable.is_complete && !has_symbols,
-        )
+        ));
+        issues
     }
 
     fn max_parallel_nodes(&self, project: &ProjectManifest) -> Option<usize> {
@@ -513,6 +517,11 @@ async fn write_testbench(
     }
 
     let all = post_layout::with_included(ctx, &files).await?;
+    let included = all[files.len()..].iter();
+    included.for_each(|file| contents.scan_analyses(&file.text));
+    if contents.lacks_analysis(&sweep.setup) {
+        return Err(CoreError::Config(NO_ANALYSIS.into()));
+    }
     let texts: Vec<&str> = all.iter().map(|file| file.text.as_str()).collect();
     let supply = FixedSupply::find(&texts, sweep.vdd_v);
     let schematic = schematic.map(String::as_str);

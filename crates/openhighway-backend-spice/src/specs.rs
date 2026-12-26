@@ -1,27 +1,11 @@
 //! Tells which specifications a corner misses, and which ones nothing can ever measure.
 
 use openhighway_core::{DiagnosticSeverity, PreflightIssue, ProjectManifest};
-use openhighway_diagnostics::rename_spec;
+use openhighway_diagnostics::{distance, rename_spec};
 use std::collections::BTreeSet;
 
 use crate::config::Limit;
 use crate::results::{built_in, field_of, is_built_in};
-
-/// How many characters have to be inserted, deleted or replaced to turn one name into the other.
-fn distance(a: &str, b: &str) -> usize {
-    let b: Vec<char> = b.chars().collect();
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for (i, x) in a.chars().enumerate() {
-        let mut diagonal = row[0];
-        row[0] = i + 1;
-        for (j, y) in b.iter().enumerate() {
-            let replaced = diagonal + usize::from(x != *y);
-            diagonal = row[j + 1];
-            row[j + 1] = replaced.min(row[j] + 1).min(diagonal + 1);
-        }
-    }
-    row[b.len()]
-}
 
 /// The name that was probably meant: of a metric that every corner has, or of one of the `measured`
 /// quantities. None if there is no similar one.

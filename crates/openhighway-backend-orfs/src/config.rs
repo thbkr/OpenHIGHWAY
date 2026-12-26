@@ -278,6 +278,13 @@ pub(crate) fn generate(
     Ok(GeneratedConfigBundle { files })
 }
 
+/// The clock port in the constraints that [`generate`] writes.
+pub(crate) fn clock_port(constraint_sdc: &str) -> Option<&str> {
+    let mut lines = constraint_sdc.lines();
+    let port = lines.find_map(|line| line.strip_prefix("set clk_port "))?;
+    port.trim().strip_prefix("[get_ports {")?.strip_suffix("}]")
+}
+
 /// What is not right with the padring of the chip, but does not stop the flow.
 pub(crate) fn padring_warnings(
     project: &ProjectManifest,

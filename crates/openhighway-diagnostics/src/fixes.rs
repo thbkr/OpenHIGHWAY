@@ -54,6 +54,8 @@ const IIC_OSIC_TOOLS: &str = "hpretl/iic-osic-tools:latest";
 
 /// Setting with the limits for simulations of circuits, such as `dc_gain_db >= 60`.
 const SPECS: &str = "specs";
+/// The step that prepares the netlists for all corners.
+const NETLIST_NODE: &str = "netlist";
 /// The step that compares all corners with them.
 const SUMMARY_NODE: &str = "summarize";
 
@@ -96,6 +98,18 @@ fn set(
             rerun_from_node: Some(from.into()),
         },
     }
+}
+
+/// Adds the models of the PDK to all simulations.
+pub(crate) fn load_models(key: &str) -> QuickFix {
+    set(
+        "load_pdk_models",
+        "Turn on 'Load PDK Models'".into(),
+        "Loads the models of the PDK for each corner.",
+        key,
+        json!(true),
+        NETLIST_NODE,
+    )
 }
 
 /// Adds a setting to the further ones in `key`, and keeps the rest of them. `label` has the id and the

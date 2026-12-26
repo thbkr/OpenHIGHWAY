@@ -1,11 +1,15 @@
 //! Parsers for what an ORFS run leaves behind: `metadata.json`, the OpenSTA `6_finish.rpt`,
 //! the TritonRoute `5_route_drc.rpt`, and component placements from `6_final.def`.
 
-use openhighway_backend_common::{INSTANCE_COUNTS_KEY, InstanceCounts, OVERLAY_MARKERS_KEY};
+use openhighway_backend_common::{
+    CLOCK_PROBLEMS, Clocks, INSTANCE_COUNTS_KEY, InstanceCounts, NO_PATH, OVERLAY_MARKERS_KEY,
+};
 use openhighway_core::{DigitalMetrics, OverlayKind, OverlayMarker, Result, RunMetrics};
 use openhighway_reports::{drc, sta, time_unit_ns, yosys};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+
+use crate::config::{CONSTRAINT_SDC, clock_port};
 
 /// Metrics of the run itself, written by `make metadata-generate`.
 pub(crate) const METADATA: &str = "metadata.json";
@@ -91,11 +95,28 @@ pub(crate) fn run_metrics(
     if reports.contains_key(ROUTE_DRC_RPT) || reports.contains_key(FINISH_RPT) {
         extra.insert(OVERLAY_MARKERS_KEY.into(), json!(markers));
     }
-    Ok(RunMetrics {
+    let mut metrics = RunMetrics {
         digital: Some(digital),
         analog_corners: vec![],
         extra,
-    })
+    };
+    let latest = |suffix| latest(metadata.as_ref()?, last_node, suffix);
+    let clocks = Clocks {
+        port: reports.get(CONSTRAINT_SDC).and_then(|sdc| clock_port(sdc)),
+        problems: reports.get(CLOCK_PROBLEMS).map_or("", String::as_str),
+        has_no_paths: latest("timing__setup__ws").is_some_and(|slack| slack >= NO_PATH),
+        has_no_clocks: metadata
+            .as_ref()
+            .is_some_and(|m| m["constraints__clocks__count"] == json!(0)),
+    };
+    clocks.check(&mut metrics);
+    Ok(metrics)
+}
+
+/// A value of the most recent stage that reports it.
+fn latest(metadata: &Value, last_node: &str, suffix: &str) -> Option<f64> {
+    let mut stages = stages_until(last_node).iter().rev();
+    stages.find_map(|(_, stage)| metadata.get(format!("{stage}__{suffix}"))?.as_f64())
 }
 
 /// The stages up to a node of the graph.
@@ -140,20 +161,12 @@ fn tap_cells(log: &str) -> u64 {
 
 fn digital_metrics(metadata: &Value, last_node: &str, time_unit_ns: f64) -> DigitalMetrics {
     let stages = stages_until(last_node);
-    // The most recent stage that reports a value wins.
-    let latest = |suffix: &str| {
-        stages.iter().rev().find_map(|(_, stage)| {
-            metadata
-                .get(format!("{stage}__{suffix}"))
-                .and_then(Value::as_f64)
-        })
-    };
+    let latest = |suffix: &str| latest(metadata, last_node, suffix);
     // Synthesis reports zero areas, because there is no floorplan yet.
     let area = |suffix| latest(suffix).filter(|a| *a > 0.0);
-    // OpenSTA reports about 1e30 (or more) if there is no constrained path.
     let slack = |suffix| {
         latest(suffix)
-            .filter(|s| s.abs() < 1e29)
+            .filter(|s| s.abs() < NO_PATH)
             .map(|s| s * time_unit_ns)
     };
     let count = |suffix| latest(suffix).map(|n| n as u64);

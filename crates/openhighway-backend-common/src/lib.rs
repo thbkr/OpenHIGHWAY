@@ -4,10 +4,14 @@
 use openhighway_core::{CoreError, LogSeverity, ProjectManifest, Result, RunMetrics};
 use openhighway_executor::ExecContext;
 
+mod clocks;
 mod instances;
 mod power;
 mod settings;
 
+pub use clocks::{
+    CLOCK_PROBLEMS, CLOCK_WARNING_KEY, Clocks, NO_PATH, find_clock_problems, log_clock_warning,
+};
 pub use instances::{INSTANCE_COUNTS_KEY, InstanceCounts, log_instance_counts};
 pub use openhighway_viz_core::{
     Area, Chip, DieSize, EdgePins, MacroPower, Orientation, PlacedMacro, edge_pins,

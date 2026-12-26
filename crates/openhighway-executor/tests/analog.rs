@@ -4,6 +4,7 @@
 use chrono::Utc;
 use openhighway_core::*;
 use openhighway_executor::{EventStream, RunManager};
+use openhighway_workspace::analog_verify_fingerprint;
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -295,6 +296,39 @@ async fn layouts_are_checked_and_compared() {
     };
     let result = manager.run_analog_verify(request).await.unwrap();
     assert!(!result.passed && result.drc.is_some() && result.lvs.is_none());
+}
+
+#[tokio::test]
+async fn results_tell_which_inputs_they_have() {
+    let workspace = Workspace::new();
+    let request = workspace.verify();
+    let result = workspace
+        .manager()
+        .run_analog_verify(request.clone())
+        .await
+        .unwrap();
+    let made = result.sources_fingerprint.unwrap();
+    let saved = workspace.read(&format!("{WORK}/analog_verify.json"));
+    let saved: AnalogVerifyResult = serde_json::from_str(&saved).unwrap();
+    assert_eq!(saved.sources_fingerprint.as_ref(), Some(&made));
+
+    let mut project = request.project;
+    let setup = project.analog_setup.get_or_insert_default();
+    setup.layout_path = Some(request.layout_path.clone());
+    let now = |project: &ProjectManifest| {
+        let now = analog_verify_fingerprint(&workspace.0, project).unwrap();
+        now.unwrap() == made
+    };
+    assert!(now(&project));
+    // Settings of the digital flow do not matter, but the layout does.
+    project
+        .config
+        .insert("core_utilization".into(), serde_json::json!(31));
+    assert!(now(&project));
+    let mut layout = std::fs::read(workspace.0.join(&request.layout_path)).unwrap();
+    layout.push(0);
+    std::fs::write(workspace.0.join(&request.layout_path), layout).unwrap();
+    assert!(!now(&project));
 }
 
 #[tokio::test]

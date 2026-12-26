@@ -4,15 +4,18 @@
 
 use openhighway_core::{
     BridgePinDirection, CoreError, ExecutionTargetConfig, LogSeverity, MixedSignalBridgePin,
-    MixedSignalCosimRequest, MixedSignalCosimResult, NetlistPortInfo, Result,
+    MixedSignalCosimRequest, MixedSignalCosimResult, MixedSignalCosimSetup, NetlistPortInfo,
+    Result,
 };
 use openhighway_reports::ngspice::{failed_measurement, is_fatal, measurement};
 use openhighway_rtl::lexer::is_identifier;
 use openhighway_rtl::{defines_module, module_ports, output_widths};
 use openhighway_runtime::{ExecutionRuntime, build_runtime};
-use openhighway_workspace::{Workspace, is_plain_path, is_verilog, is_verilog_header, work_dir};
+use openhighway_workspace::{
+    Workspace, cosim_fingerprint, is_plain_path, is_verilog, is_verilog_header, work_dir,
+};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
@@ -116,6 +119,29 @@ pub(crate) struct Cosim {
     extracted: Option<String>,
     load: Load,
     models: DeviceModels,
+    /// The state of all inputs when it was started.
+    fingerprint: Option<String>,
+}
+
+/// The fingerprint that a project has which is set up for a request.
+fn fingerprint(workspace_root: &Path, request: &MixedSignalCosimRequest) -> Option<String> {
+    let request = request.clone();
+    let mut project = request.project;
+    project.cosim_setup = Some(MixedSignalCosimSetup {
+        digital_top: Some(request.digital_top),
+        digital_sources: request.digital_sources,
+        analog_netlist: Some(request.analog_netlist),
+        bridges: request.bridges,
+        vdd_v: Some(request.vdd_v),
+        v_il_v: request.v_il_v,
+        v_ih_v: request.v_ih_v,
+        t_rise_ns: request.t_rise_ns,
+        t_fall_ns: request.t_fall_ns,
+        tran_step_ns: Some(request.tran_step_ns),
+        tran_stop_ns: Some(request.tran_stop_ns),
+        corner: request.corner,
+    });
+    cosim_fingerprint(workspace_root, &project).ok().flatten()
 }
 
 fn invalid(problem: impl Into<String>) -> CoreError {
@@ -327,6 +353,7 @@ impl Cosim {
             None => Load::IfNeeded,
         };
         let cosim = Self {
+            fingerprint: fingerprint(&workspace_root, &request),
             dir: format!("{}/{DIR}", work_dir(&project.id)),
             request: MixedSignalCosimRequest {
                 digital_top: top,
@@ -598,7 +625,7 @@ impl Cosim {
             measurements: BTreeMap::new(),
             error: None,
             warnings: vec![],
-            sources_fingerprint: None,
+            sources_fingerprint: self.fingerprint.clone(),
         };
         match self.attempt(&mut result, cancel, log).await {
             Ok(()) => result.succeeded = true,

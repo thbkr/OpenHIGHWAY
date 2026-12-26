@@ -100,6 +100,7 @@ impl Subject {
         let audits = Audits::run(workspace, &self.project);
         let mut checks = evidence.checks();
         checks.extend(audits.checks());
+        checks.extend(self.analog_integration(workspace, layout));
         let checklist = Checklist::new(&self.workspace_root, &self.project.pdk, checks);
         self.warn(&evidence, &checklist, warnings);
         Assessment {

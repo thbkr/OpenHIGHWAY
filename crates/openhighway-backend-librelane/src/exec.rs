@@ -2,7 +2,8 @@
 
 use async_trait::async_trait;
 use openhighway_backend_common::{
-    log_instance_counts, padring_problem, publish_layout, read_if_exists, work_dir,
+    CLOCK_PROBLEMS, CLOCK_WARNING_KEY, find_clock_problems, log_clock_warning, log_instance_counts,
+    padring_problem, publish_layout, read_if_exists, work_dir,
 };
 use openhighway_core::{
     CoreError, ExecutionTargetConfig, FlowBackend, FlowNode, LogSeverity, ProjectManifest, Result,
@@ -363,10 +364,20 @@ impl ExecutableBackend for LibreLaneBackend {
                 node.label
             );
             ctx.log(LogSeverity::Info, text).await;
+            // Earlier versions did not look at the clocks.
+            let mut metrics = completed.metrics.clone();
+            let files = self.generate_config(&ctx.project)?.files;
+            let config = serde_json::from_str(&files[CONFIG_JSON])?;
+            let problems = clock_problems(ctx).await?;
+            reports::check_clocks(&config, &problems, false, &mut metrics);
+            let is_last = STAGES[index].to.is_none();
+            if is_last {
+                log_clock_warning(ctx, &metrics).await;
+            }
             return Ok(NodeOutcome {
                 failed: false,
-                warnings: completed.warnings,
-                metrics: Some(completed.metrics.clone()),
+                warnings: completed.warnings || has_violations(&metrics, is_last),
+                metrics: Some(metrics),
             });
         }
         if progress.stages.len() < index {
@@ -472,7 +483,8 @@ impl LibreLaneBackend {
                 }
             }
         }
-        // Gives `parse_metrics` the clock period.
+        raw.insert(CLOCK_PROBLEMS.into(), clock_problems(ctx).await?);
+        // Gives `parse_metrics` the clock and its period.
         raw.extend(self.generate_config(&ctx.project)?.files);
         let mut metrics = self.parse_metrics(&raw)?;
         log_instance_counts(ctx, &metrics).await;
@@ -487,6 +499,7 @@ impl LibreLaneBackend {
         let layouts: Vec<&str> = marked(&lines, LAYOUT).collect();
         let checkpoint = checkpoint(stage, &run_dir, &layouts);
         if is_last {
+            log_clock_warning(ctx, &metrics).await;
             let gds = checkpoint.gds_path.clone();
             let gds = gds
                 .unwrap_or_else(|| format!("{run_dir}/final/gds/{}.gds", ctx.project.top_module));
@@ -624,6 +637,12 @@ fn run_dir(ctx: &ExecContext) -> String {
     format!("{}/runs/{RUN_TAG}", work_dir(&ctx.project))
 }
 
+/// What the steps of the current run say about ports and clocks that do not exist.
+async fn clock_problems(ctx: &ExecContext) -> Result<String> {
+    let with_constraints = ["openroad-*.log", "sta.log", "checks.rpt"];
+    find_clock_problems(ctx, &run_dir(ctx), &with_constraints).await
+}
+
 /// Output lines of a script.
 async fn capture(ctx: &ExecContext, script: &str, args: &[&str]) -> Result<Vec<String>> {
     let fixed = ["-c", script, "librelane"];
@@ -713,9 +732,11 @@ fn has_violations(metrics: &RunMetrics, is_last: bool) -> bool {
         return false;
     };
     let negative = |slack: Option<f64>| is_last && slack.is_some_and(|s| s < 0.0);
+    let has_no_clock = is_last && metrics.extra.contains_key(CLOCK_WARNING_KEY);
     [m.drc_violations, m.lvs_errors, m.antenna_violations]
         .into_iter()
         .any(|count| count > Some(0))
+        || has_no_clock
         || negative(m.wns_ns)
         || negative(m.hold_wns_ns)
 }

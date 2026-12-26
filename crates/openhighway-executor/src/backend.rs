@@ -5,7 +5,7 @@ use openhighway_core::{
     ProjectManifest, Result, RunMetrics,
 };
 use openhighway_runtime::{DockerImageFamily, ExecOutput, ExecRequest, ExecutionRuntime};
-use openhighway_workspace::{Workspace, is_verilog, is_verilog_header, portable_path};
+use openhighway_workspace::{Workspace, is_verilog, is_verilog_header, portable_path, rtl_inputs};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -268,6 +268,14 @@ impl ExecContext {
         let mut files = self.project.source_files.clone();
         files.retain(|file| is_verilog(file) || is_verilog_header(file));
         self.texts(files).await
+    }
+
+    /// The headers of the Verilog sources, also those that the project does not list.
+    pub async fn headers(&self) -> Result<Vec<String>> {
+        let (root, project) = (self.workspace_root.clone(), self.project.clone());
+        let mut files = blocking(move || rtl_inputs(&root, &project)).await?;
+        files.retain(|file| !is_verilog(file) || !self.project.source_files.contains(file));
+        Ok(files)
     }
 
     /// Path and text of those files that are in the workspace.

@@ -4,6 +4,7 @@
 use chrono::Utc;
 use openhighway_core::*;
 use openhighway_executor::RunManager;
+use openhighway_workspace::{append_run, sources_fingerprint};
 use std::collections::BTreeMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -754,6 +755,104 @@ async fn gate_level_simulations_use_the_netlist() {
     request.project.top_module = "elsewhere".into();
     let e = error(&request).await;
     assert!(e.contains("does not use the module 'elsewhere'"), "{e}");
+}
+
+/// Sets when a file was written, in seconds before now.
+fn set_age(workspace: &Workspace, path: &str, seconds: u64) {
+    let file = workspace.0.join(path);
+    let file = std::fs::File::options().write(true).open(file).unwrap();
+    let time = std::time::SystemTime::now() - Duration::from_secs(seconds);
+    file.set_modified(time).unwrap();
+}
+
+/// A run that ended a while ago, both in seconds before now.
+fn run_record(started: i64, finished: i64, fingerprint: Option<String>) -> RunRecord {
+    let ago = |seconds| Utc::now() - chrono::Duration::seconds(seconds);
+    serde_json::from_value(serde_json::json!({
+        "run_id": "run-1", "label": "p", "project_id": "p", "backend_id": "orfs", "pdk": "test_pdk",
+        "started_at": ago(started), "finished_at": ago(finished), "duration_secs": 1.0,
+        "succeeded": true, "metrics": RunMetrics::default(), "sources_fingerprint": fingerprint,
+    }))
+    .unwrap()
+}
+
+#[tokio::test]
+async fn netlists_that_are_older_than_the_rtl_are_reported() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let mut request = gate_level(&workspace);
+    let results = ".openhighway-work/p/results/test_pdk/dut/base";
+    let netlist = "module dut(clk, q);\n  lib__inv_1 _0_ (\n    .A(clk));\nendmodule\n";
+    workspace.write(
+        "tools/flow/platforms/test_pdk/verilog/lib.v",
+        "module lib__inv_1 (A);\nendmodule\n",
+    );
+    workspace.write("rtl/dut.v", &format!("`include \"width.vh\"\n{DUT}"));
+    workspace.write("rtl/width.vh", "`define WIDTH 4\n");
+    workspace.write("rtl/other_tb.v", &TB.replace("tb", "other_tb"));
+    request.project.source_files.push("rtl/other_tb.v".into());
+    for (path, age) in [
+        ("rtl/dut.v", 500),
+        ("rtl/width.vh", 500),
+        ("rtl/tb.v", 0),
+        ("rtl/other_tb.v", 0),
+    ] {
+        set_age(&workspace, path, age);
+    }
+    for file in ["1_2_yosys.v", "6_final.v"] {
+        workspace.write(&format!("{results}/{file}"), netlist);
+        set_age(&workspace, &format!("{results}/{file}"), 100);
+    }
+    let simulate = async |request: &RtlSimRequest| {
+        let result = manager.run_rtl_sim(request.clone()).await.unwrap();
+        assert!(result.succeeded, "{result:?}");
+        assert_eq!(result.stale_netlist, !result.warnings.is_empty());
+        result.warnings.first().cloned()
+    };
+    // Changes of testbenches do not matter.
+    assert_eq!(simulate(&request).await, None);
+
+    set_age(&workspace, "rtl/dut.v", 50);
+    let expected = |file: &str, changed: &str| {
+        Some(format!(
+            "Stale netlist: RTL sources were modified after '{results}/{file}' was generated ({changed}) — re-run Synthesis/PnR before trusting gate-level results."
+        ))
+    };
+    let warning = simulate(&request).await;
+    assert_eq!(warning, expected("1_2_yosys.v", "rtl/dut.v"));
+    let log = std::fs::read_dir(workspace.0.join("logs"))
+        .unwrap()
+        .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap())
+        .collect::<String>();
+    assert!(log.contains("Stale netlist"), "{log}");
+    request.sim_mode = SimMode::Rtl;
+    assert_eq!(simulate(&request).await, None);
+
+    // Headers count, also if the project does not list them.
+    request.sim_mode = SimMode::PostPnr;
+    set_age(&workspace, "rtl/dut.v", 500);
+    set_age(&workspace, "rtl/width.vh", 50);
+    let warning = simulate(&request).await;
+    assert_eq!(warning, expected("6_final.v", "rtl/width.vh"));
+
+    // Written again, but with the same content as when the run started.
+    let fingerprint = || sources_fingerprint(&workspace.0, &request.project).ok();
+    append_run(&workspace.0, &run_record(200, 90, fingerprint())).unwrap();
+    assert_eq!(simulate(&request).await, None);
+    workspace.write("rtl/width.vh", "`define WIDTH 5\n");
+    assert_eq!(
+        simulate(&request).await,
+        expected("6_final.v", "rtl/width.vh")
+    );
+    // Changed while the run was at work, after it had read the file.
+    set_age(&workspace, "rtl/width.vh", 150);
+    assert_eq!(
+        simulate(&request).await,
+        expected("6_final.v", "rtl/width.vh")
+    );
+    // Something else has changed since then, but not the RTL.
+    set_age(&workspace, "rtl/width.vh", 300);
+    assert_eq!(simulate(&request).await, None);
 }
 
 const SPECIFY: &str = "`timescale 1ns/10ps

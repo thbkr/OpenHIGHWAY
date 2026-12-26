@@ -37,6 +37,7 @@ mod maps;
 mod monte_carlo;
 mod outputs;
 mod paths;
+mod pdk;
 mod project_dirs;
 mod projects;
 mod recent;
@@ -53,7 +54,8 @@ pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
 pub use fingerprint::{
-    FingerprintRequest, FingerprintResponse, fingerprint_now, sources_fingerprint,
+    ANALOG_SETTINGS, FingerprintRequest, FingerprintResponse, SHARED_SETTINGS,
+    analog_verify_fingerprint, cosim_fingerprint, fingerprint_now, rtl_inputs, sources_fingerprint,
 };
 pub use history::{append_run, load_runs, set_lvs_errors};
 pub use latest::{load_analog_verify, load_cosim_result, save_analog_verify, save_cosim_result};
@@ -66,6 +68,7 @@ pub use paths::{
     include_dirs, is_circuit, is_legacy, is_plain_path, is_systemverilog, is_verilog,
     is_verilog_header, portable as portable_path, project_slug, work_dir,
 };
+pub use pdk::foundry_name;
 pub use project_dirs::ProjectDirs;
 pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
@@ -75,6 +78,8 @@ pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::{external_viewers, open_viewer};
 
+#[cfg(test)]
+mod fingerprint_tests;
 #[cfg(test)]
 mod snapshots_tests;
 #[cfg(test)]

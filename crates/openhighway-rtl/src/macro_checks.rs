@@ -6,7 +6,7 @@ use openhighway_workspace::{
     Workspace, inspect_macro_lef, is_verilog, is_verilog_header, map_setting, pin_extents,
 };
 use serde_json::Value;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::classify::{File, is_included};
 use crate::code::{Item, items};
@@ -61,6 +61,35 @@ pub fn placement_problems(workspace: &Workspace, project: &ProjectManifest) -> V
     }
     problems.extend(power_problems(workspace, project));
     problems
+}
+
+/// The macros of a project that its RTL has instances of.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsedMacros {
+    pub names: BTreeSet<String>,
+    /// Whether all of the RTL was understood, so that there cannot be others.
+    pub is_complete: bool,
+}
+
+/// Looks for instances of the macros of a project below its top module.
+pub fn used_macros(workspace: &Workspace, project: &ProjectManifest) -> UsedMacros {
+    let sources = project.source_files.iter();
+    let sources = sources.filter(|path| is_verilog(path) || is_verilog_header(path));
+    let texts = sources.map(|path| (path.clone(), workspace.read_lossy(path).ok()));
+    let texts: Vec<(String, Option<String>)> = texts.collect();
+    let is_readable = texts.iter().all(|(_, text)| text.is_some());
+    let texts = texts
+        .into_iter()
+        .filter_map(|(path, text)| Some((path, text?)));
+    let Some(design) = design(project, &texts.collect::<Vec<_>>()) else {
+        return UsedMacros::default();
+    };
+    let is_macro = |name: &str| project.macros.iter().any(|m| m.name == name);
+    let modules = design.instances.instances.iter().map(|i| &i.module_name);
+    UsedMacros {
+        names: modules.filter(|name| is_macro(name)).cloned().collect(),
+        is_complete: is_readable && design.instances.is_complete,
+    }
 }
 
 /// The design of a project as its synthesis sees it. `sources` are given by path and text. None if there

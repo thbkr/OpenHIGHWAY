@@ -19,21 +19,21 @@ const MIN_UTILIZATION: f64 = 30.0;
 /// The best one comes first. The last one is the lowest that ORFS projects can have.
 const SAFE_UTILIZATIONS: [u32; 3] = [15, 10, 5];
 
-/// The estimated size of a design is not exact.
-const MARGIN: f64 = 1.5;
+/// The estimated size of a design is not exact, and the suggestion has to be enough.
 const SAFE_MARGIN: f64 = 1.2;
 
 /// Size of the smallest core with a power grid, in NAND gates as [`Structure::gates`] counts them. Measured
-/// with counters of different widths. None if there is always enough room.
+/// with counters of different widths: at 40%, those with 9 bits still fail for `sky130hd`, and those with 10
+/// have enough room. None if there is always enough room.
 fn smallest_core(platform: &str) -> Option<f64> {
     match platform {
         "asap7" => None,
-        "gf180" => Some(670.0),
-        "ihp-sg13g2" => Some(535.0),
-        "nangate45" => Some(1150.0),
-        "sky130hs" => Some(235.0),
+        "gf180" => Some(590.0),
+        "ihp-sg13g2" => Some(505.0),
+        "nangate45" => Some(1050.0),
+        "sky130hs" => Some(215.0),
         // `sky130hd`, and those that are not known.
-        _ => Some(290.0),
+        _ => Some(265.0),
     }
 }
 
@@ -72,7 +72,9 @@ pub(crate) fn problem(
         return None;
     }
     let smallest = smallest_core(project.pdk.trim())?;
-    let limit = smallest * MARGIN * utilization / 100.0;
+    // Without a margin: most designs of nearly this size have enough room, and a floorplan that fails after
+    // all does so within seconds, and says what to do.
+    let limit = smallest * utilization / 100.0;
     let gates = Structure::new(files).gates(top, parameters, limit as u64)?;
     // Without any, it is not a design yet.
     if gates == 0 {

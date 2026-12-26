@@ -1,7 +1,10 @@
 //! Parsers for the results of a LibreLane run: `final/metrics.json`, the DRC reports of OpenROAD,
 //! Magic and KLayout, and the LVS report of Netgen.
 
-use openhighway_backend_common::{INSTANCE_COUNTS_KEY, InstanceCounts, OVERLAY_MARKERS_KEY};
+use openhighway_backend_common::{
+    CLOCK_PROBLEMS, CLOCK_WARNING_KEY, Clocks, INSTANCE_COUNTS_KEY, InstanceCounts, NO_PATH,
+    OVERLAY_MARKERS_KEY,
+};
 use openhighway_core::{CoreError, DigitalMetrics, Result, RunMetrics};
 use openhighway_reports::{drc, yosys};
 use serde_json::{Value, json};
@@ -128,11 +131,44 @@ pub(crate) fn run_metrics(reports: &BTreeMap<String, String>) -> Result<RunMetri
     if let Some(counts) = InstanceCounts::read(&metrics, "") {
         extra.insert(INSTANCE_COUNTS_KEY.into(), counts.to_json());
     }
-    Ok(RunMetrics {
+    let mut result = RunMetrics {
         digital: Some(digital),
         analog_corners: vec![],
         extra,
-    })
+    };
+    let slack = metrics.get("timing__setup__ws");
+    // `null` was `Infinity`.
+    let has_no_paths = slack.is_some_and(|slack| slack.as_f64().is_none_or(|s| s >= NO_PATH));
+    let problems = reports.get(CLOCK_PROBLEMS).map_or("", String::as_str);
+    check_clocks(&config, problems, has_no_paths, &mut result);
+    Ok(result)
+}
+
+/// Adds a warning if the registers have no clock. `problems` come from the logs and reports of the run.
+pub(crate) fn check_clocks(
+    config: &Value,
+    problems: &str,
+    has_no_paths: bool,
+    metrics: &mut RunMetrics,
+) {
+    let clocks = Clocks {
+        // With constraints of its own, the project does not use the setting.
+        port: match config.get("PNR_SDC_FILE") {
+            Some(_) => None,
+            None => config["CLOCK_PORT"].as_str(),
+        },
+        problems,
+        has_no_paths,
+        has_no_clocks: false,
+    };
+    clocks.check(metrics);
+    if metrics.extra.contains_key(CLOCK_WARNING_KEY)
+        && let Some(signoff) = metrics.extra.get_mut(SIGNOFF_KEY)
+    {
+        // Nobody has looked for them.
+        signoff["setup_violations"] = Value::Null;
+        signoff["hold_violations"] = Value::Null;
+    }
 }
 
 /// LibreLane reports the worst value over all corners under the plain name of a metric.
@@ -140,7 +176,7 @@ fn digital_metrics(metrics: &Value, clock_period_ns: Option<f64>) -> DigitalMetr
     let number = |key: &str| metrics.get(key).and_then(Value::as_f64);
     let count = |key: &str| number(key).map(|n| n.max(0.0) as u64);
     // OpenSTA reports about 1e30 (or more) if there is no constrained path.
-    let slack = |key: &str| number(key).filter(|s| s.abs() < 1e29);
+    let slack = |key: &str| number(key).filter(|s| s.abs() < NO_PATH);
     let wns_ns = slack("timing__setup__ws");
 
     DigitalMetrics {

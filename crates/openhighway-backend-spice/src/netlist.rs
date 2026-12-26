@@ -14,6 +14,10 @@ pub(crate) const MODEL_COMMENT: &str = "* device model ";
 /// Netlist exported from a schematic.
 pub(crate) const EXPORTED: &str = "schematic.spice";
 
+/// Why a circuit cannot be simulated that has everything but a purpose.
+pub(crate) const NO_ANALYSIS: &str =
+    "No analysis is enabled \u{2014} enable OP, AC, Tran, DC, or Noise in Analog Setup";
+
 /// Whether a source file is read by ngspice. Symbols are only listed so that they are uploaded to a
 /// server. Mixed-signal projects have the RTL of their digital blocks among the sources as well.
 pub(crate) fn is_netlist(path: &str) -> bool {
@@ -102,6 +106,20 @@ impl Contents {
 
     fn is_testbench(&self) -> bool {
         self.has_control || !self.analyses.is_empty()
+    }
+
+    /// Whether there is a complete circuit, but nothing tells what to simulate. It is not that of a bare
+    /// subcircuit, which gets a testbench.
+    pub(crate) fn lacks_analysis(&self, setup: &Setup) -> bool {
+        self.has_devices && setup.is_empty() && !self.is_testbench()
+    }
+
+    /// Adds the analyses of a file that one of the netlists includes.
+    pub(crate) fn scan_analyses(&mut self, included: &str) {
+        let mut contents = Self::default();
+        contents.scan(included);
+        self.has_control |= contents.has_control;
+        self.analyses.extend(contents.analyses);
     }
 }
 
@@ -284,6 +302,9 @@ pub(crate) fn testbench(
     if !contents.analyses.is_empty() {
         let (control, warning) = run_analyses(&contents.analyses);
         return Ok((text + &control, warning));
+    }
+    if contents.lacks_analysis(setup) {
+        return Err(CoreError::Config(NO_ANALYSIS.into()));
     }
     let Some(ports) = contents.subcircuits.get(&top.to_ascii_lowercase()) else {
         return Err(CoreError::Config(format!(
