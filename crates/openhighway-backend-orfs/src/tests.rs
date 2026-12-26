@@ -158,6 +158,17 @@ fn explicit_areas_replace_the_utilization() {
     ] {
         assert_eq!(areas(pdk, die, "").unwrap(), some(die, core));
     }
+    // The floorplan of this PDK cannot have less space for the ring.
+    for (core, expected) in [
+        ("8.5 8.5 161.5 161.5", "17.5 17.5 152.5 152.5"),
+        ("20 8.5 150 160", "20 17.5 150 152.5"),
+        ("17 17 153 153", "17 17 153 153"),
+    ] {
+        let made = areas("ihp-sg13g2", "0 0 170 170", core).unwrap();
+        assert_eq!(made, some("0 0 170 170", expected));
+        let other = areas("sky130hd", "0 0 170 170", core).unwrap();
+        assert_eq!(other, some("0 0 170 170", core));
+    }
     for (pdk, die, core) in [
         ("sky130hd", "", "10 10 90 90"),
         ("sky130hd", "0 0 100 100", "10 10 101 90"),

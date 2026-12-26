@@ -1,11 +1,16 @@
 //! Rules for hard macros: their places, their power, and their files.
 
 use openhighway_core::{FlowDiagnostic, MacroInstancePlacement, QuickFix};
+use openhighway_rtl::MacroRoom;
+use openhighway_workspace::map_setting;
 use serde_json::json;
 
 use crate::fixes;
 use crate::rules::Context;
 use crate::scan::Signal;
+
+/// Horizontal straps of sky130 for both nets in LibreLane: 1.6 um each, and 1.7 um between them.
+const STRAP_PAIR_UM: f64 = 4.9;
 
 impl Context<'_> {
     fn is_librelane(&self) -> bool {
@@ -15,6 +20,51 @@ impl Context<'_> {
     fn placements(&self) -> &[MacroInstancePlacement] {
         let plan = self.project().floorplan.as_ref();
         plan.map_or(&[], |plan| &plan.macro_placements)
+    }
+
+    /// A die with enough room for the macros after one that was too small, and how to get it with one click.
+    /// None if the design has no macros, or if their sizes are not known.
+    pub(crate) fn die_for_macros(&self) -> Option<(String, Vec<QuickFix>)> {
+        let room = MacroRoom::new(self.workspace?, self.project())?;
+        let metrics = self.request.metrics.as_ref();
+        let digital = metrics.and_then(|metrics| metrics.digital.as_ref());
+        let cells = digital.and_then(|digital| digital.synth_area_um2);
+        let die = room.die(cells.unwrap_or(0.0), true);
+        let [x0, y0, x1, y1] = die;
+        let advice = format!(
+            "A die area of {} x {} um has room for {} with space on all sides, for the cells, and for the straps of the power grid. A lower utilization would need several attempts.",
+            x1 - x0,
+            y1 - y0,
+            room.describe()
+        );
+        Some((advice, room.fixes(die, Some("floorplan"))))
+    }
+
+    /// Brings the horizontal straps of LibreLane so close together that they cross every macro, if the
+    /// project has a distance of its own. The backend takes care of the default one. Tried with sky130 only.
+    fn closer_straps(&self) -> Option<QuickFix> {
+        let project = self.project();
+        if !self.is_librelane() || !project.pdk.starts_with("sky130") {
+            return None;
+        }
+        let set = map_setting(project, "extra_json")?;
+        let set = set.get("PDN_HPITCH")?.as_f64()?;
+        let side = MacroRoom::new(self.workspace?, project)?.shortest_side();
+        // The pins of a macro may not reach to its edges.
+        let pitch = (side * 0.9 - STRAP_PAIR_UM).floor();
+        if pitch < 2.0 * STRAP_PAIR_UM || pitch >= set {
+            return None;
+        }
+        fixes::add_setting(
+            project,
+            "extra_json",
+            ("PDN_HPITCH", json!(pitch as i64)),
+            (
+                "closer_power_straps",
+                &format!("Put power straps every {pitch} um"),
+            ),
+            "floorplan",
+        )
     }
 
     /// The diagnostic for a signal, if the log has it.
@@ -62,16 +112,24 @@ pub(crate) fn instances(cx: &Context) -> Vec<FlowDiagnostic> {
 }
 
 pub(crate) fn placement(cx: &Context) -> Vec<FlowDiagnostic> {
-    let project = cx.project();
+    if cx.found.get(Signal::NoMacroSpace).is_none() {
+        return vec![];
+    }
+    let (advice, quick_fixes) = cx.die_for_macros().unwrap_or_else(|| {
+        let advice =
+            "Set a die area that leaves space around it, or place it in the floorplan editor.";
+        (advice.into(), fixes::relax_layout(cx.project(), false))
+    });
     cx.explain(
         Signal::NoMacroSpace,
         "macro.no_space",
         "Macros do not fit into the core",
         || {
-            "No place was found for the macros. The size of the core only follows from the area of the cells if no die area is set, which is often too small for a macro. Set a die area that leaves space around it, or place it in the floorplan editor."
-                .into()
+            format!(
+                "No place was found for the macros. The size of the core only follows from the area of the cells if no die area is set, which is often too small for a macro. {advice}"
+            )
         },
-        || fixes::relax_layout(project, false),
+        || quick_fixes,
     )
 }
 
@@ -118,7 +176,8 @@ pub(crate) fn power_grid(cx: &Context) -> Vec<FlowDiagnostic> {
         summary += " This has nothing to do with the space for wires.";
         summary
     };
-    cx.explain(signal, rule_id, title, summary, Vec::new)
+    let closer = || cx.closer_straps().into_iter().collect();
+    cx.explain(signal, rule_id, title, summary, closer)
 }
 
 pub(crate) fn repair(cx: &Context) -> Vec<FlowDiagnostic> {

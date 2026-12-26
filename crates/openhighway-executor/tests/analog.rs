@@ -427,7 +427,7 @@ async fn layouts_become_macros() {
         .await
         .unwrap();
     assert_eq!((made.width_um, made.height_um), (20.0, 10.0));
-    assert_eq!(made.gds_path, "macros/p_stage/stage.gds");
+    assert_eq!(made.gds_path, "macros/stage/stage.gds");
     // The corner is at (0, 0), like that of the abstract view, and LibreLane needs an outline.
     let expected = gds(0, &[[68, 20], [235, 4]]);
     assert_eq!(
@@ -450,7 +450,7 @@ async fn layouts_become_macros() {
     let reference = &made.macro_reference;
     assert_eq!(
         reference.lib_path.as_deref(),
-        Some("macros/p_stage/stage.lib")
+        Some("macros/stage/stage.lib")
     );
     let power = reference.power.as_ref().unwrap();
     assert_eq!(
@@ -501,8 +501,8 @@ async fn layouts_become_macros() {
             .collect::<Vec<_>>(),
         lib.lines().skip(1).collect::<Vec<_>>()
     );
-    assert!(workspace.0.join("macros/p_stage/stage.lib.bak").exists());
-    assert!(!workspace.0.join("macros/p_stage/stage.bb.v.bak").exists());
+    assert!(workspace.0.join("macros/stage/stage.lib.bak").exists());
+    assert!(!workspace.0.join("macros/stage/stage.bb.v.bak").exists());
     let calls = workspace.read("calls");
     assert!(
         calls.contains("|||1\n") && calls.contains("VSS|||\n"),
@@ -518,6 +518,20 @@ async fn layouts_become_macros() {
         .await
         .unwrap();
     assert_eq!(made.lef_path, "ip/analog/stage.lef");
+
+    // It is still there if somebody moves the files to where earlier versions put them.
+    std::fs::rename(
+        workspace.0.join("macros/stage"),
+        workspace.0.join("macros/p_stage"),
+    )
+    .unwrap();
+    let moved = manager.package_analog_macro(workspace.package()).await;
+    assert_eq!(moved.unwrap().gds_path, "macros/p_stage/stage.gds");
+    std::fs::rename(
+        workspace.0.join("macros/p_stage"),
+        workspace.0.join("macros/stage"),
+    )
+    .unwrap();
 
     // Another project with a macro of the same name does not replace it by default, ...
     let renamed = |w: &String| w.contains("another macro at the same place");
@@ -535,6 +549,50 @@ async fn layouts_become_macros() {
     for name in ["stage.lef.bak", "stage.gds.bak", "stage.bb.v.bak"] {
         assert!(workspace.0.join("ip/analog").join(name).exists(), "{name}");
     }
+}
+
+#[tokio::test]
+async fn macros_are_next_to_their_project() {
+    let workspace = Workspace::new();
+    let manager = workspace.manager();
+    let save = |id: &str, path: &str| {
+        let mut project = workspace.package().project;
+        project.id = id.into();
+        let file = ProjectFileEnvelope::new(project.clone());
+        workspace.write(path, serde_json::to_string(&file).unwrap());
+        project
+    };
+    let package = async |project: &ProjectManifest, output_dir: Option<&str>| {
+        let request = PackageAnalogMacroRequest {
+            project: project.clone(),
+            output_dir: output_dir.map(String::from),
+            ..workspace.package()
+        };
+        manager.package_analog_macro(request).await.unwrap()
+    };
+    let adc = save("adc", "chips/adc/adc.ohw");
+    let made = package(&adc, None).await;
+    assert_eq!(made.lef_path, "chips/adc/macros/stage/stage.lef");
+    assert_eq!(made.macro_reference.gds_path, made.gds_path);
+    // A blank one is none, and any other is relative to the workspace.
+    let again = package(&adc, Some(" ")).await;
+    assert_eq!(again.lef_path, made.lef_path);
+    let there = package(&adc, Some("macros/stage")).await;
+    assert_eq!(there.lef_path, "macros/stage/stage.lef");
+
+    // The same macro of another project, somewhere else, in the workspace itself, and in the same directory.
+    for (id, path, expected) in [
+        ("dac", "chips/dac/dac.ohw", "chips/dac/macros/stage"),
+        ("top", "top.ohw", "macros/top_stage"),
+        ("adc2", "chips/adc/adc2.ohw", "chips/adc/macros/adc2_stage"),
+    ] {
+        let made = package(&save(id, path), None).await;
+        assert_eq!(made.gds_path, format!("{expected}/stage.gds"));
+        let is_renamed = |w: &String| w.contains("another macro");
+        assert!(!made.warnings.iter().any(is_renamed), "{made:?}");
+    }
+    // The first one stays where it is.
+    assert_eq!(package(&adc, None).await.gds_path, made.gds_path);
 }
 
 #[tokio::test]

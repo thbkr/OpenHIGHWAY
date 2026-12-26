@@ -1,4 +1,6 @@
-use openhighway_core::{CoreError, FloorplanPlan, Result};
+//! The size of a chip, from the settings of its project.
+
+use openhighway_core::{CoreError, FloorplanPlan, ProjectManifest, Result};
 
 /// A rectangle in µm: left, bottom, right, top.
 pub type Area = [f64; 4];
@@ -37,16 +39,35 @@ pub fn die_size(
             "'{}' needs '{}' to be set as well",
             core.0, die.0
         ))),
-        (Some(outer), Some(inner)) if !contains(outer, inner) => Err(CoreError::Config(format!(
-            "'{}' must be inside of '{}'",
-            core.0, die.0
-        ))),
+        (Some(outer), Some(inner)) if !contains_area(outer, inner) => Err(CoreError::Config(
+            format!("'{}' must be inside of '{}'", core.0, die.0),
+        )),
         (Some(die), core) => Ok(Some(DieSize { die, core })),
     }
 }
 
-pub(super) fn contains(outer: Area, inner: Area) -> bool {
+/// Whether an area is inside of another one, or the same.
+pub fn contains_area(outer: Area, inner: Area) -> bool {
     inner[0] >= outer[0] && inner[1] >= outer[1] && inner[2] <= outer[2] && inner[3] <= outer[3]
+}
+
+/// The die and core area of a project, by the names of the settings that its backend has for them. Blank ones
+/// count as unset.
+pub fn project_die_size(project: &ProjectManifest) -> Result<Option<DieSize>> {
+    let (die, core) = area_settings(&project.backend_id);
+    let setting = |key| {
+        let text = project.config.get(key).and_then(|value| value.as_str());
+        (key, text.map(str::trim).filter(|text| !text.is_empty()))
+    };
+    die_size(setting(die), setting(core), project.floorplan.as_ref())
+}
+
+/// Names of the settings for the die and the core area.
+pub fn area_settings(backend_id: &str) -> (&'static str, &'static str) {
+    match backend_id {
+        "librelane" => ("DIE_AREA", "CORE_AREA"),
+        _ => ("die_area", "core_area"),
+    }
 }
 
 /// Reads `x0 y0 x1 y1`.

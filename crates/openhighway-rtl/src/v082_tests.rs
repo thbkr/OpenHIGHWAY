@@ -240,7 +240,9 @@ fn sram_project(backend: &str, places: &[(&str, &str)]) -> ProjectManifest {
             "name": "sky130_sram_tiny", "lef_path": "ip/m.lef", "gds_path": "ip/m.gds",
             "lib_path": "ip/m.lib", "origin_um": null, "orientation": null,
         }],
-        "floorplan": {"macro_placements": places.collect::<Vec<_>>()},
+        "floorplan": {
+            "die_area_um": [0, 0, 800, 400], "macro_placements": places.collect::<Vec<_>>(),
+        },
         "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-01T00:00:00Z",
     }))
     .unwrap()

@@ -70,3 +70,40 @@ Strict ownership: `apps/desktop/ui/**` ONLY. Never modify Rust files, `protocol.
 - **Backend (`Claude`):** `RUSTFLAGS="-D warnings" cargo test --workspace` + `RUSTFLAGS="-D warnings" cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml` + live/unit verification of `#125` (8-bit counter warned, `sar` clean), `#127` (`backend_configs` roundtrip + fingerprint isolation), `#128` (40×40 µm macro die-size Quick Fix succeeds in 1 run), `#129` (unverified analog DRC/LVS blocks/surfaces in Mixed-Signal Tapeout), `#130` (`VPWR`/`VGND` chosen over `VPB`/`VNB`), and `#131` (`<project_dir>/macros/<name>`).
 - **Frontend (`UI`):** `npm run typecheck`, `npm run build` (ZERO Vite chunk-size warnings!), all existing + new Node tests (`197+`), all existing + new Chromium regression suites (`26/26+`, 0px overflow, 0 extra Layout renders, pan/zoom preserved, 0 filename collisions).
 - **Language Policy:** All commits, PR titles/descriptions, docs, and code comments MUST be strictly in **English**.
+
+---
+
+## 4. Backend Notes
+
+What section 1 does not tell, and where the tools needed something else than planned. Checked with ORFS in `openroad/orfs`, and with LibreLane, Magic and Netgen in `hpretl/iic-osic-tools`.
+
+### 4.1 Settings of other backends (`#127`)
+- Switching the backend and saving `backend_configs` changes no fingerprint. Digital results never depend on `backend_configs`. Co-simulations and analog checks depend on `vdd_v`, which is read from `backend_configs.spice` while a digital backend is active.
+- Saving, opening and creating projects from templates keep `backend_configs` as it is.
+- For the UI: `cosimResult.ts` takes the supply voltage of a new co-simulation from `project.config.vdd_v`, or else 1.8 V. While a digital backend is active, the voltage of the project is in `backend_configs.spice.vdd_v`.
+
+### 4.2 Die area for macros (`#128`)
+- **Preflight** has the new warning `macro_die_area` ("Core is too small for the macros") for ORFS and LibreLane, with a Quick Fix for `die_area` or `DIE_AREA`. After a floorplan that failed for lack of space, **Diagnostics** suggest the same (`set_macro_die_area`), and it is larger than the die that has failed. If the project has a core area of its own, `set_macro_core_area` comes second, since the old core would stay as small as it was.
+- The size follows from the `SIZE` of all macros in their LEF files, the number of their instances in the RTL, their places in the floorplan, the size of the cells, and the PDK. The smallest suggestion is 150 x 150 um. Examples for `sky130hd`: one macro of 40 x 40 um gets `0 0 150 150`, two get `0 0 150 290`, and one of 120 x 80 um gets `0 0 240 200`.
+- Checked with one click after a failed run: `sky130hd` (up to the final GDS), `sky130hs`, `gf180` and `nangate45`, and with two and four macros. A lower utilization alone needed 10% for one macro of 40 x 40 um.
+- **LibreLane** puts its horizontal straps 153 um apart in `sky130`, so that a small macro is often between them, whatever the size of the die is (`PDN-0233`). The generated `pdn_macros.tcl` now brings them closer together if a macro would get no power. Nothing changes for macros that already have a strap, or if `extra_json` has `PDN_HPITCH`, `PDN_HOFFSET` or `PDN_CFG`.
+- **`ihp-sg13g2` with ORFS** needs 16.6 um between die and core for its power ring (`PDN-0351`). The backend uses at least 17.5 um, also if the core area of the project is closer to the edge.
+- Not solved by a larger die: with ORFS, macros that are smaller than the distance of the straps may stay without power, such as one of 20 x 20 um on `sky130hd` or 40 x 40 um on `ihp-sg13g2` (`PSM-0069`, `PDN-0233`). Diagnostics tell about the power grid then.
+
+### 4.3 Analog macros in the tapeout (`#129`)
+- `Mixed-Signal Analog Integration` is a `fail` if DRC or LVS of an integrated macro was never run or has errors, and a `warn` if the result is outdated. **All three block `ready_for_tapeout`.** The text of the problem is also the first one of `warnings`, so that it is in the summary.
+- DRC and LVS are now saved for each cell, and not only for the last one, so that a project with several analog macros can be complete.
+- Which macros are analog: those named like a circuit of the project, and those that the Hard Macro Packager has made. If there are none, all macros of a `mixed_signal` project count except memories, which are known by their names (`sram`, `rom`, `regfile` and the like). A digital macro in such a project therefore needs these checks as well, or the domain `digital`.
+
+### 4.4 Supply pins (`#130`)
+- Order of the choice: bias pins (`VPB`, `VNB`, `VSUB`, ...) come last, and are only used if there is nothing else. Among the others, those with shapes on a metal layer come first, and then the usual names, such as `VPWR` before `VDD`.
+- The same order applies to macros that are packaged, and to those whose LEF file is added to the library.
+- Checked with the layout of `sky130_fd_sc_hd__mux2_1`, which has all four pins: v0.8.7 chose `VPB` and `VNB`, and now it is `VPWR` and `VGND`.
+
+### 4.5 Directory of packaged macros (`#131`)
+- The directory of a project is that of its `.ohw` file, or else that of its sources. If another project in the same directory already has a macro with this name, the id of the project becomes a part of the path. Macros that were packaged before stay where they are.
+
+### 4.6 Small designs (`#125`)
+- The sizes of the estimate were fitted to 72 small designs that ORFS has synthesized for `sky130hd`: counters in many styles, shift registers, state machines, converters and arithmetic. The estimate is within 30% for all of them, and within 15% for nearly nine of ten.
+- At 40%, designs below about 107 NAND gates have no room for the straps. The counter of the template has 98 (estimate: 100) and gets the warning. SAR controllers have 110 to 395 and get none.
+- Close to the limit, the estimate can be wrong. Of the 72 designs, four with 110 to 123 gates get a warning without need, and two with 105 and 106 gates get none.

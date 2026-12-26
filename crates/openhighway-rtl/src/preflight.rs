@@ -16,12 +16,16 @@ use crate::macro_checks::{
 };
 use crate::macro_origins::place_origins;
 use crate::macro_pins::{given_parameters, listed};
+use crate::macro_room::MacroRoom;
 use crate::selection::defines_module;
 use crate::small_design;
+use crate::structure::Structure;
 use crate::top::{self, Top};
 
 /// With this many pins, an area that is calculated from the cells is often too small for them.
 const MANY_PINS: u32 = 250;
+/// Larger designs are not estimated. Their cores are large enough for most macros.
+const MAX_GATES: u64 = 50_000;
 
 /// Names of the settings that matter here. They differ between the backends.
 struct Keys {
@@ -350,6 +354,16 @@ pub fn preflight(workspace: &Workspace, request: &PreflightRequest) -> Result<Pr
             let title = "Core may be too small for its power grid";
             let issue = checks.add(Warning, "small_design_utilization", title, detail);
             issue.quick_fix = Some(fix);
+        }
+        if let Some(room) = MacroRoom::new(workspace, project) {
+            let macros: Vec<&str> = project.macros.iter().map(|m| m.name.as_str()).collect();
+            let structure = Structure::new(&design);
+            let gates = structure.gates(found, &overrides, &macros, MAX_GATES);
+            if let Some((detail, fix)) = room.problem(gates.filter(|_| is_complete)) {
+                let title = "Core is too small for the macros";
+                let issue = checks.add(Warning, "macro_die_area", title, detail);
+                issue.quick_fix = Some(fix);
+            }
         }
     }
     Ok(finish(checks))

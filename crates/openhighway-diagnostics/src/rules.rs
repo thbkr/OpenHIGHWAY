@@ -6,7 +6,7 @@ use openhighway_core::{
 };
 
 use openhighway_rtl::defines_module;
-use openhighway_workspace::is_verilog;
+use openhighway_workspace::{Workspace, is_verilog};
 
 use crate::fixes;
 use crate::scan::{Evidence, Found, Position, Signal};
@@ -15,13 +15,18 @@ use crate::ssh;
 pub(crate) struct Context<'a> {
     pub(crate) request: &'a AnalyzeDiagnosticsRequest,
     pub(crate) found: Found,
-    /// Reads a file of the project, if that is possible.
-    pub(crate) read: &'a dyn Fn(&str) -> Option<String>,
+    /// Has the files of the project, if they can be read.
+    pub(crate) workspace: Option<&'a Workspace>,
 }
 
 impl Context<'_> {
     pub(crate) fn project(&self) -> &ProjectManifest {
         &self.request.project
+    }
+
+    /// The text of a file of the project, if it can be read.
+    pub(crate) fn read(&self, path: &str) -> Option<String> {
+        self.workspace?.read_lossy(path).ok()
     }
 
     pub(crate) fn failed(&self) -> bool {
@@ -73,7 +78,7 @@ impl Context<'_> {
         let sources = self.project().source_files.iter();
         let mut sources = sources.filter(|path| is_verilog(path));
         let defines = |path: &&String| {
-            (self.read)(path)
+            self.read(path)
                 .is_some_and(|text| text.contains(module) && defines_module(&text, module))
         };
         let found = sources.clone().find(defines).or_else(|| {
@@ -376,6 +381,24 @@ pub(crate) fn congestion(cx: &Context) -> Vec<FlowDiagnostic> {
     let Some(evidence) = cx.found.get(Signal::Congestion).or(overfull) else {
         return vec![];
     };
+    // The utilization knows nothing about the space that a macro needs.
+    if overfull.is_some()
+        && let Some((advice, quick_fixes)) = cx.die_for_macros()
+    {
+        let diagnostic = cx.diagnostic(
+            "routing.congestion",
+            "Core area is too small",
+            format!(
+                "The macros, the cells or the power grid do not fit into the core area. {advice}"
+            ),
+            Some(evidence),
+            quick_fixes,
+        );
+        return vec![FlowDiagnostic {
+            severity: cx.severity(),
+            ..diagnostic
+        }];
+    }
     let (title, summary) = match overfull {
         Some(_) => (
             "Core area is too small",

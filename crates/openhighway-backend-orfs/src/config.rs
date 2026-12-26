@@ -50,8 +50,10 @@ pub(crate) const CONFIG_MK: &str = "config.mk";
 pub(crate) const CONSTRAINT_SDC: &str = "constraint.sdc";
 const PADRING_TCL: &str = "padring.tcl";
 
-/// `CORE_MARGIN` of the platform `ihp-sg13g2`, which has a ring of 16.5 um.
+/// `CORE_MARGIN` of the platform `ihp-sg13g2`.
 const IHP_CORE_MARGIN: f64 = 17.5;
+/// Width of its power ring, with the space between that and the core, and to where the rows begin.
+const IHP_RING: f64 = 16.6;
 
 /// Name of the file with the top module of a chip with a padring, in the run directory.
 fn wrapper_file(project: &ProjectManifest) -> String {
@@ -166,6 +168,11 @@ pub(crate) fn generate(
             )));
         }
     }
+    let has_own_grid = settings.optional_text("PDN_TCL")?.is_some()
+        || settings
+            .key_values("extra_mk_vars")?
+            .iter()
+            .any(|(name, _)| name == "PDN_TCL");
     let size = match settings.die_size("die_area", "core_area")? {
         // The padring only fits to its own.
         _ if let Some(chip) = &chip => format!(
@@ -175,6 +182,8 @@ pub(crate) fn generate(
         ),
         Some(size) => {
             let core = match size.core {
+                // A power grid of the user may have none.
+                Some(core) if pdk == "ihp-sg13g2" && !has_own_grid => with_ring(size.die, core),
                 Some(core) => core,
                 None => default_core(pdk, size.die)?,
             };
@@ -463,6 +472,20 @@ pub(crate) fn input_files(project: &ProjectManifest, schema: &ConfigSchema) -> R
 
 fn corners(area: Area) -> String {
     area.map(|n| n.to_string()).join(" ")
+}
+
+/// A given core, but with the usual margin on each side that has no space for the ring of `ihp-sg13g2`. Its
+/// floorplan always fails there (`PDN-0351`).
+fn with_ring(die: Area, core: Area) -> Area {
+    let inner = [0, 1, 2, 3].map(|side| match (core[side] - die[side]).abs() < IHP_RING {
+        true if side < 2 => die[side] + IHP_CORE_MARGIN,
+        true => die[side] - IHP_CORE_MARGIN,
+        false => core[side],
+    });
+    match inner[0] < inner[2] && inner[1] < inner[3] {
+        true => inner,
+        false => core,
+    }
 }
 
 /// Leaves space for the pins around the core, and for the power ring if the platform has one.

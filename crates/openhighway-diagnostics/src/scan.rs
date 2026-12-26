@@ -224,7 +224,17 @@ const PATTERNS: &[(&str, Signal)] = &[
     ("mpl-0020", Signal::UnknownInstance),
     ("no macro instance ", Signal::UnknownInstance),
     ("pdn-0235", Signal::UnplacedMacro),
+    ("mpl-0004", Signal::NoMacroSpace),
     ("mpl-0048", Signal::NoMacroSpace),
+    ("macro that does not fit in the core", Signal::NoMacroSpace),
+    (
+        "cells area is larger than the outline area",
+        Signal::NoMacroSpace,
+    ),
+    (
+        "cells do not fit in the macro placement area",
+        Signal::NoMacroSpace,
+    ),
     ("pdn-0233", Signal::BrokenGrid),
     ("psm-0069", Signal::Unpowered),
     ("power grid does not reach the macros", Signal::Unpowered),

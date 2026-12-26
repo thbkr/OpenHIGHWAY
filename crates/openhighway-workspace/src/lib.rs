@@ -16,10 +16,12 @@
 //! - [`stage_checkpoints`]: layouts left behind by the stages of a flow.
 //! - [`clean_work_dir`]: deletes the results of a project.
 //! - [`inspect_macro_lef`]: the size and the pins of a hard macro.
+//! - [`die_size`]: the size of a chip that the settings or the floorplan of a project give.
 //! - [`map_setting`]: reads settings of projects that are maps.
 //! - [`open_viewer`], [`reveal`]: start external viewers for results, and the file manager.
 //! - [`external_viewers`]: which viewers are installed.
 
+mod area;
 mod atomic;
 mod auto_tunes;
 mod checkpoints;
@@ -44,17 +46,21 @@ mod recent;
 mod regressions;
 mod reveal;
 mod snapshots;
+mod supply;
 mod sweeps;
 mod templates;
 mod viewer;
 
+pub use area::{
+    Area, DieSize, area_settings, check_area, contains_area, die_size, project_die_size,
+};
 pub use auto_tunes::{load_auto_tunes, save_auto_tune};
 pub use checkpoints::stage_checkpoints;
 pub use clean::clean_work_dir;
 pub use create::RtlScanner;
 pub use files::Workspace;
 pub use fingerprint::{
-    ANALOG_SETTINGS, FingerprintRequest, FingerprintResponse, SHARED_SETTINGS,
+    ANALOG_SETTINGS, FingerprintRequest, FingerprintResponse, SHARED_SETTINGS, analog_setting,
     analog_verify_fingerprint, cosim_fingerprint, fingerprint_now, rtl_inputs, sources_fingerprint,
 };
 pub use history::{append_run, load_runs, set_lvs_errors};
@@ -74,6 +80,7 @@ pub use projects::{ProjectScope, ProjectStore, parse_project, read_project};
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use reveal::reveal;
 pub use snapshots::{load_report_snapshot, save_layout_snapshot, save_report_snapshot};
+pub use supply::{is_metal_layer, sort_supply_pins};
 pub use sweeps::{load_sweeps, save_sweep};
 pub use templates::templates;
 pub use viewer::{external_viewers, open_viewer};

@@ -1191,3 +1191,110 @@ fn runs_without_a_clock_did_not_check_the_timing() {
     assert_eq!(diagnostic.severity, DiagnosticSeverity::Warning);
     assert!(diagnostic.summary.starts_with(warning));
 }
+
+/// Logs and areas are those of ORFS with sky130hd.
+#[test]
+fn a_floorplan_that_is_too_small_for_a_macro_gets_a_die_area() {
+    let dir = std::env::temp_dir().join(format!("openhighway-die-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("rtl")).unwrap();
+    let rtl = "module top (input clk, output reg q); wire a; amp u_amp (.vin(q), .out(a));\n\
+               always @(posedge clk) q <= a; endmodule\n";
+    let lef = "MACRO amp\n CLASS BLOCK ;\n SIZE 40 BY 40 ;\nEND amp\n";
+    std::fs::write(dir.join("rtl/top.v"), rtl).unwrap();
+    std::fs::write(dir.join("amp.lef"), lef).unwrap();
+    let workspace = Workspace::open(&dir).unwrap();
+    let failed = |backend: &str, text: &str, config: Value| {
+        let mut request = request(backend, &[text]);
+        let project = &mut request.project;
+        project.source_files = vec!["rtl/top.v".into()];
+        project.macros = vec![MacroReference {
+            lef_path: "amp.lef".into(),
+            ..memory("amp")
+        }];
+        project.config = serde_json::from_value(config).unwrap();
+        request.metrics = Some(RunMetrics {
+            digital: Some(DigitalMetrics {
+                synth_area_um2: Some(365.4),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        request
+    };
+    let explain = |request: &AnalyzeDiagnosticsRequest| {
+        let mut found = analyze_in(Some(&workspace), request).diagnostics;
+        assert_eq!(found.len(), 1, "{found:#?}");
+        found.remove(0)
+    };
+    const INFEASIBLE: &str = "[ERROR MPL-0048] The macro placement problem is infeasible.";
+    const NO_STRAPS: &str = "[ERROR PDN-0185] Insufficient width (24.38 um) to add straps on layer met4 in grid \"grid\"";
+    let enough = json!("0 0 150 150");
+    for (text, rule_id) in [
+        (INFEASIBLE, "macro.no_space"),
+        (
+            "[ERROR MPL-0004] Unable to fit cluster u_amp within outline. Macro height: 40.00",
+            "macro.no_space",
+        ),
+        (
+            "Found macro that does not fit in the core.",
+            "macro.no_space",
+        ),
+        (NO_STRAPS, "routing.congestion"),
+        (
+            "[ERROR GPL-0301] Utilization 112.4 % exceeds 100%.",
+            "routing.congestion",
+        ),
+    ] {
+        for (backend, key) in [("orfs", "die_area"), ("librelane", "DIE_AREA")] {
+            let found = explain(&failed(backend, text, json!({})));
+            assert_eq!(found.rule_id, rule_id);
+            assert_eq!(settings(&found), [(key, &enough, "floorplan")], "{text}");
+            let expected =
+                "A die area of 150 x 150 um has room for the macro 'amp' (40 x 40 um) with space";
+            assert!(found.summary.contains(expected), "{}", found.summary);
+        }
+    }
+
+    // A core of its own would stay too small.
+    let own = json!({ "die_area": "0 0 100 100", "core_area": "10 10 90 90" });
+    let found = explain(&failed("orfs", INFEASIBLE, own));
+    let core = json!("7.5 7.5 142.5 142.5");
+    assert_eq!(
+        settings(&found),
+        [
+            ("die_area", &enough, "floorplan"),
+            ("core_area", &core, "floorplan")
+        ]
+    );
+    // It never suggests what has failed already.
+    let found = explain(&failed("orfs", INFEASIBLE, json!({ "die_area": enough })));
+    let larger = json!("0 0 190 190");
+    assert_eq!(settings(&found), [("die_area", &larger, "floorplan")]);
+
+    // Straps that the project has put further apart than a small macro is long.
+    let unpowered = "[ERROR PDN-0233] Failed to generate full power grid.";
+    let config =
+        json!({ "DIE_AREA": enough, "extra_json": { "PDN_VPITCH": 50, "PDN_HPITCH": 90 } });
+    let mut request = failed("librelane", unpowered, config);
+    let found = explain(&request);
+    let closer = json!({ "PDN_VPITCH": 50, "PDN_HPITCH": 31 });
+    assert_eq!(settings(&found), [("extra_json", &closer, "floorplan")]);
+    request.project.config.insert("extra_json".into(), closer);
+    assert!(explain(&request).quick_fixes.is_empty());
+    for backend in ["librelane", "orfs"] {
+        let found = explain(&failed(backend, unpowered, json!({})));
+        assert!(found.quick_fixes.is_empty());
+    }
+
+    // Without the size of the macro, or without macros, there is only the utilization.
+    let request = failed("orfs", NO_STRAPS, json!({}));
+    assert_eq!(settings(&only(&request))[0].0, "core_utilization");
+    let mut request = request;
+    request.project.macros.clear();
+    assert_eq!(settings(&explain(&request))[0].0, "core_utilization");
+    // Wires that cross need more space, but the macro has enough.
+    let congested = "[ERROR GRT-0116] Global routing finished with congestion.";
+    let found = explain(&failed("orfs", congested, json!({})));
+    assert_eq!(settings(&found)[0].0, "core_utilization");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

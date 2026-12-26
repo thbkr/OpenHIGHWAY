@@ -31,7 +31,7 @@ impl Place {
             NETLISTS.iter().any(|e| e.eq_ignore_ascii_case(extension))
         });
         let found = netlists.find_map(|path| {
-            let text = (cx.read)(path)?.to_ascii_lowercase();
+            let text = cx.read(path)?.to_ascii_lowercase();
             let line = text.lines().position(&is_wanted)?;
             Some(Self {
                 path: path.clone(),
@@ -137,7 +137,7 @@ fn device_name(instance: &str) -> String {
 /// A name of the netlists that is almost the same: of a subcircuit, or of a model.
 fn similar_definition(cx: &Context, name: &str) -> Option<(usize, String)> {
     let texts = cx.project().source_files.iter();
-    let texts: Vec<String> = texts.filter_map(|path| (cx.read)(path)).collect();
+    let texts: Vec<String> = texts.filter_map(|path| cx.read(path)).collect();
     let lines = texts.iter().flat_map(|text| text.lines());
     let names = lines.filter_map(|line| {
         let mut words = line.split_whitespace();

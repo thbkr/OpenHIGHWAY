@@ -73,7 +73,7 @@ pub(crate) enum AnalogCommands {
         /// Name of the macro, and of its cell in a .gds [default: the top module of the project]
         #[arg(long, value_name = "NAME")]
         name: Option<String>,
-        /// Directory for the files [default: macros/<name>]
+        /// Directory for the files [default: macros/<name> next to the project file]
         #[arg(long, value_name = "DIR")]
         output: Option<String>,
         /// Only keep wires away from those of the macro, instead of from all of its area

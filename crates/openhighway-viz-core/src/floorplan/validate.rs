@@ -5,11 +5,12 @@ use openhighway_core::{
     PinEdge, ProjectManifest,
 };
 use openhighway_rtl::{has_own_connections, place_origins, placement_problems};
-use openhighway_workspace::{Workspace, macro_size};
+use openhighway_workspace::{
+    Area, Workspace, area_settings, contains_area, macro_size, project_die_size,
+};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use super::area::{Area, contains, die_size};
 use super::pins::{Pattern, groups, spacing_problem};
 use super::placement::{Orientation, instance_problem, is_macro_name, is_safe_path};
 use super::power::{pin_problem, supply_pins};
@@ -69,20 +70,8 @@ pub fn validate_floorplan(
     let sizes = macro_sizes(workspace, project, &mut issues);
 
     let plan = project.floorplan.as_ref();
-    let [die_key, core_key] = match project.backend_id.as_str() {
-        "librelane" => ["DIE_AREA", "CORE_AREA"],
-        _ => ["die_area", "core_area"],
-    };
-    let setting = |key| {
-        let text = project.config.get(key).and_then(|value| value.as_str());
-        text.map(str::trim).filter(|text| !text.is_empty())
-    };
-    let size = die_size(
-        (die_key, setting(die_key)),
-        (core_key, setting(core_key)),
-        plan,
-    );
-    let size = size.unwrap_or_else(|e| {
+    let (die_key, _) = area_settings(&project.backend_id);
+    let size = project_die_size(project).unwrap_or_else(|e| {
         issues.error("invalid_die_area", None, detail(e));
         None
     });
@@ -174,7 +163,7 @@ pub fn validate_floorplan(
             instance, outline, ..
         } in &placed
         {
-            if !contains(with_tolerance, *outline) {
+            if !contains_area(with_tolerance, *outline) {
                 let message = format!(
                     "'{instance}' ({}) is not inside of the {bounds_name} area ({})",
                     corners(*outline),

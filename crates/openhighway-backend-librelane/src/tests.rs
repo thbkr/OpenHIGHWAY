@@ -218,7 +218,20 @@ fn macros_are_connected_to_the_power_grid() {
         config["PDN_MACRO_CONNECTIONS"],
         json!([r"g_bank\\?\[1\\?\][./]u_ram VPWR VGND vccd1 vssd1"])
     );
-    assert_eq!((config.get("PDN_CFG"), script), (None, None));
+    // Straps that are too far apart for a small macro come closer before the grid is made.
+    assert_eq!(config["PDN_CFG"], "dir::pdn_macros.tcl");
+    let script = script.unwrap();
+    let end = "\nopenhighway_closer_straps {ram}\nsource $::env(SCRIPTS_DIR)/openroad/common/pdn_cfg.tcl\n";
+    assert!(script.ends_with(end), "{script}");
+    assert!(!script.contains("openhighway_macro_grid"), "{script}");
+    for own in ["PDN_HPITCH", "FP_PDN_HPITCH", "PDN_HOFFSET", "PDN_CFG"] {
+        let settings = json!({ own: 50 });
+        let (config, script) = powered(|p| {
+            p.config.insert("extra_json".into(), settings);
+        })
+        .unwrap();
+        assert_eq!((&config[own], script), (&json!(50), None), "{own}");
+    }
 
     let connections = |edit: fn(&mut ProjectManifest)| {
         let config = powered(edit).unwrap().0;

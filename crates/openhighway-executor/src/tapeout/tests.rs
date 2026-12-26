@@ -470,6 +470,7 @@ impl Fixture {
                 about: about.clone(),
             }),
             pex: Some(Saved { result: pex, about }),
+            ..Default::default()
         };
         let text = serde_json::to_string(&signoff).unwrap();
         let path = format!("{}/analog_signoff.json", work_dir(&project.id));
@@ -756,13 +757,16 @@ fn integrated_analog_circuits_need_checks_of_their_own() {
     project.macros.push(hard_macro("amp"));
     fixture.replace_layout(&project, &[("amp", true)]);
     let (status, detail, is_ready) = fixture.integration(&project);
-    assert_eq!((status.as_str(), is_ready), ("warn", true));
-    assert!(
-        detail.starts_with(
-            "Hard macros in the top-level GDS: amp. Analog DRC and LVS have not been run"
-        ),
-        "{detail}"
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    assert_eq!(
+        detail,
+        "Analog DRC/LVS has not been verified for integrated macro 'amp'. Verify the layout with Magic and Netgen before tapeout. Hard macros in the top-level GDS: amp."
     );
+    // Nobody has to look for it in the list.
+    assert_eq!(fixture.package(&project).warnings[0], detail);
+    let html = fixture.html(&fixture.report(&project));
+    assert!(html.contains("Not ready for tapeout. Failed: Mixed-Signal Analog Integration."));
+    assert!(html.contains("has not been verified for integrated macro &#39;amp&#39;"));
 
     // Both were done while the backend was the analog one, which has another name for the PDK.
     let mut analog = project.clone();
@@ -777,15 +781,14 @@ fn integrated_analog_circuits_need_checks_of_their_own() {
 
     // The RTL has nothing to do with it, but the circuit has.
     fixture.write("amp/amp.spice", ".subckt amp in out vdd\n.ends\n", 35);
-    let (status, detail, _) = fixture.integration(&project);
-    assert_eq!(status, "warn");
-    assert!(detail.contains("Analog LVS is outdated"), "{detail}");
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("warn", false));
+    let expected = "Analog LVS is outdated for integrated macro 'amp'";
+    assert!(detail.starts_with(expected), "{detail}");
     fixture.write("amp/amp.gds", "other", 35);
-    let (_, detail, _) = fixture.integration(&project);
-    assert!(
-        detail.contains("Analog DRC and LVS are outdated"),
-        "{detail}"
-    );
+    let (_, detail, is_ready) = fixture.integration(&project);
+    let expected = "Analog DRC/LVS is outdated for integrated macro 'amp'";
+    assert!(detail.starts_with(expected) && !is_ready, "{detail}");
     fixture.write("amp/amp.gds", "layout", 60);
     fixture.write("amp/amp.spice", ".subckt amp in out\n.ends\n", 60);
 
@@ -803,14 +806,103 @@ fn integrated_analog_circuits_need_checks_of_their_own() {
         detail.contains("The analog layout has errors. DRC of 'amp'"),
         "{detail}"
     );
-    fixture.write(&path, &text, 40);
+    // Neither is a check that was left out.
+    let mut signoff: Value = serde_json::from_str(&text).unwrap();
+    let lvs = signoff["lvs"].take();
+    fixture.write(&path, &signoff.to_string(), 40);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog LVS has not been verified for integrated macro 'amp'.";
+    assert!(detail.starts_with(expected), "{detail}");
 
-    // Its name may be another one, but nobody can tell.
+    // Its name may be another one. Nobody can tell, unless it was checked.
     project.macros = vec![hard_macro("ram")];
     fixture.replace_layout(&project, &[("ram", true)]);
+    fixture.write(&path, &text, 40);
     let (status, detail, is_ready) = fixture.integration(&project);
-    assert_eq!((status.as_str(), is_ready), ("warn", true));
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog DRC/LVS has not been verified for integrated macro 'ram'.";
+    assert!(detail.starts_with(expected), "{detail}");
     assert!(detail.contains("None of them is named like an analog circuit of the project (amp)"));
+    signoff["lvs"] = lvs;
+    for check in ["drc", "lvs"] {
+        signoff[check]["about"]["cell_name"] = json!("ram");
+    }
+    fixture.write(&path, &signoff.to_string(), 40);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("warn", true), "{detail}");
+}
+
+#[test]
+fn every_analog_macro_needs_checks() {
+    let fixture = Fixture::new();
+    let mut project = fixture.mixed_signal();
+    // The circuit of the other one is not a source of the project, but its macro was made here.
+    for name in ["amp", "bias", "ram"] {
+        fixture.write(&format!("macros/{name}.lef"), "MACRO", 60);
+        fixture.write(&format!("macros/{name}.gds"), "layout", 60);
+        project.macros.push(hard_macro(name));
+    }
+    let stub = "// Generated by OpenHIGHWAY from bias/bias.gds for project 'mixed', checksum 0\n";
+    fixture.write("macros/bias.bb.v", stub, 60);
+    fixture.replace_layout(&project, &[("amp", true), ("bias", true), ("ram", true)]);
+    let (_, detail, _) = fixture.integration(&project);
+    let expected = "Analog DRC/LVS has not been verified for integrated macros 'amp', 'bias'.";
+    assert!(detail.starts_with(expected), "{detail}");
+
+    // One was checked after the other.
+    fixture.sign_off(&project);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog DRC/LVS has not been verified for integrated macro 'bias'.";
+    assert!(detail.starts_with(expected), "{detail}");
+    let path = format!("{}/analog_signoff.json", work_dir("mixed"));
+    let text = std::fs::read_to_string(fixture.root.join(&path)).unwrap();
+    let mut signoff: Value = serde_json::from_str(&text).unwrap();
+    for (check, earlier) in [("drc", "earlier_drc"), ("lvs", "earlier_lvs")] {
+        signoff[earlier] = json!([signoff[check]]);
+        signoff[check]["about"]["cell_name"] = json!("bias");
+    }
+    fixture.write(&path, &signoff.to_string(), 40);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("pass", true), "{detail}");
+
+    // A project that has nothing analog but such a macro.
+    project
+        .source_files
+        .retain(|file| !file.ends_with(".spice"));
+    assert_eq!(fixture.integration(&project).0, "pass");
+    fixture.write(&path, "{}", 40);
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog DRC/LVS has not been verified for integrated macro 'bias'.";
+    assert!(detail.starts_with(expected), "{detail}");
+    // Memories are not analog.
+    project.macros.retain(|used| used.name == "ram");
+    assert!(fixture.is_ready(&project));
+}
+
+#[test]
+fn a_macro_of_unknown_origin_is_analog_in_a_mixed_signal_project() {
+    let fixture = Fixture::new();
+    let mut project = fixture.mixed_signal();
+    let is_circuit = |file: &String| file.ends_with(".spice");
+    project.source_files.retain(|file| !is_circuit(file));
+    for name in ["ramp_gen", "sky130_sram_1kbyte_1rw1r_32x256_8"] {
+        fixture.write(&format!("macros/{name}.lef"), "MACRO", 60);
+        fixture.write(&format!("macros/{name}.gds"), "layout", 60);
+        project.macros.push(hard_macro(name));
+    }
+    let cells = project.macros.iter().map(|used| (used.name.as_str(), true));
+    fixture.replace_layout(&project, &cells.collect::<Vec<_>>());
+    let (status, detail, is_ready) = fixture.integration(&project);
+    assert_eq!((status.as_str(), is_ready), ("fail", false));
+    let expected = "Analog DRC/LVS has not been verified for integrated macro 'ramp_gen'.";
+    assert!(detail.starts_with(expected), "{detail}");
+
+    // In a digital project, nobody expects an analog layout.
+    project.domain = DesignDomain::Digital;
+    assert!(fixture.is_ready(&project));
 }
 
 #[test]
@@ -831,9 +923,9 @@ fn without_a_layout_the_rtl_tells_what_is_integrated() {
     let instance = "module dut (input clk); amp u_amp (.in(clk)); endmodule";
     fixture.write("rtl/dut.v", instance, 60);
     let (status, detail) = integration(&project);
-    assert_eq!(status, "warn");
+    assert_eq!(status, "fail");
     assert!(
-        detail.starts_with("Hard macros in the RTL of 'dut': amp."),
+        detail.ends_with("Hard macros in the RTL of 'dut': amp."),
         "{detail}"
     );
     project.source_files.push("rtl/missing.v".into());

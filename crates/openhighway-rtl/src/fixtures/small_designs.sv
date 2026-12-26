@@ -250,3 +250,183 @@ module gray(input clk, input rst, input en, output [7:0] g);
   always @(posedge clk) if (rst) b <= 0; else if (en) b <= b + 1;
   assign g = b ^ (b >> 1);
 endmodule
+
+// Counters in different styles, and others of about the size that has just enough room.
+
+module sync_reset(input clk, rst, output reg [7:0] q);
+  always @(posedge clk) if (rst) q <= 8'd0; else q <= q + 8'd1;
+endmodule
+
+module async_reset(input clk, rst_n, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 8'd0; else q <= q + 8'd1;
+endmodule
+
+module up_down(input clk, rst_n, en, up, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) begin if (up) q <= q + 1; else q <= q - 1; end
+endmodule
+
+module up_or_down(input clk, rst_n, up, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else q <= up ? q + 8'd1 : q - 8'd1;
+endmodule
+
+module loadable(input clk, rst_n, en, load, input [7:0] d, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (load) q <= d; else if (en) q <= q + 1;
+endmodule
+
+module modulo(input clk, rst_n, en, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) begin if (q == 8'd199) q <= 0; else q <= q + 1; end
+endmodule
+
+module terminal_count(input clk, rst_n, en, output reg [7:0] q, output tc);
+  assign tc = (q == 8'hFF);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 8'h00; else if (en) q <= q + 8'h01;
+endmodule
+
+module overflow_flag(input clk, rst_n, en, output reg [7:0] count, output wire overflow);
+  assign overflow = en && (count == 8'hFF);
+  always @(posedge clk or negedge rst_n) if (!rst_n) count <= 8'h00; else if (en) count <= count + 1'b1;
+endmodule
+
+module next_value(input clk, rst_n, en, output [7:0] q);
+  reg [7:0] cnt, nxt;
+  assign q = cnt;
+  always @* begin nxt = cnt; if (en) nxt = cnt + 8'd1; end
+  always @(posedge clk or negedge rst_n) if (!rst_n) cnt <= 0; else cnt <= nxt;
+endmodule
+
+module clearable(input clk, rst_n, clear, en, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (clear) q <= 0; else if (en) q <= q + 1;
+endmodule
+
+module carry_register #(parameter WIDTH = 8) (input clk, rst_n, en, output reg [WIDTH-1:0] count, output reg overflow);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin count <= {WIDTH{1'b0}}; overflow <= 1'b0; end
+    else if (en) {overflow, count} <= count + 1'b1;
+endmodule
+
+module carry_when_full #(parameter WIDTH = 8) (input clk, rst_n, en, output reg [WIDTH-1:0] count, output reg overflow);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin count <= {WIDTH{1'b0}}; overflow <= 1'b0; end
+    else begin overflow <= en & (&count); if (en) count <= count + 1'b1; end
+endmodule
+
+module counting_down(input clk, rst_n, en, output reg [7:0] q, output zero);
+  assign zero = ~|q;
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 8'hff; else if (en) q <= q - 1;
+endmodule
+
+module all_of_it(input clk, rst_n, en, load, up, input [7:0] d, output reg [7:0] q, output tc);
+  assign tc = up ? &q : ~|q;
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (load) q <= d; else if (en) q <= up ? q + 1 : q - 1;
+endmodule
+
+module up_to_limit(input clk, rst_n, en, input [7:0] max, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) begin if (q >= max) q <= 0; else q <= q + 1; end
+endmodule
+
+module bcd(input clk, rst_n, en, output reg [3:0] lo, hi);
+  always @(posedge clk or negedge rst_n)
+    if (!rst_n) begin lo <= 0; hi <= 0; end
+    else if (en) begin
+      if (lo == 4'd9) begin lo <= 0; hi <= (hi == 4'd9) ? 4'd0 : hi + 4'd1; end
+      else lo <= lo + 4'd1;
+    end
+endmodule
+
+module johnson(input clk, rst, output reg [7:0] q);
+  always @(posedge clk) if (rst) q <= 8'b0; else q <= {~q[0], q[7:1]};
+endmodule
+
+module parallel_in(input clk, rst_n, load, input [7:0] d, output so);
+  reg [7:0] s; assign so = s[0];
+  always @(posedge clk or negedge rst_n) if (!rst_n) s <= 8'd0; else if (load) s <= d; else s <= {1'b0, s[7:1]};
+endmodule
+
+module timer(input clk, rst_n, start, input [5:0] period, output reg [5:0] t, output busy);
+  assign busy = |t;
+  always @(posedge clk or negedge rst_n) if (!rst_n) t <= 0; else if (start) t <= period; else if (busy) t <= t - 1'b1;
+endmodule
+
+module saturating(input clk, rst_n, en, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en && q != 8'hFF) q <= q + 1'b1;
+endmodule
+
+module lfsr8(input clk, rst_n, en, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 8'h1; else if (en) q <= {q[6:0], q[7] ^ q[5] ^ q[4] ^ q[3]};
+endmodule
+
+module edges(input clk, rst_n, input [3:0] a, output reg [3:0] rise);
+  reg [3:0] s1, s2;
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin s1 <= 0; s2 <= 0; rise <= 0; end
+    else begin s1 <= a; s2 <= s1; rise <= s1 & ~s2; end
+endmodule
+
+module calculator(input clk, input [1:0] op, input [3:0] a, b, output reg [3:0] y);
+  always @(posedge clk) case (op) 2'd0: y <= a + b; 2'd1: y <= a - b; 2'd2: y <= a & b; default: y <= a ^ b; endcase
+endmodule
+
+module vending(input clk, rst, nickel, dime, output reg open);
+  localparam S0=0, S5=1, S10=2, S15=3; reg [1:0] st;
+  always @(posedge clk) if (rst) begin st <= S0; open <= 0; end else case (st)
+    S0: begin open <= 0; if (nickel) st <= S5; else if (dime) st <= S10; end
+    S5: if (nickel) st <= S10; else if (dime) st <= S15;
+    S10: if (nickel | dime) st <= S15;
+    S15: begin open <= 1; st <= S0; end
+  endcase
+endmodule
+
+module data_register(input clk, rst_n, en, input [9:0] d, output reg [9:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) q <= d;
+endmodule
+
+module reloading(input clk, rst_n, input [7:0] n, output reg [7:0] c, output reg tick);
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin c <= 0; tick <= 0; end
+    else if (c == 0) begin c <= n; tick <= 1; end else begin c <= c - 1; tick <= 0; end
+endmodule
+
+module serial_in(input clk, rst_n, en, si, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) q <= {q[6:0], si};
+endmodule
+
+module universal_shift(input clk, rst_n, input [1:0] m, input l, r, input [3:0] d, output reg [3:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else case (m) 2'b01: q <= {r, q[3:1]}; 2'b10: q <= {q[2:0], l}; 2'b11: q <= d; default: q <= q; endcase
+endmodule
+
+module seconds(input clk, rst_n, en, output reg [5:0] s, output wrap);
+  assign wrap = en && (s == 6'd59);
+  always @(posedge clk or negedge rst_n) if (!rst_n) s <= 0; else if (wrap) s <= 0; else if (en) s <= s + 1;
+endmodule
+
+module counter_match(input clk, rst_n, en, input [7:0] t, output reg [7:0] q, output hit);
+  assign hit = (q == t);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else if (en) q <= q + 8'd1;
+endmodule
+
+module gray_register(input clk, rst_n, en, output reg [5:0] g);
+  reg [5:0] b; wire [5:0] n = b + 6'd1;
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin b <= 0; g <= 0; end else if (en) begin b <= n; g <= n ^ (n >> 1); end
+endmodule
+
+module sar5(input clk, rst_n, start, comp, output reg [4:0] dac, output reg busy);
+  reg [4:0] bitsel;
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin dac <= 0; bitsel <= 0; busy <= 0; end
+    else if (!busy) begin if (start) begin dac <= 5'b10000; bitsel <= 5'b10000; busy <= 1; end end
+    else begin dac <= (comp ? dac : dac & ~bitsel) | (bitsel >> 1); bitsel <= bitsel >> 1; if (bitsel[0]) busy <= 0; end
+endmodule
+
+module parity(input clk, rst_n, valid, input [7:0] d, output reg [7:0] q, output reg p);
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin q <= 0; p <= 0; end else if (valid) begin q <= d; p <= ^d; end
+endmodule
+
+module maximum(input clk, rst_n, input [4:0] d, output reg [4:0] m);
+  always @(posedge clk or negedge rst_n) if (!rst_n) m <= 0; else if (d > m) m <= d;
+endmodule
+
+module steps(input clk, rst_n, input [2:0] step, output reg [7:0] q);
+  always @(posedge clk or negedge rst_n) if (!rst_n) q <= 0; else q <= q + step;
+endmodule
+
+module handshake(input clk, rst_n, iv, ir, input [6:0] d, output reg ov, output or_, output reg [6:0] q);
+  assign or_ = !ov || ir;
+  always @(posedge clk or negedge rst_n) if (!rst_n) begin ov <= 0; q <= 0; end else if (or_) begin ov <= iv; q <= d; end
+endmodule

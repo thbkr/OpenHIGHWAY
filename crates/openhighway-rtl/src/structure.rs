@@ -598,6 +598,7 @@ impl<'a> Collected<'a> {
             Statement::Choice {
                 condition,
                 branches,
+                ..
             } => {
                 if is_latch {
                     self.clocks.extend(names(condition));

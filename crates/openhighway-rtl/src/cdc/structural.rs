@@ -940,6 +940,7 @@ impl<'l, 't, 'a> Elaborator<'l, 't, 'a> {
             Statement::Choice {
                 condition,
                 branches,
+                ..
             } => {
                 let edges = context.value(state, condition).edges;
                 let reset = state
@@ -1177,6 +1178,7 @@ fn asked_first<'a>(
         Statement::Choice {
             condition,
             branches,
+            ..
         } => {
             let edges = context.value(&State::default(), condition).edges;
             let before = found.len();

@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use super::audits::Audits;
 use super::checklist::{Evidence, Proof};
 use super::files::{Flow, RESOLVED};
-use super::readiness::Checklist;
+use super::readiness::{Checklist, Status};
 use crate::RtlOptions;
 use crate::lec::{rtl_digest, saved_lec};
 use crate::results::{netlists, newest};
@@ -100,7 +100,11 @@ impl Subject {
         let audits = Audits::run(workspace, &self.project);
         let mut checks = evidence.checks();
         checks.extend(audits.checks());
-        checks.extend(self.analog_integration(workspace, layout));
+        let integration = self.analog_integration(workspace, layout);
+        // The digital checks may all have passed, so this is told before anything else.
+        let caveat = integration.iter().find(|c| c.status != Status::Pass);
+        warnings.splice(0..0, caveat.map(|check| check.detail.clone()));
+        checks.extend(integration);
         let checklist = Checklist::new(&self.workspace_root, &self.project.pdk, checks);
         self.warn(&evidence, &checklist, warnings);
         Assessment {

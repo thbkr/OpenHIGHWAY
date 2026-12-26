@@ -75,7 +75,7 @@ pub(crate) fn problem(
     // Without a margin: most designs of nearly this size have enough room, and a floorplan that fails after
     // all does so within seconds, and says what to do.
     let limit = smallest * utilization / 100.0;
-    let gates = Structure::new(files).gates(top, parameters, limit as u64)?;
+    let gates = Structure::new(files).gates(top, parameters, &[], limit as u64)?;
     // Without any, it is not a design yet.
     if gates == 0 {
         return None;

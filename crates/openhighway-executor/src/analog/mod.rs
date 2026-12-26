@@ -24,6 +24,7 @@ mod verify;
 mod views;
 
 pub(crate) use jobs::AnalogJobs;
+pub(crate) use package::is_packaged;
 #[cfg(test)]
 pub(crate) use saved::Saved;
 pub(crate) use saved::{AnalogSignoff, LayoutCheck, analog_signoff};
