@@ -182,6 +182,7 @@ fn check_of<'a>(command: &'a str, file: &'a str, options: &[&'a str]) -> Vec<&'a
         "digital power" => &["--activity", "w.vcd"],
         "inspect" => &["1", "2"],
         "layout3d" => &["--out", "view.png"],
+        "diff" => &["run-1", "run-2"],
         _ => &[],
     };
     let command: Vec<&str> = command.split(' ').collect();
@@ -189,7 +190,7 @@ fn check_of<'a>(command: &'a str, file: &'a str, options: &[&'a str]) -> Vec<&'a
 }
 
 /// All commands with `--json`. The first argument of each one is a file.
-const JSON_COMMANDS: [&str; 26] = [
+const JSON_COMMANDS: [&str; 28] = [
     "run",
     "sweep",
     "sim",
@@ -216,6 +217,8 @@ const JSON_COMMANDS: [&str; 26] = [
     "layout3d",
     "via-pillars",
     "waves",
+    "path-schematic",
+    "diff",
 ];
 
 /// What a command prints, which has to be JSON as a whole, and nothing else.
@@ -292,6 +295,127 @@ fn signoff_without_results_answers_in_json() {
         assert_eq!(text(&output.stdout), "", "{command}");
         assert_eq!(errors(&output), format!("error: {error}\n"), "{command}");
     }
+}
+
+/// Writes two runs with their history and the report of the last one.
+fn with_runs(name: &str) -> Project {
+    let project = Project::new(name, json!({ "kind": "local" }));
+    let run = |id: &str, hour: u32, wns: f64, period: f64| {
+        json!({
+            "run_id": id, "label": format!("Run {id}"), "project_id": "p", "backend_id": "orfs",
+            "pdk": "sky130hd", "started_at": format!("2026-01-01T0{hour}:00:00Z"),
+            "finished_at": null, "duration_secs": null, "succeeded": true,
+            "metrics": {
+                "digital": {
+                    "die_area_um2": 1000.0, "core_area_um2": null, "utilization_pct": null,
+                    "instance_count": null, "total_wirelength_um": null, "wns_ns": wns,
+                    "tns_ns": null, "hold_wns_ns": null, "fmax_mhz": null, "total_power_mw": null,
+                    "drc_violations": null, "lvs_errors": null, "antenna_violations": null,
+                },
+                "analog_corners": [], "extra": {},
+            },
+            "config_snapshot": { "clock_period_ns": period }, "sources_fingerprint": id,
+            "floorplan_snapshot": { "macro_placements": [], "io_pin_groups": [] },
+        })
+    };
+    let runs = json!([run("run-1", 1, -0.1, 5.0), run("run-2", 2, -0.3, 4.0)]);
+    let reports = ".openhighway-work/p/reports/sky130hd/top/base";
+    std::fs::create_dir_all(project.0.join(reports)).unwrap();
+    project.write(".openhighway-work/p/runs.json", &runs.to_string());
+    let timing = include_str!("../../../crates/openhighway-reports/src/fixtures/orfs_timing.rpt");
+    project.write(&format!("{reports}/6_openhighway_timing.rpt"), timing);
+    project
+}
+
+#[test]
+fn critical_paths_are_shown_cell_by_cell() {
+    let project = with_runs("path-schematic");
+    let run = |options: &[&str]| {
+        let arguments = [&["path-schematic", "p.ohw"], options].concat();
+        project.command(&arguments).output().unwrap()
+    };
+    let output = run(&["--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let answer = json_of(&output);
+    let paths = answer["paths"].as_array().unwrap();
+    let ids: Vec<_> = paths
+        .iter()
+        .map(|path| path["path_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, ["setup-1", "setup-2", "setup-3", "hold-1", "hold-2"]);
+    assert_eq!(paths[0]["nodes"][0]["symbol"], "dff");
+    let output = run(&["--json", "--max-paths", "1", "--run-id", "run-2"]);
+    let answer = json_of(&output);
+    assert_eq!(
+        (&answer["run_id"], answer["paths"].as_array().unwrap().len()),
+        (&json!("run-2"), 1)
+    );
+
+    let output = run(&[]);
+    let shown = text(&output.stdout);
+    assert!(shown.starts_with("setup-1: slack "), "{shown}");
+    assert!(shown.contains("Arrival  Share  Name"), "{shown}");
+
+    let output = run(&["--json", "--run-id", "run-3"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = "not found: run 'run-3'. The last runs are run-2 (Run run-2), run-1 (Run run-1)";
+    assert_eq!(json_of(&output), json!({ "error": error }));
+    let output = run(&["--run-id", "run-3"]);
+    assert_eq!(
+        (output.status.code(), errors(&output)),
+        (Some(1), format!("error: {error}\n"))
+    );
+}
+
+#[test]
+fn two_runs_are_compared() {
+    let project = with_runs("diff");
+    let run = |arguments: &[&str]| {
+        let arguments = [&["diff", "p.ohw"], arguments].concat();
+        project.command(&arguments).output().unwrap()
+    };
+    let output = run(&["run-1", "run-2", "--json"]);
+    assert_eq!(output.status.code(), Some(0));
+    let answer = json_of(&output);
+    assert_eq!(
+        (&answer["base_run_id"], &answer["compare_label"]),
+        (&json!("run-1"), &json!("Run run-2"))
+    );
+    assert_eq!(answer["digital_metrics"][0]["key"], "wns_ns");
+    assert_eq!(answer["digital_metrics"][0]["delta"], -0.2);
+    assert_eq!(answer["digital_metrics"][0]["verdict"], "regressed");
+    let period = json!({
+        "section": "config", "key": "clock_period_ns", "base_value": "5", "compare_value": "4",
+    });
+    assert_eq!(answer["config_diffs"], json!([period]));
+    assert!(
+        answer["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("the base run"),
+        "{answer}"
+    );
+
+    let output = run(&["run-1", "run-2"]);
+    assert_eq!(
+        (output.status.code(), errors(&output)),
+        (Some(0), String::new())
+    );
+    let shown = text(&output.stdout);
+    for expected in [
+        "Run run-1 (run-1)",
+        "Setup WNS",
+        "regressed",
+        "clock_period_ns: 5 -> 4",
+        "Note: ",
+    ] {
+        assert!(shown.contains(expected), "{expected}: {shown}");
+    }
+
+    let output = run(&["run-1", "nope", "--json"]);
+    assert_eq!(output.status.code(), Some(1));
+    let error = "not found: run 'nope'. The last runs are run-2 (Run run-2), run-1 (Run run-1)";
+    assert_eq!(json_of(&output), json!({ "error": error }));
 }
 
 #[test]

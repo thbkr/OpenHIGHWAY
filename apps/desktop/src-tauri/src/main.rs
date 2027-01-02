@@ -40,6 +40,7 @@ mod v090;
 mod v092;
 mod v100;
 mod v110;
+mod v120;
 mod window_state;
 mod windows;
 mod workspace;
@@ -454,6 +455,9 @@ fn main() {
             v110::pick_layout_3d,
             v110::analyze_via_pillars,
             v110::save_layout_3d_png,
+            v120::get_path_schematics,
+            v120::get_module_schematic,
+            v120::diff_runs,
             quit::confirm_app_quit,
             windows::open_detached_window,
             windows::list_detached_windows,

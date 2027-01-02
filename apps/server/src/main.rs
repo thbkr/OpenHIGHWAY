@@ -51,6 +51,7 @@ mod v080;
 mod v090;
 mod v092;
 mod v110;
+mod v120;
 mod workspace;
 
 struct AppState {
@@ -199,6 +200,7 @@ fn router(state: Arc<AppState>) -> Router {
         .merge(v070::routes())
         .merge(v080::routes())
         .merge(v110::routes())
+        .merge(v120::routes())
         .layer(middleware::map_response(rejections_as_json))
         .layer(cors)
         .layer(middleware::from_fn(reject_foreign_origins))

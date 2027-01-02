@@ -90,7 +90,7 @@ async fn recent_projects(State(state): Shared) -> Response {
     with_projects(state, |p| Ok(p.recent())).await
 }
 
-async fn list_runs(State(state): Shared, Path(project_id): Path<String>) -> Response {
+pub(crate) async fn list_runs(State(state): Shared, Path(project_id): Path<String>) -> Response {
     with_projects(state, move |p| load_runs(&p.workspace_root(), &project_id)).await
 }
 

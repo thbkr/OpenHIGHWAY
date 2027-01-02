@@ -2371,3 +2371,115 @@ async fn auto_tuners_are_streamed_and_listed() {
     assert_eq!(status, StatusCode::BAD_REQUEST, "{reply}");
     std::fs::remove_dir_all(root).unwrap();
 }
+
+/// Two runs of a small design. Its results are still in place.
+#[tokio::test]
+async fn schematics_and_run_diffs_are_served() {
+    let root = std::env::temp_dir().join(format!("openhighway-server-v120-{}", std::process::id()));
+    let work = root.join(".openhighway-work/p1");
+    let (reports, results) = ["reports", "results"]
+        .map(|dir| work.join(dir).join("sky130hd/top/base"))
+        .into();
+    for dir in [&reports, &results] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let timing = include_str!("../../../crates/openhighway-reports/src/fixtures/orfs_timing.rpt");
+    std::fs::write(reports.join("6_openhighway_timing.rpt"), timing).unwrap();
+    let netlist = "module top (a, y);\n  input a;\n  output y;\n  wire n;\n  inv_1 u1 (.A(a), .Y(n));\n  \
+        buf_1 u2 (.A(n), .X(y));\nendmodule\n";
+    std::fs::write(results.join("1_synth.v"), netlist).unwrap();
+    let run = |id: &str, hour: u32, wns: f64| {
+        let metrics = json!({ "digital": {
+            "die_area_um2": 100.0, "core_area_um2": null, "utilization_pct": null, "instance_count": null,
+            "total_wirelength_um": null, "wns_ns": wns, "tns_ns": null, "hold_wns_ns": null, "fmax_mhz": null,
+            "total_power_mw": null, "drc_violations": null, "lvs_errors": null, "antenna_violations": null,
+        }, "analog_corners": [], "extra": {} });
+        json!({
+            "run_id": id, "label": id, "project_id": "p1", "backend_id": "orfs", "pdk": "sky130hd",
+            "started_at": format!("2026-01-01T0{hour}:00:00Z"), "finished_at": null, "duration_secs": null,
+            "succeeded": true, "metrics": metrics,
+        })
+    };
+    let runs = json!([run("run-1", 1, 0.1), run("run-2", 2, 0.2)]);
+    std::fs::write(work.join("runs.json"), runs.to_string()).unwrap();
+    let app = app_in(root.clone(), []);
+
+    let paths = "/api/reports/path-schematics";
+    let (status, reply) = post_json(&app, paths, json!({ "project_id": "p1" })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["stage"], "finish");
+    assert_eq!(reply["paths"][0]["path_id"], "setup-1");
+    assert_eq!(reply["paths"][0]["nodes"][0]["symbol"], "dff");
+    let req = json!({ "project_id": "p1", "run_id": "run-2", "max_paths": 1 });
+    let (status, reply) = post_json(&app, paths, req).await;
+    assert_eq!(
+        (status, &reply["run_id"]),
+        (StatusCode::OK, &json!("run-2"))
+    );
+    assert_eq!(reply["paths"].as_array().unwrap().len(), 1);
+    let (status, reply) = post_json(&app, paths, json!({ "project_id": "new" })).await;
+    assert_eq!(
+        (status, &reply["paths"]),
+        (StatusCode::OK, &json!([])),
+        "{reply}"
+    );
+
+    let module = "/api/reports/module-schematic";
+    let (status, reply) = post_json(&app, module, json!({ "project_id": "p1" })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(
+        (&reply["module_name"], &reply["total_cells"]),
+        (&json!("top"), &json!(2))
+    );
+    assert_eq!(reply["edges"].as_array().unwrap().len(), 3);
+
+    let diff = "/api/runs/diff";
+    let compare =
+        |id: &str| json!({ "project_id": "p1", "base_run_id": "run-1", "compare_run_id": id });
+    let (status, reply) = post_json(&app, diff, compare("run-2")).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    assert_eq!(reply["digital_metrics"][0]["verdict"], "improved");
+    assert_eq!(reply["digital_metrics"][0]["delta"], 0.1);
+
+    // --- What does not exist or is not complete
+    for (path, req, expected) in [
+        (
+            paths,
+            json!({ "project_id": "p1", "run_id": "run-3" }),
+            "run-3",
+        ),
+        (
+            module,
+            json!({ "project_id": "p1", "module_name": "alu" }),
+            "alu",
+        ),
+        (diff, compare("run-3"), "The last runs are run-2"),
+    ] {
+        let (status, reply) = post_json(&app, path, req).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{path}: {reply}");
+        assert!(
+            reply["error"].as_str().unwrap().contains(expected),
+            "{path}: {reply}"
+        );
+    }
+    for path in [paths, module, diff] {
+        let (status, _) = post_json(&app, path, json!({})).await;
+        assert!(status.is_client_error(), "{path}: {status}");
+    }
+
+    // The history of a project with this name is at the same address.
+    let history = json!([run("run-7", 7, 0.0)]);
+    std::fs::create_dir_all(root.join(".openhighway-work/diff")).unwrap();
+    std::fs::write(
+        root.join(".openhighway-work/diff/runs.json"),
+        history.to_string(),
+    )
+    .unwrap();
+    let (status, runs) = call(&app, "GET", diff, None).await;
+    assert_eq!(
+        (status, &runs[0]["run_id"]),
+        (StatusCode::OK, &json!("run-7")),
+        "{runs}"
+    );
+    std::fs::remove_dir_all(root).unwrap();
+}
