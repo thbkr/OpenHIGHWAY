@@ -23,6 +23,17 @@ export function violationTarget(marker: SignoffOverlayMarker, die: Bounds): Targ
   return { marker, roi: around([(x + u) / 2, (y + v) / 2], 15, die) };
 }
 
+/** A cell from the schematic, as a target of the 3D view. */
+export function cellMarker({ name, bounds }: { name: string; bounds: Bounds }): SignoffOverlayMarker {
+  return { id: "cell:" + name, kind: "macro_boundary", label: name, details: null, bounds_um: bounds, severity: "info" };
+}
+
+/** Like violationTarget, but a large macro stays in view as a whole. */
+export function cellTarget(marker: SignoffOverlayMarker, die: Bounds): Target {
+  const [x, y, u, v] = marker.bounds_um;
+  return { marker, roi: around([(x + u) / 2, (y + v) / 2], Math.max(15, .75 * (u - x), .75 * (v - y)), die) };
+}
+
 export function layerHint(marker: SignoffOverlayMarker, layers: StackLayer3d[]) {
   const names = new Map(layers.map(l => [l.name.toLowerCase(), l.name]));
   const words = [marker.rule, marker.label, marker.details].join(" ").toLowerCase().match(/[a-z]+\d*/g) ?? [];

@@ -34,6 +34,8 @@ import type {
   HardwareProfile,
   LayoutInfo, LayoutStackInfo, Viewport3dRequest, Pick3dRequest, Pick3dResponse,
   ViaPillarRequest, ViaPillarResponse, SaveLayout3dPngResponse,
+  PathSchematicsRequest, PathSchematicsResponse, ModuleSchematicRequest, ModuleSchematicResponse,
+  RunDiffRequest, RunDiffResponse,
   ProjectManifest,
   ViewportRequest,
   WaveformArtifact, WaveformInfo, WaveformQueryRequest, WaveformQueryResponse,
@@ -72,6 +74,10 @@ export interface OpenHighwayClient extends WorkspaceClient {
   getRunLogs(projectId: string, runId: string): Promise<LogLine[]>;
   inspectTestbenches(req: InspectTestbenchesRequest): Promise<InspectTestbenchesResponse>;
   getNetlistSummary(projectId: string): Promise<NetlistSummary>;
+  getPathSchematics(req: PathSchematicsRequest): Promise<PathSchematicsResponse>;
+  /** Gates and nets of one module in the latest synthesized netlist. */
+  getModuleSchematic(req: ModuleSchematicRequest): Promise<ModuleSchematicResponse>;
+  diffRuns(req: RunDiffRequest): Promise<RunDiffResponse>;
   extractOdbDef(req: ExtractOdbDefRequest): Promise<ExtractOdbDefResponse>;
   runMixedSignalCosim(req: MixedSignalCosimRequest): Promise<MixedSignalCosimResult>;
   cancelMixedSignalCosim(projectId: string): Promise<CancelLvsResponse>;
@@ -315,6 +321,15 @@ class TauriTransport implements OpenHighwayClient {
   }
   getNetlistSummary(projectId: string) {
     return invoke<NetlistSummary>("get_netlist_summary", { projectId });
+  }
+  getPathSchematics(req: PathSchematicsRequest) {
+    return invoke<PathSchematicsResponse>("get_path_schematics", { req });
+  }
+  getModuleSchematic(req: ModuleSchematicRequest) {
+    return invoke<ModuleSchematicResponse>("get_module_schematic", { req });
+  }
+  diffRuns(req: RunDiffRequest) {
+    return invoke<RunDiffResponse>("diff_runs", { req });
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return invoke<ExtractOdbDefResponse>("extract_odb_def", { req });
@@ -731,6 +746,15 @@ export class HttpTransport implements OpenHighwayClient {
   }
   getNetlistSummary(projectId: string) {
     return this.json<NetlistSummary>(`/api/project/${encodeURIComponent(projectId)}/netlist`);
+  }
+  getPathSchematics(req: PathSchematicsRequest) {
+    return this.json<PathSchematicsResponse>("/api/reports/path-schematics", "POST", req);
+  }
+  getModuleSchematic(req: ModuleSchematicRequest) {
+    return this.json<ModuleSchematicResponse>("/api/reports/module-schematic", "POST", req);
+  }
+  diffRuns(req: RunDiffRequest) {
+    return this.json<RunDiffResponse>("/api/runs/diff", "POST", req);
   }
   extractOdbDef(req: ExtractOdbDefRequest) {
     return this.json<ExtractOdbDefResponse>("/api/viz/extract-odb", "POST", req);

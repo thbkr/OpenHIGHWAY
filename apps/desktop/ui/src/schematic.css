@@ -1,0 +1,120 @@
+.netlist-inspector { display: grid; grid-template-columns: minmax(0,1fr); grid-template-rows: auto minmax(0,1fr); height: 100%; min-height: 0; container-type: inline-size }
+.netlist-views { gap: 6px; flex-wrap: wrap }
+.netlist-views small { overflow-wrap: anywhere }
+.schematic button[aria-pressed=true], .netlist-views [aria-pressed=true] { border-color: var(--accent); background: #2c2843; color: #c7baff }
+.schematic {
+  display: grid;
+  min-height: 0;
+  overflow: auto;
+  font-size: 12px;
+  grid-template: minmax(250px,1fr) / clamp(200px,22%,270px) minmax(0,1fr) clamp(215px,22%,280px);
+}
+.schematic > .layout-message, .schematic > .empty { align-self: center; min-width: 0 }
+.schematic.module { grid-template: auto auto minmax(250px,1fr) / minmax(0,1fr) clamp(215px,24%,300px) }
+.schematic.module > .schematic-form, .schematic.module > .pdk-notice { grid-column: 1 / -1 }
+.schematic.module > :is(.schematic-canvas,.layout-message,.empty) { grid-row: 3; grid-column: 1 }
+.schematic.module > .schematic-inspector { grid-row: 3; grid-column: 2 }
+.schematic-form { flex-wrap: wrap; gap: 6px 8px }
+.schematic-form label { display: flex; align-items: center; gap: 6px; min-width: 0 }
+.schematic-form :is(select,input) { padding: 5px 7px; font: 12px var(--mono) }
+.schematic-form select { max-width: 210px; text-overflow: ellipsis }
+.schematic-form input { flex: 0 1 210px }
+
+.schematic-list, .schematic-inspector { background: #161920; overflow: auto; min-width: 0; min-height: 0; overflow-wrap: anywhere }
+.schematic-list { border-right: 1px solid var(--line); padding: 8px }
+.schematic-list > small { display: block; margin: 0 2px 8px; line-height: 1.45 }
+.schematic-list-head { display: flex; align-items: center; gap: 8px; margin: 0 2px 8px }
+.schematic-list-head button, .layout-message p button {
+  margin-left: auto; padding: 4px 7px; font-size: 11.5px; border: 1px solid #373b4a; border-radius: 4px
+}
+.layout-message p button { margin: 0 auto }
+.schematic-list .lucide, .schematic-form .lucide, .schematic-tools .lucide { width: 13px; height: 13px }
+.schematic-list [role=group] { display: grid; gap: 5px }
+.schematic-list [role=group] button {
+  display: grid; grid-template-columns: auto auto 1fr; gap: 3px 7px; align-items: center; padding: 7px 8px;
+  border: 1px solid #2f3442; border-radius: 6px; text-align: left; white-space: normal; font-weight: 450
+}
+.schematic-list [role=group] code { text-align: right }
+.path-kind { text-transform: capitalize; font-size: 11px; font-weight: 600; padding: 1px 6px; border-radius: 8px; background: color-mix(in srgb, currentColor 13%, transparent) }
+.path-ends { grid-column: 1 / -1; font: 11.5px/1.4 var(--mono); color: #cfd6e6 }
+.schematic-list [role=group] small { grid-column: 1 / -1; font-size: 11px }
+
+.schematic-canvas { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: #0e1118 }
+.schematic-tools { flex: none; display: flex; align-items: center; flex-wrap: wrap; gap: 5px 12px; min-height: 38px; padding-block: 5px }
+.schematic-tools strong { overflow-wrap: anywhere }
+.schematic-tools label { display: flex; align-items: center; gap: 5px; cursor: pointer }
+.schematic-tools .zoom-controls { display: flex; align-items: center; gap: 5px }
+.schematic-tools code { min-width: 4ch; text-align: right }
+.schematic-canvas > svg { flex: 1; width: 100%; min-height: 0; cursor: grab; touch-action: none; user-select: none }
+.schematic-canvas > svg:active { cursor: grabbing }
+
+.schematic-inspector { border-left: 1px solid var(--line); padding: 12px }
+.schematic-inspector h3 { margin-bottom: 8px }
+.schematic-inspector h3 button { font-size: 11.5px; padding: 3px 7px; border: 1px solid #373b4a; border-radius: 4px }
+.schematic-inspector > :is(strong,small) { display: block; margin-bottom: 5px; line-height: 1.45 }
+.schematic-inspector > strong { font: 600 12.5px/1.4 var(--mono) }
+.schematic-inspector .digital-badge { text-transform: none; margin-bottom: 4px }
+.schematic-probes { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px; margin: 8px 0 12px }
+.schematic-probes button { padding: 6px 4px; font-size: 11.5px; border: 1px solid #494563; border-radius: 5px; color: #c9beff; background: #252136; white-space: normal }
+.schematic-inspector dl { margin: 0 }
+.schematic-inspector dl > div { display: flex; justify-content: space-between; gap: 10px; padding: 5px 0; border-top: 1px solid var(--line) }
+.schematic-inspector dt { color: var(--muted); flex: none; max-width: 60% }
+.schematic-inspector dd { margin: 0; min-width: 0; text-align: right; font: 11.5px/1.5 var(--mono) }
+.schematic-inspector .connections dd { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 4px }
+.schematic-inspector .connections button { white-space: normal; text-align: right; color: #a9c8ff; text-decoration: underline; text-decoration-color: #a9c8ff55; text-underline-offset: 2px }
+
+/* The drawing. Lengths are in units of the sheet. */
+.schematic-canvas text { font: 11.5px var(--mono); fill: #aeb8cc; text-anchor: middle }
+.schematic-canvas .wire { fill: none; stroke: #5f7397; stroke-width: 1.2; vector-effect: non-scaling-stroke }
+.stage-node { cursor: pointer; outline: none; color: #b9c9ea }
+.stage-node .hit { fill: transparent; stroke: transparent }
+.stage-node:hover .hit { fill: #ffffff08 }
+.stage-node:focus-visible .hit { stroke: var(--accent); stroke-width: 1.5; stroke-dasharray: 4 3 }
+.stage-node[aria-pressed=true] .hit { fill: #aa96ff1c; stroke: var(--accent); stroke-width: 1.5 }
+.gate :is(.body,.line,.pin) { stroke: currentColor; stroke-width: 1.5; fill: none; stroke-linejoin: round }
+.gate .body { fill: #1b2230 }
+.gate .pin { stroke: #55658a; stroke-width: 1.2 }
+.gate .pin.active { stroke: #7e9bd6; stroke-width: 1.6 }
+.gate text { font: 600 9px Inter, sans-serif; text-anchor: start; fill: currentColor }
+.gate text[text-anchor=end] { text-anchor: end }
+.gate-dff, .gate-latch { color: #62d4e3 }
+.gate-buf, .gate-inv { color: #86b2ff }
+.gate-macro { color: #c0adff }
+.gate-port_in, .gate-port_out { color: #5bd6a7 }
+.stage-node .name { fill: #e4e8f3; font-size: 12px }
+.stage-node .cell { fill: #98a4bc; font-size: 11px }
+.stage-node .delay { fill: #f1f3fa; font-weight: 700; font-size: 13.5px }
+.stage-node .percent { text-anchor: start; font-size: 10.5px }
+.stage-node .track { fill: #2a3143 }
+.stage-node .share { fill: #7d8fb5 }
+.bottleneck.red { color: var(--red) }
+.bottleneck.amber { color: var(--amber) }
+.bottleneck .gate { color: inherit }
+.bottleneck .hit { fill: color-mix(in srgb, currentColor 10%, transparent); stroke: currentColor; stroke-width: 1.3 }
+.bottleneck:hover .hit { fill: color-mix(in srgb, currentColor 16%, transparent) }
+.bottleneck .delay, .bottleneck .share { fill: currentColor }
+.tag rect { fill: currentColor }
+.tag text { fill: #1a0e12; font: 700 11.5px Inter, sans-serif }
+.path-net .net-name { fill: #9fc0f5 }
+.path-net .net-delay { font-size: 10.5px }
+.fanout rect { fill: #222a3a; stroke: #3a465e }
+.fanout text { font-size: 10px }
+.fanout.high rect { stroke: var(--amber) }
+.fanout.high text { fill: var(--amber) }
+.module-net circle { fill: #5f7397 }
+.module-net .reach { fill: none; stroke: transparent; stroke-width: 8; pointer-events: stroke }
+.module-net.clock .wire { stroke: #4c5a52; stroke-dasharray: 4 3 }
+.module-net.clock circle { fill: #4c5a52 }
+.module-net:hover .wire { stroke: #c6d8ff }
+.module-net.linked .wire { stroke: var(--accent); stroke-width: 2 }
+.module-net.linked circle { fill: var(--accent) }
+.schematic-canvas > svg[data-detail=low] :is(.cell,.net-delay,.arrival,.percent,.fanout) { visibility: hidden }
+
+@container (width < 900px) {
+  .schematic { grid-template: minmax(300px,1fr) minmax(190px,auto) / minmax(0,1fr) minmax(0,1fr) }
+  .schematic > :is(.schematic-canvas,.layout-message,.empty) { grid-row: 1; grid-column: 1 / -1 }
+  .schematic-list { border-right: 0; border-top: 1px solid var(--line); max-height: 300px }
+  .schematic-inspector { border-top: 1px solid var(--line); max-height: 300px }
+  .schematic.module { grid-template: auto auto minmax(300px,1fr) auto / minmax(0,1fr) }
+  .schematic.module > .schematic-inspector { grid-row: 4; grid-column: 1; border-left: 0 }
+}

@@ -1,20 +1,23 @@
 import { useLayoutEffect, useState, type RefObject } from "react";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
-import { violationTarget, type Bounds, type Target } from "./layout3dCamera";
+import { cellTarget, violationTarget, type Bounds, type Target } from "./layout3dCamera";
 import "./layout3d.css";
 
 type Mode = "2D" | "Split" | "3D";
+const roomy = (node: HTMLElement) => matchMedia("(min-width: 1040px)").matches && node.clientWidth >= 740;
 
-export function useLayoutMode(host: RefObject<HTMLDivElement | null>, die: Bounds, viewport: () => Bounds | undefined) {
-  const [mode, change] = useState<Mode>("2D");
+/** With a cell, the viewer opens in 3D right there. */
+export function useLayoutMode(host: RefObject<HTMLDivElement | null>, die: Bounds, viewport: () => Bounds | undefined, cell?: SignoffOverlayMarker) {
+  const [mode, change] = useState<Mode>(cell ? "3D" : "2D");
   const [wide, allowSplit] = useState(false);
-  const [target, aim] = useState<Target>({});
+  const [target, aim] = useState<Target>(() => cell ? cellTarget(cell, die) : {});
   useLayoutEffect(() => {
     const node = host.current!;
+    if (cell && roomy(node)) change("Split");
     const media = matchMedia("(min-width: 1040px)");
     const check = () => {
       if (!node.clientWidth) return;
-      const available = media.matches && node.clientWidth >= 740;
+      const available = roomy(node);
       allowSplit(available);
       if (!available) change(old => old === "Split" ? "3D" : old);
     };
@@ -24,8 +27,8 @@ export function useLayoutMode(host: RefObject<HTMLDivElement | null>, die: Bound
     check();
     return () => { observer.disconnect(); media.removeEventListener("change", check); };
   }, [host]);
-  function jump(marker: SignoffOverlayMarker) {
-    aim(violationTarget(marker, die));
+  function jump(marker: SignoffOverlayMarker, isCell = false) {
+    aim((isCell ? cellTarget : violationTarget)(marker, die));
     change(wide ? "Split" : "3D");
   }
   function sync(next: Mode) {

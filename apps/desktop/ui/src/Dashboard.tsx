@@ -9,6 +9,7 @@ import { TrrReport } from "./TrrReport";
 import { useOverlays } from "./LayoutSignoff";
 import { timingMarker } from "./signoffCanvas";
 import type { SignoffOverlayMarker } from "./contracts/protocol";
+import type { PathTarget } from "./schematicModel";
 import { measurementUnits, power as formatPower } from "./engineering";
 import { clockWarning, runOutcome, runTarget, sameTarget } from "./flowHistory";
 import { Badge, DigitalTable } from "./DigitalTable";
@@ -19,7 +20,7 @@ import { CosimSummary } from "./CosimSummary";
 import { viewTag } from "./signoffModel";
 import { DeviceInspector } from "./DeviceInspector";
 import { LvsPanel, type Verification } from "./Verification";
-import { useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import {
   Activity,
   Box,
@@ -38,6 +39,8 @@ import {
 import type { DesignReport, DigitalMetrics, MixedSignalCosimResult, RunMetrics, RunRecord } from "./contracts/protocol";
 import type { OpenHighwayClient } from "./transport/client";
 import { LayoutPreview } from "./Layout";
+
+const RunDiffPanel = lazy(async () => ({ default: (await import("./RunDiffPanel")).RunDiffPanel }));
 
 function fmt(value?: number | null, decimals = 2, signed = false) {
   if (value == null) return "—";
@@ -283,7 +286,7 @@ function EcoPanel({ run }: { run?: RunRecord }) {
 
 export function Dashboard({
   synthReady, gdsReady, signoffRequest, update, restore, outdated, sources, run, runDisabled,
-  physical, jump, generate, probe, cosim, cosimOutdated, openCosim, unclocked,
+  physical, jump, generate, probe, openSchematic, cosim, cosimOutdated, openCosim, unclocked,
   lvs, lvsEnabled, lvsProgress,
   client,
   open,
@@ -291,13 +294,14 @@ export function Dashboard({
   documentId,
   project, locked, lec, lecOutdated, powerPanel, progress, command, openReport,
   reportRevision, partial, audits: auditState, fingerprints,
-  runs, outcomes, activeRun,
+  runs, projectRuns, outcomes, activeRun,
   metrics,
   selected,
   selectRun,
   live,
 }: Pick<Verification, "lvs"> & DigitalProps & AuditProps & {
   probe: (marker: SignoffOverlayMarker) => void;
+  openSchematic: (path: PathTarget) => void;
   physical?: React.ReactNode;
   cosim?: MixedSignalCosimResult;
   cosimOutdated: boolean;
@@ -324,6 +328,8 @@ export function Dashboard({
   reportRevision: number;
   outcomes: Map<string, ReturnType<typeof runOutcome>>;
   runs: RunRecord[];
+  /** The runs of every backend. */
+  projectRuns: RunRecord[];
   metrics?: RunMetrics;
   selected?: RunRecord;
   activeRun?: RunRecord;
@@ -335,6 +341,7 @@ export function Dashboard({
   const [filter, setFilter] = useState("");
   const [sort, setSort] = useState("newest");
   const [pvt, setPvt] = useState(analog);
+  const [diffing, showDiff] = useState(false);
   const [details, showReport] = useState(false);
   const overview = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -361,7 +368,7 @@ export function Dashboard({
   const { whs, slew, cap } = timingOverview(metrics, source.missing || status ? undefined : sta);
   const index = runs.findIndex((r) => r.run_id === selected?.run_id);
   if (details && digital) return <ReportPanel client={client} projectId={projectId} source={source} run={index + 1}
-    probe={probe} revision={reportRevision} live={live} back={() => showReport(false)} />;
+    probe={probe} openSchematic={openSchematic} revision={reportRevision} live={live} back={() => showReport(false)} />;
   const audits = digital && <Audits audits={auditState} fingerprints={fingerprints} {...{ project, client, locked, jump, generate }} />;
   const select = (i: number) => selectRun(runs[i]?.run_id);
   const latest = selected === activeRun;
@@ -383,6 +390,9 @@ export function Dashboard({
   const synthesis = !analog && !documentId && hasSynthesis(data);
   const compact = synthesis && !runs.some(r => series.some(([key]) => r.metrics.digital?.[key] != null));
   const rows = comparisonRows(runs, filter, sort);
+  const diff = diffing && projectRuns.length > 1;
+  const diffToggle = (analog: boolean) => projectRuns.length > 1 && <button aria-pressed={diff} title="Compare two runs in detail"
+    onClick={() => showDiff(!analog || !diff)}>Run Diff</button>;
   function rowKey(e: React.KeyboardEvent<HTMLTableRowElement>, i: number) {
     const row = e.currentTarget;
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
@@ -505,18 +515,19 @@ export function Dashboard({
       <div className="panel comparison">
         <div className="panel-title">
           {analog ? (
-            <h3>PVT corner matrix</h3>
+            <><h3>PVT corner matrix</h3>{diffToggle(true)}</>
           ) : (
             <>
-              <button aria-pressed={!pvt} onClick={() => setPvt(false)}>
+              <button aria-pressed={!pvt && !diff} onClick={() => { showDiff(false); setPvt(false); }}>
                 Run comparison
               </button>
-              <button aria-pressed={pvt} onClick={() => setPvt(true)}>
+              <button aria-pressed={pvt && !diff} onClick={() => { showDiff(false); setPvt(true); }}>
                 PVT corners
               </button>
+              {diffToggle(false)}
             </>
           )}
-          {!pvt && !!runs.length && <>
+          {!pvt && !diff && !!runs.length && <>
             <input type="search" {...technicalInput} aria-label="Filter runs" placeholder="Filter runs…" value={filter}
               onChange={e => setFilter(e.target.value)} />
             <select aria-label="Sort runs" value={sort} onChange={e => setSort(e.target.value)}>
@@ -525,11 +536,13 @@ export function Dashboard({
             </select>
           </>}
           <small className="push">
-            {projectName} · {count} {pvt ? "corner" : "run"}
-            {count !== 1 && "s"}
+            {projectName} · {diff ? projectRuns.length : count} {pvt && !diff ? "corner" : "run"}
+            {(diff || count !== 1) && "s"}
           </small>
         </div>
-        {pvt && !analog ? <>
+        {diff ? <Suspense fallback={<p role="status" className="empty">Loading run diff…</p>}>
+          <RunDiffPanel client={client} projectId={projectId} backend={project.backend_id} runs={projectRuns} unitFor={unitFor} selected={live && !selected ? undefined : selected?.run_id} />
+        </Suspense> : pvt && !analog ? <>
           <h3>Multi-Corner STA · {source.runId ? "Run #" + (index + 1) : "Latest project artifacts"}</h3>
           {source.missing && <ReportNotice run={source.missing} />}
           {status && <p className="amber" role="status">{status} · Timing results may be partial.</p>}
@@ -639,11 +652,12 @@ function ReportNotice({ run }: { run: number }) {
   </p>;
 }
 
-function ReportPanel({ client, projectId, source, run, revision, live, back, probe }: {
+function ReportPanel({ client, projectId, source, run, revision, live, back, probe, openSchematic }: {
   source: ReturnType<typeof reportSource>;
   /** The number of the run under review, from 1. */
   run: number;
   probe: (marker: SignoffOverlayMarker) => void;
+  openSchematic: (path: PathTarget) => void;
   client: OpenHighwayClient;
   projectId: string;
   revision: number;
@@ -719,7 +733,7 @@ function ReportPanel({ client, projectId, source, run, revision, live, back, pro
         </div>
         {report.critical_paths.length ? <DigitalTable title="Critical Timing Paths"
           columns={["Rank", ...(hasCorners ? ["Corner"] : []), "Type", "Startpoint → Endpoint", "Slack (ns)",
-            "Arrival (ns)", "Required (ns)", "Logic levels"]}
+            "Arrival (ns)", "Required (ns)", "Logic levels", "Gates"]}
           onRowClick={i => { const marker = probes[i]; if (marker) probe(marker); }}
           rows={paths.map((p, i) => [
             "#" + p.rank, ...(hasCorners ? [p.corner || "—"] : []), <span className="path-type">{p.path_type}</span>,
@@ -727,6 +741,8 @@ function ReportPanel({ client, projectId, source, run, revision, live, back, pro
               : <code className="path-name" title="No matching layout marker">{p.startpoint} → {p.endpoint}</code>,
             <span className={p.slack_ns < 0 ? "red" : "green"}>{fmt(p.slack_ns, 3, true)}</span>,
             fmt(p.arrival_ns, 3), fmt(p.required_ns, 3), p.logic_levels,
+            <button className="schematic-link" aria-label={`Schematic of ${p.path_type} path #${p.rank}`} title="Show the gates of this path"
+              onClick={e => { e.stopPropagation(); openSchematic(p); }}>Schematic</button>,
           ])} /> : <p>No timing paths available.</p>}
       </section>
       {!source.runId && overlays.error && <small className="amber">Layout markers unavailable · {overlays.error}</small>}

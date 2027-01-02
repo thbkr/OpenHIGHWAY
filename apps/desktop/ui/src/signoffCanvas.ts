@@ -1,7 +1,7 @@
 import type { LayoutHeatmap, LayoutInspectHit, SignoffOverlayMarker, TimingPath } from "./contracts/protocol";
 
 type Bounds = SignoffOverlayMarker["bounds_um"];
-export type SignoffScene = { roiHighlight?: Bounds; markers: SignoffOverlayMarker[]; heatmap?: LayoutHeatmap; hit?: LayoutInspectHit };
+export type SignoffScene = { roiHighlight?: Bounds; cell?: { name: string; bounds: Bounds }; markers: SignoffOverlayMarker[]; heatmap?: LayoutHeatmap; hit?: LayoutInspectHit };
 
 export function timingMarker(path: TimingPath, markers: SignoffOverlayMarker[]) {
   // The contract has no shared path ID. Never use the list index, as unresolved paths can be omitted.
@@ -61,7 +61,7 @@ function legend(ctx: CanvasRenderingContext2D, map: LayoutHeatmap, width: number
 }
 
 export function drawSignoff(canvas: HTMLCanvasElement, width: number, height: number,
-  [left, bottom, right, top]: Bounds, { heatmap, markers, hit, roiHighlight }: SignoffScene) {
+  [left, bottom, right, top]: Bounds, { heatmap, markers, hit, roiHighlight, cell }: SignoffScene) {
   if (canvas.width !== width) canvas.width = width;
   if (canvas.height !== height) canvas.height = height;
   const ctx = canvas.getContext("2d")!;
@@ -119,6 +119,16 @@ export function drawSignoff(canvas: HTMLCanvasElement, width: number, height: nu
       ctx.fillStyle = "white";
       ctx.fillText(String(i + 1), x(u), y(v));
     }
+  }
+  if (cell) {
+    box(cell.bounds, "#fff46b");
+    const [a, , c, d] = cell.bounds;
+    const center = x((a + c) / 2), above = Math.min(y(d), y((cell.bounds[1] + d) / 2) - 4) - 12;
+    const label = Math.min(w, ctx.measureText(cell.name).width + 12);
+    ctx.fillStyle = "#0c1222e8";
+    ctx.fillRect(center - label / 2, above - 8, label, 16);
+    ctx.fillStyle = "#fff46b";
+    ctx.fillText(cell.name, center, above, label);
   }
   if (hit) box(hit.bounds_um, "#ffffff");
   if (roiHighlight) {

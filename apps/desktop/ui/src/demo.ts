@@ -94,7 +94,8 @@ export const runs: RunRecord[] = [
   [9.5, 43140, 51.1, 0.16, 0.09, 0, 107.1, 11.4, 0],
   [9, 42280, 52.6, -0.02, 0.03, -0.2, 110.9, 12.1, 1],
   [9, 41660, 55.3, 0.08, 0.12, 0, 112.1, 11.8, 0],
-  [8.5, 41900, 54.2, 0.27, 0.07, 0, 121.5, 12.6, 0],
+  // The last three runs differ only in their seeds, which gives the run diff a noise band.
+  [8, 41900, 54.2, 0.27, 0.07, 0, 129.4, 12.6, 0],
   [8, 40920, 57.8, 0.18, 0.14, 0, 127.9, 12.3, 0],
   [8, 40480, 58.4, 0.36, 0.11, 0, 130.9, 12.8, 0],
 ].map(
@@ -113,7 +114,7 @@ export const runs: RunRecord[] = [
     i,
   ) => ({
     run_id: String(i + 1).padStart(3, "0"),
-    label: period + " ns",
+    label: period + " ns" + (i > 6 ? " · seed " + (i - 6) : ""),
     project_id: projects[0].id,
     backend_id: "orfs",
     pdk: "sky130hd",
@@ -134,6 +135,7 @@ export const runs: RunRecord[] = [
         drc_violations,
         lvs_errors: 0,
         antenna_violations: 0,
+        total_wirelength_um: Math.round(44200 + 9 * (57 - utilization_pct) ** 2 - 1100 * wns_ns),
       },
       analog_corners: corners,
       extra: {},

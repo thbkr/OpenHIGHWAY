@@ -5,7 +5,7 @@ import { brokenProjectFile, fileKey, gone, matchesPath, useWorkspaceChanges } fr
 import { useAudits } from "./Audits";
 import { useDynamicPower } from "./useDynamicPower";
 import { type ExtraDraft, type NumberDrafts, numberError } from "./configMap";
-import { cleanSetup, signature, stalePower, staleProof, useOutdated } from "./runSnapshots";
+import { cleanSetup, reportSource, signature, stalePower, staleProof, useOutdated } from "./runSnapshots";
 import { friendlyError } from "./friendlyError";
 import { createBackendSwitcher } from "./backendSwitch";
 import { LastDigitalPackage, Packager, ProjectPath, type DigitalPackage } from "./PackageMacro";
@@ -58,6 +58,8 @@ import { projectReferences, remapProject } from "./projectRefs";
 import { RunGuard, SaveGuard, type Guard, type Unsaved } from "./SaveGuard";
 import { saveShortcut } from "./Modal";
 import { Layout, layoutDocument } from "./Layout";
+import type { PlacedCell } from "./SchematicCanvas";
+import type { PathTarget, SchematicView } from "./schematicModel";
 import { Slurm } from "./Slurm";
 import { TargetSettings, type ConfigurableTarget } from "./TargetSettings";
 import { Preflight } from "./Preflight";
@@ -304,6 +306,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
 }) {
   const first = initial.project;
   const [floorplanRequested, requestFloorplan] = useState(false);
+  const [netlistRequested, requestNetlist] = useState(false);
+  // Stays when a look at the layout opens another viewer.
+  const [schematic, showSchematic] = useState<SchematicView>({ tab: "summary" });
   const [signoffRequest, requestSignoff] = useState(0);
   const [packaging, showPackager] = useState(false);
   const [projectPath, bind] = useState(initial.path);
@@ -341,8 +346,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
   const [openedTarget, setOpenedTarget] = useState(first);
   const [allCheckpoints, setCheckpoints] = useState<StageCheckpoint[]>([]);
   const [checkpointError, setCheckpointError] = useState("");
-  const [{ artifact: manual, fallback, focus, peer }, setLayoutTarget] = useState<{
-    artifact?: string; fallback?: string; focus?: SignoffOverlayMarker; peer?: boolean;
+  const [{ artifact: manual, fallback, focus, cell, peer }, setLayoutTarget] = useState<{
+    artifact?: string; fallback?: string; focus?: SignoffOverlayMarker; cell?: PlacedCell; peer?: boolean;
   }>({
     artifact: detached === "layout" ? route?.doc : undefined,
   });
@@ -1065,6 +1070,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
         break;
       case "cosim": cosim.record(action.result); break;
       case "probe": probe(action.marker); break;
+      case "schematic": openSchematic(action.path); break;
       case "layout":
         // Update the viewer target without remounting the active editor and its undo stack.
         focusDynamic(undefined);
@@ -1176,12 +1182,30 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
     return () => { active = false; };
   }, [client, project.id, project.backend_id, opened, liveLayout, checkpointProgress, checkpointRevision]);
 
+  function probeDocument() {
+    const latest = layoutDocument(flow.latest?.metrics);
+    return historical ? documentId : latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
+  }
   function probe(marker: SignoffOverlayMarker) {
     if (detached) return link.send({ type: "probe", marker });
-    const latest = layoutDocument(flow.latest?.metrics);
-    const path = historical ? documentId : latest || checkpoint?.def_path || checkpoint?.gds_path || documentId || artifact;
+    const path = probeDocument();
     if (!path) return setProjectError("No physical layout is available for this marker.");
     viewArtifact(path, true, marker);
+  }
+  /** From the schematic, which shares its pane with the layout. */
+  function locate(cell: PlacedCell) {
+    const path = cell.document || probeDocument();
+    if (!path) return setProjectError("No physical layout is available for this cell.");
+    focusDynamic(undefined);
+    setLayoutTarget({ artifact: path, cell });
+    setLayoutRevision(n => n + 1);
+    setTab("Layout");
+  }
+  function openSchematic(path: PathTarget) {
+    if (detached) return link.send({ type: "schematic", path });
+    showSchematic(old => ({ ...old, tab: "path", path, stage: undefined }));
+    requestNetlist(true);
+    setTab("Layout");
   }
 
   function viewArtifact(path?: string, show = true, marker?: SignoffOverlayMarker) {
@@ -1258,6 +1282,8 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
     focusDynamic(undefined);
     setFocusField(undefined);
     requestFloorplan(false);
+    requestNetlist(false);
+    showSchematic({ tab: "summary" });
     requestSignoff(0);
     showPackager(false);
     setSynced(false);
@@ -1594,6 +1620,10 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
     metrics: layoutResult === documentId ? metrics : existing?.run.metrics,
     refresh: () => reloadCheckpoints(n => n + 1),
     runs: flow.runs,
+    schematic: {
+      source: reportSource(flow.runs, remote?.active && !remote.review ? undefined : flow.selected, remote?.active ?? !!flow.active),
+      revision: flow.latest?.run_id, probes: { jump, locate },
+    },
   };
   const disconnected = flow.disconnected && <div className="error disconnected" role="alert">
     Server disconnected — reconnecting…
@@ -1866,7 +1896,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
                 else guard("The equivalence check", start);
               }}
               progress={liveVerification ? displayLogs.at(-1)?.text : undefined}
-              probe={probe} jump={jump} generate={generate}
+              probe={probe} openSchematic={openSchematic} jump={jump} generate={generate}
               openReport={path => jump({ path, generated: true })}
               physical={(project.backend_id === "spice" || (project.domain === "mixed_signal" && signoff.pex)) && <Suspense fallback="Loading signoff…">
                 <AnalogSignoff signoffRequest={signoffRequest} client={client} project={project} update={applyEdit} locked={locked}
@@ -1883,7 +1913,7 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
               documentId={documentId}
               reportRevision={cleanRevision}
               cosim={cosim.result} cosimOutdated={freshness.cosim} unclocked={unclocked} openCosim={openCosim}
-              runs={flow.runs} outcomes={flow.outcomes} activeRun={flow.latest}
+              runs={flow.runs} projectRuns={flow.projectRuns} outcomes={flow.outcomes} activeRun={flow.latest}
               metrics={metrics}
               selected={remote?.active && !remote.review ? undefined : flow.selected}
               selectRun={selectRun}
@@ -1926,7 +1956,9 @@ function Workbench({ client, hw, backends, demo, initial, toManager, closePanel,
           </Pane>}
           {visited.current.has("Layout") && <Pane {...pane("Layout")}>
             <Layout {...layoutProps} openFloorplan={floorplanRequested ? () => requestFloorplan(false) : undefined}
-              view={{ projectId: project.id, overlayPdk, focus, synced, setSynced, dynamicFocus, dynamicMap, powerLayout: powerState.layout }}
+              openNetlist={netlistRequested ? () => requestNetlist(false) : undefined}
+              schematic={{ ...layoutProps.schematic, view: schematic, change: showSchematic }}
+              view={{ projectId: project.id, overlayPdk, focus, cell, synced, setSynced, dynamicFocus, dynamicMap, powerLayout: powerState.layout }}
               onDocument={doc => {
                 if (dynamicFocus?.path !== doc) focusDynamic(undefined);
                 setLayoutTarget({ artifact: doc });

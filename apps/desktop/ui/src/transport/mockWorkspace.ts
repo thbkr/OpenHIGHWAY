@@ -3,12 +3,15 @@ import { physicalLayout } from "../layoutFormats";
 import { runInputs, signature } from "../runSnapshots";
 import { simulationMetrics } from "./mockPhysical";
 import { inspectLef, validate } from "./mockFloorplan";
+import { compareRuns } from "./mockRunDiff";
+import { moduleSchematic, pathSchematics, timingReport, type RtlLookup } from "./mockSchematic";
 import type {
   FingerprintRequest, FingerprintResponse, DeepScanRequest, ExternalViewerStatus, FloorplanValidationRequest, GenerateSdcRequest, InspectMacroLefRequest,
   CreateProjectRequest, ExtractOdbDefRequest, InspectTestbenchesRequest, LogLine, NetlistSummary,
   DesignReport, ImportFilesRequest, ImportFilelistRequest, PreflightRequest, RtlScanRequest,
   BackendInfo, DoctorCheck, ExecutionTargetConfig, ExternalViewerKind, ExternalViewerLaunchOptions, ProjectFileEnvelope,
   ProjectManifest, ProjectTemplateInfo, RecentProjectEntry, RunRecord, StageCheckpoint, WorkspaceEntry,
+  ModuleSchematicRequest, ModuleSchematicResponse, PathSchematicsRequest, PathSchematicsResponse, RunDiffRequest, RunDiffResponse,
 } from "../contracts/protocol";
 import { corners, examples, projects, runs } from "../demo";
 import { ignored, inspect, parseFilelist, preflight, scan } from "./mockRtl";
@@ -52,7 +55,7 @@ function envelope(project: ProjectManifest) {
 export abstract class MockWorkspace implements WorkspaceClient {
   abstract listBackends(): Promise<BackendInfo[]>;
   private logs = new Map<string, LogLine[]>();
-  private tops = new Map<string, string>();
+  private opened = new Map<string, ProjectManifest>(projects.map(project => [project.id, project]));
   private entries = new Map<string, Entry>();
   protected shareFiles(other: MockWorkspace) {
     this.entries = other.entries;
@@ -416,7 +419,7 @@ END ram_pdn`);
     if (!/\.(ohw|json)$/i.test(path)) throw new Error("Choose an .ohw or .json project.");
     const file = await this.readWorkspaceFile(path);
     const project = await this.parse(file.content);
-    this.tops.set(project.id, project.top_module);
+    this.opened.set(project.id, project);
     this.remember(file.path, project);
     return { path: file.path, project, runs: await this.listRuns(project.id), file_hash: await fileHash(file.content) };
   }
@@ -537,7 +540,7 @@ END ram_pdn`);
   }
 
   async getNetlistSummary(project_id: string): Promise<NetlistSummary> {
-    const top_module = this.tops.get(project_id) ?? projects.find(p => p.id === project_id)?.top_module ?? "";
+    const top_module = this.opened.get(project_id)?.top_module ?? "";
     const { hierarchy_area: modules } = await this.getDesignReport(project_id);
     if (!modules.length) return { project_id, top_module, modules, ports: [], cell_types: [],
       total_instances: 0, sequential_count: 0, combinational_count: 0 };
@@ -550,6 +553,51 @@ END ram_pdn`);
       ],
       ports: [{ name: "clk", direction: "input", width: 1 }, { name: "q", direction: "output", width: 8 }],
     };
+  }
+
+  /** The best-effort search for RTL lines, as the backend does it for registers and submodules. */
+  private rtlLookup(id: string): RtlLookup {
+    const files = (this.opened.get(id)?.source_files ?? []).filter(path => /\.s?v$/i.test(path));
+    return (...texts) => {
+      for (const rtl_file of files) {
+        const lines = this.entries.get(rtl_file)?.content?.split("\n") ?? [];
+        const line = lines.findIndex(line => texts.some(text => line.includes(text)));
+        if (line >= 0) return { rtl_file, rtl_line: line + 1 };
+      }
+    };
+  }
+
+  private async placedLayout(id: string) {
+    return (await this.listCheckpoints(id)).filter(cp => cp.def_path).at(-1)?.def_path ?? undefined;
+  }
+
+  async getPathSchematics({ project_id, run_id, max_paths }: PathSchematicsRequest): Promise<PathSchematicsResponse> {
+    const runs = this.history.filter(run => run.project_id === project_id);
+    if (run_id && !runs.some(run => run.run_id === run_id)) throw new Error("not found: run " + run_id);
+    const [report, layout_document] = await Promise.all([this.getDesignReport(project_id), this.placedLayout(project_id)]);
+    const file = ".openhighway-work/" + workSlug(project_id) + "/reports/critical_paths.rpt";
+    const paths = pathSchematics(report, this.rtlLookup(project_id), layout_document, file);
+    const warnings: string[] = [];
+    if (!paths.length) warnings.push("No timing report yet. Run the flow to signoff first.");
+    else if (run_id && run_id !== runs.at(-1)?.run_id) {
+      // Only the summary of an earlier run is archived.
+      for (const path of paths) Object.assign(path, { nodes: [], edges: [], data_path_delay_ns: 0, report_file: null, report_line: null });
+      warnings.push("Only the timing summary of this run was archived, so its paths have no stages.");
+    } else this.put(file, timingReport(paths));
+    return { project_id, run_id, stage: report.stage, layout_document, warnings,
+      paths: paths.slice(0, Math.min(30, Math.max(1, max_paths ?? 12))) };
+  }
+
+  async getModuleSchematic(req: ModuleSchematicRequest): Promise<ModuleSchematicResponse> {
+    const { project_id } = req;
+    const [report, layout] = await Promise.all([this.getDesignReport(project_id), this.placedLayout(project_id)]);
+    const netlist = ".openhighway-work/" + workSlug(project_id) + "/1_synth.v";
+    return moduleSchematic(req, { report, layout, rtl: this.rtlLookup(project_id), top: this.opened.get(project_id)?.top_module ?? "top",
+      netlist: this.entries.has(netlist) ? netlist : undefined });
+  }
+
+  async diffRuns(req: RunDiffRequest): Promise<RunDiffResponse> {
+    return structuredClone(compareRuns(this.history.filter(run => run.project_id === req.project_id), req));
   }
 
   async extractOdbDef({ project, odb_path }: ExtractOdbDefRequest) {
