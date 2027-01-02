@@ -852,7 +852,12 @@ async fn real_yosys_compares_what_macros_and_nameless_registers_get() {
     assert!(result.passed, "{result:?}");
     // idle, q, y, and three inputs of the memory. The RTL leaves the other one open.
     assert_eq!((result.checked_points, result.unproven_points), (6, 0));
-    assert!(result.detail.ends_with("compared: ram."), "{result:?}");
+    // An EQY that is installed next to Yosys, as in the OSS CAD Suite, may be mentioned after that.
+    let detail = result.detail.split(" This version of EQY ").next();
+    assert!(
+        detail.is_some_and(|detail| detail.ends_with("compared: ram.")),
+        "{result:?}"
+    );
 
     const OTHER_VALUE: &str =
         "The netlist gives another value than the RTL for some values of the inputs and registers.";
