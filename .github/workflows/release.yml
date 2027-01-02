@@ -49,13 +49,16 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
-            ninja-build python3 file tar gzip zstd libssl-dev
+            ninja-build python3 file tar gzip xz-utils zstd wget libssl-dev
           # The CMake of this Ubuntu is too old for slang.
           cmake=cmake-3.31.6-linux-x86_64.tar.gz
           curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/$cmake" \
             "https://github.com/Kitware/CMake/releases/download/v3.31.6/$cmake"
           echo "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf  $RUNNER_TEMP/$cmake" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$cmake" --strip-components=1 -C /usr/local
+          # Hosted runners have it, this image does not. The toolchain comes in its own step.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # What hosted runners with this system say. Programs in caches need its C library.
           echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
@@ -223,13 +226,16 @@ jobs:
         run: |
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
-            ninja-build python3 file tar gzip zstd libssl-dev
+            ninja-build python3 file tar gzip xz-utils zstd wget libssl-dev
           # The CMake of this Ubuntu is too old for slang.
           cmake=cmake-3.31.6-linux-x86_64.tar.gz
           curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/$cmake" \
             "https://github.com/Kitware/CMake/releases/download/v3.31.6/$cmake"
           echo "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf  $RUNNER_TEMP/$cmake" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/$cmake" --strip-components=1 -C /usr/local
+          # Hosted runners have it, this image does not. The toolchain comes in its own step.
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           git config --global --add safe.directory "$GITHUB_WORKSPACE"
           # What hosted runners with this system say. Programs in caches need its C library.
           echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
@@ -242,7 +248,7 @@ jobs:
           DEBIAN_FRONTEND: noninteractive
         run: |
           apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
-            libayatana-appindicator3-dev libssl-dev patchelf file xdg-utils
+            libayatana-appindicator3-dev libssl-dev patchelf file xdg-utils squashfs-tools
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -277,6 +283,9 @@ jobs:
       - name: Build and bundle
         working-directory: apps/desktop/src-tauri
         shell: bash
+        env:
+          # The tools that make the AppImage are AppImages themselves, and the container has no FUSE to mount them.
+          APPIMAGE_EXTRACT_AND_RUN: "1"
         run: |
           # Installers only accept plain version numbers, so other tags keep the configured one.
           version='{}'
