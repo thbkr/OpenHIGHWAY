@@ -218,6 +218,7 @@ impl AutoTune {
             target_node_id,
             require_drc_clean,
             require_timing_clean,
+            require_specs_met: _,
         } = request;
         let backend_id = &project.backend_id;
         let schema = backend.config_schema();

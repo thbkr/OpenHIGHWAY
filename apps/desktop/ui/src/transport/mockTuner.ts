@@ -69,7 +69,8 @@ export class MockTuner {
         trial.duration_ms = 420;
         trial.constraints_met = (req.require_timing_clean === false || wns >= 0) && (req.require_drc_clean === false || !drc);
         trial.score = { close_timing: wns, max_fmax: freq, min_area: -area, min_power: -power,
-          balanced_ppa: freq / 100 - area / 50000 - power / 10 }[objective];
+          balanced_ppa: freq / 100 - area / 50000 - power / 10,
+          meet_specs: -power, max_gain: -power, max_bandwidth: -power }[objective];
         if (trial.constraints_met && trial.score > best) {
           best = trial.score;
           run.best_trial_index = trial.index;

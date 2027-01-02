@@ -1855,7 +1855,10 @@ export type AutoTuneObjective =
   | "max_fmax"
   | "min_area"
   | "min_power"
-  | "balanced_ppa";
+  | "balanced_ppa"
+  | "meet_specs"
+  | "max_gain"
+  | "max_bandwidth";
 
 export interface AutoTuneKnob {
   key: string;
@@ -1873,6 +1876,7 @@ export interface AutoTuneRequest {
   target_node_id?: string | null;
   require_drc_clean?: boolean;
   require_timing_clean?: boolean;
+  require_specs_met?: boolean;
 }
 
 export interface AutoTuneTrial {
@@ -2400,6 +2404,101 @@ export interface RunDiffResponse {
   seed_noise?: SeedNoiseEstimate | null;
   warnings?: string[];
 }
+
+// --- v1.3.0 Contracts (crates/openhighway-core/src/v130.rs) ---
+
+export type FftWindow = "hann" | "blackman_harris" | "rectangular";
+
+export interface WaveformFftRequest {
+  waveform_id: string;
+  signal_id: string;
+  window?: FftWindow;
+  time_range?: [number, number] | null;
+  sample_count?: number | null;
+  fundamental_hz?: number | null;
+  max_harmonics?: number;
+  remove_dc?: boolean;
+  max_points?: number | null;
+}
+
+export interface FftHarmonicPeak {
+  order: number;
+  frequency_hz: number;
+  magnitude_dbv: number;
+  magnitude_dbc: number;
+}
+
+export interface WaveformFftResponse {
+  waveform_id: string;
+  signal_id: string;
+  signal_name: string;
+  unit?: string | null;
+  window: FftWindow;
+  time_range: [number, number];
+  sample_count: number;
+  sample_rate_hz: number;
+  nyquist_hz: number;
+  dc_offset: number;
+  fundamental_hz?: number | null;
+  fundamental_dbv?: number | null;
+  snr_db?: number | null;
+  sinad_db?: number | null;
+  thd_db?: number | null;
+  sfdr_db?: number | null;
+  enob?: number | null;
+  noise_floor_dbv?: number | null;
+  harmonics: FftHarmonicPeak[];
+  frequencies_hz: number[];
+  magnitudes_dbv: number[];
+  warnings?: string[];
+}
+
+export interface WaveformEyeRequest {
+  waveform_id: string;
+  signal_id: string;
+  unit_interval_s: number;
+  span_ui?: number;
+  time_range?: [number, number] | null;
+  phase_offset_s?: number | null;
+  threshold?: number | null;
+  max_traces?: number;
+  points_per_trace?: number;
+}
+
+export interface EyeTrace {
+  index: number;
+  values: number[];
+}
+
+export interface WaveformEyeResponse {
+  waveform_id: string;
+  signal_id: string;
+  signal_name: string;
+  unit?: string | null;
+  unit_interval_s: number;
+  span_ui: number;
+  time_range: [number, number];
+  phase_offset_s: number;
+  threshold: number;
+  total_ui_count: number;
+  rendered_trace_count: number;
+  y_bounds: [number, number];
+  x_ui: number[];
+  traces: EyeTrace[];
+  eye_open: boolean;
+  eye_height?: number | null;
+  eye_width_s?: number | null;
+  eye_width_ui?: number | null;
+  jitter_pp_s?: number | null;
+  jitter_rms_s?: number | null;
+  best_sample_ui?: number | null;
+  v_high?: number | null;
+  v_low?: number | null;
+  rise_time_s?: number | null;
+  fall_time_s?: number | null;
+  warnings?: string[];
+}
+
 
 
 

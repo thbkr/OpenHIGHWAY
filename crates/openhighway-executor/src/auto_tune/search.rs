@@ -221,6 +221,9 @@ impl Search {
                 (None, _) => return missing("die area"),
                 (_, None) => return missing("total power"),
             },
+            AutoTuneObjective::MeetSpecs
+            | AutoTuneObjective::MaxGain
+            | AutoTuneObjective::MaxBandwidth => None,
         };
         Verdict {
             score,

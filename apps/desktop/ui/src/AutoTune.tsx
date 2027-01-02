@@ -11,6 +11,7 @@ import { executionEnvironmentFailed, knobFor, trialNumber, validKnobs } from "./
 const objectives: Record<AutoTuneObjective, string> = {
   close_timing: "Close Timing", max_fmax: "Max Fmax", min_area: "Min Area",
   min_power: "Min Power", balanced_ppa: "Balanced PPA",
+  meet_specs: "Meet Specs", max_gain: "Max Gain", max_bandwidth: "Max Bandwidth",
 };
 const fmt = (value?: number | null) => value == null ? "—" : String(+value.toPrecision(5));
 

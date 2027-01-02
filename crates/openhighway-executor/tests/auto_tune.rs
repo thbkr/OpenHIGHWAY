@@ -225,6 +225,7 @@ fn request(objective: AutoTuneObjective, config: Value) -> AutoTuneRequest {
         target_node_id: None,
         require_drc_clean: true,
         require_timing_clean: true,
+        require_specs_met: true,
     }
 }
 

@@ -93,6 +93,7 @@ pub(crate) async fn run(args: AutoTuneArgs) -> Result<ExitCode, Error> {
         target_node_id: args.to,
         require_drc_clean: !args.allow_drc_violations,
         require_timing_clean: !args.allow_timing_violations,
+        require_specs_met: true,
     };
     let runs = tools_of(&request.project, args.workspace.root()?).await;
     let mut events = runs.subscribe();

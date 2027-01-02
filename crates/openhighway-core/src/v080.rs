@@ -278,6 +278,12 @@ pub enum AutoTuneObjective {
     MinArea,
     MinPower,
     BalancedPpa,
+    /// Analog SPICE: satisfy all configured specs across PVT corners with maximum worst-case margin.
+    MeetSpecs,
+    /// Analog SPICE: maximize worst-case `dc_gain_db` across PVT corners.
+    MaxGain,
+    /// Analog SPICE: maximize worst-case `ugbw_hz` across PVT corners.
+    MaxBandwidth,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,6 +304,7 @@ pub struct AutoTuneRequest {
     #[serde(default = "default_trials")]
     pub max_trials: u32,
     /// Optional explicit knobs; backend picks sensible defaults for ORFS/LibreLane when empty.
+    /// For SPICE projects, `.param` knobs use keys prefixed with `"param."` (e.g. `"param.W_in"`).
     #[serde(default)]
     pub knobs: Vec<AutoTuneKnob>,
     /// Optional partial target node ID (e.g. `"place"` or `"route"`).
@@ -307,6 +314,9 @@ pub struct AutoTuneRequest {
     pub require_drc_clean: bool,
     #[serde(default = "default_true")]
     pub require_timing_clean: bool,
+    /// Analog SPICE constraint gate: require all configured PVT corners to pass `specs` (default `true`).
+    #[serde(default = "default_true")]
+    pub require_specs_met: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

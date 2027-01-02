@@ -627,6 +627,7 @@ async fn flows_are_not_started_with_filelists() {
             target_node_id: None,
             require_drc_clean: true,
             require_timing_clean: true,
+            require_specs_met: true,
         };
         let auto_tune = m.start_auto_tune(auto_tune).await;
         for (what, answer) in [
