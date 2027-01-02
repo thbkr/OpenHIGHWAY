@@ -1,5 +1,13 @@
 import { engineering } from "./engineering";
-import type { MetricDelta, PathSlackDelta, RunDiffResponse, RunRecord } from "./contracts/protocol";
+import type { MetricDelta, PathSlackDelta, RunDiffResponse, RunRecord, SeedNoiseEstimate } from "./contracts/protocol";
+
+export function seedNoiseText({ confidence_pct, method, sample_count }: SeedNoiseEstimate) {
+  const name = confidence_pct == null ? "Seed" : `${confidence_pct}% seed`;
+  const label = `${name} noise band (N=${sample_count}, advisory)`;
+  const basis = method === "student_t_95" ? " It uses a Student-t prediction interval with the observed range as a minimum." : "";
+  const hint = sample_count < 5 ? " Use 5+ seed runs to tighten the band." : "";
+  return { label, help: `Empirical advisory threshold from ${sample_count} seed-only runs.${basis}${hint}` };
+}
 
 export const pathFilters = ["All", "Regressions", "New Violations", "Fixed"] as const;
 export type PathFilter = typeof pathFilters[number];

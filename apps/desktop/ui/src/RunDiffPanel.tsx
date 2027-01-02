@@ -4,7 +4,7 @@ import type { AnalogCornerDelta, MetricDelta, RunDiffResponse, RunRecord, SeedNo
 import { DigitalTable } from "./DigitalTable";
 import { friendlyError } from "./friendlyError";
 import {
-  amount, defaultPair, filterFor, filterPaths, measurement, oneSided, pathFilters, percent, runNumbers, sourcesPill, transition, verdict, type PathFilter,
+  amount, defaultPair, filterFor, filterPaths, measurement, oneSided, pathFilters, percent, runNumbers, seedNoiseText, sourcesPill, transition, verdict, type PathFilter,
 } from "./runDiffModel";
 import type { OpenHighwayClient } from "./transport/client";
 import "./runDiff.css";
@@ -41,11 +41,12 @@ function Section({ title, note, children }: { title: string; note?: ReactNode; c
 function NoiseBand({ noise, numbers }: { noise: SeedNoiseEstimate; numbers: Map<string, number> }) {
   const bands = [["WNS", noise.wns_band_ns, "ns"], ["Area", noise.area_band_um2, "µm²"],
     ["Wire length", noise.wirelength_band_um, "µm"], ["Power", noise.power_band_mw, "mW"]] as const;
+  const { label, help } = seedNoiseText(noise);
   const names = noise.run_ids.map(id => numbers.has(id) ? "#" + numbers.get(id) : id);
   return <div className="noise-band" role="note">
-    <Pill tone="noise" title={"Measured on runs " + names.join(", ")}>Seed noise band (N={noise.sample_count})</Pill>
+    <Pill tone="noise" title={"Measured on runs " + names.join(", ")}>{label}</Pill>
     {bands.map(([label, value, unit]) => value != null && <span key={label}>{label} <code>±{amount(value, unit)} {unit}</code></span>)}
-    <small>Spread of {noise.sample_count} runs with the same settings apart from seeds. A change inside the band is no real gain or loss.</small>
+    <small>{help}</small>
   </div>;
 }
 

@@ -65,7 +65,28 @@ function withoutSeeds(run: RunRecord) {
     flatten(settings(run)).filter(([key]) => !seedKey.test(key))]);
 }
 
-/** Half of the spread over at least three runs that differ only in their seeds. */
+// Two-sided 95% Student-t critical values indexed by degrees of freedom minus one.
+const t975 = [
+  12.706204736, 4.302652730, 3.182446305, 2.776445105, 2.570581836, 2.446911851,
+  2.364624252, 2.306004135, 2.262157163, 2.228138852, 2.200985160, 2.178812830,
+  2.160368656, 2.144786688, 2.131449546, 2.119905299, 2.109815578, 2.100922040,
+  2.093024054, 2.085963447, 2.079613845, 2.073873068, 2.068657610, 2.063898562,
+  2.059538553, 2.055529439, 2.051830516, 2.048407142, 2.045229642, 2.042272456,
+];
+
+/** Prediction band for the difference between two independent seed runs. */
+export function seedBand(samples: number[]) {
+  const values = samples.filter(Number.isFinite);
+  const n = values.length;
+  if (n < 3) return;
+  const range = Math.max(...values) - Math.min(...values);
+  if (range === 0) return 0;
+  const mean = values.reduce((sum, x) => sum + x, 0) / n;
+  const df = n - 1;
+  const variance = values.reduce((sum, x) => sum + (x - mean) ** 2, 0) / df;
+  return Math.max(range, (t975[df - 1] ?? 1.96) * Math.sqrt(2 * variance));
+}
+
 function noise(runs: RunRecord[], pair: RunRecord[]): SeedNoiseEstimate | undefined {
   const [base, compare] = pair;
   if (base.pdk !== compare.pdk || base.backend_id !== compare.backend_id || base.backend_id === "spice") return;
@@ -79,11 +100,8 @@ function noise(runs: RunRecord[], pair: RunRecord[]): SeedNoiseEstimate | undefi
   const usable = [...groups.values()].filter(group => samples(group) >= 3);
   const group = usable.find(group => pair.some(run => group.includes(run))) ?? usable[0];
   if (!group) return;
-  const band = (key: keyof DigitalMetrics) => {
-    const values = group.flatMap(run => run.metrics.digital?.[key] ?? []);
-    return values.length > 2 ? tidy((Math.max(...values) - Math.min(...values)) / 2) : undefined;
-  };
-  return { sample_count: group.length, run_ids: group.map(run => run.run_id), wns_band_ns: band("wns_ns"),
+  const band = (key: keyof DigitalMetrics) => seedBand(group.flatMap(run => run.metrics.digital?.[key] ?? []));
+  return { method: "student_t_95", confidence_pct: 95, sample_count: group.length, run_ids: group.map(run => run.run_id), wns_band_ns: band("wns_ns"),
     area_band_um2: band("die_area_um2"), wirelength_band_um: band("total_wirelength_um"), power_band_mw: band("total_power_mw") };
 }
 
@@ -138,6 +156,8 @@ export function compareRuns(runs: RunRecord[], { project_id, base_run_id, compar
   };
   if (seed_noise && !pair.some(run => seed_noise.run_ids.includes(run.run_id)))
     warnings.push("The seed noise band comes from other runs on the same PDK and backend.");
+  if (seed_noise && seed_noise.sample_count < 5)
+    warnings.push(`Only ${seed_noise.sample_count} seed-only runs yield a wide 95% interval. Use 5+ seed runs to tighten the band.`);
 
   if (pair.some(run => run.backend_id !== "spice")) {
     const bands: Partial<Record<keyof DigitalMetrics, number | null>> = {

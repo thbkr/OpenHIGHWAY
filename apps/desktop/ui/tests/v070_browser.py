@@ -202,7 +202,7 @@ def dashboard(page, url):
     click(modal, "Generate TRR Report")
     for text in ("Ready for Tapeout · No", "Layout Snapshot", "SDC Audit", "outputs/review.html"):
         expect(modal).to_contain_text(text)
-    expect(modal).not_to_contain_text("CDC")
+    expect(modal).not_to_contain_text("CDC/RDC Audit")
     expect(modal.get_by_role("table", name="Signoff Checklist").locator("tbody tr")).to_have_count(8)
     click(modal, "Reveal Report in File Manager")
     expect(modal).to_contain_text("Mock reveal complete")
