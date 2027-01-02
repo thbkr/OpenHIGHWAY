@@ -144,6 +144,20 @@ fn crossings_of_incomplete_designs_do_not_pass() {
         shown.contains(warning) && shown.ends_with("\nFailed\n"),
         "{shown}"
     );
+    assert!(shown.contains("Incomplete: not all of the design was seen, so it cannot pass\n"));
+    assert!(shown.contains("\nAdvisory pre-check of the RTL structure"));
+
+    // The same for registers that are in macros.
+    project.write(
+        "rtl/alu.v",
+        "module alu (input clk); `FF(q, d, '0, clk, rst_n) endmodule\n",
+    );
+    let output = cdc();
+    assert_eq!(output.status.code(), Some(1));
+    let shown = text(&output.stdout);
+    let warning =
+        "These macros are not expanded, so registers and crossings in them are not found: FF\n";
+    assert!(shown.contains(warning), "{shown}");
 
     project.write("rtl/alu.v", "module alu (input clk); endmodule\n");
     let output = cdc();
@@ -589,6 +603,7 @@ fn constraints_of_incomplete_designs_do_not_pass() {
         shown.ends_with(", modules not in the sources: alu\n"),
         "{shown}"
     );
+    assert!(shown.contains("must be verified in OpenSTA.\n"), "{shown}");
     let output = sdc(&["--json"]);
     assert_eq!(output.status.code(), Some(1));
     assert_eq!(json_of(&output)["passed"], false);

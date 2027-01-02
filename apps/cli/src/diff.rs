@@ -163,8 +163,12 @@ fn describe_setting(entry: &ConfigDiffEntry) -> String {
 }
 
 fn describe_noise(noise: &SeedNoiseEstimate) -> String {
+    let band = match noise.confidence_pct {
+        Some(percent) => format!("The noise is the {percent}% interval"),
+        None => "The noise is".into(),
+    };
     format!(
-        "The noise is from {} runs that only differ in their seeds: {}\n",
+        "{band} from {} runs that only differ in their seeds: {}\n",
         noise.sample_count,
         noise.run_ids.join(", ")
     )
