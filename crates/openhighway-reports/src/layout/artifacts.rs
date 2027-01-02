@@ -123,7 +123,7 @@ pub(crate) fn files(dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// The layout of the last stage that was reached, as a path in the workspace.
-pub(super) fn latest_def(workspace_root: &Path, project_id: &str) -> Result<Option<String>> {
+pub(crate) fn latest_def(workspace_root: &Path, project_id: &str) -> Result<Option<String>> {
     let stages = stage_checkpoints(workspace_root, project_id)?;
     Ok(latest_stage(workspace_root, stages).and_then(|stage| stage.def_path))
 }

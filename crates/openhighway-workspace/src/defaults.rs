@@ -7,7 +7,7 @@ use crate::maps::parse_map;
 use crate::straps::BUILD_AS_MACRO;
 
 /// Settings that are maps, or the text of one.
-const MAPS: [&str; 2] = ["extra_mk_vars", "extra_json"];
+pub(crate) const MAPS: [&str; 2] = ["extra_mk_vars", "extra_json"];
 
 /// What a backend takes for a setting that a project does not have: the default in its schema. None if there is
 /// none, or if it depends on something else, such as the PDK.

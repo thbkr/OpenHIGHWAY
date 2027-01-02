@@ -13,9 +13,9 @@ use openhighway_workspace::{dynamic_power_time, load_dynamic_power, work_dir};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::{CriticalPath, drc, latest, modified, read};
+use crate::{CriticalPath, drc, latest, modified, read, shown};
 use artifacts::Artifacts;
-pub(crate) use artifacts::files;
+pub(crate) use artifacts::{files, latest_def};
 pub use inspect::{inspect_layout_point, pick_layout_3d};
 pub use voltages::ir_drop_heatmap;
 
@@ -117,11 +117,8 @@ impl Overlays<'_> {
         Some(map)
     }
 
-    /// As in all responses: relative to the workspace, with `/`.
     fn shown(&self, file: &Path) -> String {
-        let inside = file.strip_prefix(self.root).unwrap_or(file);
-        let parts = inside.iter().map(|part| part.to_string_lossy());
-        parts.collect::<Vec<_>>().join("/")
+        shown(self.root, file)
     }
 
     fn read(&mut self, file: &Path) -> Option<String> {
@@ -258,14 +255,14 @@ impl Overlays<'_> {
 }
 
 /// Box of an instance, of the instance of a pin such as `u1/A`, or of a port.
-fn place(design: &PlacedDesign, name: &str) -> Option<[f64; 4]> {
+pub(crate) fn place(design: &PlacedDesign, name: &str) -> Option<[f64; 4]> {
     let instance = |name: &str| design.instance(name).map(|i| i.bounds_um);
     instance(name)
         .or_else(|| design.pin(name).map(|pin| pin.bounds_um))
         .or_else(|| instance(name.rsplit_once('/')?.0))
 }
 
-fn middle(b: &[f64; 4]) -> [f64; 2] {
+pub(crate) fn middle(b: &[f64; 4]) -> [f64; 2] {
     [(b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0].map(|um| (um * 1e6).round() / 1e6)
 }
 

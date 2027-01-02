@@ -14,6 +14,7 @@
 //! - [`ChipPorts`]: the ports of a chip with a padring, and which way their signals go.
 //! - [`output_widths`]: the outputs of a module that wires can be connected to.
 //! - [`outline`]: ports, parameters and instances of a design, which hard macros are placed by.
+//! - [`RtlIndex`]: finds the lines that instances and nets of a netlist come from.
 //! - [`MacroRoom`]: how large the die has to be for the hard macros of a project.
 //! - [`small_design_utilization`]: the core utilization for a design that is too small for a power grid.
 //! - [`roles_in_design`]: what the pins of a hard macro are for, as far as its instances tell.
@@ -31,6 +32,7 @@ mod expr;
 mod filelist;
 mod inspect;
 pub mod lexer;
+mod locate;
 mod macro_channels;
 mod macro_checks;
 mod macro_origins;
@@ -55,6 +57,7 @@ pub use constraints::{OwnLimit, OwnLimits, SetupChecks, audit_constraints};
 pub use create::create_project;
 pub use filelist::import_filelist;
 pub use inspect::{inspect_testbenches, testbench_top};
+pub use locate::{RtlIndex, RtlLocation};
 pub use macro_channels::narrow_channel_problems;
 pub use macro_checks::{
     BlockedStraps, MacroProblem, UsedMacros, blocked_strap_problems, blocked_straps,
@@ -95,3 +98,5 @@ mod v087_tests;
 mod v088_tests;
 #[cfg(test)]
 mod v091_tests;
+#[cfg(test)]
+mod v120_tests;

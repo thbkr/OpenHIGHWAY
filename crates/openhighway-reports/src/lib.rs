@@ -6,6 +6,8 @@
 //! - [`netlist_summary`]: tells what the netlist after synthesis consists of.
 //! - [`analog_op_report`]: the operating point of every transistor of an analog circuit.
 //! - [`key_reports`]: the files that are worth keeping of a run.
+//! - [`path_schematics`]: every cell of the critical paths, with its place in the layout and in the sources.
+//! - [`module_schematic`]: the cells of a module after synthesis, and how they are connected.
 //! - [`layout_overlays`] and [`inspect_layout_point`]: what the reports say about places of a layout.
 //! - [`pick_layout_3d`]: what is at a pixel of the three-dimensional view.
 //! - [`ir_drop_summaries`] and [`ir_drop_heatmap`]: what OpenROAD says about the voltage drop in supply nets.
@@ -18,13 +20,18 @@
 mod corners;
 mod devices;
 pub mod drc;
+mod gates;
 mod ir_drop;
 mod layout;
 mod librelane;
+mod module_schematic;
 mod netlist;
 pub mod ngspice;
 mod orfs;
 mod pdk_cells;
+mod probe;
+mod run_diff;
+mod schematic;
 mod setup;
 pub mod sta;
 mod units;
@@ -43,8 +50,10 @@ use std::time::SystemTime;
 pub use devices::{
     DEVICE_PARAMETERS, DEVICE_TABLE, DeviceTable, analog_op_report, parse_device_table,
 };
+pub use gates::gate_symbol;
 pub use ir_drop::ir_drop_summaries;
 pub use layout::{inspect_layout_point, ir_drop_heatmap, layout_overlays, pick_layout_3d};
+pub use module_schematic::module_schematic;
 pub use netlist::netlist_summary;
 pub use openhighway_rtl::platform_time_unit_ns;
 pub use orfs::{
@@ -53,6 +62,8 @@ pub use orfs::{
     stage_reports as orfs_stage_reports,
 };
 pub use pdk_cells::is_manufacturable;
+pub use run_diff::diff_runs;
+pub use schematic::path_schematics;
 pub use setup::{sdc_audit, setup_checks};
 pub use units::time_unit_ns;
 
@@ -95,8 +106,8 @@ pub fn stages_report(
     let work = workspace_root.join(work_dir(project_id));
     let is_wanted = |stage: &str| nodes.iter().any(|node| node == stage);
     let found = match backend_id {
-        "orfs" => orfs::find(&work, &is_wanted)?,
-        "librelane" => librelane::find(&work, &is_wanted)?,
+        "orfs" => orfs::find(&work, &is_wanted, PathLimits::default())?,
+        "librelane" => librelane::find(&work, &is_wanted, PathLimits::default())?,
         _ => None,
     };
     let report = found.map(|found| found.report);
@@ -110,9 +121,13 @@ pub fn stages_report(
 
 /// A project may have been moved from one backend to the other. The latest results count.
 fn latest(work: &Path) -> Result<Option<Found>> {
+    latest_with(work, PathLimits::default())
+}
+
+fn latest_with(work: &Path, limits: PathLimits) -> Result<Option<Found>> {
     let found = [
-        orfs::find(work, &|_| true)?,
-        librelane::find(work, &|_| true)?,
+        orfs::find(work, &|_| true, limits)?,
+        librelane::find(work, &|_| true, limits)?,
     ];
     Ok(found.into_iter().flatten().max_by_key(|f| f.modified))
 }
@@ -135,11 +150,34 @@ struct Found {
     paths: Vec<CriticalPath>,
 }
 
+/// How many critical paths of each kind are wanted.
+#[derive(Debug, Clone, Copy)]
+struct PathLimits {
+    setup: usize,
+    hold: usize,
+}
+
+impl Default for PathLimits {
+    /// Those of [`design_report`].
+    fn default() -> Self {
+        Self {
+            setup: MAX_SETUP_PATHS,
+            hold: MAX_HOLD_PATHS,
+        }
+    }
+}
+
+/// Units of a report.
+#[derive(Debug, Clone, Copy)]
+struct Units {
+    time_ns: f64,
+    capacitance_pf: f64,
+}
+
 /// A path that a flow reported.
 struct ReportedPath {
     path: sta::Path,
-    /// Time unit of the report in ns.
-    unit: f64,
+    units: Units,
     corner: Option<String>,
     /// The report.
     file: Rc<Path>,
@@ -152,24 +190,23 @@ struct CriticalPath {
     /// The report, and where the path starts in it.
     file: Rc<Path>,
     line: u32,
+    units: Units,
 }
 
 /// The most critical paths, setup first. Each kind is ranked on its own, the worst slack first.
-fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<CriticalPath> {
-    let slack = |reported: &ReportedPath| reported.path.slack * reported.unit;
+fn critical_paths(mut paths: Vec<ReportedPath>, limits: PathLimits) -> Vec<CriticalPath> {
+    let slack = |reported: &ReportedPath| reported.path.slack * reported.units.time_ns;
     paths.sort_by(|a, b| slack(a).partial_cmp(&slack(b)).unwrap_or(Ordering::Equal));
     let mut critical = Vec::new();
-    for (kind, name, limit) in [
-        ("max", "setup", MAX_SETUP_PATHS),
-        ("min", "hold", MAX_HOLD_PATHS),
-    ] {
+    for (kind, name, limit) in [("max", "setup", limits.setup), ("min", "hold", limits.hold)] {
         // The same path may be listed for several corners. The worst one counts.
         let mut seen = HashSet::new();
         let own = paths.iter().filter(|ReportedPath { path, .. }| {
             path.path_type == kind && seen.insert((&path.startpoint, &path.endpoint))
         });
         for (rank, reported) in (1..).zip(own.take(limit)) {
-            let ReportedPath { path, unit, .. } = reported;
+            let ReportedPath { path, units, .. } = reported;
+            let unit = units.time_ns;
             let ns = |time: f64| Some(round(time * unit)).filter(|t| t.is_finite());
             let timing = TimingPath {
                 rank,
@@ -188,6 +225,7 @@ fn critical_paths(mut paths: Vec<ReportedPath>) -> Vec<CriticalPath> {
                 cells: path.instances.clone(),
                 file: Rc::clone(&reported.file),
                 line: path.line,
+                units: *units,
             });
         }
     }
@@ -232,6 +270,13 @@ fn directories(dir: &Path) -> Result<Vec<PathBuf>> {
     let mut found: Vec<PathBuf> = entries.flatten().map(|e| e.path()).filter(is_dir).collect();
     found.sort();
     Ok(found)
+}
+
+/// A file as in all responses: relative to the workspace, with `/`.
+fn shown(root: &Path, file: &Path) -> String {
+    let inside = file.strip_prefix(root).unwrap_or(file);
+    let parts = inside.iter().map(|part| part.to_string_lossy());
+    parts.collect::<Vec<_>>().join("/")
 }
 
 fn name(path: &Path) -> String {

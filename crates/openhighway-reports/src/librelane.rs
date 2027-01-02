@@ -8,11 +8,14 @@ use std::rc::Rc;
 
 use crate::corners::{Corner, corner_in_report};
 use crate::ir_drop::IrDrop;
-use crate::{Found, ReportedPath, critical_paths, directories, modified, name, read, sta};
-use crate::{timing, yosys};
+use crate::{Found, PathLimits, ReportedPath, Units, critical_paths, directories, modified, name};
+use crate::{read, sta, timing, yosys};
 
-/// Liberty files of all PDKs that LibreLane supports use nanoseconds.
-const TIME_UNIT_NS: f64 = 1.0;
+/// Liberty files of all PDKs that LibreLane supports use nanoseconds and picofarads.
+const UNITS: Units = Units {
+    time_ns: 1.0,
+    capacitance_pf: 1.0,
+};
 
 /// Every run of a project replaces the one before.
 pub(crate) const RUN_DIR: &str = "runs/openhighway";
@@ -55,7 +58,11 @@ pub(crate) fn steps(run: &Path) -> Result<Vec<Step>> {
 }
 
 /// The latest reports of the stages that `is_wanted` accepts.
-pub(crate) fn find(work: &Path, is_wanted: &dyn Fn(&str) -> bool) -> Result<Option<Found>> {
+pub(crate) fn find(
+    work: &Path,
+    is_wanted: &dyn Fn(&str) -> bool,
+    limits: PathLimits,
+) -> Result<Option<Found>> {
     let run = work.join(RUN_DIR);
     let mut steps = steps(&run)?;
     let stages: Vec<Option<String>> = steps.iter().map(|step| stage_of(&steps, step)).collect();
@@ -123,7 +130,7 @@ pub(crate) fn find(work: &Path, is_wanted: &dyn Fn(&str) -> bool) -> Result<Opti
                 let file = Rc::from(dir.join(file));
                 paths.extend(found.into_iter().map(|path| ReportedPath {
                     path,
-                    unit: TIME_UNIT_NS,
+                    units: UNITS,
                     corner: Some(corner.clone()),
                     file: Rc::clone(&file),
                 }));
@@ -141,7 +148,7 @@ pub(crate) fn find(work: &Path, is_wanted: &dyn Fn(&str) -> bool) -> Result<Opti
             let position = position(&corner.corner_name);
             (position.unwrap_or(order.len()), corner.corner_name.clone())
         });
-        critical = critical_paths(paths);
+        critical = critical_paths(paths, limits);
         report.critical_paths = timing(&critical);
         report.power = power(&config, &corners);
         break;
@@ -226,7 +233,7 @@ fn summary(
         max_cap_violations: metric("design__max_cap_violation__count"),
         total_power_mw: read(&dir.join("power.rpt")).and_then(|text| sta::power(&text)?.total_mw),
     };
-    corner.summary(name, TIME_UNIT_NS)
+    corner.summary(name, UNITS.time_ns)
 }
 
 /// Voltage drop of the last step that has analyzed it.

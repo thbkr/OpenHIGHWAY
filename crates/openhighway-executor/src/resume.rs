@@ -171,24 +171,23 @@ fn constraints(workspace: &Workspace, path: &str) -> Result<String> {
     }
 }
 
-/// The state of the sources when the results were made that a run starts from. None if it is not known.
-/// Without the time, which only the execution target knows, the last run counts.
-pub(crate) fn fingerprint_before(
+/// The run that made the results which another one starts from. None if it is not known. Without the time, which only
+/// the execution target knows, the last run counts.
+pub(crate) fn run_before(
     workspace_root: &Path,
     project_id: &str,
     backend_id: &str,
     pdk: &str,
     made: Option<SystemTime>,
-) -> Result<Option<String>> {
+) -> Result<Option<RunRecord>> {
     let runs = load_runs(workspace_root, project_id)?;
-    let run = runs.into_iter().rev().find(|run| {
+    Ok(runs.into_iter().rev().find(|run| {
         let is_while = |time: SystemTime| {
             let finished = run.finished_at.map(SystemTime::from);
             SystemTime::from(run.started_at) <= time && finished.is_some_and(|end| time <= end)
         };
         run.backend_id == backend_id && run.pdk == pdk && made.is_none_or(is_while)
-    });
-    Ok(run.and_then(|run| run.sources_fingerprint))
+    }))
 }
 
 #[cfg(test)]

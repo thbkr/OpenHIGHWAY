@@ -25,11 +25,13 @@ use std::time::Duration;
 mod analog;
 mod autotune;
 mod cosim;
+mod diff;
 mod digital;
 mod layout3d;
 mod padring;
 mod review;
 mod run;
+mod schematic;
 mod signoff;
 mod sim;
 mod slurm;
@@ -285,6 +287,12 @@ enum Commands {
         #[arg(long)]
         json: bool,
     },
+    /// Show the critical paths of a project cell by cell: how long each one takes, and which line of the RTL it
+    /// comes from
+    PathSchematic(schematic::PathSchematicArgs),
+    /// Compare two runs of a project: metrics, corners, critical paths and settings. Tells which differences are
+    /// within the noise of the seeds, if enough runs have only other seeds
+    Diff(diff::DiffArgs),
     /// Tell what is at a point of a layout
     Inspect {
         /// Layout (.gds, .gds.gz, .oas, .oas.gz or .def), relative to the project directory
@@ -805,6 +813,8 @@ async fn execute(command: Commands) -> Result<ExitCode, Error> {
             };
             return review::inspect(workspace.root()?, &request, json);
         }
+        Commands::PathSchematic(args) => return schematic::run(args),
+        Commands::Diff(args) => return diff::run(args),
         Commands::Layout3d(args) => return layout3d::draw(args),
         Commands::ViaPillars(args) => return layout3d::via_pillars(args),
         Commands::Cosim(args) => return cosim::run(args).await,
@@ -841,6 +851,8 @@ mod tests {
             "digital power p.ohw --activity w.vcd",
             "layout3d chip.gds --out chip.png",
             "via-pillars chip.gds",
+            "path-schematic p.ohw",
+            "diff p.ohw run-1 run-2",
         ] {
             let arguments = |options: &[&str]| {
                 let words = ["openhighway"].into_iter().chain(line.split(' '));
