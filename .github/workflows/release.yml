@@ -22,7 +22,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
+          # The oldest supported Ubuntu: the programs need at least the glibc they were built with. The runner can be
+          # any other one.
+          - os: ubuntu-latest
+            container: ubuntu:22.04
             target: linux-x86_64
             ext: ""
             archive: tar.gz
@@ -35,7 +38,28 @@ jobs:
             ext: ".exe"
             archive: zip
     runs-on: ${{ matrix.os }}
+    # Without one, the job runs on the runner itself.
+    container: ${{ matrix.container }}
     steps:
+      # The image has nothing but the bare system. Git comes before the checkout, which uses it.
+      - name: Install basic packages (container)
+        if: matrix.container
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
+            ninja-build python3 file tar gzip zstd libssl-dev
+          # The CMake of this Ubuntu is too old for slang.
+          cmake=cmake-3.31.6-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/$cmake" \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.6/$cmake"
+          echo "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf  $RUNNER_TEMP/$cmake" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$cmake" --strip-components=1 -C /usr/local
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # What hosted runners with this system say. Programs in caches need its C library.
+          echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Install Rust toolchain
@@ -43,6 +67,8 @@ jobs:
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.container }}
 
       - name: Build GPU-enabled CLI and Server
         run: |
@@ -74,7 +100,7 @@ jobs:
           mkdir -p staging/openhighway-${{ matrix.target }}
           cp target/release/openhighway staging/openhighway-${{ matrix.target }}/
           cp target/release/openhighway-server staging/openhighway-${{ matrix.target }}/
-          cp README.md staging/openhighway-${{ matrix.target }}/
+          cp README.md LICENSE NOTICE staging/openhighway-${{ matrix.target }}/
           cp -r schemas staging/openhighway-${{ matrix.target }}/
           # The server looks for these next to itself.
           cp ${{ steps.slang.outputs.directory }}/* staging/openhighway-${{ matrix.target }}/
@@ -91,7 +117,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path "staging/openhighway-${{ matrix.target }}" | Out-Null
           Copy-Item "target/release/openhighway.exe" "staging/openhighway-${{ matrix.target }}/"
           Copy-Item "target/release/openhighway-server.exe" "staging/openhighway-${{ matrix.target }}/"
-          Copy-Item "README.md" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "README.md", "LICENSE", "NOTICE" "staging/openhighway-${{ matrix.target }}/"
           Copy-Item -Recurse "schemas" "staging/openhighway-${{ matrix.target }}/"
           # The server looks for these next to itself.
           Copy-Item "${{ steps.slang.outputs.directory }}/*" "staging/openhighway-${{ matrix.target }}/"
@@ -158,6 +184,8 @@ jobs:
       - name: Archive Web UI
         run: |
           mkdir -p dist
+          # Next to the page, so that they stay with it on a web server.
+          cp LICENSE NOTICE apps/desktop/ui/dist/
           tar -czf dist/openhighway-ui-web.tar.gz -C apps/desktop/ui dist
 
       - uses: actions/upload-artifact@v4
@@ -172,8 +200,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # The oldest supported Ubuntu: the bundles need at least the glibc they were built with.
-          - os: ubuntu-22.04
+          # As above, for the bundles.
+          - os: ubuntu-latest
+            container: ubuntu:22.04
             target: linux-x86_64
             bundles: deb,appimage
           - os: macos-latest
@@ -183,14 +212,36 @@ jobs:
             target: windows-x86_64
             bundles: msi
     runs-on: ${{ matrix.os }}
+    # Without one, the job runs on the runner itself.
+    container: ${{ matrix.container }}
     steps:
+      # The image has nothing but the bare system. Git comes before the checkout, which uses it.
+      - name: Install basic packages (container)
+        if: matrix.container
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git build-essential pkg-config \
+            ninja-build python3 file tar gzip zstd libssl-dev
+          # The CMake of this Ubuntu is too old for slang.
+          cmake=cmake-3.31.6-linux-x86_64.tar.gz
+          curl --fail --silent --show-error --location --retry 5 --output "$RUNNER_TEMP/$cmake" \
+            "https://github.com/Kitware/CMake/releases/download/v3.31.6/$cmake"
+          echo "5a1133ff103c71eb5120e2cc3de922733e7d8a26a98ae716397e8676adb367bf  $RUNNER_TEMP/$cmake" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$cmake" --strip-components=1 -C /usr/local
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          # What hosted runners with this system say. Programs in caches need its C library.
+          echo "ImageOS=ubuntu22" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@v4
 
       - name: Install system libraries (Linux)
         if: runner.os == 'Linux'
+        env:
+          DEBIAN_FRONTEND: noninteractive
         run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+          apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
             libayatana-appindicator3-dev libssl-dev patchelf file xdg-utils
 
       - name: Setup Node.js
@@ -207,6 +258,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: apps/desktop/src-tauri
+          key: ${{ matrix.container }}
 
       - name: Install UI dependencies
         working-directory: apps/desktop/ui
@@ -236,7 +288,7 @@ jobs:
           resources=
           agent=../../../remote-agent/openhighway-agent-Linux-x86_64
           chmod +x "$agent" # Artifacts lose this permission.
-          for file in ../../../${{ steps.slang.outputs.directory }}/* "$agent"; do
+          for file in ../../../{LICENSE,NOTICE} ../../../${{ steps.slang.outputs.directory }}/* "$agent"; do
             resources+="${resources:+,}\"$file\":\"${file##*/}\""
           done
           echo "{\"bundle\":{\"resources\":{$resources}}}" > "$RUNNER_TEMP/resources.json"
@@ -244,14 +296,17 @@ jobs:
           npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundles }} \
             --config "$RUNNER_TEMP/version.json" --config "$RUNNER_TEMP/resources.json"
 
-      - name: Check the lab server agent in the AppImage
+      - name: Check the lab server agent and the licenses in the AppImage
         if: runner.os == 'Linux'
+        shell: bash
         run: |
-          appimage=$(ls "$PWD"/apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage)
-          agent=$PWD/remote-agent/openhighway-agent-Linux-x86_64
+          repository=$PWD
           cd "$RUNNER_TEMP"
-          "$appimage" --appimage-extract 'usr/lib/OpenHIGHWAY/*' > /dev/null
-          cmp "squashfs-root/usr/lib/OpenHIGHWAY/${agent##*/}" "$agent"
+          "$repository"/apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage \
+            --appimage-extract 'usr/lib/OpenHIGHWAY/*' > /dev/null
+          for file in remote-agent/openhighway-agent-Linux-x86_64 LICENSE NOTICE; do
+            cmp "squashfs-root/usr/lib/OpenHIGHWAY/${file##*/}" "$repository/$file"
+          done
 
       # Otherwise, it starts on older systems, and fails there.
       - name: Check the minimum version of macOS in the app
