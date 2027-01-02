@@ -115,8 +115,7 @@ async fn only_the_same_design_passes(rtl: &str, points: u64, others: &[(&str, &s
 
 #[tokio::test]
 async fn real_yosys_proves_shifts_by_a_state_with_other_codes() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     // Five bits of the state, eight of the register, and one output. The netlist also keeps the former code for
@@ -135,8 +134,7 @@ async fn real_yosys_proves_shifts_by_a_state_with_other_codes() {
 
 #[tokio::test]
 async fn real_yosys_finds_nameless_registers_of_memories() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     // 16 bits of the memory, four of the register, and four outputs.
@@ -152,8 +150,7 @@ async fn real_yosys_finds_nameless_registers_of_memories() {
 
 #[tokio::test]
 async fn real_yosys_needs_no_registers_that_do_nothing() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();
@@ -193,8 +190,7 @@ async fn real_yosys_needs_no_registers_that_do_nothing() {
 
 #[tokio::test]
 async fn real_yosys_needs_no_registers_that_are_constant() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();

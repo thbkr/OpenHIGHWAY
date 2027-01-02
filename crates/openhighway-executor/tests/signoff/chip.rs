@@ -145,8 +145,7 @@ async fn only_the_right_netlist_passes(
 
 #[tokio::test]
 async fn real_yosys_notices_each_wrong_gate_of_a_chip_with_a_padring() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let pad = |(instance, edge, role, signal): (&str, &str, &str, Option<&str>)| json!({ "instance_name": instance, "edge": edge, "order": 0, "role": role, "signal_name": signal });
@@ -190,8 +189,7 @@ async fn real_yosys_notices_each_wrong_gate_of_a_chip_with_a_padring() {
 /// The same chip, written by hand. The pads of its I/O cells are all `inout`, and nothing else tells what they do.
 #[tokio::test]
 async fn real_yosys_finds_out_what_the_ports_of_a_chip_are_for() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let boxes = PAD_CELLS

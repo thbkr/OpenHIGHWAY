@@ -23,8 +23,7 @@ endmodule
 
 #[tokio::test]
 async fn real_yosys_follows_the_codes_of_the_synthesis() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();
@@ -106,8 +105,7 @@ endmodule
 
 #[tokio::test]
 async fn real_yosys_leaves_out_what_is_inside_of_macros() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();
