@@ -31,7 +31,9 @@ span.digital-badge { text-transform: capitalize }
 .digital-table tr { cursor: default }
 .digital-table table[aria-label="File coverage"] th:first-child { width: 38% }
 .digital-table table[aria-label="Critical Timing Paths"] th:first-child { width: 7% }
-.digital-table table[aria-label="Critical Timing Paths"] th:nth-last-child(5) { width: 24% }
+.digital-table table[aria-label="Critical Timing Paths"] th:nth-last-child(6) { width: 22% }
+.digital-table table[aria-label="Critical Timing Paths"] th:last-child { width: 100px }
+.digital-table .schematic-link { display: inline-flex; white-space: nowrap; padding: 3px 7px; color: #c7baff; border: 1px solid #494563; border-radius: 5px }
 .digital-table td:first-child { font: 11.5px var(--mono) }
 .digital-table button { font-size: 11.5px }
 @container (width < 680px) {

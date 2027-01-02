@@ -15,8 +15,9 @@ export function simulationMetrics(sim_view: AnalogSimView = "schematic", succeed
     phase_margin_deg: c.phase_margin_deg! - [4, 8, 3][i], gain_margin_db: c.gain_margin_db! - 1.5,
     power_mw: c.power_mw! * 1.025, integrated_noise_uvrms: c.integrated_noise_uvrms! * 1.07,
   }));
-  // The sample limit that the slow corner misses.
-  const checked = analog_corners.map(c => c.passed ? c : { ...c, failed_specs: ["dc_gain_db: " + c.dc_gain_db!.toFixed(1) + " < 60"] });
+  // The slow corner misses its gain. With parasitics, the fast corner also misses its phase margin.
+  const checked = analog_corners.map(c => !c.passed ? { ...c, failed_specs: ["dc_gain_db: " + c.dc_gain_db!.toFixed(1) + " < 60"] }
+    : c.phase_margin_deg! < 60 ? { ...c, passed: false, failed_specs: ["phase_margin_deg: " + c.phase_margin_deg!.toFixed(1) + " < 60"] } : c);
   return { analog_corners: checked, extra: { sim_view } };
 }
 

@@ -171,6 +171,8 @@ export function Layout3DViewer({ client, info, projectId, markers, heatmaps, tar
         color_hex: target.marker?.id === m.id ? "#fff46b" : m.kind === "timing_path" ? "#45efff" :
           m.kind === "antenna_violation" ? "#ffae48" : "#ff536a" });
     }
+    const cell = target.marker?.kind === "macro_boundary" ? target.marker : undefined;
+    if (cell) boxes.push({ id: cell.id, kind: "inspect_hit", bounds_um: cell.bounds_um, color_hex: "#fff46b" });
     for (const p of pillars) if (highlight || target.pillarId === p.id)
       boxes.push({ id: p.id, kind: "via_pillar", bounds_um: p.bounds_um, z_min_um: p.z_min_um, z_max_um: p.z_max_um,
         color_hex: target.pillarId === p.id ? "#45efff" : p.single_cut_risk ? "#ffb940" : "#66ffa8" });

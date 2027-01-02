@@ -6,6 +6,7 @@ import type { LecOptions, LecState } from "./useLec";
 import type { PhysicalCommand, PhysicalState } from "./useSignoff";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DetachedPanelKind, FlowNode, LecTargetStage, LogLine, LvsResult, MixedSignalCosimResult, SignoffOverlayMarker, OpenedProject, ProjectManifest, RunMetrics } from "./contracts/protocol";
+import type { PathTarget } from "./schematicModel";
 import type { SourceLocation } from "./Sources";
 
 export type Context = OpenedProject & {
@@ -49,6 +50,7 @@ export type Action =
   | { type: "checkProject"; path: string }
   | { type: "saved" | "reloaded"; project: ProjectManifest; path: string; fileHash?: string | null }
   | { type: "probe"; marker: SignoffOverlayMarker }
+  | { type: "schematic"; path: PathTarget }
   | { type: "review"; id?: string }
   | { type: "layout" | "waveforms"; doc: string }
   | { type: "runLvs" | "cancelLvs" }

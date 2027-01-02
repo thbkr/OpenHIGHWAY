@@ -17,6 +17,8 @@ export type ViewOptions = {
   artifactPdk?: string;
   overlayPdk?: string;
   focus?: SignoffOverlayMarker;
+  /** A cell to show from above or, with stack set, in 3D. Unlike a marker, it is no signoff result. */
+  cell?: { name: string; bounds: SignoffOverlayMarker["bounds_um"]; stack: boolean };
   synced: boolean;
   setSynced: (enabled: boolean) => void;
 };

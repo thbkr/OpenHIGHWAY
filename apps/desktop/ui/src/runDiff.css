@@ -1,0 +1,66 @@
+.comparison:has(.run-diff) { min-height: 0; overflow: visible }
+.run-diff { display: grid; grid-template-columns: minmax(0,1fr); gap: 14px; padding: 12px 14px 16px; font-size: 12px; container-type: inline-size }
+.comparison .run-diff .digital-table { max-height: none; min-height: 0; border: 1px solid var(--line); border-radius: 6px }
+.comparison .run-diff .digital-table tr:last-child td { border-bottom: 0 }
+.run-diff .digital-table tr:has(button):hover { background: none }
+.run-diff .digital-table tr { cursor: default }
+.comparison .run-diff :is(th,td) { padding: 6px 10px }
+.comparison .run-diff :is(th:first-child,th:nth-child(2)) { width: auto }
+.run-diff :is(h3,h4) { margin: 0 }
+.diff-head { display: flex; flex-wrap: wrap; align-items: end; gap: 8px 10px }
+.diff-head label { display: grid; gap: 4px; color: var(--muted); font-size: 11.5px; min-width: 0; flex: 0 1 260px }
+.diff-head select { width: 100%; padding: 6px 8px; color: var(--text); text-overflow: ellipsis }
+.diff-head button { height: 31px; padding: 0 10px; border: 1px solid #494563; border-radius: 5px; color: #c9beff; background: #252136 }
+.diff-head .diff-pill { align-self: center; margin-top: 16px }
+.diff-pill {
+  display: inline-flex; align-items: center; padding: 3px 8px; border-radius: 10px; font-size: 11px; font-weight: 600; white-space: nowrap;
+  border: 1px solid color-mix(in srgb, currentColor 35%, transparent); background: color-mix(in srgb, currentColor 12%, transparent)
+}
+.run-diff .diff-pill.noise { color: #c5b9ff }
+.run-diff .diff-pill.muted { color: #a3adc2 }
+button.diff-pill:hover:enabled { background: color-mix(in srgb, currentColor 24%, transparent); color: inherit }
+button.diff-pill:hover:enabled.red { color: var(--red) }
+button.diff-pill:hover:enabled.green { color: var(--mint) }
+.diff-pill.flip { box-shadow: 0 0 0 1px currentColor }
+.noise-band { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 9px 12px; border: 1px solid #423a66; border-radius: 6px; background: #1f1b31 }
+.noise-band small { flex-basis: 100%; line-height: 1.45 }
+.diff-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px }
+.diff-filters { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto }
+.diff-filters button { padding: 4px 8px; font-size: 11.5px; border: 1px solid #373b4a; border-radius: 5px }
+.diff-filters button[aria-pressed=true] { border-color: var(--accent); background: #2c2843; color: #c7baff }
+.run-diff .diff-change { flex-wrap: wrap; justify-content: flex-end; gap: 2px 7px }
+.diff-change b { font-weight: 600 }
+.run-diff .path-type { text-transform: capitalize }
+.run-diff table[aria-label="Critical Path ΔSlack"] th:first-child { width: 27% }
+.run-diff table[aria-label="Critical Path ΔSlack"] th:nth-child(3) { width: 17% }
+.run-diff table[aria-label="Timing by corner"] th:first-child { width: 17% }
+.run-diff table[aria-label="Config & Floorplan Diff"] th:first-child { width: 14% }
+.run-diff table[aria-label="Config & Floorplan Diff"] td code { overflow-wrap: anywhere }
+.run-diff code.changed { color: #cbbdff }
+.diff-corners { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(440px,100%),1fr)); gap: 12px }
+.diff-corner { min-width: 0 }
+.diff-corner h4 { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 6px; overflow-wrap: anywhere }
+.diff-config summary { gap: 10px; margin-bottom: 8px }
+.diff-config summary::before { content: "▸"; color: var(--muted); transition: transform .12s }
+.diff-config[open] summary::before { transform: rotate(90deg) }
+.run-diff .empty { padding: 10px }
+/* The page scrolls instead of each table. */
+.dashboard:has(.run-diff) { height: auto; min-height: 100%; grid-template-rows: auto auto minmax(205px,auto) auto }
+.dashboard.analog:has(.run-diff) { grid-template-rows: auto auto auto }
+/* Six short columns still fit where other tables become cards. */
+@container (430px <= width < 680px) {
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) { display: table }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) thead { display: table-header-group }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) tbody { display: table-row-group }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) tr { display: table-row }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) :is(td,th) {
+    padding: 6px 5px; text-align: right; border-bottom: 1px solid #2a2e3a; font-size: 11px
+  }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) :is(td,th):first-child { text-align: left; width: 25%; padding-left: 9px }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) :is(td,th):last-child { width: 108px; padding-right: 9px }
+  .comparison .run-diff table:is([aria-label="PPA & Signoff"],[aria-label^="Metrics of"]) td::before { display: none }
+}
+@container (width < 680px) {
+  .run-diff .diff-change { justify-content: flex-start }
+  .diff-filters { margin-left: 0 }
+}

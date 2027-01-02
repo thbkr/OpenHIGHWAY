@@ -1,6 +1,6 @@
 import { Layout3DViewer } from "./Layout3DViewer";
 import { useLayoutMode } from "./layout3dMode";
-import { intersectDie } from "./layout3dCamera";
+import { cellMarker, intersectDie } from "./layout3dCamera";
 import { technicalInput } from "./desktopInput";
 import { latestSimulation, openRoadFile } from "./viewerFiles";
 import { viewerLayout, layoutMetadata } from "./layoutFormats";
@@ -16,7 +16,7 @@ import { Splitter } from "./Splitter";
 import { memo, useEffect, useMemo, useReducer, useRef, useState } from "react";
 import { Crosshair, Expand, Layers, Minus, Plus, RefreshCw, Ruler, Scan, SquareArrowOutUpRight } from "lucide-react";
 import type { ProjectManifest, ExternalViewerKind, ExternalViewerStatus, StageCheckpoint, LayerInfo, LayoutInfo, OverlayMarker, RunMetrics, RunRecord, ViewportRequest } from "./contracts/protocol";
-import { NetlistInspector } from "./NetlistInspector";
+import { NetlistInspector, type Schematic } from "./NetlistInspector";
 import { attachRuler, matchesPreset, presets, rulerPoint } from "./layoutTools";
 import type { OpenHighwayClient } from "./transport/client";
 
@@ -62,6 +62,12 @@ function focusMarker(marker: SignoffOverlayMarker, [left, bottom, right, top]: B
   const [x0, y0, x1, y1] = marker.bounds_um;
   const zoom = 0.7 * Math.min((right - left) / (x1 - x0), (top - bottom) / (y1 - y0));
   return { ...fit(marker.bounds_um), zoom: Math.max(0.25, Math.min(128, zoom || 1)) };
+}
+
+/** A cell of a few µm needs its surroundings to be recognized. A macro fills more of the view. */
+function focusCell(cell: Bounds, [left, bottom, right, top]: Bounds): Camera {
+  const fill = Math.min((right - left) / (cell[2] - cell[0]), (top - bottom) / (cell[3] - cell[1])) || 1;
+  return { ...fit(cell), zoom: Math.max(1, Math.min(128, fill * .15)) };
 }
 
 const BACKGROUND = "#0b1020";
@@ -547,9 +553,13 @@ export function viewerProps(status?: ExternalViewerStatus, failed = false) {
 }
 
 export function Layout({
-  openFloorplan, view: options, runs, client, documentId: result, metrics, checkpoints, checkpointError, artifact, peer, refresh, project, onDocument, update, locked,
+  openFloorplan, openNetlist, schematic, view: options, runs, client, documentId: result, metrics, checkpoints, checkpointError, artifact, peer, refresh, project, onDocument, update, locked,
 }: DocumentProps & {
   openFloorplan?: () => void;
+  /** Set to show the netlist views. Called once they are open. */
+  openNetlist?: () => void;
+  /** Without a view of its own, this layout keeps one for itself. */
+  schematic: Omit<Schematic, "view" | "change"> & Partial<Pick<Schematic, "view" | "change">>;
   view: ViewOptions;
   runs: RunRecord[];
   update: (project: ProjectManifest) => void;
@@ -565,13 +575,20 @@ export function Layout({
   const sources = project.source_files;
   const target = artifact ?? result;
   const pinnedRef = useRef(false);
-  const [mode, setMode] = useState<"viewer" | "floorplan" | "netlist">(openFloorplan ? "floorplan" : "viewer");
+  const [mode, setMode] = useState<"viewer" | "floorplan" | "netlist">(openFloorplan ? "floorplan" : openNetlist ? "netlist" : "viewer");
+  const [ownView, setOwnView] = useState<Schematic["view"]>({ tab: "summary" });
   useEffect(() => {
     if (openFloorplan) {
       setMode("floorplan");
       openFloorplan();
     }
   }, [openFloorplan]);
+  useEffect(() => {
+    if (openNetlist) {
+      setMode("netlist");
+      openNetlist();
+    }
+  }, [openNetlist]);
   const [probe, recheck] = useReducer(n => n + 1, 0);
   const [statuses, setStatuses] = useState<ExternalViewerStatus[]>();
   useEffect(() => {
@@ -748,7 +765,7 @@ export function Layout({
       {editor ? (
         <FloorplanEditor {...{ client, project, update, locked }} hasRuns={runs.some(run => run.project_id === project.id)} documents={[physical, result, ...files.map(f => f.file)]} />
       ) : inspect ? (
-        <NetlistInspector key={revision} client={client} projectId={project.id} />
+        <NetlistInspector key={revision} client={client} projectId={project.id} schematic={{ view: ownView, change: setOwnView, ...schematic }} />
       ) : /\.odb$/i.test(physical) ? (
         <ExtractedLayout key={revision} client={client} project={project} odb_path={physical} view={view} />
       ) : (client.mode === "mock" && physical === demo) || viewerLayout.test(physical) ? (
@@ -778,7 +795,10 @@ function Viewer({
   const [left, bottom, right, top] = bounds;
   const fallback = useMemo(() => diagnostics(metrics).map<SignoffOverlayMarker>(marker =>
     ({ ...marker, severity: marker.kind === "drc_violation" ? "error" : "info" })), [metrics]);
-  const { camera, move, linked, remoteCamera } = useCamera(fit(bounds), view);
+  const cell = view.cell;
+  // A viewer that opens for a cell starts there, without a frame of the whole die.
+  const opened = useRef(cell);
+  const { camera, move, linked, remoteCamera } = useCamera(cell ? focusCell(cell.bounds, bounds) : fit(bounds), view);
   const [animate, setAnimate] = useState<Camera>();
   function focus(marker: SignoffOverlayMarker) {
     const target = focusMarker(marker, bounds);
@@ -786,12 +806,22 @@ function Viewer({
     move(target);
   }
   useEffect(() => { if (view.focus) focus(view.focus); }, [view.focus]);
+  useEffect(() => {
+    if (!cell) return;
+    // Synced windows follow.
+    if (cell === opened.current) return move(camera);
+    opened.current = undefined;
+    const target = focusCell(cell.bounds, bounds);
+    setAnimate(target);
+    move(target);
+    if (cell.stack) stack.jump(cellMarker(cell), true);
+  }, [cell]);
   const host = useRef<HTMLDivElement>(null);
   const stack = useLayoutMode(host, bounds, () => {
     const canvas = host.current?.querySelector<HTMLCanvasElement>(".viewport canvas");
     if (camera.zoom > 1.15 && canvas?.width && canvas.height)
       return intersectDie(worldBounds(bounds, camera, canvas.width, canvas.height), bounds);
-  });
+  }, cell?.stack ? cellMarker(cell) : undefined);
   const [ruler, setRuler] = useState(0);
   useEffect(() => {
     function shortcut(event: KeyboardEvent) {
@@ -821,7 +851,7 @@ function Viewer({
   }, [inspection.enabled, inspection.hit]);
   const { controls, scene, markers, heatmaps } = useSignoff(client, view, fallback, inspection.hit, focus, linked, stack.jump);
   const roiHighlight = stack.mode === "Split" ? stack.target.roi ?? bounds : undefined;
-  const overlay = useMemo(() => ({ ...scene, roiHighlight }), [scene, roiHighlight]);
+  const overlay = useMemo(() => ({ ...scene, roiHighlight, cell }), [scene, roiHighlight, cell]);
   function toggleRuler() {
     inspection.enable(false);
     setRuler(n => n ? 0 : 1);

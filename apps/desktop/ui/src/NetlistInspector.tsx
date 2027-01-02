@@ -1,12 +1,19 @@
 import { technicalInput } from "./desktopInput";
+import "./schematic.css";
 import { friendlyError } from "./friendlyError";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import type { NetlistSummary } from "./contracts/protocol";
+import type { SchematicProbes } from "./SchematicCanvas";
+import type { SchematicView } from "./schematicModel";
 import type { OpenHighwayClient } from "./transport/client";
+
+const PathSchematicViewer = lazy(async () => ({ default: (await import("./PathSchematicViewer")).PathSchematicViewer }));
+const ModuleSchematic = lazy(async () => ({ default: (await import("./ModuleSchematic")).ModuleSchematic }));
+const tabs = { summary: "Summary", path: "Critical Path Schematic", module: "Module Schematic" };
 
 const number = (n?: number | null) => n?.toLocaleString("en-US", { maximumFractionDigits: 2 }) ?? "—";
 
-export function NetlistInspector({ client, projectId }: { client: OpenHighwayClient; projectId: string }) {
+function NetlistTables({ client, projectId }: { client: OpenHighwayClient; projectId: string }) {
   const [query, search] = useState("");
   const [sort, order] = useState("count");
   const [summary, setSummary] = useState<NetlistSummary>();
@@ -73,4 +80,33 @@ export function NetlistInspector({ client, projectId }: { client: OpenHighwayCli
       </table></div>
     </section>}
   </section>;
+}
+
+export type Schematic = {
+  view: SchematicView;
+  change: (next: SchematicView) => void;
+  /** Which result the timing paths come from, as in the design report. */
+  source: { runId?: string; missing?: number };
+  revision?: string;
+  probes: SchematicProbes;
+};
+
+export function NetlistInspector({ client, projectId, schematic }: {
+  client: OpenHighwayClient; projectId: string; schematic: Schematic;
+}) {
+  const { view, change, source, revision, probes } = schematic;
+  const props = { client, projectId, revision, view, change, probes };
+  return <div className="netlist-inspector">
+    <div className="strip netlist-views" role="group" aria-label="Netlist view">
+      {(Object.keys(tabs) as (keyof typeof tabs)[]).map(tab =>
+        <button key={tab} aria-pressed={view.tab === tab} onClick={() => change({ ...view, tab })}>{tabs[tab]}</button>)}
+      {view.tab === "path" && source.missing && <small className="amber">
+        Showing the latest project report. Run #{source.missing} has no archived report.
+      </small>}
+    </div>
+    {view.tab === "summary" ? <NetlistTables client={client} projectId={projectId} />
+      : <Suspense fallback={<p role="status" className="empty">Loading schematic…</p>}>
+        {view.tab === "path" ? <PathSchematicViewer runId={source.runId} {...props} /> : <ModuleSchematic {...props} />}
+      </Suspense>}
+  </div>;
 }
