@@ -10,6 +10,8 @@ use super::{DIE_AREA, Field, MEASURED, POWER, WIRELENGTH, WNS};
 
 /// Fewer runs say nothing about the noise.
 const MIN_SAMPLES: usize = 3;
+/// With fewer runs, the noise is only known roughly.
+const GOOD_SAMPLES: usize = 5;
 
 pub(super) struct Noise {
     estimate: SeedNoiseEstimate,
@@ -71,7 +73,7 @@ impl Noise {
     fn from(group: &Group, is_same_design: bool) -> Self {
         let bands: BTreeMap<_, _> = MEASURED
             .iter()
-            .filter_map(|f| Some((f.key, band(group, f)?)))
+            .filter_map(|f| Some((f.key, band(&measured(group, f))?)))
             .collect();
         let band = |key: &str| bands.get(key).copied();
         Self {
@@ -82,8 +84,8 @@ impl Noise {
                 area_band_um2: band(DIE_AREA),
                 wirelength_band_um: band(WIRELENGTH),
                 power_band_mw: band(POWER),
-                method: None,
-                confidence_pct: None,
+                method: Some("student_t_95".into()),
+                confidence_pct: Some(95.0),
             },
             bands,
             is_same_design,
@@ -94,13 +96,20 @@ impl Noise {
         self.bands.get(key).copied()
     }
 
-    pub(super) fn warning(&self) -> Option<String> {
-        (!self.is_same_design).then(|| {
+    pub(super) fn warnings(&self) -> Vec<String> {
+        let count = self.estimate.sample_count;
+        let is_other = !self.is_same_design;
+        let other = is_other.then(|| {
             format!(
-                "The noise was estimated from {} other runs of this project with the same PDK and backend, because there are not enough runs of the compared designs that only differ in their seeds",
-                self.estimate.sample_count
+                "The noise was estimated from {count} other runs of this project with the same PDK and backend, because there are not enough runs of the compared designs that only differ in their seeds"
             )
-        })
+        });
+        let few = (count < GOOD_SAMPLES).then(|| {
+            format!(
+                "Only {count} runs that differ in nothing but their seeds are known, so the 95% interval for the noise is wide and real changes may be within it. Run {GOOD_SAMPLES} or more seeds for a narrower one"
+            )
+        });
+        other.into_iter().chain(few).collect()
     }
 
     pub(super) fn into_estimate(self) -> SeedNoiseEstimate {
@@ -156,17 +165,120 @@ fn is_repeated(a: &Sample, b: &Sample) -> bool {
         && MEASURED.iter().all(is_same)
 }
 
-/// Half of the range of a metric.
-fn band(group: &Group, field: &Field) -> Option<f64> {
-    let values = group
-        .samples
-        .iter()
-        .filter_map(|s| (field.value)(s.metrics));
-    let values: Vec<f64> = values.filter(|v| v.is_finite()).collect();
+fn measured(group: &Group, field: &Field) -> Vec<f64> {
+    let samples = group.samples.iter();
+    let values = samples.filter_map(|sample| (field.value)(sample.metrics));
+    values.filter(|value| value.is_finite()).collect()
+}
+
+/// How far two runs are apart at most in 95 of 100 cases if they only differ in their seeds: the prediction interval of
+/// Student's t-distribution for the difference of two runs, but never less than what the samples differ. None if there
+/// are too few of them.
+fn band(values: &[f64]) -> Option<f64> {
     if values.len() < MIN_SAMPLES {
         return None;
     }
     let min = values.iter().copied().fold(f64::INFINITY, f64::min);
     let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    Some(super::difference(min, max) / 2.0)
+    let range = super::difference(min, max);
+    // Seeds do not change this at all.
+    if range == 0.0 {
+        return Some(0.0);
+    }
+    let count = values.len() as f64;
+    let mean = values.iter().sum::<f64>() / count;
+    let squares: f64 = values.iter().map(|value| (value - mean).powi(2)).sum();
+    let deviation = (squares / (count - 1.0)).sqrt();
+    let interval = t_975(values.len() - 1) * std::f64::consts::SQRT_2 * deviation;
+    Some(range.max(interval))
+}
+
+/// The two-sided critical value of Student's t-distribution for 95 %.
+fn t_975(degrees_of_freedom: usize) -> f64 {
+    const TABLE: [f64; 30] = [
+        12.706205, 4.302653, 3.182446, 2.776445, 2.570582, 2.446912, 2.364624, 2.306004, 2.262157,
+        2.228139, 2.200985, 2.178813, 2.160369, 2.144787, 2.131450, 2.119905, 2.109816, 2.100922,
+        2.093024, 2.085963, 2.079614, 2.073873, 2.068658, 2.063899, 2.059539, 2.055529, 2.051831,
+        2.048407, 2.045230, 2.042272,
+    ];
+    /// That of the normal distribution, which it comes close to.
+    const Z: f64 = 1.959964;
+    let in_table = degrees_of_freedom.checked_sub(1);
+    match in_table.and_then(|index| TABLE.get(index)) {
+        Some(value) => *value,
+        // The next term of the series avoids a step after the table. It is below 0.08.
+        None => Z + (Z.powi(3) + Z) / (4.0 * degrees_of_freedom as f64),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn critical_values_are_those_of_the_literature() {
+        for (degrees_of_freedom, expected) in [
+            (1, 12.706),
+            (2, 4.303),
+            (3, 3.182),
+            (4, 2.776),
+            (10, 2.228),
+            (29, 2.045),
+            (30, 2.042),
+            (40, 2.021),
+            (120, 1.980),
+            (100_000, 1.960),
+        ] {
+            let value = t_975(degrees_of_freedom);
+            assert!(
+                (value - expected).abs() < 2e-3,
+                "{degrees_of_freedom}: {value}"
+            );
+        }
+        assert!((1..200).all(|df| t_975(df) > t_975(df + 1)));
+    }
+
+    #[test]
+    fn bands_are_prediction_intervals() {
+        let is_about = |values: &[f64], expected: f64| {
+            let band = band(values).unwrap();
+            assert!((band - expected).abs() < 1e-6, "{values:?}: {band}");
+        };
+        // The deviation is 0.1, and t is 4.302653.
+        is_about(&[-0.1, -0.2, -0.3], 0.608487);
+        is_about(&[1.0, 2.0, 3.0, 4.0, 5.0], 2.776445 * 5f64.sqrt());
+        // Seeds do not change everything.
+        assert_eq!(band(&[2500.0; 3]), Some(0.0));
+        assert_eq!(band(&[0.1, 0.2]), None);
+        // One run far off among many: the interval alone would be less than what was seen.
+        let mut values = vec![0.0; 40];
+        values.push(1.0);
+        assert_eq!(band(&values), Some(1.0));
+    }
+
+    /// Half of the range, which was the band before, called more than half of these pairs a change.
+    #[test]
+    fn other_seeds_are_rarely_outside() {
+        // Always the same numbers between 0 and 1.
+        let mut state = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut uniform = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut normal = || {
+            let (radius, angle) = ((-2.0 * (1.0 - uniform()).ln()).sqrt(), uniform());
+            radius * (std::f64::consts::TAU * angle).cos()
+        };
+        const ROUNDS: usize = 20_000;
+        for count in [3, 4, 5, 10] {
+            let outside = (0..ROUNDS).filter(|_| {
+                let samples: Vec<f64> = (0..count).map(|_| normal()).collect();
+                (normal() - normal()).abs() > band(&samples).unwrap()
+            });
+            let share = outside.count() as f64 / ROUNDS as f64;
+            assert!((0.03..0.06).contains(&share), "{count} runs: {share}");
+        }
+    }
 }

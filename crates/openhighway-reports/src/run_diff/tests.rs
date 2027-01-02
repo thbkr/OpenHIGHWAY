@@ -209,20 +209,21 @@ fn seeds_tell_how_much_noise_there_is() {
         (noise.sample_count, noise.run_ids.join(" ")),
         (4, "a b c d".into())
     );
+    assert_eq!(noise.method.as_deref(), Some("student_t_95"));
+    assert_eq!(noise.confidence_pct, Some(95.0));
+    // The deviation is 0.0411299, and t is 3.182446 for four runs.
+    let band = 3.182446 * 2f64.sqrt() * (0.005075f64 / 3.0).sqrt();
+    let is_band = |value: Option<f64>| (value.unwrap() - band).abs() < 1e-9;
+    assert!(is_band(noise.wns_band_ns) && is_band(noise.wirelength_band_um));
     assert_eq!(
-        (noise.wns_band_ns, noise.area_band_um2),
-        (Some(0.05), Some(0.0))
-    );
-    assert_eq!(
-        (noise.wirelength_band_um, noise.power_band_mw),
-        (Some(0.05), None)
+        (noise.area_band_um2, noise.power_band_mw),
+        (Some(0.0), None)
     );
     assert!(!same.same_sources_fingerprint);
 
-    // From -0.15 to -0.20 is the whole band, and this is still inside.
     let inside = diff("seeds-inside", &runs, "d", "b");
     assert_eq!(metric_of(&inside, "wns_ns").delta, Some(-0.05));
-    assert_eq!(metric_of(&inside, "wns_ns").noise_band, Some(0.05));
+    assert!(is_band(metric_of(&inside, "wns_ns").noise_band));
     assert_eq!(
         metric_of(&inside, "wns_ns").verdict,
         DeltaVerdict::WithinNoise
@@ -359,7 +360,57 @@ fn nothing_is_noise_without_enough_different_runs() {
     assert_eq!(diff("few-default", &runs, "a", "b").seed_noise, None);
     runs[2].metrics.digital.as_mut().unwrap().wns_ns = Some(-0.3);
     let noise = diff("few-other", &runs, "a", "b").seed_noise.unwrap();
-    assert_eq!((noise.sample_count, noise.wns_band_ns), (3, Some(0.1)));
+    assert_eq!(noise.sample_count, 3);
+    let band = noise.wns_band_ns.unwrap();
+    assert!((band - 0.608487).abs() < 1e-6, "{band}");
+}
+
+/// Half of the range of three runs was less than what most of them differ.
+#[test]
+fn seeds_alone_never_make_a_run_better_or_worse() {
+    let wide = |diff: &RunDiffResponse| {
+        let mut warnings = diff.warnings.iter();
+        warnings.any(|w| w.contains("95% interval") && w.contains("5 or more seeds"))
+    };
+    for (i, slacks) in [
+        [-0.10, -0.20, -0.30],
+        [-0.10, -0.101, -0.45],
+        [0.02, -0.03, 0.011],
+        [-1.7, -1.2, -1.21],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let runs = [("a", 1, 0), ("b", 2, 1), ("c", 3, 2)]
+            .map(|(id, seed, slack)| run(id, Some(seed), timing(slacks[slack])));
+        for (base, compare) in [("a", "b"), ("b", "a"), ("a", "c"), ("c", "a"), ("b", "c")] {
+            let diff = diff(&format!("alone-{i}-{base}{compare}"), &runs, base, compare);
+            for metric in &diff.digital_metrics {
+                let is_noise = [DeltaVerdict::WithinNoise, DeltaVerdict::Unchanged];
+                assert!(is_noise.contains(&metric.verdict), "{slacks:?}: {metric:?}");
+            }
+            assert_eq!(diff.seed_noise.as_ref().unwrap().sample_count, 3);
+            assert!(wide(&diff), "{:?}", diff.warnings);
+        }
+    }
+    // Five of them are enough, and a run that is much worse still is.
+    let slacks = [-0.10, -0.12, -0.11, -0.13, -0.09, -0.60];
+    let mut runs: Vec<_> = ["a", "b", "c", "d", "e", "worse"]
+        .iter()
+        .zip(slacks)
+        .enumerate()
+        .map(|(i, (id, slack))| run(id, Some(i as u32 + 1), timing(slack)))
+        .collect();
+    let worse = runs.last_mut().unwrap();
+    set(worse, "core_utilization", json!(70));
+    worse.sources_fingerprint = Some("other".into());
+    let other = json!("rtl at 70");
+    let extra = &mut worse.metrics.extra;
+    extra.insert(SEEDLESS_FINGERPRINT_KEY.into(), other);
+    let found = diff("alone-five", &runs, "a", "worse");
+    assert_eq!(found.seed_noise.as_ref().unwrap().sample_count, 5);
+    assert!(!wide(&found), "{:?}", found.warnings);
+    assert_eq!(metric_of(&found, "wns_ns").verdict, DeltaVerdict::Regressed);
 }
 
 #[test]
@@ -431,9 +482,9 @@ fn compares_corners_and_paths_of_the_reports() {
         ],
     );
     let mut runs = vec![
-        run("a", Some(1), timing(-0.50)),
-        run("b", Some(2), timing(-0.55)),
-        run("c", Some(3), timing(-0.60)),
+        run("a", Some(1), timing(-0.53)),
+        run("b", Some(2), timing(-0.54)),
+        run("c", Some(3), timing(-0.55)),
     ];
     let result = try_diff(&fixture, &runs, "a", "b").unwrap();
     let statuses: Vec<_> = result
