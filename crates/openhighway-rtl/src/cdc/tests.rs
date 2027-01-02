@@ -17,9 +17,8 @@ const BRIDGE_VERILOG: &str = include_str!("fixtures/bridge_verilog.json");
 fn check(code: &str) -> Findings {
     let code = crate::lexer::without_comments(code);
     let design = structural::read(&[("rtl/top.sv", &code)], "top").unwrap();
-    let mut findings = rules::audit(&design.graph);
-    findings.warnings.extend(design.warnings);
-    findings
+    assert!(design.unexpanded.is_empty(), "{:?}", design.unexpanded);
+    rules::audit(&design.graph)
 }
 
 /// Rule, signal and number of bits of each violation.
@@ -30,6 +29,105 @@ fn found(findings: &Findings) -> Vec<(&str, &str, u32)> {
         .collect();
     found.sort_unstable();
     found
+}
+
+/// What an audit says about the sources of a module, and about its netlists.
+fn audits_of(top: &str, code: &str, netlists: &[&str]) -> Vec<CdcAuditResponse> {
+    let dir = Dir::new(top);
+    let path = format!("{top}.sv");
+    dir.write(&path, code);
+    let mut project = project(&[&path]);
+    project.top_module = top.into();
+    let mut audits = vec![dir.audit_project(project.clone()).unwrap()];
+    for netlist in netlists {
+        dir.synthesize(&project, ORFS, netlist);
+        audits.push(dir.audit_project(project.clone()).unwrap());
+    }
+    let engines = audits.iter().map(|audit| audit.engine.as_str());
+    let expected = ["rust_structural"].into_iter();
+    let expected = expected.chain(netlists.iter().map(|_| "yosys_netlist"));
+    assert!(engines.eq(expected), "{audits:?}");
+    audits
+}
+
+#[test]
+fn counters_fail_whatever_their_names_are() {
+    let code = include_str!("fixtures/counters.sv");
+    let netlists = [
+        include_str!("fixtures/counters_word.json"),
+        include_str!("fixtures/counters_gates.json"),
+    ];
+    for audit in audits_of("counters", code, &netlists) {
+        assert!(!audit.passed && !audit.incomplete, "{audit:?}");
+        let violations = audit.violations.iter();
+        let found = violations.map(|v| (v.rule_id.as_str(), v.signal.as_str(), v.bit_width));
+        let mut found: Vec<_> = found.collect();
+        found.sort_unstable();
+        let expected = ["gray_ptr", "grey_cnt"].map(|name| ("cdc_unsync_multi_bit", name, 4));
+        assert_eq!(found, expected, "{}", audit.engine);
+        let is_error = |v: &CdcViolation| v.severity == DiagnosticSeverity::Error;
+        assert!(audit.violations.iter().all(is_error));
+        assert!(
+            audit.violations[0].message.contains("x ^ (x >> 1)"),
+            "{audit:?}"
+        );
+    }
+}
+
+#[test]
+fn gray_codes_pass_whatever_their_names_are() {
+    let code = include_str!("fixtures/encoded.sv");
+    let netlists = [
+        include_str!("fixtures/encoded_word.json"),
+        include_str!("fixtures/encoded_gates.json"),
+    ];
+    assert!(
+        !code
+            .to_lowercase()
+            .replace("// a gray code", "")
+            .contains("gray")
+    );
+    for audit in audits_of("encoded", code, &netlists) {
+        assert!(audit.passed && !audit.incomplete, "{audit:?}");
+        assert!(audit.violations.is_empty(), "{audit:?}");
+        assert_eq!(audit.matrix.len(), 1);
+        // One signal, even if it has a flip-flop for each bit.
+        let cell = &audit.matrix[0];
+        assert_eq!((cell.crossing_count, cell.synced_count), (1, 1));
+    }
+}
+
+#[test]
+fn audits_say_that_they_are_no_signoff() {
+    let code = include_str!("fixtures/encoded.sv");
+    let netlists = [include_str!("fixtures/encoded_word.json")];
+    let audits = audits_of(
+        "encoded_notes",
+        &code.replace("encoded (", "encoded_notes ("),
+        &[],
+    );
+    let of_sources = audits[0].coverage_note.as_deref().unwrap();
+    for part in [
+        "Advisory",
+        "without a synthesized netlist",
+        "Latches",
+        "macros",
+        "gating",
+        "formal CDC signoff",
+    ] {
+        assert!(of_sources.contains(part), "{part}");
+    }
+    let netlist = netlists[0].replace(r#""encoded":"#, r#""encoded_netlist":"#);
+    let code = code.replace("encoded (", "encoded_netlist (");
+    let audits = audits_of("encoded_netlist", &code, &[&netlist]);
+    let of_netlist = audits[1].coverage_note.as_deref().unwrap();
+    for part in [
+        "Advisory",
+        "synthesized Yosys netlist",
+        "does not replace dedicated formal CDC signoff",
+    ] {
+        assert!(of_netlist.contains(part), "{part}");
+    }
 }
 
 /// Source clock, destination clock, crossings, synchronized ones and violations.
@@ -60,12 +158,9 @@ fn two_clocks(code: &str) -> String {
 #[test]
 fn sources_and_netlists_give_the_same_result() {
     let code = crate::lexer::without_comments(BRIDGE);
-    let structural::Design {
-        graph,
-        missing,
-        warnings,
-    } = structural::read(&[("bridge.sv", &code)], "bridge").unwrap();
-    assert!(missing.is_empty() && warnings.is_empty(), "{warnings:?}");
+    let design = structural::read(&[("bridge.sv", &code)], "bridge").unwrap();
+    assert!(design.missing.is_empty() && design.unexpanded.is_empty() && !design.is_too_large);
+    let graph = design.graph;
     let netlists = [BRIDGE_SLANG, BRIDGE_VERILOG];
     let netlists = netlists.map(|text| netlist::read(text, "bridge").unwrap());
     for graph in [&graph].into_iter().chain(&netlists) {
@@ -206,7 +301,7 @@ fn held_data_and_gray_code_are_accepted() {
     let findings = check(&two_clocks(&always));
     assert_eq!(found(&findings), [("cdc_unsync_multi_bit", "held", 8)]);
 
-    // Known by its name, or by the logic in front.
+    // Known by the logic in front, whatever its name is.
     let gray = "logic [7:0] bin, gray, s1; wire [7:0] next = bin + 1'b1;
         always_ff @(posedge clk_a) begin bin <= next; gray <= next ^ (next >> 1); end
         always_ff @(posedge clk_b) begin s1 <= gray; dout <= s1; end";
@@ -668,4 +763,208 @@ fn audits_tell_which_sources_they_are_about() {
     assert_eq!(audit(), before);
     dir.write("rtl/bridge.sv", &format!("{BRIDGE}\n// changed\n"));
     assert_ne!(audit(), before);
+}
+
+/// A module with the macros that a library of flip-flops would define.
+const WITH_MACROS: &str = "module macros (input clk_a, clk_b, d, output q);
+  logic a, s1, s2;
+  `FF(a, d, 1'b0, clk_a)
+  `FF(s1, a, 1'b0, clk_b)
+  `FF(s2, s1, 1'b0, clk_b)
+  assign q = s2;
+endmodule
+";
+
+#[test]
+fn macros_that_are_not_expanded_fail() {
+    let definition = "`define FF(q, d, reset, clk) always_ff @(posedge clk) q <= d;\n";
+    // The definition may be missing, or there, where it is not known what it does to other code.
+    for (top, code) in [
+        ("macros", WITH_MACROS.to_string()),
+        ("macros_known", definition.to_string() + WITH_MACROS),
+    ] {
+        let code = code.replace("module macros", &format!("module {top}"));
+        let audits = audits_of(top, &code, &[]);
+        let audit = &audits[0];
+        assert!(audit.incomplete && !audit.passed, "{audit:?}");
+        let warning =
+            "These macros are not expanded, so registers and crossings in them are not found: FF";
+        assert_eq!(audit.warnings, [warning]);
+        assert_eq!(incomplete_reasons(audit), [warning]);
+    }
+}
+
+#[test]
+fn only_macros_that_may_hide_something_count() {
+    let unexpanded = |code: &str| {
+        let code = crate::lexer::without_comments(code);
+        let design = structural::read(&[("top.sv", &code)], "top").unwrap();
+        design.unexpanded.into_iter().collect::<Vec<String>>()
+    };
+    let module = |ports: &str, code: &str| {
+        format!("module top #(parameter FAST = 0) ({ports});\n{code}\nendmodule\n")
+    };
+    let ports = "input clk, rst_n, d, output logic q";
+    for (code, expected) in [
+        ("`FFL(q, d, en, 1'b0)", vec!["FFL"]),
+        ("`FLOP(q, d); `REG(q, d)", vec!["FLOP", "REG"]),
+        ("`FFARN(q, d, 1'b0, clk, rst_n)", vec!["FFARN"]),
+        (
+            "always_ff @(posedge clk) begin `UPDATE(q, d); end",
+            vec!["UPDATE"],
+        ),
+        (
+            "always_ff @(posedge clk) if (`IS_SET(d)) q <= 1;",
+            vec!["IS_SET"],
+        ),
+        ("always_ff @(`EDGES(clk, rst_n)) q <= d;", vec!["EDGES"]),
+        ("assign `FIELD(q) = d;", vec!["FIELD"]),
+        ("`FLOPS", vec!["FLOPS"]),
+        // Only what this design has of them.
+        ("if (FAST) begin `FF(q, d) end else assign q = d;", vec![]),
+        ("assign q = d == `LEVEL;", vec![]),
+    ] {
+        assert_eq!(unexpanded(&module(ports, code)), expected, "{code}");
+    }
+    assert_eq!(unexpanded(&module("`BUS(a), input clk", "")), ["BUS"]);
+    let other = "module other; `FF(a, b) endmodule\n";
+    assert!(unexpanded(&(module(ports, "") + other)).is_empty());
+
+    // Those that are known to be logic, or nothing at all.
+    let known = "`define MAX(a, b) ((a) > (b) ? (a) : (b))
+        `define EDGES(clk, rst) posedge clk or negedge rst
+        `define CHECK(name, prop) name: assert property (@(posedge clk) prop);\n";
+    let code = "`CHECK(no_x, d)
+        always_ff @(`EDGES(clk, rst_n)) if (!rst_n) q <= 0; else q <= `MAX(d, q);";
+    let code = known.to_string() + &module(ports, code);
+    assert!(unexpanded(&code).is_empty());
+    let findings = check(&code);
+    assert_eq!(
+        (findings.clocks, findings.resets),
+        (vec!["clk".into()], vec!["rst_n".into()])
+    );
+}
+
+#[test]
+fn designs_that_are_too_large_do_not_pass() {
+    let too_large = "The design is too large for this check";
+    // Modules in modules without an end.
+    let code = "module deep (input clk); deep u_deep (.clk(clk)); endmodule";
+    let audits = audits_of("deep", code, &[]);
+    let audit = &audits[0];
+    assert!(audit.incomplete && !audit.passed, "{audit:?}");
+    assert_eq!(
+        audit.warnings,
+        [format!("{too_large}. Only a part of it was read")]
+    );
+    assert_eq!(incomplete_reasons(audit).len(), 1);
+
+    // More resets than anybody looks at.
+    let resets = 0..=100;
+    let registers = resets.map(|i| {
+        format!("always_ff @(posedge clk or negedge rst[{i}]) if (!rst[{i}]) q[{i}] <= 0; else q[{i}] <= 1;\n")
+    });
+    let code = format!(
+        "module resets (input clk, input [100:0] rst, output logic [100:0] q);\n{}endmodule\n",
+        registers.collect::<String>()
+    );
+    let audits = audits_of("resets", &code, &[]);
+    let audit = &audits[0];
+    assert!(audit.incomplete && !audit.passed, "{audit:?}");
+    let expected = "There are too many combinations of clocks and resets: 101. Crossings between resets were not checked";
+    assert_eq!(incomplete_reasons(audit), [expected]);
+}
+
+#[test]
+fn values_with_too_many_sources_are_noticed() {
+    use super::graph::{Edge, Graph, Kind, Net, Node};
+    let graph = |inputs: usize| {
+        let node = |kind| Node::new(String::new(), kind, Some(1));
+        let mut nodes = vec![node(Kind::Register)];
+        for id in 1..=inputs {
+            nodes.push(node(Kind::Input));
+            let from = Net { id, bits: None };
+            nodes[0].inputs.push(Edge::wire(from, None));
+        }
+        Graph::new(nodes)
+    };
+    for (inputs, is_cut) in [(10, false), (100_002, true)] {
+        let graph = graph(inputs);
+        graph.origins(0);
+        assert_eq!(graph.is_cut(), is_cut);
+    }
+}
+
+#[test]
+fn gray_codes_of_functions_are_followed() {
+    let package = "package codes;
+          function automatic logic [7:0] encode(input logic [7:0] value);
+            return value ^ (value >> 1);
+          endfunction
+          function automatic logic [7:0] to_gray(input logic [7:0] value);
+            return value;
+          endfunction
+        endpackage\n";
+    let code = |value: &str| {
+        let code = format!(
+            "import codes::*; logic [7:0] bin, ptr, s1;
+             always_ff @(posedge clk_a) begin bin <= bin + 8'd1; ptr <= {value}; end
+             always_ff @(posedge clk_b) begin s1 <= ptr; dout <= s1; end"
+        );
+        package.to_string() + &two_clocks(&code)
+    };
+    for clean in ["codes::encode(bin)", "encode(bin)", "encode(.value(bin))"] {
+        let findings = check(&code(clean));
+        // Names of arguments are not understood, so it is not known that this is fine.
+        let is_known = !clean.contains('.');
+        assert_eq!(findings.violations.is_empty(), is_known, "{clean}");
+    }
+    for loose in [
+        "to_gray(bin)",
+        "codes::to_gray(bin)",
+        "bin2gray(bin)",
+        "encode(bin) + 8'd1",
+    ] {
+        let findings = check(&code(loose));
+        assert_eq!(
+            found(&findings),
+            [("cdc_unsync_multi_bit", "ptr", 8)],
+            "{loose}"
+        );
+    }
+}
+
+#[test]
+fn signals_without_a_known_width_need_a_gray_code() {
+    let code = |value: &str| {
+        two_clocks(&format!(
+            "logic [WIDTH-1:0] bin, next, ptr, s1, s2;
+             assign next = bin + 1'b1;
+             always_ff @(posedge clk_a) begin bin <= next; ptr <= {value}; end
+             always_ff @(posedge clk_b) begin s1 <= ptr; s2 <= s1; end
+             assign q = s2[0];"
+        ))
+    };
+    for gray in ["next ^ (next >> 1)", "din[0] ? (next >> 1) ^ next : '0"] {
+        let findings = check(&code(gray));
+        assert!(findings.violations.is_empty(), "{:?}", findings.violations);
+    }
+    for other in [
+        "next",
+        "next ^ (bin >> 1)",
+        "din[0] ? next ^ (next >> 1) : next",
+        "next ^ (next >> 2)",
+    ] {
+        let findings = check(&code(other));
+        assert_eq!(
+            found(&findings),
+            [("cdc_unsync_multi_bit", "ptr", 1)],
+            "{other}"
+        );
+        let message = &findings.violations[0].message;
+        assert!(
+            message.ends_with("The sources do not tell how many bits it has"),
+            "{message}"
+        );
+    }
 }

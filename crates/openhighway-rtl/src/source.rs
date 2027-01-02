@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::lexer::{after_group, is_identifier, split};
-use crate::preprocess::{Preprocessed, View, preprocess};
+use crate::preprocess::{FunctionMacro, Preprocessed, View, preprocess};
 
 /// A type as it is written, such as `logic [7:0]`.
 pub(crate) type Tokens<'a> = Vec<&'a str>;
@@ -78,6 +78,8 @@ pub(crate) struct Source<'a> {
     pub(crate) references: HashSet<&'a str>,
     pub(crate) includes: Vec<&'a str>,
     pub(crate) defines: HashMap<&'a str, Tokens<'a>>,
+    /// Macros with arguments.
+    pub(crate) function_macros: Vec<(&'a str, FunctionMacro<'a>)>,
     /// Macros that are used.
     pub(crate) macros: HashSet<&'a str>,
     /// Names of `primitive` tables.
@@ -96,11 +98,13 @@ pub(crate) fn parse(code: &str, view: View) -> Source<'_> {
     let Preprocessed {
         tokens,
         defines,
+        function_macros,
         includes,
         macros,
     } = preprocess(code, view);
     let mut source = Source {
         defines,
+        function_macros,
         includes,
         macros,
         ..Source::default()
@@ -302,7 +306,7 @@ pub(crate) const NO_MODULES: [&str; 184] = [
 ];
 
 /// Finds `name #(…) instance [3:0] (`.
-fn instances<'a>(body: &[&'a str]) -> Vec<&'a str> {
+pub(crate) fn instances<'a>(body: &[&'a str]) -> Vec<&'a str> {
     let mut found: Vec<&str> = Vec::new();
     for (i, name) in body.iter().enumerate() {
         let before = i.checked_sub(1).map_or(";", |before| body[before]);
@@ -415,7 +419,7 @@ pub(crate) fn name_of<'a>(declaration: &[&'a str]) -> Option<(&'a str, usize)> {
     name
 }
 
-fn parse_ports<'a>(tokens: &[&'a str]) -> Vec<Port<'a>> {
+pub(crate) fn parse_ports<'a>(tokens: &[&'a str]) -> Vec<Port<'a>> {
     let mut ports: Vec<Port> = Vec::new();
     for item in split(tokens, ",") {
         let mut item = item;

@@ -1567,6 +1567,13 @@ fn audits_name_the_modules_that_are_missing() {
         "{summary}"
     );
 
+    // The package says the same about macros.
+    let [(cdc, detail), _] = audits(&format!("{registers}\n`FF(hidden, a, 1'b0, clk)"));
+    assert_eq!(cdc, "fail");
+    let hidden =
+        "These macros are not expanded, so registers and crossings in them are not found: FF.";
+    assert!(detail.ends_with(hidden), "{detail}");
+
     // Nothing but the missing modules.
     let [(cdc, detail), (sdc, _)] = audits(&format!("{registers}\n{missing}"));
     assert_eq!([&cdc[..], &sdc], ["fail", "fail"]);

@@ -1,14 +1,23 @@
-//! The audits of clock domains and constraints, which are a part of the checklist of digital designs.
+//! The audits of clock domains and constraints, which are a part of the checklist of digital designs. They are advisory
+//! pre-checks without any of the signoff tools, but a design that fails them is not ready all the same.
 
 use openhighway_core::{
     CdcAuditRequest, CdcAuditResponse, DiagnosticSeverity, ProjectManifest, Result,
     SdcAuditRequest, SdcAuditResponse,
 };
 use openhighway_reports::sdc_audit;
-use openhighway_rtl::{MISSING_MODULES, cdc_audit};
+use openhighway_rtl::{cdc_audit, incomplete_reasons};
 use openhighway_workspace::Workspace;
 
 use super::readiness::{Check, Status};
+
+const CROSSINGS: &str = "CDC/RDC Audit";
+const CONSTRAINTS: &str = "SDC Audit";
+
+/// Whether a check of the checklist is one of these audits.
+pub(crate) fn is_advisory(check: &str) -> bool {
+    [CROSSINGS, CONSTRAINTS].contains(&check)
+}
 
 pub(crate) struct Audits {
     pub(crate) cdc: Result<CdcAuditResponse>,
@@ -27,9 +36,9 @@ impl Audits {
     /// An audit that is not possible is a missing check.
     pub(crate) fn checks(&self) -> [Check; 2] {
         [
-            Check::optional("CDC/RDC Audit", judge(&self.cdc, judge_crossings)),
+            Check::optional(CROSSINGS, judge(&self.cdc, judge_crossings)),
             Check::optional(
-                "SDC Audit",
+                CONSTRAINTS,
                 judge(&self.sdc, |audit| {
                     let severities = audit.issues.iter().map(|issue| issue.severity);
                     (worst(severities), audit.summary.clone())
@@ -57,6 +66,15 @@ fn worst(severities: impl Iterator<Item = DiagnosticSeverity>) -> Status {
     }
 }
 
+/// What an audit has not seen of the design. None if it has seen everything.
+pub(crate) fn gaps(audit: &CdcAuditResponse) -> Option<String> {
+    let reasons = match incomplete_reasons(audit) {
+        reasons if reasons.is_empty() => "Some of the design was not checked".into(),
+        reasons => reasons.join(". "),
+    };
+    audit.incomplete.then(|| format!("{reasons}."))
+}
+
 fn judge_crossings(audit: &CdcAuditResponse) -> (Status, String) {
     let severities = audit.violations.iter().map(|v| v.severity);
     let is_error = |severity: &DiagnosticSeverity| *severity == DiagnosticSeverity::Error;
@@ -68,13 +86,13 @@ fn judge_crossings(audit: &CdcAuditResponse) -> (Status, String) {
         crossings.sum::<u64>(),
         audit.violations.len() - errors
     );
-    if audit.passed {
-        return (worst(severities), detail);
+    // What was not seen may have more errors.
+    let gaps = gaps(audit);
+    if let Some(gaps) = &gaps {
+        detail += &format!(" {gaps}");
     }
-    // The errors are not all if a part of the design is missing.
-    let mut warnings = audit.warnings.iter();
-    if let Some(missing) = warnings.find(|warning| warning.starts_with(MISSING_MODULES)) {
-        detail += &format!(" {missing}.");
+    match audit.passed && gaps.is_none() {
+        true => (worst(severities), detail),
+        false => (Status::Fail, detail),
     }
-    (Status::Fail, detail)
 }

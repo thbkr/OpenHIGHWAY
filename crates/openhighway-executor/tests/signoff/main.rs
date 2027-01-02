@@ -24,6 +24,9 @@ mod chip;
 mod hierarchy;
 mod registers;
 mod trr;
+mod yosys;
+
+use yosys::has_real_yosys;
 
 const RESULTS: &str = ".openhighway-work/p/results/sky130hd/dut/base";
 const REPORTS: &str = ".openhighway-work/p/reports/sky130hd/dut/base";
@@ -656,8 +659,7 @@ async fn one_lec_per_project_that_can_be_cancelled() {
 
 #[tokio::test]
 async fn real_yosys_tells_right_from_wrong() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();
@@ -829,8 +831,7 @@ const MEMORY_CELLS: &str = r#"library (memory) {
 
 #[tokio::test]
 async fn real_yosys_compares_what_macros_and_nameless_registers_get() {
-    if Command::new("yosys").arg("-V").output().is_err() {
-        eprintln!("skipped: Yosys is not installed");
+    if !has_real_yosys() {
         return;
     }
     let workspace = Workspace::new();
@@ -851,7 +852,12 @@ async fn real_yosys_compares_what_macros_and_nameless_registers_get() {
     assert!(result.passed, "{result:?}");
     // idle, q, y, and three inputs of the memory. The RTL leaves the other one open.
     assert_eq!((result.checked_points, result.unproven_points), (6, 0));
-    assert!(result.detail.ends_with("compared: ram."), "{result:?}");
+    // An EQY that is installed next to Yosys, as in the OSS CAD Suite, may be mentioned after that.
+    let detail = result.detail.split(" This version of EQY ").next();
+    assert!(
+        detail.is_some_and(|detail| detail.ends_with("compared: ram.")),
+        "{result:?}"
+    );
 
     const OTHER_VALUE: &str =
         "The netlist gives another value than the RTL for some values of the inputs and registers.";

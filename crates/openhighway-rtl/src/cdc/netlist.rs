@@ -1,9 +1,10 @@
 //! Reads a design from the JSON netlist of Yosys, as it is before its logic is mapped to cells.
 
 use serde::Deserialize;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::rc::Rc;
 
-use super::graph::{Bits, Edge, Graph, Id, Kind, Location, Net, Node};
+use super::graph::{Bits, Bus, Edge, Function, Graph, Id, Kind, Location, Net, Node};
 
 #[derive(Debug, Deserialize)]
 struct Netlist<'n> {
@@ -56,22 +57,18 @@ struct NetName {
 }
 
 /// Number of a net, or a constant such as `"x"`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
-#[serde(from = "RawBit")]
-struct Bit(Option<u64>);
-
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 #[serde(untagged)]
-enum RawBit {
+enum Bit {
     Net(u64),
-    Constant(serde::de::IgnoredAny),
+    Constant(char),
 }
 
-impl From<RawBit> for Bit {
-    fn from(bit: RawBit) -> Self {
-        match bit {
-            RawBit::Net(net) => Self(Some(net)),
-            RawBit::Constant(_) => Self(None),
+impl Bit {
+    fn net(self) -> Option<u64> {
+        match self {
+            Self::Net(net) => Some(net),
+            Self::Constant(_) => None,
         }
     }
 }
@@ -81,6 +78,8 @@ impl From<RawBit> for Bit {
 enum Use {
     /// Bit by bit, without change.
     Wire,
+    /// Bit by bit, with the opposite value.
+    Inverter,
     /// Bit by bit, together with others.
     Bitwise,
     /// Every bit of the result depends on all of them.
@@ -170,14 +169,21 @@ struct Reader<'m, 'n> {
     names: HashMap<u64, Vec<(&'m str, u32)>>,
     /// Memories by name. Several cells read and write them.
     memories: HashMap<String, Id>,
+    /// Registers with a single bit that the sources may not know.
+    gates: HashSet<Id>,
+    /// The first of all cells that do the same with the same nets.
+    twins: HashMap<Logic<'m>, &'m Cell<'n>>,
 }
+
+/// Kind, inputs and parameters of a cell.
+type Logic<'m> = (&'m str, Vec<(&'m str, &'m [Bit])>, String);
 
 impl<'m, 'n> Reader<'m, 'n> {
     fn new(module: &'m Module<'n>) -> Self {
         let mut names: HashMap<u64, Vec<(&str, u32)>> = HashMap::new();
         for (name, net) in module.netnames.iter().filter(|(_, net)| net.hide_name == 0) {
             for (at, bit) in (0..).zip(&net.bits) {
-                if let Some(bit) = bit.0 {
+                if let Some(bit) = bit.net() {
                     names.entry(bit).or_default().push((name, at));
                 }
             }
@@ -188,6 +194,8 @@ impl<'m, 'n> Reader<'m, 'n> {
             drivers: HashMap::new(),
             names,
             memories: HashMap::new(),
+            gates: HashSet::new(),
+            twins: HashMap::new(),
         }
     }
 
@@ -210,10 +218,48 @@ impl<'m, 'n> Reader<'m, 'n> {
                 self.nodes[*id].location = location(cell);
             }
         }
+        self.find_buses();
         for (id, cell, part) in parts {
             self.connect(id, cell, part);
         }
         Graph::new(self.nodes)
+    }
+
+    /// Finds the signals with bits of several nodes.
+    fn find_buses(&mut self) {
+        let mut nets: Vec<_> = self.module.netnames.iter().collect();
+        nets.sort_by_key(|(name, _)| *name);
+        for (name, net) in nets {
+            let runs = self.runs(&net.bits);
+            if let ([(id, bits, _)], Some((name, at))) = (&runs[..], split_name(name, net)) {
+                let bus = Bus {
+                    name: name.into(),
+                    start: at.saturating_sub(bits.start),
+                    width: None,
+                    is_register: self.gates.contains(id) && net.hide_name == 0,
+                };
+                self.nodes[*id].buses.push(bus);
+                continue;
+            }
+            if runs.iter().all(|(id, ..)| *id == runs[0].0) {
+                continue;
+            }
+            let name: Rc<str> = name.as_str().into();
+            for (id, bits, at) in runs {
+                // Synthesis splits registers into bits, and nothing tells which ones were together.
+                let is_register = self.gates.contains(&id) && net.hide_name == 0;
+                let known = self.nodes[id].buses.iter().any(|bus| bus.name == name);
+                let Some(start) = at.checked_sub(bits.start).filter(|_| !known) else {
+                    continue;
+                };
+                self.nodes[id].buses.push(Bus {
+                    name: name.clone(),
+                    start,
+                    width: u32::try_from(net.bits.len()).ok(),
+                    is_register,
+                });
+            }
+        }
     }
 
     fn add(&mut self, name: String, kind: Kind, bits: &[Bit]) -> Id {
@@ -221,7 +267,7 @@ impl<'m, 'n> Reader<'m, 'n> {
         let width = u32::try_from(bits.len()).ok();
         self.nodes.push(Node::new(name, kind, width));
         for (at, bit) in (0..).zip(bits) {
-            if let Some(bit) = bit.0 {
+            if let Some(bit) = bit.net() {
                 self.drivers.insert(bit, (id, at));
             }
         }
@@ -241,7 +287,8 @@ impl<'m, 'n> Reader<'m, 'n> {
         }
         if is_register(kind) {
             let bits = cell.pins("Q");
-            let id = self.add(self.register_name(name, bits), Kind::Register, bits);
+            let id = self.add_register(name, Kind::Register, bits);
+            self.gates.extend(cell.is_gate().then_some(id));
             parts.push((id, cell, Part::Register));
             return;
         }
@@ -255,6 +302,19 @@ impl<'m, 'n> Reader<'m, 'n> {
         } else {
             Kind::Wire
         };
+        // `(a + b) ^ ((a + b) >> 1)` has the same sum twice.
+        if kind.starts_with('$') && !cell.is_gate() {
+            let twin = self.twins.entry(cell.logic()).or_insert(cell);
+            if !std::ptr::eq(*twin, cell) {
+                for (own, other) in cell.pins("Y").iter().zip(twin.pins("Y")) {
+                    let driver = other.net().and_then(|net| self.drivers.get(&net)).copied();
+                    if let (Some(net), Some(driver)) = (own.net(), driver) {
+                        self.drivers.insert(net, driver);
+                    }
+                }
+                return;
+            }
+        }
         // Prints, assertions and the like have none.
         for (pin, bits) in &cell.connections {
             if cell.is_output(pin) {
@@ -300,7 +360,7 @@ impl<'m, 'n> Reader<'m, 'n> {
             } else {
                 Kind::Wire
             };
-            let id = self.add(self.register_name("", bits), kind, bits);
+            let id = self.add_register("", kind, bits);
             let part = Part::MemoryRead {
                 memory,
                 port,
@@ -310,9 +370,16 @@ impl<'m, 'n> Reader<'m, 'n> {
         }
     }
 
-    /// The name that the sources give to some bits. Cells have made up names, but these begin with the
-    /// instance that they come from.
-    fn register_name(&self, cell: &str, bits: &[Bit]) -> String {
+    fn add_register(&mut self, cell: &str, kind: Kind, bits: &[Bit]) -> Id {
+        let (name, bus) = self.register_name(cell, bits);
+        let id = self.add(name, kind, bits);
+        self.nodes[id].buses.extend(bus);
+        id
+    }
+
+    /// The name that the sources give to some bits, and the signal that they belong to. Cells have made up names, but
+    /// these begin with the instance that they come from.
+    fn register_name(&self, cell: &str, bits: &[Bit]) -> (String, Option<Bus>) {
         let mut cell = cell
             .strip_prefix("$flatten")
             .unwrap_or(cell)
@@ -328,7 +395,7 @@ impl<'m, 'n> Reader<'m, 'n> {
             }
             None => cell.split_once(".$").map_or("", |(scope, _)| scope),
         };
-        let first = bits.iter().find_map(|bit| bit.0);
+        let first = bits.iter().find_map(|bit| bit.net());
         let names = first
             .and_then(|bit| self.names.get(&bit))
             .into_iter()
@@ -342,13 +409,20 @@ impl<'m, 'n> Reader<'m, 'n> {
             is_same.then_some((rank, start, net.bits.len()))
         });
         let Some(((.., name), start, width)) = ranked.min() else {
-            return cell;
+            return (cell, None);
         };
-        match (bits.len(), width) {
+        let bus = Bus {
+            name: name.into(),
+            start: u32::try_from(start).unwrap_or(0),
+            width: u32::try_from(width).ok(),
+            is_register: true,
+        };
+        let name = match (bits.len(), width) {
             (count, width) if count == width => name.into(),
             (1, _) => format!("{name}[{start}]"),
             (count, _) => format!("{name}[{}:{start}]", start + count - 1),
-        }
+        };
+        (name, Some(bus))
     }
 
     fn connect(&mut self, id: Id, cell: &Cell, part: Part) {
@@ -376,12 +450,27 @@ impl<'m, 'n> Reader<'m, 'n> {
                 self.nodes[id].resets = resets.collect();
             }
             Part::Logic => {
-                for (pin, bits) in &cell.connections {
-                    if !cell.is_output(pin) {
-                        self.read(bits, cell.use_of(pin), &mut edges);
+                let width = self.nodes[id].width.map_or(0, |width| width as usize);
+                let shifted = cell.shifted();
+                if let Some(bits) = shifted {
+                    self.read(bits, Use::Wire, &mut edges);
+                }
+                let inputs = cell
+                    .connections
+                    .iter()
+                    .filter(|(pin, _)| !cell.is_output(pin));
+                for (pin, bits) in inputs.filter(|_| shifted.is_none()) {
+                    let used = cell.use_of(pin);
+                    let is_list = ["$pmux", "$bmux"].contains(&cell.kind.as_str());
+                    match is_list && used == Use::Wire && width > 0 {
+                        // One value after the other.
+                        true => bits
+                            .chunks(width)
+                            .for_each(|bits| self.read(bits, used, &mut edges)),
+                        false => self.read(bits, used, &mut edges),
                     }
                 }
-                self.nodes[id].is_gray = cell.is_gray();
+                self.nodes[id].function = cell.function();
             }
             Part::MemoryRead {
                 memory,
@@ -420,16 +509,34 @@ impl<'m, 'n> Reader<'m, 'n> {
 
     /// The driver of the first bit.
     fn net(&self, bits: &[Bit]) -> Option<Net> {
-        let (id, at) = self.drivers.get(&bits.first()?.0?)?;
+        let (id, at) = self.drivers.get(&bits.first()?.net()?)?;
         let bits = Some(Bits::new(*at, 1));
         Some(Net { id: *id, bits })
     }
 
     /// Adds an edge for all bits in a row that come from the same node.
     fn read(&self, bits: &[Bit], used: Use, edges: &mut Vec<Edge>) {
+        edges.extend(self.runs(bits).into_iter().map(|(id, bits, at)| {
+            Edge {
+                from: Net {
+                    id,
+                    bits: Some(bits),
+                },
+                at: [Use::Wire, Use::Inverter, Use::Bitwise]
+                    .contains(&used)
+                    .then_some(at),
+                is_logic: [Use::Bitwise, Use::Logic].contains(&used),
+                is_control: used == Use::Control,
+                is_inverted: used == Use::Inverter,
+            }
+        }));
+    }
+
+    /// Bits in a row that come from the same node, and where they begin among all of them.
+    fn runs(&self, bits: &[Bit]) -> Vec<(Id, Bits, u32)> {
         let mut runs: Vec<(Id, Bits, u32)> = Vec::new();
         for (at, bit) in (0..).zip(bits) {
-            let Some((id, start)) = bit.0.and_then(|bit| self.drivers.get(&bit)) else {
+            let Some((id, start)) = bit.net().and_then(|bit| self.drivers.get(&bit)) else {
                 continue;
             };
             match runs.last_mut() {
@@ -441,15 +548,7 @@ impl<'m, 'n> Reader<'m, 'n> {
                 _ => runs.push((*id, Bits::new(*start, 1), at)),
             }
         }
-        edges.extend(runs.into_iter().map(|(id, bits, at)| Edge {
-            from: Net {
-                id,
-                bits: Some(bits),
-            },
-            at: [Use::Wire, Use::Bitwise].contains(&used).then_some(at),
-            is_logic: [Use::Bitwise, Use::Logic].contains(&used),
-            is_control: used == Use::Control,
-        }));
+        runs
     }
 }
 
@@ -482,11 +581,11 @@ impl Cell<'_> {
         let kind = self.kind.trim_matches(['$', '_']).to_ascii_lowercase();
         match (kind.as_str(), pin) {
             ("mux" | "pmux" | "bmux" | "nmux" | "tribuf", "S" | "EN") => Use::Control,
-            ("mux" | "nmux" | "tribuf" | "bwmux", "A" | "B") => Use::Wire,
-            ("pmux", "A") => Use::Wire,
-            ("pmux" | "bmux", _) | ("shiftx" | "shift", "A") => Use::Selected,
+            ("mux" | "pmux" | "bmux" | "tribuf" | "bwmux", "A" | "B") => Use::Wire,
+            ("nmux" | "not", "A" | "B") => Use::Inverter,
+            ("shiftx" | "shift", "A") => Use::Selected,
             ("shiftx" | "shift", _) => Use::Control,
-            ("not" | "pos" | "buf" | "buf_if", "A") => Use::Wire,
+            ("pos" | "buf" | "buf_if", "A") => Use::Wire,
             ("dlatch" | "adlatch" | "dlatchsr", "D") => Use::Wire,
             ("dlatch" | "adlatch" | "dlatchsr", _) => Use::Control,
             ("and" | "or" | "xor" | "xnor" | "bwmux", _) => Use::Bitwise,
@@ -494,15 +593,60 @@ impl Cell<'_> {
         }
     }
 
-    /// `x ^ (x >> 1)`
-    fn is_gray(&self) -> bool {
-        let (a, b) = (self.pins("A"), self.pins("B"));
-        let is_shifted = |shifted: &[Bit], plain: &[Bit]| {
-            let next = plain.get(1..).unwrap_or_default();
-            !next.is_empty() && shifted.get(..next.len()) == Some(next)
-        };
-        self.kind == "$xor" && (is_shifted(a, b) || is_shifted(b, a))
+    /// `$_DFF_P_` and the like have a single bit.
+    fn is_gate(&self) -> bool {
+        self.kind.starts_with("$_")
     }
+
+    /// Everything that the value of its output depends on.
+    fn logic(&self) -> Logic<'_> {
+        let inputs = self
+            .connections
+            .iter()
+            .filter(|(pin, _)| !self.is_output(pin));
+        let mut inputs: Vec<(&str, &[Bit])> = inputs.map(|(pin, bits)| (*pin, &bits[..])).collect();
+        inputs.sort_unstable();
+        let parameters: BTreeMap<_, _> = self.parameters.iter().collect();
+        let parameters = serde_json::to_string(&parameters).unwrap_or_default();
+        (&self.kind, inputs, parameters)
+    }
+
+    fn function(&self) -> Function {
+        let is_xor = ["$xor", "$xnor", "$_XOR_", "$_XNOR_"].contains(&self.kind.as_str());
+        // The sign of a shorter number is repeated in the bits above it.
+        let (a, b) = (self.pins("A").len(), self.pins("B").len());
+        let has_sign = is_set(self.parameters.get("A_SIGNED")) && a != b;
+        match is_xor && !has_sign {
+            true => Function::Xor,
+            false => Function::Other,
+        }
+    }
+
+    /// The bits that are left of a number after it was shifted to the right by a constant.
+    fn shifted(&self) -> Option<&[Bit]> {
+        if !["$shr", "$sshr"].contains(&self.kind.as_str())
+            || is_set(self.parameters.get("A_SIGNED"))
+        {
+            return None;
+        }
+        let mut count = 0usize;
+        for bit in self.pins("B").iter().rev() {
+            let Bit::Constant(digit) = bit else {
+                return None;
+            };
+            let digit = usize::try_from(digit.to_digit(2)?).ok()?;
+            count = count.checked_mul(2)?.checked_add(digit)?;
+        }
+        let rest = self.pins("A").get(count..).unwrap_or_default();
+        rest.get(..self.pins("Y").len()).or(Some(rest))
+    }
+}
+
+/// Synthesis may split signals into nets like `name[3]`, which has the third bit of `name`.
+fn split_name<'s>(name: &'s str, net: &NetName) -> Option<(&'s str, u32)> {
+    let (name, at) = name.strip_suffix(']')?.rsplit_once('[')?;
+    let at = at.parse().ok()?;
+    (net.bits.len() == 1).then_some((name, at))
 }
 
 /// `$dff`, `$aldffe`, `$_SDFF_PP0_` and the like. Latches let their value through, like logic.

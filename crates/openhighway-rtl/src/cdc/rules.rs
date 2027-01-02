@@ -4,7 +4,8 @@
 use openhighway_core::{CdcMatrixCell, CdcViolation, DiagnosticSeverity};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::graph::{Bits, Graph, Id, Kind, Net, NodeSet, Origin, Settling, overlap};
+use super::graph::{Bits, Bus, Graph, Id, Kind, Net, NodeSet, Origin, Settling, overlap};
+use super::gray::Word;
 use crate::top::clock_names;
 
 /// What the rules say about a design.
@@ -17,7 +18,12 @@ pub(super) struct Findings {
     /// Clocks that registers make from others, with the names of these.
     pub(super) derived: Vec<(String, String)>,
     pub(super) warnings: Vec<String>,
+    /// Number of combinations of clocks and resets, if there are so many that nothing between them was checked.
+    pub(super) reset_domains_left_out: Option<usize>,
 }
+
+/// Bits of a word that are looked at one by one. No counter has more.
+const MAX_WORD: u32 = 4096;
 
 /// Different sets of resets. Only broken code has so many, and every one takes time.
 const MAX_RESET_DOMAINS: usize = 100;
@@ -37,7 +43,7 @@ enum Status {
     Control,
 }
 
-/// All ways of a signal into a clock domain.
+/// All ways of a register into a clock domain.
 #[derive(Debug)]
 struct Crossing {
     status: Status,
@@ -48,6 +54,13 @@ struct Crossing {
     bits: BTreeSet<Option<Bits>>,
     /// Bits without a synchronizer.
     wrong_bits: BTreeSet<Option<Bits>>,
+}
+
+/// The registers that have the bits of one signal, and their ways into a clock domain.
+struct Signal<'g> {
+    /// None if it is a single register.
+    bus: Option<&'g Bus>,
+    parts: Vec<(Id, Crossing)>,
 }
 
 pub(super) fn audit(graph: &Graph) -> Findings {
@@ -234,7 +247,7 @@ struct Rules<'g> {
     resets_of: HashMap<Id, BTreeSet<String>>,
 }
 
-impl Rules<'_> {
+impl<'g> Rules<'g> {
     fn registers_of(&self, clock: usize) -> impl Iterator<Item = Id> {
         let registers = self.graph.registers();
         registers.filter(move |id| self.clock_of.get(id) == Some(&clock))
@@ -303,20 +316,21 @@ impl Rules<'_> {
             }
         }
 
+        let mut between: BTreeMap<(usize, usize), Vec<(Id, Crossing)>> = BTreeMap::new();
+        for ((source, to), crossing) in crossings {
+            let parts = between.entry((self.clock_of[&source], to)).or_default();
+            parts.push((source, crossing));
+        }
+        let signals = between.into_iter().flat_map(|(clocks, parts)| {
+            let signals = self.signals(parts).into_iter();
+            signals.map(move |signal| (signal.parts[0].0, clocks, signal))
+        });
+        let mut signals: Vec<(Id, (usize, usize), Signal)> = signals.collect();
+        signals.sort_by_key(|(first, clocks, _)| (*first, *clocks));
+
         let mut cells: BTreeMap<(usize, usize), CdcMatrixCell> = BTreeMap::new();
-        for ((source, to), mut crossing) in crossings {
-            let from = self.clock_of[&source];
-            // Of a struct, some fields may be fine and others not.
-            let is_synchronized = crossing.wrong_bits.is_empty();
-            let bits = match is_synchronized {
-                true => &crossing.bits,
-                false => &crossing.wrong_bits,
-            };
-            let net = self.used_bits(source, bits);
-            let width = self.width_of(source, bits);
-            if is_synchronized && !crossing.bits.is_empty() && width > 1 && !self.is_gray(source) {
-                crossing.status = Status::NotGray;
-            }
+        for (_, (from, to), signal) in signals {
+            let (crossing, signal, width) = self.joined(signal);
             let [src_clock, dst_clock] = [from, to].map(|clock| findings.clocks[clock].clone());
             let cell = cells.entry((from, to)).or_insert_with(|| CdcMatrixCell {
                 src_clock: src_clock.clone(),
@@ -331,7 +345,6 @@ impl Rules<'_> {
                 continue;
             }
             cell.violation_count += 1;
-            let signal = self.graph.name(net);
             findings.violations.push(self.describe(
                 &crossing,
                 signal,
@@ -412,31 +425,145 @@ impl Rules<'_> {
         }
     }
 
-    /// Whether only one bit of a register changes at a time.
-    fn is_gray(&self, register: Id) -> bool {
-        let node = &self.graph.nodes[register];
-        let name = node.name.to_ascii_lowercase();
-        if ["gray", "grey"].iter().any(|word| name.contains(word)) {
-            return true;
-        }
-        // The logic in front of it, behind wires.
-        let mut seen = HashSet::new();
-        let edges = node.inputs.iter();
-        let mut pending: Vec<Id> = edges.filter(|e| !e.is_control).map(|e| e.from.id).collect();
-        let mut found = node.is_gray;
-        while let Some(id) = pending.pop() {
-            let node = &self.graph.nodes[id];
-            if !seen.insert(id) || node.is_register() {
-                continue;
+    /// Puts the registers with bits of the same signal together: synthesis may split a register into its bits, which
+    /// are still those of one number.
+    fn signals(&self, mut parts: Vec<(Id, Crossing)>) -> Vec<Signal<'g>> {
+        let mut signals = Vec::new();
+        loop {
+            let mut shared: BTreeMap<&str, (&Bus, usize)> = BTreeMap::new();
+            for (source, _) in &parts {
+                let buses = self.graph.nodes[*source].buses.iter();
+                let mut seen = HashSet::new();
+                for bus in buses.filter(|bus| bus.is_register && seen.insert(&bus.name)) {
+                    shared.entry(&bus.name).or_insert((bus, 0)).1 += 1;
+                }
             }
-            if node.is_gray {
-                found = true;
-                continue;
-            }
-            let wires = node.inputs.iter().filter(|e| !e.is_logic && !e.is_control);
-            pending.extend(wires.map(|e| e.from.id));
+            // A bit may be part of several signals. That with the most of them counts.
+            let largest = shared.into_values().filter(|(_, count)| *count > 1);
+            let largest = largest.reduce(|a, b| if b.1 > a.1 { b } else { a });
+            let Some((bus, _)) = largest else {
+                break;
+            };
+            let is_part = |(source, _): &(Id, Crossing)| {
+                let mut buses = self.graph.nodes[*source].buses.iter();
+                buses.any(|other| other.is_register && other.name == bus.name)
+            };
+            let (own, others) = parts.into_iter().partition(is_part);
+            signals.push(Signal {
+                bus: Some(bus),
+                parts: own,
+            });
+            parts = others;
         }
-        found
+        let single = parts.into_iter().map(|part| Signal {
+            bus: None,
+            parts: vec![part],
+        });
+        signals.extend(single);
+        signals
+    }
+
+    /// All parts of a signal as a single crossing, with its name and number of bits.
+    fn joined(&self, Signal { bus, parts }: Signal) -> (Crossing, String, u32) {
+        // Of a struct, some fields may be fine and others not.
+        let is_synchronized = parts.iter().all(|(_, part)| part.wrong_bits.is_empty());
+        let bits_of = |part: &Crossing| match is_synchronized {
+            true => part.bits.clone(),
+            false => part.wrong_bits.clone(),
+        };
+        let used = parts.iter().map(|(source, part)| (*source, bits_of(part)));
+        // Nothing of a part may be wrong, or it may only be read after a handshake.
+        let mut used: Vec<(Id, BTreeSet<Option<Bits>>)> = used.collect();
+        if used.iter().any(|(_, bits)| !bits.is_empty()) {
+            used.retain(|(_, bits)| !bits.is_empty());
+        }
+        let (name, width) = self.described(bus, &used);
+        let has_bits = used.iter().any(|(_, bits)| !bits.is_empty());
+        let is_word = is_synchronized && has_bits && (width > 1 || self.may_be_wider(&used));
+        let is_gray = !is_word || self.is_gray(bus, &used);
+
+        let receivers = parts.iter().map(|(_, part)| part.receivers).sum();
+        // The first one of the worst.
+        let worst = parts.into_iter().map(|(_, part)| part);
+        let worst = worst.reduce(|a, b| if b.status > a.status { b } else { a });
+        let mut crossing = worst.expect("a signal has at least one part");
+        crossing.receivers = receivers;
+        if !is_gray {
+            crossing.status = Status::NotGray;
+        }
+        (crossing, name, width)
+    }
+
+    /// Whether nobody knows how many bits there are.
+    fn may_be_wider(&self, parts: &[(Id, BTreeSet<Option<Bits>>)]) -> bool {
+        parts.iter().any(|(source, bits)| {
+            let node = &self.graph.nodes[*source];
+            node.kind != Kind::Memory && node.width.is_none() && bits.contains(&None)
+        })
+    }
+
+    /// Name and number of bits of what is used of a signal.
+    fn described(
+        &self,
+        bus: Option<&Bus>,
+        parts: &[(Id, BTreeSet<Option<Bits>>)],
+    ) -> (String, u32) {
+        if let [(source, bits)] = parts {
+            let name = self.graph.name(self.used_bits(*source, bits));
+            return (name, self.width_of(*source, bits));
+        }
+        let name = bus.map_or_else(String::new, |bus| bus.name.to_string());
+        let Some(word) = self.word(bus, parts) else {
+            let widths = parts
+                .iter()
+                .map(|(source, bits)| self.width_of(*source, bits));
+            return (name, widths.sum());
+        };
+        let width = u32::try_from(word.len()).unwrap_or(u32::MAX);
+        let ends = word.keys().next().zip(word.keys().next_back());
+        let name = match ends {
+            Some((first, last)) if bus.and_then(|bus| bus.width) != Some(width) => {
+                format!("{name}[{last}:{first}]")
+            }
+            _ => name,
+        };
+        (name, width)
+    }
+
+    /// Every single bit, by its place in the signal. None if they are not known.
+    fn word(&self, bus: Option<&Bus>, parts: &[(Id, BTreeSet<Option<Bits>>)]) -> Option<Word> {
+        let mut word = Word::new();
+        for (source, bits) in parts {
+            let node = &self.graph.nodes[*source];
+            let own = bus.and_then(|bus| node.buses.iter().find(|own| own.name == bus.name));
+            let start = own.map_or(0, |bus| bus.start);
+            for bits in bits {
+                let bits = bits.or(node.width.map(|width| Bits::new(0, width)))?;
+                if bits.count > MAX_WORD {
+                    return None;
+                }
+                word.extend((bits.start..bits.end()).map(|bit| (start + bit, (*source, bit))));
+            }
+        }
+        Some(word)
+    }
+
+    /// Whether only one bit of a signal changes at a time.
+    fn is_gray(&self, bus: Option<&Bus>, parts: &[(Id, BTreeSet<Option<Bits>>)]) -> bool {
+        let width = match (bus, parts) {
+            (Some(bus), _) => bus.width,
+            (None, [(source, _)]) => self.graph.nodes[*source].width,
+            _ => None,
+        };
+        match (self.word(bus, parts), parts) {
+            (Some(word), _) => {
+                let count = u32::try_from(word.len()).ok();
+                let is_whole = width.is_none_or(|width| count >= Some(width));
+                self.graph.is_gray(&word, is_whole, &self.clock_of)
+            }
+            (None, [(source, _)]) => self.graph.is_gray_as_a_whole(*source),
+            _ => false,
+        }
     }
 
     /// Number of bits of a register that are used. Of a memory, those of one word.
@@ -469,13 +596,13 @@ impl Rules<'_> {
     ) -> CdcViolation {
         let node = &self.graph.nodes[crossing.register];
         let receiver = &node.name;
-        let is_bus = bit_width > 1;
+        let is_bus = bit_width > 1 || crossing.status == Status::NotGray;
         let mut message = match crossing.status {
             Status::Synchronized | Status::BehindLogic => format!(
                 "Logic between {signal} and the synchronizer {receiver} may produce glitches, which the synchronizer can catch"
             ),
             Status::NotGray => format!(
-                "Every bit of {signal} has a synchronizer of its own at {receiver}. After a change, the bits may arrive in different cycles of {dst_clock}"
+                "Every bit of {signal} has a synchronizer of its own at {receiver}, but its logic is not that of a Gray code, x ^ (x >> 1). After a change, the bits may arrive in different cycles of {dst_clock}"
             ),
             Status::UsedEarly => format!(
                 "{receiver} takes {signal}, but logic uses it before a second flip-flop. It may not be stable yet"
@@ -487,6 +614,9 @@ impl Rules<'_> {
                 "{signal} of {src_clock} decides what {receiver} does, without a synchronizer"
             ),
         };
+        if is_bus && bit_width == 1 {
+            message += ". The sources do not tell how many bits it has";
+        }
         if crossing.receivers > 1 {
             message += &format!(
                 ". It goes to {} registers of {dst_clock}",
@@ -542,10 +672,7 @@ impl Rules<'_> {
             }
         }
         if domains.len() > MAX_RESET_DOMAINS {
-            findings.warnings.push(format!(
-                "There are {} combinations of clocks and resets. Those between resets were not checked",
-                domains.len()
-            ));
+            findings.reset_domains_left_out = Some(domains.len());
             return;
         }
         for ((clock, own), registers) in &domains {

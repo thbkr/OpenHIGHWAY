@@ -624,7 +624,7 @@ pub(crate) fn behavioral_models<'a>(
         let is_registered = macros.iter().any(|m| m.name == module.name);
         let does_something = || {
             let mut items = items(&module.body).into_iter();
-            items.any(|item| !matches!(item, Item::Declaration(_)))
+            items.any(|item| !matches!(item, Item::Declaration(_) | Item::Macro(_)))
         };
         ((is_registered || is_pdk_memory(module.name)) && does_something()).then_some(Model {
             path,

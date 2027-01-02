@@ -291,7 +291,8 @@ enum Commands {
     /// comes from
     PathSchematic(schematic::PathSchematicArgs),
     /// Compare two runs of a project: metrics, corners, critical paths and settings. Tells which differences are
-    /// within the noise of the seeds, if enough runs have only other seeds
+    /// within the noise of the seeds (95% interval), if at least three runs have only other seeds. Five or more make
+    /// it narrower
     Diff(diff::DiffArgs),
     /// Tell what is at a point of a layout
     Inspect {

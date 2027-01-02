@@ -1,6 +1,6 @@
 //! Lists, which are text in Tcl, and the commands for them.
 
-use super::{UNKNOWN, is_unknown};
+use super::{ALL, UNKNOWN, is_unknown};
 
 /// Elements of a list.
 pub(crate) fn split(list: &str) -> Vec<String> {
@@ -39,7 +39,9 @@ pub(crate) fn split(list: &str) -> Vec<String> {
             }
             break;
         }
-        elements.push(element);
+        if element != ALL {
+            elements.push(element);
+        }
         rest = rest[end..].trim_start();
     }
     elements
@@ -56,6 +58,25 @@ pub(crate) fn join<S: AsRef<str>>(elements: &[S]) -> String {
         }
     });
     quoted.collect::<Vec<_>>().join(" ")
+}
+
+/// The list with everything of its kind. None of the commands for lists notices that, and those that only change the
+/// list keep it in mind.
+pub(crate) fn all_of<S: AsRef<str>>(elements: &[S]) -> String {
+    format!("{} {ALL}", join(elements)).trim_start().into()
+}
+
+/// Whether everything of some kind was in this list. Some of that may have been removed.
+pub(crate) fn has_all(list: &str) -> bool {
+    list.contains(ALL)
+}
+
+/// A list that was made from another one.
+pub(super) fn changed<S: AsRef<str>>(from: &str, elements: &[S]) -> String {
+    match has_all(from) && !elements.is_empty() {
+        true => all_of(elements),
+        false => join(elements),
+    }
 }
 
 /// Whether a text fits to a pattern with `*` and `?`.
@@ -121,20 +142,21 @@ pub(super) fn call(name: &str, arguments: &[String]) -> Option<String> {
             element.cloned().unwrap_or_default()
         }
         ("lrange", [list, first, last]) => {
-            let list = split(list);
-            let start = index(first, list.len()).unwrap_or(0).min(list.len());
-            let end = index(last, list.len()).map_or(0, |last| last + 1);
-            join(&list[start..end.clamp(start, list.len())])
+            let elements = split(list);
+            let count = elements.len();
+            let start = index(first, count).unwrap_or(0).min(count);
+            let end = index(last, count).map_or(0, |last| last + 1);
+            changed(list, &elements[start..end.clamp(start, count)])
         }
         ("lreplace", [list, first, last, ..]) => {
-            let mut list = split(list);
+            let mut elements = split(list);
             // Nothing is replaced where `lsearch` has found nothing.
-            let count = list.len();
+            let count = elements.len();
             let start = index(first, count).unwrap_or(0).min(count);
             let end = index(last, count).map_or(0, |last| last + 1);
             let new = arguments[3..].iter().filter(|element| !element.is_empty());
-            list.splice(start..end.clamp(start, count), new.cloned());
-            join(&list)
+            elements.splice(start..end.clamp(start, count), new.cloned());
+            changed(list, &elements)
         }
         ("lsearch", [options @ .., list, pattern]) => {
             let is_exact = options.contains(&"-exact");
@@ -160,12 +182,12 @@ pub(super) fn call(name: &str, arguments: &[String]) -> Option<String> {
             found.next().unwrap_or_else(|| nothing.into())
         }
         ("lsort", [options @ .., list]) => {
-            let mut list = split(list);
-            list.sort();
+            let mut elements = split(list);
+            elements.sort();
             if options.contains(&"-unique") {
-                list.dedup();
+                elements.dedup();
             }
-            join(&list)
+            changed(list, &elements)
         }
         ("join", [list, separator @ ..]) => {
             split(list).join(separator.first().copied().unwrap_or(" "))

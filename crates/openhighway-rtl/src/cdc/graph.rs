@@ -1,7 +1,9 @@
 //! The registers of a design, and the wires and logic between them. Both readers build one of these,
 //! and the rules only know this form.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 pub(super) type Id = usize;
 
@@ -53,15 +55,19 @@ pub(super) struct Edge {
     pub(super) is_logic: bool,
     /// Decides which value is taken, like an enable or an address, but is not part of the value.
     pub(super) is_control: bool,
+    /// There is an inverter in between.
+    pub(super) is_inverted: bool,
 }
 
 impl Edge {
+    /// If nobody knows how many bits `from` has, `at` is 0 for all of them, and None for a part.
     pub(super) fn wire(from: Net, at: Option<u32>) -> Self {
         Self {
             from,
             at,
             is_logic: false,
             is_control: false,
+            is_inverted: false,
         }
     }
 
@@ -109,6 +115,27 @@ pub(super) enum Kind {
     Synchronized,
 }
 
+/// What some logic computes, as far as it matters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Function {
+    Other,
+    /// Every bit is the exclusive or of those that drive it. A constant one is not among them.
+    Xor,
+    /// The Gray code `x ^ (x >> 1)` of a single number.
+    Gray,
+}
+
+/// A signal that has the bits of a node, maybe next to those of others.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Bus {
+    pub(super) name: Rc<str>,
+    /// Where the bits of the node begin.
+    pub(super) start: u32,
+    pub(super) width: Option<u32>,
+    /// Whether the other bits may be those of the same register in the sources.
+    pub(super) is_register: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Location {
     pub(super) path: String,
@@ -129,8 +156,9 @@ pub(super) struct Node {
     /// Asynchronous ones.
     pub(super) resets: Vec<Net>,
     pub(super) location: Option<Location>,
-    /// Computes a Gray code from a number.
-    pub(super) is_gray: bool,
+    pub(super) function: Function,
+    /// Synthesis may split a signal, and so may the sources.
+    pub(super) buses: Vec<Bus>,
 }
 
 impl Node {
@@ -144,7 +172,8 @@ impl Node {
             clock: None,
             resets: vec![],
             location: None,
-            is_gray: false,
+            function: Function::Other,
+            buses: vec![],
         }
     }
 
@@ -195,6 +224,8 @@ pub(super) struct Graph {
     pub(super) nodes: Vec<Node>,
     /// For each node, those that read it, with the index of their input.
     readers: Vec<Vec<(Id, usize)>>,
+    /// Whether some value depends on too much to look at all of it.
+    is_cut: Cell<bool>,
 }
 
 impl Graph {
@@ -205,7 +236,15 @@ impl Graph {
                 readers[edge.from.id].push((id, i));
             }
         }
-        Self { nodes, readers }
+        Self {
+            nodes,
+            readers,
+            is_cut: Cell::new(false),
+        }
+    }
+
+    pub(super) fn is_cut(&self) -> bool {
+        self.is_cut.get()
     }
 
     pub(super) fn registers(&self) -> impl Iterator<Item = Id> {
@@ -274,7 +313,11 @@ impl Graph {
                 continue;
             }
             let to = at.to.map(|to| (to.start, to.count));
-            if seen.len() > MAX_STEPS || !seen.insert((at.from, to, at.is_logic, at.is_control)) {
+            if seen.len() > MAX_STEPS {
+                self.is_cut.set(true);
+                break;
+            }
+            if !seen.insert((at.from, to, at.is_logic, at.is_control)) {
                 continue;
             }
             let node = &self.nodes[at.from.id];

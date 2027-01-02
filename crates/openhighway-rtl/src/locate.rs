@@ -185,7 +185,7 @@ impl Module {
                     self.labels.extend(label.map(String::from));
                     self.add(items, lines);
                 }
-                Item::Assign(_) | Item::Process(_) => {}
+                Item::Assign(_) | Item::Process(_) | Item::Macro(_) => {}
             }
         }
     }

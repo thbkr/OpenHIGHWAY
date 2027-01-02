@@ -2,6 +2,7 @@
 //! step, and no tool counts that as an error.
 
 mod commands;
+mod hazards;
 mod limits;
 mod tcl;
 
@@ -29,6 +30,8 @@ const GENERATED_SDC: &str = "constraint.sdc";
 const DEFAULT_CLOCK_PORT: &str = "clk";
 /// Names in a text. Lists in the response are complete.
 const MAX_NAMES: usize = 8;
+/// What the audit does not tell.
+const ABOUT: &str = "Advisory static pre-check for missing and hazardous SDC constraints, without any timing analysis. Final timing closure must be verified in OpenSTA.";
 
 /// What the `check_setup` command of OpenSTA has found in the implemented design.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -147,6 +150,15 @@ pub fn audit_constraints(
 
     let reader = |path: &str| included(workspace, active.path.as_deref(), path);
     let mut constraints = Constraints::new(ports.iter().map(port).collect(), unit_ns, &reader);
+    constraints.controls = match &tree {
+        Some(tree) => tree.clocks.iter().chain(&tree.resets).cloned().collect(),
+        None => clock_names(ports.iter().map(|port| port.name.as_str()))
+            .into_iter()
+            .collect(),
+    };
+    let names = ports.iter().map(|port| &port.name);
+    let resets = names.filter(|name| is_reset_name(name)).cloned();
+    constraints.controls.extend(resets);
     let mut interpreter = Interpreter::new(&mut constraints);
     for (name, value) in variables(project, &keys, top) {
         interpreter.set(&format!("env({name})"), value);
@@ -298,8 +310,10 @@ struct Audit<'a, 'r> {
 }
 
 impl Audit<'_, '_> {
-    fn finish(self, top: &str) -> SdcAuditResponse {
+    fn finish(mut self, top: &str) -> SdcAuditResponse {
         use DiagnosticSeverity::{Error, Info, Warning};
+        let hazards = std::mem::take(&mut self.constraints.hazards);
+        let hazards = hazards.issues(|name| self.is_clock(name));
         let mut issues = Vec::new();
         let mut add = |severity, code: &str, title: &str, detail: String, names: &[String]| {
             issues.push(SdcAuditIssue {
@@ -550,8 +564,10 @@ impl Audit<'_, '_> {
             );
             add(Info, "unknown_ports", "Ports are not known", detail, &[]);
         }
-        if !constraints.skipped.is_empty() {
-            let lines = constraints.skipped.iter();
+        let skipped: BTreeSet<&(u32, String)> =
+            constraints.skipped.union(&constraints.unjudged).collect();
+        if !skipped.is_empty() {
+            let lines = skipped.iter();
             let lines: Vec<String> = lines
                 .map(|(line, name)| format!("{name} in line {line}"))
                 .collect();
@@ -562,6 +578,11 @@ impl Audit<'_, '_> {
             let title = "Some constraints were not understood";
             add(Info, "not_understood", title, detail, &[]);
         }
+
+        // What is missing comes first, and remarks come last.
+        let position = issues.iter().position(|issue| issue.severity == Info);
+        let position = position.unwrap_or(issues.len());
+        issues.splice(position..position, hazards);
 
         let errors = issues
             .iter()
@@ -610,10 +631,19 @@ impl Audit<'_, '_> {
             issues,
             passed: errors == 0,
             summary,
-            coverage_note: None,
+            coverage_note: Some(ABOUT.into()),
             // Only known to the caller, which has the workspace.
             sources_fingerprint: None,
         }
+    }
+
+    /// Whether something is a clock of the constraints or the sources.
+    fn is_clock(&self, name: &str) -> bool {
+        let base = name.split('[').next().unwrap_or(name);
+        let defined = self.constraints.clocks.iter();
+        let used = self.tree.iter().flat_map(|tree| &tree.clocks);
+        let mut clocks = defined.flat_map(|clock| &clock.sources).chain(used);
+        clocks.any(|clock| clock == name || clock == base)
     }
 
     /// Ports in one direction without any constraint, other than clocks and resets.

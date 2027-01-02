@@ -34,6 +34,7 @@ mod subject;
 
 pub(crate) use analog::{AnalogEvidence, shown};
 use archive::{Archive, Category};
+pub(crate) use audits::{gaps, is_advisory};
 pub(crate) use checklist::Evidence;
 use files::Chosen;
 pub(crate) use readiness::{Checklist, Status, name_of};

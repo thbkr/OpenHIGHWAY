@@ -2,12 +2,13 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-use super::tcl::{Commands, UNKNOWN, is_match, is_unknown, join, split};
+use super::hazards::{Hazard, Hazards, Scope, shortened};
+use super::tcl::{Commands, UNKNOWN, all_of, has_all, is_match, is_unknown, join, split};
 
 /// Marks the names of clocks in lists, because ports often have the same ones.
-const CLOCK: &str = "\u{E001}";
+pub(super) const CLOCK: char = '\u{E001}';
 /// Marks the names of pins, cells and nets.
-const PIN: &str = "\u{E002}";
+pub(super) const PIN: char = '\u{E002}';
 /// More bits than any real bus has.
 const MAX_BITS: i64 = 4096;
 const MAX_NOTES: usize = 100;
@@ -45,7 +46,7 @@ pub(super) struct Coverage {
 }
 
 impl Coverage {
-    fn add(&mut self, object: &str) {
+    pub(super) fn add(&mut self, object: &str) {
         match object.strip_suffix(']').and_then(|o| o.rsplit_once('[')) {
             Some((name, bit)) => {
                 let bits = self.bits.entry(name.into()).or_default();
@@ -87,8 +88,16 @@ pub(super) struct Constraints<'r> {
     pub(super) misplaced: BTreeMap<(String, bool), BTreeMap<String, u32>>,
     /// Lines whose effect cannot be told.
     pub(super) skipped: BTreeSet<(u32, String)>,
+    /// The same for lines that hide paths at most, but do not constrain anything.
+    pub(super) unjudged: BTreeSet<(u32, String)>,
     /// Lines that are not what somebody meant.
     pub(super) broken: BTreeMap<(u32, String), Broken>,
+    /// Lines that hide paths.
+    pub(super) hazards: Hazards,
+    /// Clocks and resets, as far as the sources tell.
+    pub(super) controls: BTreeSet<String>,
+    /// Ports that the arguments of the next command name as such. Names of clocks look the same.
+    pub(super) recent_ports: HashSet<String>,
 }
 
 /// What is wrong with a command.
@@ -104,6 +113,16 @@ pub(super) enum Broken {
     NoGroups,
     /// `set_clock_groups` that does not tell how the groups are related.
     NoRelation,
+}
+
+/// Options for the two ends of a path, and for what lies between them.
+const FROM: [&str; 3] = ["-from", "-rise_from", "-fall_from"];
+const TO: [&str; 3] = ["-to", "-rise_to", "-fall_to"];
+const THROUGH: [&str; 3] = ["-through", "-rise_through", "-fall_through"];
+
+/// The options of path exceptions that are followed by a value.
+fn with_comment() -> Vec<&'static str> {
+    [&FROM[..], &TO, &THROUGH, &["-comment"]].concat()
 }
 
 /// Options and other arguments of a command.
@@ -171,11 +190,29 @@ impl<'a> Arguments<'a> {
 }
 
 /// The names in a collection, as the user knows them.
-fn plain(objects: &str) -> String {
-    objects.replace(
-        [CLOCK, PIN].map(|mark| mark.chars().next().unwrap_or(' ')),
-        "",
-    )
+pub(super) fn plain(objects: &str) -> String {
+    let objects = match has_all(objects) {
+        true => join(&split(objects)),
+        false => objects.into(),
+    };
+    objects.replace([CLOCK, PIN], "")
+}
+
+/// The objects of a list and of the lists in it.
+pub(super) fn flat(list: &str) -> Vec<String> {
+    // Only a query for pins has blanks.
+    let is_query = |element: &str| element.trim_start_matches(PIN).starts_with('[');
+    let elements = split(list).into_iter();
+    let elements = elements.flat_map(|element| match is_query(&element) {
+        true => vec![element],
+        false => split(&element),
+    });
+    elements.collect()
+}
+
+/// Whether a list of patterns has one that fits to everything.
+fn is_everything(patterns: &str) -> bool {
+    has_all(patterns) || split(patterns).iter().any(|pattern| pattern == "*")
 }
 
 impl<'r> Constraints<'r> {
@@ -202,12 +239,19 @@ impl<'r> Constraints<'r> {
 
     fn missing(&mut self, line: u32, object: String) {
         if self.unknown_objects.len() < MAX_NOTES {
+            let object = plain(&object);
             self.unknown_objects.entry(object).or_insert(line);
         }
     }
 
+    fn doubt(&mut self, line: u32, name: &str) {
+        if self.unjudged.len() < MAX_NOTES {
+            self.unjudged.insert((line, name.into()));
+        }
+    }
+
     /// The ports that a pattern stands for.
-    fn find_ports(&self, pattern: &str) -> Vec<String> {
+    pub(super) fn find_ports(&self, pattern: &str) -> Vec<String> {
         if self.by_name.contains(pattern) || is_unknown(pattern) {
             return vec![pattern.into()];
         }
@@ -241,7 +285,7 @@ impl<'r> Constraints<'r> {
     /// The ports in a list, which may be patterns if the file does without `get_ports`.
     fn ports_in(&mut self, line: u32, list: &str) -> Vec<String> {
         let mut found = Vec::new();
-        for object in split(list) {
+        for object in flat(list) {
             if object.starts_with(CLOCK) || object.starts_with(PIN) {
                 continue;
             }
@@ -254,7 +298,7 @@ impl<'r> Constraints<'r> {
         found
     }
 
-    fn clocks_in(&self, list: &str) -> BTreeSet<String> {
+    pub(super) fn clocks_in(&self, list: &str) -> BTreeSet<String> {
         let mut found = BTreeSet::new();
         for object in split(list) {
             let name = object.strip_prefix(CLOCK).unwrap_or(&object);
@@ -282,7 +326,8 @@ impl<'r> Constraints<'r> {
         let is_quiet = arguments.get("-quiet").is_some();
         let patterns = arguments.others.join(" ");
         let known = self.unknown_objects.clone();
-        let mut found = self.ports_in(line, if patterns.is_empty() { "*" } else { &patterns });
+        let patterns = if patterns.is_empty() { "*" } else { &patterns };
+        let mut found = self.ports_in(line, patterns);
         if is_quiet {
             self.unknown_objects = known;
         }
@@ -292,7 +337,11 @@ impl<'r> Constraints<'r> {
             let fits: HashSet<&str> = fits.map(|port| port.name.as_str()).collect();
             found.retain(|object| fits.contains(object.split('[').next().unwrap_or(object)));
         }
-        join(&found)
+        self.recent_ports.extend(found.iter().cloned());
+        match is_everything(patterns) {
+            true => all_of(&found),
+            false => join(&found),
+        }
     }
 
     fn all_ports(&self, not: Direction, words: &[String]) -> String {
@@ -303,7 +352,11 @@ impl<'r> Constraints<'r> {
         };
         let ports = self.ports.iter().filter(|port| port.direction != not);
         let ports = ports.filter(|port| !without_clocks || !is_clock(port));
-        join(&ports.map(|port| &port.name).collect::<Vec<_>>())
+        let names: Vec<&String> = ports.map(|port| &port.name).collect();
+        match names.is_empty() && !self.ports.is_empty() {
+            true => String::new(),
+            false => all_of(&names),
+        }
     }
 
     /// Ports and pins that a clock is defined at.
@@ -336,7 +389,7 @@ impl<'r> Constraints<'r> {
         let period_ns = period
             .filter(|p| p.is_finite())
             .map(|p| rounded(p * self.unit_ns));
-        self.add_clock(&arguments, sources, period_ns, None, false);
+        self.add_clock(line, &arguments, sources, period_ns, None, false);
     }
 
     fn create_generated_clock(&mut self, line: u32, words: &[String]) {
@@ -390,11 +443,12 @@ impl<'r> Constraints<'r> {
         let period_ns = period_ns
             .zip(factor)
             .map(|(period, factor)| rounded(period * factor));
-        self.add_clock(&arguments, sources, period_ns, master, true);
+        self.add_clock(line, &arguments, sources, period_ns, master, true);
     }
 
     fn add_clock(
         &mut self,
+        line: u32,
         arguments: &Arguments,
         sources: Vec<String>,
         period_ns: Option<f64>,
@@ -405,13 +459,27 @@ impl<'r> Constraints<'r> {
         let name = name
             .filter(|name| !is_unknown(name))
             .or_else(|| sources.first().cloned());
+        let is_named = name.is_some();
         let name = name.unwrap_or_else(|| "?".into());
         // A clock replaces those that were at the same place.
         let is_added = arguments.get("-add").is_some();
-        self.clocks.retain(|clock| {
+        let is_kept = |clock: &Clock| {
             let is_same = clock.sources.iter().any(|source| sources.contains(source));
             clock.name != name && (is_added || !is_same)
-        });
+        };
+        for clock in self
+            .clocks
+            .iter()
+            .filter(|clock| is_named && !is_kept(clock))
+        {
+            let place = match clock.name == name {
+                true => format!("{name} in line {line}"),
+                false => format!("{} by {name} in line {line}", clock.name),
+            };
+            let hazard = Hazard::OverwrittenClock;
+            self.hazards.add(hazard, Some(&clock.name), place);
+        }
+        self.clocks.retain(is_kept);
         self.clocks.push(Clock {
             name,
             period_ns,
@@ -432,9 +500,31 @@ impl<'r> Constraints<'r> {
             self.missing(line, format!("clock {}", plain(clock)));
             return;
         }
-        let [_, lists @ ..] = &arguments.others[..] else {
+        let [delay, lists @ ..] = &arguments.others[..] else {
             return;
         };
+        let delay = delay.trim().parse::<f64>().ok();
+        let delay = delay.map(|delay| rounded(delay * self.unit_ns));
+        let clocks = clock.map(|clock| self.clocks_in(clock));
+        let clocks = clocks.iter().flatten();
+        let periods = clocks.filter_map(|name| {
+            let clock = self.clocks.iter().find(|clock| clock.name == *name);
+            Some((clock?.period_ns?, name))
+        });
+        if let Some(delay) = delay
+            && let Some((period, clock)) = periods.min_by(|(a, _), (b, _)| a.total_cmp(b))
+            && delay.abs() > period
+        {
+            let ports = lists.iter().flat_map(|list| split(&plain(list)));
+            let ports: Vec<String> = ports.filter(|port| !is_unknown(port)).collect();
+            let place = format!(
+                "{name} of {delay} ns for {} in line {line}, where the period of {clock} is {period} ns",
+                shortened(&ports)
+            );
+            let port = ports.first().filter(|_| ports.len() == 1);
+            let hazard = Hazard::LongPortDelay;
+            self.hazards.add(hazard, port.map(String::as_str), place);
+        }
         let are_inputs = name == "set_input_delay";
         self.cover(line, name, lists, are_inputs);
         let wrong = match are_inputs {
@@ -473,28 +563,106 @@ impl<'r> Constraints<'r> {
     /// `set_false_path` and `set_max_delay`: whoever writes them has thought about these ports, and
     /// about the relationship of these clocks.
     fn exception(&mut self, line: u32, name: &str, words: &[String]) {
-        let from = ["-from", "-rise_from", "-fall_from"];
-        let to = ["-to", "-rise_to", "-fall_to"];
-        let through = ["-through", "-rise_through", "-fall_through", "-comment"];
-        let with_value = [&from[..], &to[..], &through[..]].concat();
-        let arguments = Arguments::new(words, &with_value);
-        let (from, to) = (arguments.all(&from), arguments.all(&to));
-        let marked = |lists: &[&str]| -> BTreeSet<String> {
-            let objects = lists.iter().flat_map(|list| split(list));
-            let clocks = objects.filter(|object| object.starts_with(CLOCK));
-            clocks.flat_map(|clock| self.clocks_in(&clock)).collect()
-        };
-        let (from_clocks, to_clocks) = (marked(&from), marked(&to));
+        let arguments = Arguments::new(words, &with_comment());
+        let (from, to) = (arguments.all(&FROM), arguments.all(&TO));
+        let through = arguments.all(&THROUGH);
+        let start = self.end(&from, Direction::Input);
+        let end = self.end(&to, Direction::Output);
+        if name == "set_max_delay" {
+            let delay = arguments.others.first().and_then(|d| d.trim().parse().ok());
+            if let Some(delay) = delay.filter(|delay: &f64| *delay <= 0.0) {
+                let place = format!("{delay} in line {line}");
+                self.hazards.add(Hazard::NoMaxDelay, None, place);
+            }
+        } else if !self.is_narrowed(&through) {
+            self.judge_false_path(line, &start, &end, &through);
+        }
+        let (from_clocks, to_clocks) = (start.clocks, end.clocks);
         let is_between = from_clocks
             .iter()
             .any(|clock| to_clocks.iter().any(|to| to != clock));
         // From a clock to everything else.
         let is_open = from_clocks.is_empty() != to_clocks.is_empty()
             && (from.is_empty() || to.is_empty())
-            && arguments.all(&through).is_empty();
+            && through.is_empty();
         self.has_groups |= is_between || is_open;
         self.cover_if_ports(line, name, &from, true);
         self.cover_if_ports(line, name, &to, false);
+    }
+
+    fn multicycle_path(&mut self, line: u32, name: &str, words: &[String]) {
+        let arguments = Arguments::new(words, &with_comment());
+        let (from, to) = (arguments.all(&FROM), arguments.all(&TO));
+        let through = arguments.all(&THROUGH);
+        let cycles = arguments.others.first();
+        let cycles = cycles.and_then(|cycles| cycles.trim().parse::<f64>().ok());
+        let lists = [&from[..], &to, &through].concat();
+        let Some(cycles) = cycles.filter(|_| !lists.iter().any(|list| is_unknown(list))) else {
+            return self.doubt(line, name);
+        };
+        let is_hold = arguments.get("-hold").is_some();
+        let is_setup = arguments.get("-setup").is_some() || !is_hold;
+        let mut scope = Scope::new();
+        for (option, list) in &arguments.options {
+            if ![&FROM[..], &TO, &THROUGH].concat().contains(option) {
+                continue;
+            }
+            let names = split(list).into_iter().flat_map(|object| {
+                let clocks = object.starts_with(CLOCK).then(|| self.clocks_in(&object));
+                match clocks.filter(|clocks| !clocks.is_empty()) {
+                    Some(clocks) => clocks.iter().map(|name| format!("{CLOCK}{name}")).collect(),
+                    // Pins have the same name without `get_pins`.
+                    None => vec![object.trim_start_matches(PIN).to_string()],
+                }
+            });
+            let names: Vec<String> = names.collect();
+            scope.entry(option.to_string()).or_default().extend(names);
+        }
+        self.multicycle(line, cycles, (is_setup, is_hold), scope);
+        if is_setup && cycles > 1.0 && !self.is_narrowed(&through) {
+            let start = self.end(&from, Direction::Input);
+            let end = self.end(&to, Direction::Output);
+            self.judge_multicycle(line, &start, &end);
+        }
+    }
+
+    fn disable_timing(&mut self, line: u32, words: &[String]) {
+        let arguments = Arguments::new(words, &["-from", "-to"]);
+        let objects = arguments.others.iter().flat_map(|list| split(&plain(list)));
+        let objects = objects.map(|object| match is_unknown(&object) {
+            true => "something that the flow names".into(),
+            false => object,
+        });
+        let objects: Vec<String> = objects.collect();
+        let arc =
+            ["-from", "-to"].map(|name| Some(format!(" {name} {}", plain(arguments.get(name)?))));
+        let arc: String = arc.into_iter().flatten().collect();
+        let place = format!("{}{arc} in line {line}", shortened(&objects));
+        let name = objects.first().filter(|_| objects.len() == 1);
+        let hazard = Hazard::DisabledArc;
+        self.hazards.add(hazard, name.map(String::as_str), place);
+    }
+
+    fn case_analysis(&mut self, line: u32, words: &[String]) {
+        let [value, lists @ ..] = words else {
+            return;
+        };
+        let mut names = Vec::new();
+        for object in lists.iter().flat_map(|list| split(list)) {
+            let ports = match object.starts_with(PIN) {
+                true => vec![],
+                false => self.find_ports(&object),
+            };
+            for port in &ports {
+                self.inputs.add(port);
+                self.constants.add(port);
+            }
+            match ports.is_empty() || is_unknown(&object) {
+                true => names.push(plain(&object).replace(UNKNOWN, "?")),
+                false => names.extend(ports),
+            }
+        }
+        self.hazards.fix(line, value, names.into_iter());
     }
 
     fn clock_groups(&mut self, line: u32, name: &str, words: &[String]) {
@@ -507,6 +675,10 @@ impl<'r> Constraints<'r> {
         // One group is apart from all other clocks.
         let has_group = groups.iter().any(|group| !group.trim().is_empty());
         self.has_groups |= has_relation && has_group;
+        // Otherwise only the noise between them is left out.
+        if has_relation && arguments.get("-allow_paths").is_none() {
+            self.judge_groups(line, &groups);
+        }
         if !has_relation {
             self.break_at(line, name, Broken::NoRelation);
         } else if !has_group {
@@ -547,10 +719,10 @@ fn rounded(ns: f64) -> f64 {
 
 impl Commands for Constraints<'_> {
     fn call(&mut self, line: u32, name: &str, words: &[String]) -> Option<String> {
-        let marked = |mark: &str| {
-            let patterns = Arguments::new(words, &["-filter", "-of_objects"])
-                .others
-                .join(" ");
+        let arguments = Arguments::new(words, &["-filter", "-of_objects"]);
+        let is_filtered = arguments.options.iter().any(|(_, value)| !value.is_empty());
+        let patterns = arguments.others.join(" ");
+        let marked = |mark: char| {
             let names = split(&patterns).into_iter();
             join(
                 &names
@@ -566,14 +738,9 @@ impl Commands for Constraints<'_> {
             "set_false_path" | "set_max_delay" => self.exception(line, name, words),
             "set_clock_groups" => self.clock_groups(line, name, words),
             // The port has a fixed value, and no timing.
-            "set_case_analysis" => {
-                let ports = words.iter().skip(1).flat_map(|list| split(list));
-                let ports: Vec<String> = ports.flat_map(|port| self.find_ports(&port)).collect();
-                for port in ports {
-                    self.inputs.add(&port);
-                    self.constants.add(&port);
-                }
-            }
+            "set_case_analysis" => self.case_analysis(line, words),
+            "set_disable_timing" => self.disable_timing(line, words),
+            "set_multicycle_path" => self.multicycle_path(line, name, words),
             "set_cmd_units" => {
                 let arguments = Arguments::new(words, &["-time"]);
                 let unit = arguments
@@ -586,13 +753,24 @@ impl Commands for Constraints<'_> {
                 }
             }
             "get_ports" | "get_port" => result = self.get_ports(line, words),
-            "all_inputs" => result = self.all_ports(Direction::Output, words),
-            "all_outputs" => result = self.all_ports(Direction::Input, words),
+            "all_inputs" | "all_outputs" => {
+                let other = match name {
+                    "all_inputs" => Direction::Output,
+                    _ => Direction::Input,
+                };
+                result = self.all_ports(other, words);
+                self.recent_ports.extend(split(&result));
+            }
             "all_clocks" => {
                 let clocks = self.clocks.iter();
                 let clocks = clocks.map(|clock| format!("{CLOCK}{}", clock.name));
-                result = join(&clocks.collect::<Vec<_>>());
+                let clocks: Vec<String> = clocks.collect();
+                if !clocks.is_empty() {
+                    result = all_of(&clocks);
+                }
             }
+            // Nobody knows which ones are left.
+            "get_clocks" | "get_clock" if is_filtered => result = UNKNOWN.into(),
             "get_clocks" | "get_clock" => {
                 let known = |name: &String| {
                     let name = plain(name);
@@ -606,12 +784,34 @@ impl Commands for Constraints<'_> {
                 if let Some(name) = unknown {
                     self.missing(line, format!("clock {name}"));
                 }
-                result = join(&asked);
+                result = match is_everything(&patterns) {
+                    true => all_of(&asked),
+                    false => join(&asked),
+                };
+            }
+            "get_pins" | "get_pin" | "get_cells" | "get_cell" | "get_nets" | "get_net"
+                if is_filtered =>
+            {
+                // Not all that fit to the pattern.
+                let query = format!("[{name} {}]", plain(&words.join(" ")));
+                result = join(&[format!("{PIN}{}", query.replace(UNKNOWN, "?"))]);
             }
             "get_pins" | "get_pin" | "get_cells" | "get_cell" | "get_nets" | "get_net" => {
                 result = marked(PIN);
             }
-            "all_registers" => result = format!("{PIN}*"),
+            "all_registers" => {
+                let with_value = ["-clock", "-rise_clock", "-fall_clock"];
+                let arguments = Arguments::new(words, &with_value);
+                let of = arguments.all(&with_value);
+                let clocks = of.iter().flat_map(|list| self.clocks_in(list));
+                let clocks: Vec<String> = clocks.map(|name| format!("{CLOCK}{name}")).collect();
+                result = match of.is_empty() {
+                    true => format!("{PIN}*"),
+                    false if clocks.is_empty() => UNKNOWN.into(),
+                    // Paths of these registers are those of their clock.
+                    false => join(&clocks),
+                };
+            }
             "get_object_name" | "get_full_name" | "get_name" | "get_property" | "get_attribute" => {
                 result = plain(words.iter().find(|word| !word.starts_with('-'))?);
                 let is_name = |word: &String| ["full_name", "name"].contains(&word.as_str());
@@ -623,6 +823,7 @@ impl Commands for Constraints<'_> {
                 let [collection, others, ..] = words else {
                     return None;
                 };
+                let is_whole = has_all(collection) || name.starts_with("add") && has_all(others);
                 let (mut all, others) = (split(collection), split(others));
                 match name {
                     "add_to_collection" => all.extend(others),
@@ -639,7 +840,10 @@ impl Commands for Constraints<'_> {
                         all.retain(|object| !others.contains(object));
                     }
                 }
-                result = join(&all);
+                result = match is_whole && !all.is_empty() {
+                    true => all_of(&all),
+                    false => join(&all),
+                };
             }
             "current_design" | "sizeof_collection" => return None,
             // Loads, transitions and the like do not matter here.
@@ -652,6 +856,9 @@ impl Commands for Constraints<'_> {
                 }
                 return None;
             }
+        }
+        if name.starts_with("set_") || name.starts_with("create_") {
+            self.recent_ports.clear();
         }
         Some(result)
     }
@@ -688,8 +895,15 @@ impl Commands for Constraints<'_> {
             "set_false_path",
             "set_max_delay",
         ];
+        let hiding = [
+            "set_disable_timing",
+            "set_multicycle_path",
+            "set_case_analysis",
+        ];
         if name == "source" || name == "loop" || relevant.iter().any(|name| script.contains(name)) {
             self.skip(line, name);
+        } else if hiding.iter().any(|name| script.contains(name)) {
+            self.doubt(line, name);
         }
     }
 }

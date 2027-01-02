@@ -10,6 +10,37 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 - **Local + Docker + Lab Linux Server (SSH):** Run heavy compute on 128-core lab servers via a rootless single-binary `openhighway-agent` (supporting native installs, Apptainer/Singularity, and Slurm) while rendering layouts at high FPS on your laptop's GPU/iGPU.
 - **Digital, Analog & Mixed-Signal Ready from Day 1:** Powered by a single DAG + Typed Artifact engine (`openhighway-core`) that handles linear RTL-to-GDSII flows, parallel analog PVT corner sweeps, and mixed-signal macro integration without framework rewrites.
 
+## Verification Trust Matrix
+OpenHIGHWAY does not replace a signoff tool. Results come from two kinds of checks, and only the first kind is signoff.
+
+| Check | Engine | What a pass means |
+| :--- | :--- | :--- |
+| **External signoff engines** | | |
+| Timing and power | OpenSTA | The constraints are met in the corners that were analyzed, as far as the SDC file is right |
+| DRC | Magic, KLayout | The layout follows the rule deck of the PDK |
+| LVS | Netgen | The layout has the devices and connections of the netlist |
+| Formal equivalence (LEC) | Yosys, or Kepler in ORFS | The netlist does the same as the RTL |
+| RTL simulation | Verilator, Icarus Verilog | The testbench passes. What it does not exercise is not checked |
+| Analog corners | ngspice | The measurements meet the specifications in the simulated corners |
+| **Built-in advisory pre-checks** | | |
+| CDC & RDC audit | Structure of the RTL, or of the Yosys netlist if there is one | Every crossing that was found has a known synchronizer. Not a proof, and no replacement for a formal CDC tool |
+| SDC audit | Static look at the constraint file | No missing or obviously dangerous constraint was found. Only OpenSTA tells whether the timing is met |
+| 3D via pillars | Geometry of the layout | A heuristic for stacked vias and single cuts. It knows neither currents nor electromigration rules |
+| Run Diff noise band | 95 % Student-t interval of three or more runs that only differ in their seeds | A difference within the band may be noise. With fewer than five runs, the band is wide and can hide real changes |
+
+- The CDC and SDC audits can only stop a tapeout, never approve one. A CDC audit that has not seen the whole design (missing modules, macros that are not expanded, a design that is too large) is `incomplete` and fails, also in the tapeout checklist and the TRR report. So does an SDC audit with an error.
+- The CDC audit accepts a bus with a synchronizer for each bit only if its logic is that of a Gray code, `x ^ (x >> 1)`. Names do not matter.
+- Every answer of both audits has a `coverage_note` with the limits of the check.
+
+## Server Security & Remote Access
+`openhighway-server` binds to `127.0.0.1` by default (port 7420) and has **no built-in authentication**. Whoever can reach the port can read and change the files of the workspace and start tools with your rights. On a computer that several people use, this includes everybody who is logged in there.
+
+Remote access **must** use SSH port forwarding. With the server running on `host`, open the tunnel on your own computer:
+```bash
+ssh -L 7420:127.0.0.1:7420 user@host
+```
+Then `http://127.0.0.1:7420` on your computer is the server. Never expose the port directly on a network that you do not trust, neither with a reverse proxy nor with a port mapping of a container. To run only the tools on another machine, use the [SSH target](#lab-servers-ssh) instead, which needs no server there.
+
 ## Repository Layout
 - `crates/openhighway-core` — Invariant DAG graph, typed artifacts, config schemas, PPA/analog metrics, and IPC contracts (zero UI dependencies).
 - `crates/openhighway-hw-probe` — Automatic dGPU / iGPU / CPU detection & memory-aware cache profiling.
@@ -36,6 +67,10 @@ OpenHIGHWAY replaces slow, fragmented legacy EDA front-ends and hand-written Tcl
 ```bash
 # Verify Rust core, backends, CLI, server, and remote agent (headless-safe)
 cargo test --workspace
+
+# Equivalence proofs and CDC audits with the real Yosys (0.64 or later). Without the variable, they are skipped if it is missing
+OPENHIGHWAY_REQUIRE_REAL_YOSYS=1 cargo test -p openhighway-executor --test signoff real_yosys_
+OPENHIGHWAY_REQUIRE_REAL_YOSYS=1 cargo test -p openhighway-rtl --test real_yosys_cdc
 
 # Inspect host hardware profile and ORFS schema
 cargo run -p openhighway-cli -- hw

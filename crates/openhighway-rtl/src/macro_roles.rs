@@ -1,7 +1,7 @@
 //! What a design and the names of pins tell about the pins of a hard macro whose layout does not say.
 
 use openhighway_core::MacroPinRole;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::classify::File;
 use crate::code::{Connection, Instance, Item, Part, Statement, expand, items};
@@ -65,7 +65,7 @@ impl<'a> Signals<'a> {
                 self.drive(assignment.target);
                 self.read.extend(names(assignment.value));
             }
-            Statement::Declaration(_) => {}
+            Statement::Declaration(_) | Statement::Macro(_) => {}
         }
     }
 }
@@ -120,6 +120,7 @@ impl<'a> Finder<'_, '_, 'a> {
                 }
                 Item::For { body, .. } => self.collect(body, signals, found),
                 Item::Block { items, .. } => self.collect(items, signals, found),
+                Item::Macro(_) => {}
             }
         }
     }
@@ -204,7 +205,7 @@ pub fn roles_in_design(name: &str, sources: &[(String, String)]) -> BTreeMap<Str
     };
     let mut roles: BTreeMap<String, Vec<MacroPinRole>> = BTreeMap::new();
     for module in modules().filter(|module| module.body.contains(&name)) {
-        let body = expand(&module.body, &defines, &mut BTreeSet::new());
+        let body = expand(&module.body, &defines);
         let (mut signals, mut instances) = (Signals::default(), Vec::new());
         finder.collect(&items(&body), &mut signals, &mut instances);
         for (pin, value) in instances.into_iter().flatten() {

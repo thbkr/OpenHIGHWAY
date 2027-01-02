@@ -2,7 +2,15 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::lexer::{is_identifier, string_end, tokens};
+use crate::lexer::{after_group, is_identifier, split, string_end, tokens};
+
+/// A macro with arguments: `` `define NAME(parameters) body ``.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct FunctionMacro<'a> {
+    /// With the default value of each, which may be empty.
+    pub(crate) parameters: Vec<(&'a str, Vec<&'a str>)>,
+    pub(crate) body: Vec<&'a str>,
+}
 
 /// Code of a file after conditional compilation. Macros are not expanded.
 #[derive(Debug, Default)]
@@ -10,6 +18,8 @@ pub(crate) struct Preprocessed<'a> {
     pub(crate) tokens: Vec<&'a str>,
     /// Macros without arguments.
     pub(crate) defines: HashMap<&'a str, Vec<&'a str>>,
+    /// Macros with arguments. Files may define one more than once.
+    pub(crate) function_macros: Vec<(&'a str, FunctionMacro<'a>)>,
     /// Files named by `include`, as they are written.
     pub(crate) includes: Vec<&'a str>,
     /// Macros that are used, whether they are defined here or not.
@@ -83,9 +93,11 @@ pub(crate) fn preprocess(code: &str, view: View) -> Preprocessed<'_> {
                 let end = line_end(after);
                 if active && is_identifier(name) {
                     defined.insert(name);
-                    if !after.starts_with('(') {
-                        let value = tokens(&after[..end]).into_iter().filter(|t| *t != "\\");
-                        result.defines.insert(name, value.collect());
+                    let value = tokens(&after[..end]).into_iter().filter(|t| *t != "\\");
+                    let value: Vec<&str> = value.collect();
+                    match after.starts_with('(') {
+                        true => result.function_macros.push((name, function_macro(&value))),
+                        false => _ = result.defines.insert(name, value),
                     }
                 }
                 rest = &after[end..];
@@ -132,6 +144,20 @@ pub(crate) fn preprocess(code: &str, view: View) -> Preprocessed<'_> {
         };
     }
     result
+}
+
+/// `(a, b = 1) body`
+fn function_macro<'a>(definition: &[&'a str]) -> FunctionMacro<'a> {
+    let end = after_group(definition, 0);
+    let list = &definition[1..end.saturating_sub(1).max(1)];
+    let parameters = split(list, ",").into_iter().filter_map(|parameter| {
+        let (name, default) = parameter.split_first()?;
+        Some((*name, default.get(1..).unwrap_or_default().to_vec()))
+    });
+    FunctionMacro {
+        parameters: parameters.collect(),
+        body: definition[end..].to_vec(),
+    }
 }
 
 /// Position of the next backtick outside of strings.

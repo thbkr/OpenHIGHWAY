@@ -4,7 +4,9 @@
 //! sources. The rules are the same for both.
 
 mod graph;
+mod gray;
 mod latest_netlist;
+mod macros;
 mod netlist;
 mod rules;
 mod shape;
@@ -27,9 +29,30 @@ pub use latest_netlist::{ORFS_RTL_NETLIST, SynthesisInputs};
 
 /// How the warning about modules without a source begins.
 pub const MISSING_MODULES: &str = "These modules are not in the sources";
+/// The same for macros, and for everything else that keeps an audit from seeing the whole design.
+const UNEXPANDED_MACROS: &str = "These macros are not expanded";
+const TOO_LARGE: &str = "The design is too large for this check";
+const TOO_MANY_RESETS: &str = "There are too many combinations of clocks and resets";
 
-/// Checks all clock and reset domain crossings of a project. `load_cdc_audit` finds the result again. A design with
-/// missing modules never passes, unless these are hard macros of the project or cells of the PDK. Blocking.
+const ABOUT_SOURCES: &str = "Advisory pre-check of the RTL structure, without a synthesized netlist. Latches, macros that are not expanded, and clock or reset gating that synthesis adds need a synthesized Yosys netlist or a dedicated formal CDC signoff tool.";
+const ABOUT_NETLISTS: &str = "Advisory structural CDC/RDC check of the synthesized Yosys netlist. It does not look into black boxes, and it does not replace dedicated formal CDC signoff.";
+
+/// The warnings of an audit that tell why it has not seen the whole design.
+pub fn incomplete_reasons(audit: &CdcAuditResponse) -> Vec<&str> {
+    let reasons = [
+        MISSING_MODULES,
+        UNEXPANDED_MACROS,
+        TOO_LARGE,
+        TOO_MANY_RESETS,
+    ];
+    let warnings = audit.warnings.iter().filter(|_| audit.incomplete);
+    let is_reason = |warning: &&String| reasons.iter().any(|reason| warning.starts_with(reason));
+    warnings.filter(is_reason).map(String::as_str).collect()
+}
+
+/// Checks all clock and reset domain crossings of a project. `load_cdc_audit` finds the result again. A design that
+/// cannot be seen as a whole never passes. Modules without a source are only fine if they are hard macros of the
+/// project or cells of the PDK. Blocking.
 pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<CdcAuditResponse> {
     let start = Instant::now();
     let project = &request.project;
@@ -41,8 +64,9 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
     let mut warnings = Vec::new();
     // Synthesis stops at missing modules, so its netlist has none.
     let mut is_complete = true;
-    let (engine, graph): (&str, Graph) = match netlist_of(workspace, project, &mut warnings) {
-        Some(graph) => ("yosys_netlist", graph),
+    let netlist = netlist_of(workspace, project, &mut warnings);
+    let (engine, about, graph): (&str, &str, Graph) = match netlist {
+        Some(graph) => ("yosys_netlist", ABOUT_NETLISTS, graph),
         None => {
             let texts = paths.iter().map(|path| read(workspace, path));
             let texts = texts.collect::<Result<Vec<String>>>()?;
@@ -50,10 +74,26 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
             let files: Vec<(&str, &str)> = files.map(|(p, t)| (p.as_str(), t.as_str())).collect();
             let design =
                 structural::read(&files, &project.top_module).map_err(CoreError::Config)?;
-            let mut missing = design.missing.iter();
-            is_complete = missing.all(|module| needs_no_source(project, module));
-            warnings.extend(design.warnings);
-            ("rust_structural", design.graph)
+            let mut needed = design.needed.iter();
+            is_complete = needed.all(|module| needs_no_source(project, module))
+                && design.unexpanded.is_empty()
+                && !design.is_too_large;
+            if !design.missing.is_empty() {
+                let names = listed(&design.missing);
+                warnings.push(format!(
+                    "{MISSING_MODULES}, so crossings in them are not found: {names}"
+                ));
+            }
+            if !design.unexpanded.is_empty() {
+                let names = listed(&design.unexpanded);
+                warnings.push(format!(
+                    "{UNEXPANDED_MACROS}, so registers and crossings in them are not found: {names}"
+                ));
+            }
+            if design.is_too_large {
+                warnings.push(format!("{TOO_LARGE}. Only a part of it was read"));
+            }
+            ("rust_structural", ABOUT_SOURCES, design.graph)
         }
     };
 
@@ -65,6 +105,18 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
         violation.line = violation.line.filter(|_| violation.file_path.is_some());
     }
     warnings.extend(findings.warnings);
+    if graph.is_cut() {
+        is_complete = false;
+        warnings.push(format!(
+            "{TOO_LARGE}. Some of its logic was not followed to the end"
+        ));
+    }
+    if let Some(count) = findings.reset_domains_left_out {
+        is_complete = false;
+        warnings.push(format!(
+            "{TOO_MANY_RESETS}: {count}. Crossings between resets were not checked"
+        ));
+    }
     let is_error = |severity: DiagnosticSeverity| severity == DiagnosticSeverity::Error;
     let audit = CdcAuditResponse {
         engine: engine.into(),
@@ -72,10 +124,10 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
         clocks: findings.clocks,
         resets: findings.resets,
         matrix: findings.matrix,
-        // Modules that are missing may have more of them.
+        // What was not seen may have more of them.
         passed: is_complete && !findings.violations.iter().any(|v| is_error(v.severity)),
         incomplete: !is_complete,
-        coverage_note: None,
+        coverage_note: Some(about.into()),
         violations: findings.violations,
         warnings,
         sources_fingerprint,
@@ -83,6 +135,16 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
     // It is as good if it cannot be kept.
     let _ = save_cdc_audit(workspace.root(), &project.id, inputs, &audit);
     Ok(audit)
+}
+
+fn listed(names: &BTreeSet<String>) -> String {
+    const SHOWN: usize = 8;
+    let shown: Vec<&str> = names.iter().map(String::as_str).take(SHOWN).collect();
+    let shown = shown.join(", ");
+    match names.len().saturating_sub(SHOWN) {
+        0 => shown,
+        others => format!("{shown} and {others} more"),
+    }
 }
 
 /// What the registers of a design use as clocks and resets.
@@ -104,7 +166,7 @@ pub(crate) fn clock_tree(files: &[(&str, &str)], top: &str) -> Option<ClockTree>
         clocks: findings.clocks,
         resets: findings.resets,
         derived: findings.derived,
-        missing: design.missing,
+        missing: design.needed,
     })
 }
 

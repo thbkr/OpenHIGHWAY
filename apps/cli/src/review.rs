@@ -117,6 +117,11 @@ pub(crate) fn cdc(root: PathBuf, request: &CdcAuditRequest, json: bool) -> Resul
     Ok(exit_code(audit.passed))
 }
 
+/// What an audit is worth.
+fn about(note: Option<&str>) -> String {
+    note.map(|note| format!("{note}\n")).unwrap_or_default()
+}
+
 fn describe_crossings(audit: &CdcAuditResponse) -> String {
     let mut text = String::new();
     for violation in &audit.violations {
@@ -144,6 +149,10 @@ fn describe_crossings(audit: &CdcAuditResponse) -> String {
         );
     }
     text += &notes(&audit.warnings);
+    if audit.incomplete {
+        text += "Incomplete: not all of the design was seen, so it cannot pass\n";
+    }
+    text += &about(audit.coverage_note.as_deref());
     text + &format!(
         "{} clocks and {} asynchronous resets, read with {} in {} ms\n{}\n",
         audit.clocks.len(),
@@ -182,6 +191,7 @@ fn describe_constraints(audit: &SdcAuditResponse) -> String {
     if let Some(path) = &audit.sdc_path {
         text += &format!("Constraints: {path}\n");
     }
+    text += &about(audit.coverage_note.as_deref());
     text + &format!("{}\n", audit.summary)
 }
 

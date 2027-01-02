@@ -135,7 +135,7 @@ pub fn diff_runs(workspace_root: &Path, request: &RunDiffRequest) -> Result<RunD
         }
     }
     let noise = Noise::of(&runs, base, compare);
-    warnings.extend(noise.as_ref().and_then(Noise::warning));
+    warnings.extend(noise.iter().flat_map(Noise::warnings));
 
     let reports = reports(workspace_root, &runs, base, compare, &mut warnings)?;
     let (mut corner_timing, mut path_deltas) = (vec![], vec![]);

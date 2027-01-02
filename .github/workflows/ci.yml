@@ -34,6 +34,39 @@ jobs:
           cargo run --quiet -p openhighway-cli -- hw
           cargo run --quiet -p openhighway-cli -- backends
 
+  real-yosys-signoff:
+    name: Signoff Proofs & CDC with the Real Yosys
+    runs-on: ubuntu-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUSTFLAGS: "-D warnings"
+      # These tests are skipped where Yosys is missing or too old. Here they have to fail instead.
+      OPENHIGHWAY_REQUIRE_REAL_YOSYS: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      # A fixed build, so that a new one cannot break unrelated pull requests. The tests need Yosys 0.64 or later.
+      - name: Install Yosys (OSS CAD Suite)
+        uses: YosysHQ/setup-oss-cad-suite@v4
+        with:
+          version: "2026-12-31"
+          github-token: ${{ github.token }}
+
+      - name: Show the version of Yosys
+        run: yosys -V
+
+      - name: Run the equivalence proofs
+        run: cargo test -p openhighway-executor --test signoff real_yosys_
+
+      - name: Compare the CDC audit of sources and netlists
+        run: cargo test -p openhighway-rtl --test real_yosys_cdc
+
   ui:
     name: React/TypeScript UI (Typecheck & Build)
     runs-on: ubuntu-latest

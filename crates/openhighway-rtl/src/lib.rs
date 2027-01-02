@@ -51,7 +51,7 @@ mod source;
 mod structure;
 mod top;
 
-pub use cdc::{MISSING_MODULES, ORFS_RTL_NETLIST, SynthesisInputs, cdc_audit};
+pub use cdc::{ORFS_RTL_NETLIST, SynthesisInputs, cdc_audit, incomplete_reasons};
 pub use changes::changed_since;
 pub use constraints::{OwnLimit, OwnLimits, SetupChecks, audit_constraints};
 pub use create::create_project;
