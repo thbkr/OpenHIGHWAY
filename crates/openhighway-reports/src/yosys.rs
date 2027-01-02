@@ -342,38 +342,45 @@ pub fn hierarchy_area(report: &str) -> Vec<ModuleAreaEntry> {
     parse(report).hierarchy_area()
 }
 
-/// Names as in the source code. Front ends add the parameters or the instance to them:
-/// `$paramod\fifo\DEPTH=s32'00…`, `$paramod$0123abcd\fifo`, or `fifo$top.u_fifo`. Where a module
-/// exists in several variants, that is kept in parentheses.
+/// Names of modules as in the source code. Where a module exists in several variants, the variant is kept in
+/// parentheses.
 fn display_names(modules: &[Module]) -> Vec<String> {
-    let split = |name: &str| -> (String, String) {
-        let name = name.trim_start_matches('\\');
-        let (base, variant) = match name.strip_prefix("$paramod") {
-            Some(rest) => match rest.split_once('\\') {
-                Some(("", rest)) => rest.split_once('\\').unwrap_or((rest, "")),
-                Some((hash, base)) => (base, hash.trim_start_matches('$')),
-                None => (name, ""),
-            },
-            None => match name.split_once('$') {
-                Some((base, variant)) if !base.is_empty() => (base, variant),
-                _ => (name, ""),
-            },
-        };
-        (base.into(), variant.into())
-    };
-    let names: Vec<_> = modules.iter().map(|m| split(&m.name)).collect();
+    let names: Vec<&str> = modules.iter().map(|m| m.name.as_str()).collect();
+    source_names(&names)
+}
+
+/// Like [`display_names`], for names only.
+pub(crate) fn source_names(modules: &[&str]) -> Vec<String> {
+    let names: Vec<_> = modules.iter().map(|name| split_name(name)).collect();
     let mut uses: HashMap<&str, usize> = HashMap::new();
     for (base, _) in &names {
         *uses.entry(base).or_default() += 1;
     }
     let shown = names.iter().map(|(base, variant)| {
-        if uses[base.as_str()] > 1 && !variant.is_empty() {
+        if uses[base] > 1 && !variant.is_empty() {
             format!("{base} ({variant})")
         } else {
-            base.clone()
+            base.to_string()
         }
     });
     shown.collect()
+}
+
+/// The name of a module in the source code, and what front ends add to it, which are the parameters or the
+/// instance: `$paramod\fifo\DEPTH=s32'00…`, `$paramod$0123abcd\fifo`, or `fifo$top.u_fifo`.
+pub(crate) fn split_name(name: &str) -> (&str, &str) {
+    let name = name.trim_start_matches('\\');
+    match name.strip_prefix("$paramod") {
+        Some(rest) => match rest.split_once('\\') {
+            Some(("", rest)) => rest.split_once('\\').unwrap_or((rest, "")),
+            Some((hash, base)) => (base, hash.trim_start_matches('$')),
+            None => (name, ""),
+        },
+        None => match name.split_once('$') {
+            Some((base, variant)) if !base.is_empty() => (base, variant),
+            _ => (name, ""),
+        },
+    }
 }
 
 /// Name of a cell without that of its library, in lower case: `sky130_fd_sc_hd__dfrtp_1`,

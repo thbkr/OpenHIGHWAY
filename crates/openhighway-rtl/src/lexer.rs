@@ -63,6 +63,28 @@ pub fn tokens(code: &str) -> Vec<&str> {
     tokens
 }
 
+/// Tells in which lines of a code its tokens are.
+pub(crate) struct Lines<'a> {
+    code: &'a str,
+    /// Where the lines end.
+    ends: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    pub(crate) fn new(code: &'a str) -> Self {
+        let ends = code.match_indices('\n').map(|(at, _)| at).collect();
+        Self { code, ends }
+    }
+
+    /// Counted from 1. None if the token is part of another code.
+    pub(crate) fn of(&self, token: &str) -> Option<u32> {
+        let at = (token.as_ptr() as usize).checked_sub(self.code.as_ptr() as usize)?;
+        let line = self.ends.partition_point(|end| *end < at) + 1;
+        let is_inside = at < self.code.len();
+        u32::try_from(line).ok().filter(|_| is_inside)
+    }
+}
+
 /// Length of the string that the code begins with. Its end is a quotation mark that is not escaped.
 pub(crate) fn string_end(code: &str) -> usize {
     let mut escaped = false;

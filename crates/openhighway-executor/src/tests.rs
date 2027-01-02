@@ -5,7 +5,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use openhighway_core::*;
 use openhighway_rtl::{ORFS_RTL_NETLIST, cdc_audit};
-use openhighway_workspace::{Workspace, work_dir};
+use openhighway_workspace::{SEEDLESS_FINGERPRINT_KEY, Workspace, work_dir};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -918,6 +918,54 @@ async fn runs_remember_their_floorplan() {
     let saved = saved.iter().map(|run| &run.floorplan_snapshot);
     let saved: Vec<_> = saved.map(|plan| serde_json::json!(plan)).collect();
     assert_eq!(saved, expected);
+}
+
+#[tokio::test]
+async fn runs_with_other_seeds_have_a_fingerprint_in_common() {
+    let backend = Arc::new(FakeBackend::digital(None));
+    let m = manager(&backend);
+    let mut events = m.subscribe();
+    std::fs::write(m.workspace.join("top.v"), "module top; endmodule").unwrap();
+    let mut project = project(&[]);
+    project.domain = DesignDomain::Digital;
+    project.source_files = vec!["top.v".into()];
+    let mut run = async |project: &ProjectManifest, from: Option<&str>| {
+        let options = FlowResumeOptions {
+            from_node_id: from.map(String::from),
+            ..FlowResumeOptions::default()
+        };
+        m.resume_run(project.clone(), None, options).unwrap();
+        let (_, record) = collect(&mut events).await;
+        let common = record.metrics.extra.get(SEEDLESS_FINGERPRINT_KEY);
+        let common = common.map(|fingerprint| fingerprint.as_str().unwrap().to_string());
+        (
+            record.sources_fingerprint.unwrap(),
+            common,
+            record.started_at,
+        )
+    };
+    let (plain, common, _) = run(&project, None).await;
+    assert_eq!(common, None);
+    let set_seed = |project: &mut ProjectManifest, seed: u32| {
+        let variables = serde_json::json!({ "GPL_RANDOM_SEED": seed });
+        project.config.insert("extra_mk_vars".into(), variables);
+    };
+    set_seed(&mut project, 1);
+    let (first, common, _) = run(&project, None).await;
+    assert_eq!(common.as_ref(), Some(&plain));
+    set_seed(&mut project, 2);
+    let (second, common, started) = run(&project, None).await;
+    assert_eq!(common.as_ref(), Some(&plain));
+    assert!(first != second && first != plain && second != plain);
+
+    // A run that starts in the middle has the state of the results it starts from.
+    *backend.results.lock().unwrap() = Some(started.into());
+    std::fs::write(m.workspace.join("top.v"), "module top; wire a; endmodule").unwrap();
+    let (resumed, common, _) = run(&project, Some("route")).await;
+    assert_eq!((resumed, common.as_ref()), (second, Some(&plain)));
+    let (changed, common, _) = run(&project, None).await;
+    assert_ne!(changed, plain);
+    assert!(common.is_some_and(|common| common != plain && common != changed));
 }
 
 #[tokio::test]

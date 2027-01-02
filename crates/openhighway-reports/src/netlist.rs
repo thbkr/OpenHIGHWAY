@@ -15,7 +15,7 @@ use crate::yosys::{self, Statistics};
 use crate::{directories, librelane, modified, name, read};
 
 /// Netlists of ORFS, whose names depend on its version.
-const ORFS_NETLISTS: [&str; 3] = ["1_synth.v", "1_2_yosys.v", "1_1_yosys.v"];
+pub(crate) const ORFS_NETLISTS: [&str; 3] = ["1_synth.v", "1_2_yosys.v", "1_1_yosys.v"];
 
 /// What synthesis left.
 struct Synthesis {
@@ -278,7 +278,17 @@ fn ports_of_sources(workspace_root: &Path, work: &Path, module: &str) -> Vec<Net
     module_ports(&files, module)
 }
 
-fn sources_of_config(work: &Path) -> Vec<String> {
+/// The sources that the backend was given last.
+pub(crate) fn sources_of_config(work: &Path) -> Vec<String> {
+    values_of_config(work, "VERILOG_FILES")
+}
+
+/// What the backend calls the top module.
+pub(crate) fn design_of_config(work: &Path) -> Option<String> {
+    values_of_config(work, "DESIGN_NAME").into_iter().next()
+}
+
+fn values_of_config(work: &Path, key: &str) -> Vec<String> {
     let makefile = work.join("config.mk");
     let json = work.join("config.json");
     if modified(&makefile) > modified(&json) {
@@ -287,15 +297,17 @@ fn sources_of_config(work: &Path) -> Vec<String> {
             let line = line.trim_start();
             let line = line.strip_prefix("export ").unwrap_or(line);
             let (name, list) = line.split_once('=')?;
-            (name.trim() == "VERILOG_FILES").then_some(list)
+            (name.trim() == key).then_some(list)
         });
-        let files = list.unwrap_or_default().split_whitespace();
-        return files.map(String::from).collect();
+        let values = list.unwrap_or_default().split_whitespace();
+        return values.map(String::from).collect();
     }
     let config = read(&json).and_then(|text| serde_json::from_str::<Value>(&text).ok());
-    let files = config
-        .as_ref()
-        .and_then(|c| c.get("VERILOG_FILES")?.as_array());
-    let files = files.into_iter().flatten().filter_map(Value::as_str);
-    files.map(String::from).collect()
+    let values = match config.as_ref().and_then(|config| config.get(key)) {
+        Some(Value::Array(values)) => values.as_slice(),
+        Some(value) => std::slice::from_ref(value),
+        None => &[],
+    };
+    let values = values.iter().filter_map(Value::as_str);
+    values.map(String::from).collect()
 }

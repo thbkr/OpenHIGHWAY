@@ -11,7 +11,7 @@ use crate::classify::File;
 use crate::code::{Assignment, Connection, Instance, Item, Part, Process, Statement};
 use crate::code::{expand, items, modules};
 use crate::expr::Scope;
-use crate::lexer::{after_group, is_identifier, join, split};
+use crate::lexer::{Lines, after_group, is_identifier, join, split};
 use crate::preprocess::{View, preprocess};
 use crate::source::{self, Declarations, Direction, Source, Tokens, inside};
 use crate::top::{clock_names, find_top};
@@ -134,25 +134,22 @@ fn listed(names: &BTreeSet<&str>) -> String {
 /// Finds the lines of tokens, which are parts of the text.
 struct Text<'a> {
     path: &'a str,
-    text: &'a str,
-    /// Where the lines end.
-    ends: Vec<usize>,
+    lines: Lines<'a>,
 }
 
 impl<'a> Text<'a> {
     fn new(path: &'a str, text: &'a str) -> Self {
-        let ends = text.match_indices('\n').map(|(at, _)| at).collect();
-        Self { path, text, ends }
+        Self {
+            path,
+            lines: Lines::new(text),
+        }
     }
 
     fn location(&self, token: &str) -> Location {
-        let at = (token.as_ptr() as usize).checked_sub(self.text.as_ptr() as usize);
-        // Not if it comes from a macro of another file.
-        let at = at.filter(|at| *at < self.text.len());
-        let line = at.map(|at| self.ends.partition_point(|end| *end < at) + 1);
         Location {
             path: self.path.into(),
-            line: line.and_then(|line| u32::try_from(line).ok()),
+            // None if it comes from a macro of another file.
+            line: self.lines.of(token),
         }
     }
 }

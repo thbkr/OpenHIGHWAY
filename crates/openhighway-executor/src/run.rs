@@ -7,9 +7,11 @@ use openhighway_reports::{key_reports, stages_report};
 use openhighway_rtl::{MacroProblem, SynthesisInputs, place_origins};
 use openhighway_runtime::ExecutionRuntime;
 use openhighway_workspace::{
-    OUTPUTS_DIR, RunLog, Workspace, matching_files, save_layout_snapshot, save_macro_sources,
-    save_outputs, save_report_snapshot, sources_fingerprint, stage_checkpoints, work_dir,
+    OUTPUTS_DIR, RunLog, SEEDLESS_FINGERPRINT_KEY, Workspace, matching_files, save_layout_snapshot,
+    save_macro_sources, save_outputs, save_report_snapshot, seedless_fingerprint,
+    seedless_fingerprint_of, seeds, sources_fingerprint, stage_checkpoints, work_dir,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -23,7 +25,7 @@ use crate::artifacts::Files;
 use crate::events::EventHub;
 use crate::live_log::separate_lines;
 use crate::manager::lock;
-use crate::resume::{Resume, fingerprint_before};
+use crate::resume::{Resume, run_before};
 use crate::{ExecContext, ExecutableBackend, NodeOutcome};
 
 /// Lines buffered between a tool and the event hub; a full buffer slows the tool down.
@@ -68,6 +70,16 @@ pub(crate) struct Run {
     pub(crate) saves_outputs: bool,
 }
 
+/// What a run is made from.
+#[derive(Debug, Default)]
+struct Fingerprints {
+    sources: Option<String>,
+    /// The same apart from seeds. None if there are none.
+    without_seeds: Option<String>,
+    /// Whether something has changed since the results were made that the run starts from.
+    is_outdated: bool,
+}
+
 impl Run {
     /// Runs all planned waves. Returns the record of the run for the caller to publish.
     pub(crate) async fn execute(mut self) -> RunRecord {
@@ -76,7 +88,7 @@ impl Run {
         let config = self.project.config.clone();
         // An empty plan tells that the size was automatic. Records of earlier versions have none at all.
         let floorplan = self.project.floorplan.clone().unwrap_or_default();
-        let (fingerprint, is_outdated) = self.fingerprint().await;
+        let fingerprints = self.fingerprints().await;
         let inputs = self.synthesis_inputs().await;
         let unused_origins = self.place_origins().await;
         let earlier = self.earlier_nodes();
@@ -96,7 +108,8 @@ impl Run {
             graph: run.graph.clone(),
         });
         let warnings = unused_origins.into_iter().map(|problem| problem.message);
-        let outdated = run.resume.as_ref().filter(|_| is_outdated).map(|resume| {
+        let outdated = run.resume.as_ref().filter(|_| fingerprints.is_outdated);
+        let outdated = outdated.map(|resume| {
             format!(
                 "Sources or settings have changed since the results of '{}' were made. This run does not repeat the stages before '{}', so changes that matter to them have no effect",
                 resume.after, resume.from
@@ -130,6 +143,12 @@ impl Run {
         if let Some(resume) = &run.resume {
             metrics.extra.extend(resume.entry());
         }
+        if let Some(fingerprint) = fingerprints.without_seeds {
+            let fingerprint = Value::String(fingerprint);
+            metrics
+                .extra
+                .insert(SEEDLESS_FINGERPRINT_KEY.into(), fingerprint);
+        }
         let mut statuses: HashMap<String, NodeStatus> = HashMap::new();
         for wave in &run.waves {
             run.execute_wave(wave, &earlier, ready, &log, &mut statuses, &mut metrics)
@@ -161,7 +180,7 @@ impl Run {
             succeeded: statuses.values().filter(|s| is_success(**s)).count() == planned_count,
             metrics,
             config_snapshot: Some(config),
-            sources_fingerprint: fingerprint,
+            sources_fingerprint: fingerprints.sources,
             target_node_id: run.target_node_id.clone(),
             layout_snapshot_path: snapshots.layout,
             report_snapshot_path: snapshots.report,
@@ -200,24 +219,37 @@ impl Run {
 
     /// The state of the sources before anyone can change them during the run. If it starts in the middle of
     /// the flow, that of the results it starts from counts, and whether the sources have changed since.
-    async fn fingerprint(&self) -> (Option<String>, bool) {
+    async fn fingerprints(&self) -> Fingerprints {
         if !self.saves_outputs {
-            return (None, false);
+            return Fingerprints::default();
         }
         let (project, root) = (Arc::clone(&self.project), self.workspace_root.clone());
         let (is_resumed, made) = (self.resume.is_some(), self.results_made);
-        let fingerprint = blocking(move || {
+        let fingerprints = blocking(move || {
             let now = sources_fingerprint(&root, &project)?;
             if !is_resumed {
-                return Ok((Some(now), false));
+                return Ok(Fingerprints {
+                    sources: Some(now),
+                    without_seeds: seedless_fingerprint(&root, &project)?,
+                    is_outdated: false,
+                });
             }
             let (id, backend, pdk) = (&project.id, &project.backend_id, &project.pdk);
-            let before = fingerprint_before(&root, id, backend, pdk, made)?;
-            let is_outdated = before.as_ref().is_some_and(|before| *before != now);
-            Ok((before, is_outdated))
+            let Some(before) = run_before(&root, id, backend, pdk, made)? else {
+                return Ok(Fingerprints::default());
+            };
+            let has_seeds = !seeds(&project.config).is_empty();
+            let without_seeds = seedless_fingerprint_of(&before).map(String::from);
+            let sources = before.sources_fingerprint;
+            Ok(Fingerprints {
+                is_outdated: sources.as_ref().is_some_and(|before| *before != now),
+                // The seeds of this run may not be those of the results it starts from.
+                without_seeds: without_seeds.filter(|f| has_seeds || sources.as_ref() != Some(f)),
+                sources,
+            })
         });
         // Without a workspace, the run fails anyway.
-        fingerprint.await.unwrap_or_default()
+        fingerprints.await.unwrap_or_default()
     }
 
     /// Whether some nodes make a new netlist of the RTL.

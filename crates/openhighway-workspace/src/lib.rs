@@ -61,6 +61,7 @@ mod recent;
 mod regressions;
 mod results;
 mod reveal;
+mod seeds;
 mod snapshots;
 mod straps;
 mod supply;
@@ -113,6 +114,9 @@ pub use python_json::parse_python_json;
 pub use regressions::{load_regressions, regression_dir, save_regression};
 pub use results::{LIBRELANE_RUN, matching_files, netlist_patterns, newest_file, stage_netlist};
 pub use reveal::reveal;
+pub use seeds::{
+    SEEDLESS_FINGERPRINT_KEY, seedless_fingerprint, seedless_fingerprint_of, seeds, without_seeds,
+};
 pub use snapshots::{
     load_report_snapshot, macro_sources, save_layout_snapshot, save_macro_sources,
     save_report_snapshot,

@@ -13,10 +13,10 @@ const SLOW_SETUP: &str = include_str!("fixtures/librelane_max_ss_max.rpt");
 const SLOW_HOLD: &str = include_str!("fixtures/librelane_max_ss_min.rpt");
 
 /// A workspace that is deleted at the end of the test.
-struct Fixture(PathBuf);
+pub(crate) struct Fixture(pub(crate) PathBuf);
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub(crate) fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("oh-reports-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -24,7 +24,7 @@ impl Fixture {
     }
 
     /// Writes a file of the project `p`, `age` seconds ago.
-    fn file(&self, path: &str, content: &str, age: u64) {
+    pub(crate) fn file(&self, path: &str, content: &str, age: u64) {
         let path = self.0.join(".openhighway-work/p").join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, content).unwrap();
