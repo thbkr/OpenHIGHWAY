@@ -7,10 +7,13 @@ use std::collections::HashMap;
 mod expression;
 mod lists;
 
-pub(super) use lists::{is_match, join, split};
+pub(super) use lists::{all_of, has_all, is_match, join, split};
 
 /// Stands for a value that cannot be told, such as that of a variable of the flow.
 pub(super) const UNKNOWN: &str = "\u{E000}";
+
+/// Ends a list that has everything of its kind, such as `[all_inputs]`. It is no element.
+const ALL: &str = "\u{E003}";
 
 /// Rounds of all loops and calls of procedures.
 const MAX_ROUNDS: usize = 50_000;
@@ -394,9 +397,10 @@ impl<'c, C: Commands> Interpreter<'c, C> {
                 value
             }
             ("lappend", [name, ..]) => {
-                let mut list = split(self.get(name).map_or("", String::as_str));
-                list.extend(arguments[1..].iter().cloned());
-                let list = join(&list);
+                let list = self.get(name).map_or("", String::as_str);
+                let mut elements = split(list);
+                elements.extend(arguments[1..].iter().cloned());
+                let list = lists::changed(list, &elements);
                 self.set(name, list.clone());
                 list
             }

@@ -6,6 +6,8 @@ use std::time::{Duration, SystemTime};
 use super::*;
 use crate::SynthesisInputs;
 
+mod hazards;
+
 const TOP: &str = "module top (
   input logic clk_a, clk_b, rst_n, enable,
   input logic [7:0] data_in,
@@ -310,7 +312,9 @@ fn clocks_have_to_be_defined() {
     assert_eq!(response.issues[0].port_or_pin.as_deref(), Some("clk_b"));
     assert_eq!(clocks(&response), [("clk_a", Some(10.0), "clk_a".into())]);
     let constant = one.to_string() + "set_case_analysis 0 [get_ports clk_b]\n";
-    assert!(dir.sdc(&constant).issues.is_empty());
+    let response = dir.sdc(&constant);
+    assert_eq!(codes(&response), ["case_analysis_present"]);
+    assert!(response.passed && response.issues[0].detail.contains("clk_b is a clock"));
 }
 
 #[test]
@@ -321,7 +325,6 @@ fn the_relationship_of_clocks_has_to_be_given() {
     for line in [
         "",
         "# set_clock_groups -asynchronous \\\n#  -group a -group b",
-        "set_false_path -from [get_clocks a] -to [get_clocks a]",
         "set_false_path -from [get_ports enable] -to [get_ports done]",
         // This clock only stands for something outside.
         "create_clock -name outside -period 10",
@@ -331,6 +334,10 @@ fn the_relationship_of_clocks_has_to_be_given() {
         assert_eq!(codes(&response), ["missing_clock_groups"]);
         assert!(response.passed, "only a warning");
     }
+    // This does not tell it either, and hides the paths within a clock.
+    let response = related("set_false_path -from [get_clocks a] -to [get_clocks a]");
+    let expected = ["missing_clock_groups", "overbroad_false_path"];
+    assert_eq!(codes(&response), expected);
     for line in [
         "set_false_path -from [get_clocks a] -to [get_clocks b]",
         "set_false_path -from [get_clocks {a b}] -to [get_clocks {a b}]",
