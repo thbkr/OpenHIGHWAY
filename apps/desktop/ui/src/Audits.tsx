@@ -59,8 +59,8 @@ function Crossings({ data, jump }: { data: CdcAuditResponse; jump: AuditProps["j
   const [filter, setFilter] = useState("");
   const [severity, setSeverity] = useState("");
   const { clocks, matrix, violations } = data;
-  const incomplete = !data.passed && violations.every(v => v.severity !== "error") &&
-    data.warnings?.some(w => /not in the sources/i.test(w));
+  const incomplete = data.incomplete === true || (data.incomplete === undefined && !data.passed &&
+    violations.every(v => v.severity !== "error") && data.warnings?.some(w => /not in the sources/i.test(w)));
   const counts = new Map(matrix.map(cell => [JSON.stringify([cell.src_clock, cell.dst_clock]), cell]));
   const rows = violations.filter(v => (!severity || severity === v.severity) &&
     [v.rule_id, v.src_clock, v.dst_clock, v.signal, v.file_path, v.message, v.recommendation]
@@ -72,9 +72,11 @@ function Crossings({ data, jump }: { data: CdcAuditResponse; jump: AuditProps["j
   return <>
     <div className="digital-row">
       <code className="digital-badge purple">{data.engine}</code>
-      <Badge status={data.passed ? "Pass" : incomplete ? "Incomplete" : "Fail"} />
+      <Badge status="Advisory" />
+      <Badge status={incomplete ? "Incomplete" : data.passed ? "Pass" : "Fail"} />
       <small>{data.duration_ms} ms · {clocks.length} clocks · {data.resets.length} resets</small>
     </div>
+    {data.coverage_note && <small className="muted">{data.coverage_note}</small>}
     {data.warnings?.map((w, i) => <small className="amber" key={i}>{w}</small>)}
     <h3>Source Clock × Dest Clock</h3>
     {clocks.length ? <>
@@ -118,8 +120,10 @@ function Constraints({ data, generate, locked }: Pick<AuditProps, "generate" | "
   return <>
     <div className="digital-row">
       <Badge status={data.passed ? "Pass" : "Fail"} />
+      <Badge status="Advisory" />
       <code>{data.sdc_path || "No SDC file"}</code>{data.summary}
     </div>
+    {data.coverage_note && <small className="muted">{data.coverage_note}</small>}
     <h3>Defined clocks</h3>
     {data.defined_clocks.length ? <DigitalTable title="Defined clocks" columns={["Clock", "Period (ns)", "Ports"]}
       rows={data.defined_clocks.map(c => [c.name, c.period_ns, c.ports?.join(", ")])} /> : <small>No clocks defined.</small>}

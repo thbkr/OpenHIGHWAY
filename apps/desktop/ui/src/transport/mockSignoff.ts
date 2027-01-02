@@ -155,8 +155,12 @@ export abstract class MockSignoff extends MockDigital {
     const { sources_fingerprint } = await this.fingerprintProject({ project });
     const file_path = project.source_files[0];
     if (project.id === "demo-counter") return { sources_fingerprint, engine: "rust_structural", clocks: ["clk"], resets: ["rst"],
+      incomplete: false,
+      coverage_note: "Advisory RTL structural pre-check without a synthesized netlist. Check latches, unexpanded macros and post-synthesis clock or reset gating with a synthesized Yosys netlist or formal CDC tools.",
       duration_ms: 6, matrix: [], violations: [], passed: true };
     return { sources_fingerprint, engine: "yosys_netlist", duration_ms: 38, clocks: ["clk", "mem_clk"], resets: ["resetn", "mem_rst_n"],
+      incomplete: false,
+      coverage_note: "Advisory structural CDC/RDC check on the synthesized Yosys netlist. Use a dedicated formal CDC tool for signoff.",
       matrix: [
         { src_clock: "clk", dst_clock: "mem_clk", crossing_count: 5, synced_count: 3, violation_count: 2 },
         { src_clock: "mem_clk", dst_clock: "clk", crossing_count: 2, synced_count: 1, violation_count: 1 },
@@ -179,6 +183,7 @@ export abstract class MockSignoff extends MockDigital {
     if (!clean) defined_clocks.push({ name: "mem_clk", period_ns: 12, ports: ["mem_clk"] });
     const { sources_fingerprint } = await this.fingerprintProject({ project });
     return { sources_fingerprint, sdc_path: "constraint.sdc", defined_clocks, passed: clean, missing_clock_groups: !clean,
+      coverage_note: "Advisory static SDC pre-check for completeness and hazards. Verify final timing closure in OpenSTA.",
       unconstrained_inputs: clean ? [] : ["mem_ready"], unconstrained_outputs: clean ? [] : ["mem_addr", "mem_valid"],
       unconstrained_endpoints: clean ? 0 : 34, summary: clean ? "All endpoints constrained." : "Three ports need delays.",
       issues: clean ? [] : [

@@ -239,10 +239,13 @@ test("mock run diff: bands come from runs that differ only in their seeds", asyn
   const row = Object.fromEntries(diff.digital_metrics.map(m => [m.key, m]));
   assert.deepEqual(diff.seed_noise.run_ids, ["008", "009", "010"]);
   assert.equal(diff.seed_noise.sample_count, 3);
-  close(diff.seed_noise.wns_band_ns, .09);
+  assert.equal(diff.seed_noise.method, "student_t_95");
+  assert.equal(diff.seed_noise.confidence_pct, 95);
+  close(diff.seed_noise.wns_band_ns, 4.30265273 * Math.SQRT2 * .09);
+  assert.match(diff.warnings.join(" "), /wide 95% interval.*5\+ seed runs/);
   assert.ok(diff.same_sources_fingerprint);
   assert.deepEqual([row.wns_ns.verdict, row.die_area_um2.verdict, row.total_power_mw.verdict, row.drc_violations.verdict],
-    ["improved", "within_noise", "regressed", "unchanged"]);
+    ["within_noise", "within_noise", "within_noise", "unchanged"]);
   for (const m of diff.digital_metrics) {
     close(m.delta, m.compare_value - m.base_value, m.key);
     if (m.verdict === "within_noise") assert.ok(Math.abs(m.delta) <= m.noise_band + 1e-9);

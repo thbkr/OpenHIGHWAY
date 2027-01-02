@@ -23,6 +23,7 @@ button.diff-pill:hover:enabled.red { color: var(--red) }
 button.diff-pill:hover:enabled.green { color: var(--mint) }
 .diff-pill.flip { box-shadow: 0 0 0 1px currentColor }
 .noise-band { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 9px 12px; border: 1px solid #423a66; border-radius: 6px; background: #1f1b31 }
+.noise-band .diff-pill { white-space: normal; overflow-wrap: anywhere }
 .noise-band small { flex-basis: 100%; line-height: 1.45 }
 .diff-title { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; margin-bottom: 8px }
 .diff-filters { display: flex; flex-wrap: wrap; gap: 5px; margin-left: auto }

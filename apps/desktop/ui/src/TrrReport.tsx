@@ -12,6 +12,12 @@ const options = [
   ["include_sdc_audit", "Include SDC Audit"],
 ] as const;
 
+export function TrustNote() {
+  return <small className="muted">
+    <strong>External signoff engines</strong> · OpenSTA, Magic/KLayout, Netgen, Yosys LEC · <strong>Built-in advisory pre-checks</strong> · CDC/RDC, SDC
+  </small>;
+}
+
 export function TrrReport({ project, client, locked }: Pick<AuditProps, "project" | "client" | "locked">) {
   const [shown, show] = useState(false);
   const [result, setResult] = useState<TrrReportResponse>();
@@ -48,6 +54,7 @@ export function TrrReport({ project, client, locked }: Pick<AuditProps, "project
     }}><FileText />TRR Report</button>
     {shown && <Modal title="Tapeout Readiness Review" close={() => show(false)} busy={busy}>
       <div className="tapeout">
+        <TrustNote />
         {!result ? <form onSubmit={e => { e.preventDefault(); void submit(new FormData(e.currentTarget)); }}>
           <small>{project.top_module} · {project.pdk} · Self-contained HTML</small>
           <fieldset disabled={busy}>
