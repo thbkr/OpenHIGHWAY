@@ -1,0 +1,151 @@
+.digital-summary { grid-template-columns: minmax(0,1fr) }
+.lec, .tapeout, .regression {
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 12px;
+  overflow-wrap: anywhere;
+  font-size: 12px;
+}
+.lec { padding: 10px 14px; gap: 8px }
+.lec .inline-check { display: flex; align-items: center; gap: 5px; cursor: pointer }
+.lec select { padding: 5px 7px }
+.digital-row, .regression label, .uncovered { display: flex; gap: 9px; flex-wrap: wrap; align-items: center }
+.digital-row > *, .regression label > * { min-width: 0; max-width: 100% }
+.digital-row button, .digital-table button { white-space: normal; overflow-wrap: anywhere }
+.digital-row .cancel, .digital-row .primary { padding: 7px 10px; border-radius: 5px }
+.digital-row .cancel { color: var(--red) }
+.digital-row .primary { color: #151128; background: #ac95ff }
+.digital-row progress { accent-color: var(--accent) }
+.digital-badge {
+  display: inline-flex;
+  padding: 3px 7px;
+  border-radius: 5px;
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  font-size: 11px;
+  font-weight: 600;
+}
+span.digital-badge { text-transform: capitalize }
+.digital-table { container-type: inline-size; max-height: 38vh }
+.digital-table table { table-layout: fixed; white-space: normal; overflow-wrap: anywhere }
+.digital-table :is(td,th) { padding: 7px 10px }
+.digital-table tr { cursor: default }
+.digital-table table[aria-label="File coverage"] th:first-child { width: 38% }
+.digital-table table[aria-label="Critical Timing Paths"] th:first-child { width: 7% }
+.digital-table table[aria-label="Critical Timing Paths"] th:nth-last-child(5) { width: 24% }
+.digital-table td:first-child { font: 11.5px var(--mono) }
+.digital-table button { font-size: 11.5px }
+@container (width < 680px) {
+  .digital-table :is(table,tbody) { display: block }
+  .digital-table thead { display: none }
+  .digital-table tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit,minmax(min(120px,100%),1fr));
+    border-bottom: 1px solid #3c4252;
+    padding: 4px;
+  }
+  .digital-table tbody td { text-align: left; border: 0; height: auto; padding: 6px; font-size: 11.5px }
+  .digital-table td::before { display: block; content: attr(data-label); color: var(--muted); font: 11px Inter; margin-bottom: 4px }
+  .digital-table .push { margin: 0 }
+}
+.report table { overflow-wrap: anywhere }
+.report .digital-table .path-name { display: block; min-width: 0 }
+@container (width < 590px) {
+  .report { padding: 8px }
+  .report .path-name { min-width: 0 }
+  .report .area-share { flex-wrap: wrap; max-width: 100% }
+  .report .area-share progress { max-width: 100% }
+}
+.modal:has(.tapeout) { width: min(760px,94vw) }
+.tapeout-summary { display: grid; gap: 8px; padding: 12px; border-radius: 6px; background: #10131a }
+.tapeout-summary h3 { margin: 0; font-size: 15px }
+.tapeout .digital-table { max-height: none }
+.tapeout .digital-table :is(th,td):last-child { width: 43% }
+.tapeout .digital-table code { margin: 0 }
+.waveforms[data-suite=true] > :is(form.strip,.wave-controls,.wave-grid,.wave-help) { display: none }
+.sim-runner button[aria-pressed=true] { border-color: var(--accent); background: #322b4d }
+.regression { padding: 12px; overflow: auto; align-content: start; grid-auto-rows: max-content }
+.regression .panel > .digital-row, .regression p { margin: 12px }
+.regression input[type=number] { width: 64px }
+.tb-list, .coverage-bars { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(220px,100%),1fr)); gap: 8px; padding: 0 12px 12px }
+.tb-list { max-height: 25vh; overflow: auto; border-bottom: 1px solid var(--line) }
+.tb-list label { background: #12151c; padding: 8px; border-radius: 5px; cursor: pointer; display: grid; grid-template-columns: auto minmax(0,1fr) auto }
+.coverage-bars progress { width: 100%; accent-color: var(--mint) }
+.coverage-bars > div + div progress { accent-color: var(--accent) }
+.uncovered { gap: 4px; max-height: 120px; overflow: auto; justify-content: end }
+.uncovered button { font: 11px var(--mono); color: var(--amber); background: #403425; border-radius: 10px; padding: 3px 7px }
+@container (width < 680px) {
+  .uncovered { justify-content: start }
+  .tapeout .digital-table tbody td:last-child { width: auto }
+}
+
+.audit-panels, .audit { display: grid; gap: 10px; grid-template-columns: minmax(0,1fr); align-content: start }
+.audit-panels { grid-auto-rows: max-content; min-width: 0 }
+.audit { padding: 12px 14px; font-size: 12px; overflow-wrap: anywhere }
+.audit :is(input,select) { padding: 5px 8px }
+.audit .digital-row > h3 { flex-wrap: wrap }
+.audit .digital-badge { text-transform: none }
+.clock-matrix { max-height: 28vh; overflow: auto }
+.clock-matrix table { table-layout: fixed; white-space: normal; overflow-wrap: anywhere }
+.clock-matrix :is(td,th) { padding: 7px; text-align: center }
+.clock-matrix tbody th { position: static }
+.clock-matrix td.red { background: #f0637212 }
+.digital-table tr:has(.probe-link) { cursor: pointer }
+.digital-table .probe-link { display: block; color: #bbaaff; text-align: left; padding: 3px 0; max-width: 100% }
+.digital-table .probe-link:hover { text-decoration: underline }
+@container (width > 780px) {
+  .audit-panels:not(:has(table)) { grid-template-columns: repeat(2,minmax(0,1fr)) }
+}
+
+.signoff-overlay { pointer-events: none }
+.overlay-controls, .cell-inspector { padding: 0 4px 12px; border-bottom: 1px solid var(--line); font-size: 12px }
+.layers :is(.overlay-controls,.cell-inspector) h3 { padding: 12px 0 8px }
+.overlay-controls > div:first-of-type { display: flex; flex-wrap: wrap; gap: 0 12px }
+.layers .overlay-controls label { padding: 4px 0; gap: 6px }
+.layers :is(.overlay-controls,.cell-inspector) select { font-size: 12px; max-width: 100%; padding: 4px 6px }
+.overlay-controls .diagnostics button[aria-pressed=true] { background: #302b49; box-shadow: inset 3px 0 var(--accent) }
+.overlay-controls .diagnostics { margin-top: 8px; max-height: 155px; grid-template-columns: minmax(0,1fr) }
+.cell-inspector strong { display: block; color: var(--mint); margin-top: 6px }
+.cell-inspector dl { margin: 6px 0 0 }
+.cell-inspector dl div { display: flex; flex-wrap: wrap; gap: 3px 7px; justify-content: space-between; margin-top: 4px }
+.cell-inspector dt { color: var(--muted) }
+.cell-inspector dd { margin: 0; font: 11px var(--mono) }
+.viewport > .strip:first-child code { width: 6ch; text-align: center }
+
+.zoom-controls { display: flex; gap: inherit; align-items: center }
+.audit .digital-table :is(th,td) { text-align: left }
+.audit .digital-table table[aria-label="CDC / RDC violations"] th:first-child { width: 24% }
+.audit .digital-table table[aria-label="CDC / RDC violations"] th:nth-child(2) { width: 13% }
+
+.eco-panel { display: grid; gap: 8px; padding: 10px 14px; overflow-wrap: anywhere; min-width: 0 }
+.eco-panel pre { margin: 0; padding: 10px; background: var(--bg); border-radius: 5px; white-space: pre-wrap; max-height: 24vh; overflow: auto }
+.snapshot code.eco-preview { color: var(--accent) }
+
+.dynamic-power, .dynamic-power form { display: grid; grid-template-columns: minmax(0,1fr); gap: 10px }
+.dynamic-power { padding: 12px 14px; font-size: 12px; overflow-wrap: anywhere }
+.dynamic-power fieldset { display: grid; align-items: start; gap: 10px; grid-template-columns: repeat(auto-fit,minmax(min(180px,100%),1fr)) }
+.dynamic-power fieldset > :is(label, div) { display: grid; gap: 5px; min-width: 0; color: var(--muted) }
+.dynamic-power fieldset input { min-width: 0; width: 100%; padding: 6px 8px }
+.dynamic-power .digital-row label { display: flex; align-items: center; gap: 6px }
+.time-window { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 6px }
+.power-result { border-top: 1px solid var(--line); padding-top: 10px }
+.power-result strong { font-size: 13px }
+.power-result strong:not(.amber) { color: #cbbdff }
+.dynamic-power .digital-badge { text-transform: none; max-width: 100% }
+.layers > .overlay-controls:has(.layout-metadata) { max-height: calc(44% + 31px) }
+.layout-metadata { display: block; margin-top: 9px; padding: 4px 7px; background: #29253d; color: #cbbdff;
+  border-radius: 10px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 11px }
+
+.timing-scroll { max-width: 100%; overflow-x: auto }
+.timing-scroll table.run-comparison { min-width: 1000px; table-layout: auto }
+.timing-scroll .run-comparison th:nth-child(2) { width: 17% }
+.timing-scroll table:is([aria-label="PVT corner matrix"],[aria-label="Multi-Corner STA"]) {
+  min-width: 820px; table-layout: auto; overflow-wrap: normal;
+}
+.comparison .timing-scroll th { white-space: nowrap; min-width: 7ch; width: auto }
+.comparison .timing-scroll table[aria-label="PVT corner matrix"] :is(th,td) { min-width: 10ch; white-space: nowrap; overflow-wrap: normal }
+.timing-scroll table[aria-label="PVT corner matrix"] :is(th,td):first-child {
+  position: sticky; left: 0; z-index: 1; background: var(--panel); box-shadow: 1px 0 var(--line);
+}
+.timing-scroll table[aria-label="PVT corner matrix"] th:first-child { z-index: 2 }
+.timing-scroll td { overflow-wrap: anywhere }
+.timing-scroll .corner-status { min-width: 150px }

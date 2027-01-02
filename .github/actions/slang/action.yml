@@ -1,0 +1,39 @@
+name: Build slang
+description: >
+  Builds the command line program of the SystemVerilog compiler slang (https://github.com/MikePopoloski/slang,
+  MIT license), which release packages contain for the exact Deep Scan. It is only built again when a file of
+  this action changes.
+
+outputs:
+  directory:
+    description: Directory with the program and its licenses, relative to the workspace
+    value: slang-dist
+
+runs:
+  using: composite
+  steps:
+    # A program needs at least the C library of the system that it was built on.
+    - name: Find out the system
+      id: system
+      shell: bash
+      run: echo "name=$RUNNER_OS-$RUNNER_ARCH-${ImageOS:-unknown}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore slang
+      id: cache
+      uses: actions/cache@v4
+      with:
+        path: slang-dist
+        key: slang-${{ steps.system.outputs.name }}-${{ hashFiles('.github/actions/slang/*') }}
+
+    - name: Build slang
+      if: steps.cache.outputs.cache-hit != 'true'
+      shell: bash
+      run: bash "$GITHUB_ACTION_PATH/build.sh" slang-dist
+
+    - name: Try slang
+      shell: bash
+      run: |
+        slang-dist/slang --version
+        slang-dist/slang --quiet --allow-toplevel-iface-ports --ast-json-detailed-types \
+          --ast-json "$RUNNER_TEMP/slang.json" crates/openhighway-executor/src/fixtures/slang.sv
+        test -s "$RUNNER_TEMP/slang.json"

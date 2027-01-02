@@ -1,0 +1,44 @@
+id: asap7
+display_name: ASAP7 7nm Predictive PDK
+foundry: ASU / ARM Research
+node_nm: 7
+manufacturable: false
+license: BSD-3-Clause
+supported_backends:
+  - orfs
+layers:
+  - gds_layer: 19
+    gds_datatype: 0
+    name: M1
+    color_hex: "#4895EF"
+    opacity: 0.85
+    visible_by_default: true
+  - gds_layer: 20
+    gds_datatype: 0
+    name: M2
+    color_hex: "#E6618E"
+    opacity: 0.80
+    visible_by_default: true
+  - gds_layer: 30
+    gds_datatype: 0
+    name: M3
+    color_hex: "#52D69E"
+    opacity: 0.80
+    visible_by_default: true
+# What the cells are for, in the netlist inspector. See `sky130hd.yaml` for the rules.
+cell_categories:
+  sequential:
+    - "DFF*_ASAP7_*"
+    - "SDF*_ASAP7_*"
+    - "DHL*_ASAP7_*"
+    - "DLL*_ASAP7_*"
+  macro:
+    - "fakeram*"
+  buffer:
+    - "BUF*_ASAP7_*"
+    - "HB*_ASAP7_*"
+    - "INV*_ASAP7_*"
+    - "CKINVDC*_ASAP7_*"
+  combinational:
+    - "ICG*_ASAP7_*"
+extra: {}

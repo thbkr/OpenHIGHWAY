@@ -1,0 +1,32 @@
+
+Note: No compatibility mode selected!
+
+
+Circuit: * ota, corner tt_25c
+
+Doing analysis at TEMP = 25.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+No. of Data Rows : 1
+
+  Measurements for AC Analysis
+
+
+power_mw = 3.913723e-02
+binary raw file "op.raw"
+Doing analysis at TEMP = 25.000000 and TNOM = 27.000000
+
+Using SPARSE 1.3 as Direct Linear Solver
+
+No. of Data Rows : 221
+
+  Measurements for AC Analysis
+
+dc_gain_db          =  2.43931e+01
+ugbw_hz             =   2.27942e+07
+
+tb_crossover        =  -8.96532e+01
+phase_margin_deg = 9.034676e+01
+ASCII raw file "ac.raw"
+ngspice-47 done

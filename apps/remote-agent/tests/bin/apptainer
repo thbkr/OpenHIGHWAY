@@ -1,0 +1,10 @@
+#!/bin/sh
+if [ "$1" = --version ]; then echo "apptainer version 1.3.0"; exit; fi
+echo "apptainer $*" >> "$HOME/launches"
+shift
+while [ "${1#--}" != "$1" ]; do
+  case "$1" in --pwd=*) cd "${1#--pwd=}" ;; esac
+  shift
+done
+shift # the image
+exec "$@"

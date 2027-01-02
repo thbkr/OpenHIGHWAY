@@ -1,0 +1,2 @@
+# These are embedded into the programs and run by `sh` on Linux, also if they are built on Windows.
+*.sh text eol=lf

@@ -1,0 +1,17 @@
+0	M1	nmos	XM1		Instance: 177.5 -202.5 291.25 -137.5 Symbol: -22.5 -32.5 22.5 32.5	
+1	M2	pmos	XM2		Instance: 308.75 -202.5 422.5 -137.5 Symbol: -22.5 -32.5 22.5 32.5	
+2	M3[3:0]	nmos	XM3[3:0]		Instance: 567.5 -207 632.5 -78.75 Symbol: -22.5 -32.5 22.5 32.5	
+3	R1	resistor	R1		Instance: 667.5 -341 732.5 -283 Symbol: -7.5 -32.5 7.5 32.5	
+4	C1	capacitor	C1		Instance: 767.5 -182 832.5 -129 Symbol: -10 -32.5 10 32.5	
+5	V1	vsource	V1		Instance: 863 -202.5 915 -137.5 Symbol: -15 -32.5 15 32.5	
+6	p1	ipin		in	Instance: 65.25 -178.75 101.25 -158.75 Symbol: -17.5 -5 1.25 5	
+7	p2	opin		out	Instance: 208.75 -101.25 228.75 -51 Symbol: -1.25 -5 17.5 5	
+8	p3	iopin		VDD	Instance: 210.625 -317.844 230.625 -258.75 Symbol: -1.25 -5 17.5 5	
+9	p4	label		D[3:0]	Instance: 378.75 -271.875 442.5 -251.875 Symbol: -1.25 -1.25 1.25 1.25	
+10	p5	label		xbias.fb	Instance: 442.5 -77.25 501.25 -58.75 Symbol: -1.25 -1.25 1.25 1.25	
+11	l1	label		GND	Instance: 895 -62.5 931.5 -42.5 Symbol: -5 -2.5 5 17.5	
+12	l2	noconn			Instance: 683.75 -64.375 701.25 -55.375 Symbol: -3.75 -1.25 1.25 1.25	
+13	s1	netlist_commands			Instance: 0 -530 70 -487 Symbol: 0 -10 70 10	
+14	h1	launcher			Instance: 440 -512.5 621 -487.5 Symbol: -60 -12.5 -0 12.5	
+15	l3	logo			Instance: 0 -30 1180 36 Symbol: -160 -30 1020 30	
+16	R2	resistor	R2		Instance: 983 -332.5 1041 -267.5 Symbol: -7.5 -32.5 7.5 32.5	

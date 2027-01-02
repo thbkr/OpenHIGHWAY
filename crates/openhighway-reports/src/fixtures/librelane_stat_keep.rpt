@@ -1,0 +1,174 @@
+145. Printing statistics.
+
+=== accum$demo_top.u_accum ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+      319        - wires
+      341        - wire bits
+        5        - public wires
+       27        - public wire bits
+        5        - ports
+       27        - port bits
+      330 2.65E+03 cells
+        1    8.758   sky130_fd_sc_hd__a211o_1
+        2   15.014   sky130_fd_sc_hd__a21boi_0
+        3   22.522   sky130_fd_sc_hd__a21o_1
+       24  120.115   sky130_fd_sc_hd__a21oi_1
+        2   17.517   sky130_fd_sc_hd__a22o_1
+        4   30.029   sky130_fd_sc_hd__a22oi_1
+        4   35.034   sky130_fd_sc_hd__a32oi_1
+        1    8.758   sky130_fd_sc_hd__a41oi_1
+        3   18.768   sky130_fd_sc_hd__and2_0
+        6   37.536   sky130_fd_sc_hd__and3_1
+       16  400.384   sky130_fd_sc_hd__dfrtp_1
+       14    52.55   sky130_fd_sc_hd__inv_1
+       25   250.24   sky130_fd_sc_hd__maj3_1
+        1   11.261   sky130_fd_sc_hd__mux2_1
+       33  123.869   sky130_fd_sc_hd__nand2_1
+        6   37.536   sky130_fd_sc_hd__nand2b_1
+        6   30.029   sky130_fd_sc_hd__nand3_1
+        1    7.507   sky130_fd_sc_hd__nand3b_1
+        3   18.768   sky130_fd_sc_hd__nand4_1
+       25    93.84   sky130_fd_sc_hd__nor2_1
+       10    62.56   sky130_fd_sc_hd__nor2b_1
+        4   20.019   sky130_fd_sc_hd__nor3_1
+        1    7.507   sky130_fd_sc_hd__o211ai_1
+        4   30.029   sky130_fd_sc_hd__o21a_1
+       16   80.077   sky130_fd_sc_hd__o21ai_0
+        1    7.507   sky130_fd_sc_hd__o21bai_1
+        1    6.256   sky130_fd_sc_hd__o22ai_1
+        1    8.758   sky130_fd_sc_hd__o2bb2ai_1
+        1    8.758   sky130_fd_sc_hd__o31a_1
+        1    7.507   sky130_fd_sc_hd__o31ai_1
+        1    6.256   sky130_fd_sc_hd__or2_0
+        1    6.256   sky130_fd_sc_hd__or3_1
+       72  630.605   sky130_fd_sc_hd__xnor2_1
+        4   90.086   sky130_fd_sc_hd__xnor3_1
+       28  245.235   sky130_fd_sc_hd__xor2_1
+        4   95.091   sky130_fd_sc_hd__xor3_1
+
+   Chip area for module '\accum$demo_top.u_accum': 2652.544000
+     of which used for sequential elements: 400.384000 (15.09%)
+
+=== demo_top ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+       16        - wires
+       38        - wire bits
+       15        - public wires
+       37        - public wire bits
+        6        - ports
+       28        - port bits
+        1    3.754 cells
+        1    3.754   sky130_fd_sc_hd__inv_1
+        2        - submodules
+        1        -   accum$demo_top.u_accum
+        1        -   sync_fifo$demo_top.u_fifo
+
+   Chip area for module '\demo_top': 3.753600
+     of which used for sequential elements: 0.000000 (0.00%)
+
+=== sync_fifo$demo_top.u_fifo ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+       70        - wires
+       84        - wire bits
+       46        - public wires
+       60        - public wire bits
+        8        - ports
+       22        - port bits
+       72 1.49E+03 cells
+        2   12.512   sky130_fd_sc_hd__and2_0
+        6  150.144   sky130_fd_sc_hd__dfrtp_1
+       32  960.922   sky130_fd_sc_hd__edfxtp_1
+        1    3.754   sky130_fd_sc_hd__inv_1
+        8  180.173   sky130_fd_sc_hd__mux4_2
+        1    3.754   sky130_fd_sc_hd__nor2_1
+        4   20.019   sky130_fd_sc_hd__nor3_1
+        1    7.507   sky130_fd_sc_hd__nor3b_1
+        1    7.507   sky130_fd_sc_hd__o21a_1
+        1    10.01   sky130_fd_sc_hd__o311a_1
+        4   35.034   sky130_fd_sc_hd__o311ai_0
+        2   15.014   sky130_fd_sc_hd__o31ai_1
+        6    52.55   sky130_fd_sc_hd__xnor2_1
+        3   26.275   sky130_fd_sc_hd__xor2_1
+
+   Chip area for module '\sync_fifo$demo_top.u_fifo': 1485.174400
+     of which used for sequential elements: 1111.065600 (74.81%)
+
+=== design hierarchy ===
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+      403 4.14E+03 demo_top
+      330 2.65E+03 accum$demo_top.u_accum
+       72 1.49E+03 sync_fifo$demo_top.u_fifo
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+      405        - wires
+      463        - wire bits
+       66        - public wires
+      124        - public wire bits
+       19        - ports
+       77        - port bits
+        -        - memories
+        -        - memory bits
+        -        - processes
+      403 4.14E+03 cells
+        1    8.758   sky130_fd_sc_hd__a211o_1
+        2   15.014   sky130_fd_sc_hd__a21boi_0
+        3   22.522   sky130_fd_sc_hd__a21o_1
+       24  120.115   sky130_fd_sc_hd__a21oi_1
+        2   17.517   sky130_fd_sc_hd__a22o_1
+        4   30.029   sky130_fd_sc_hd__a22oi_1
+        4   35.034   sky130_fd_sc_hd__a32oi_1
+        1    8.758   sky130_fd_sc_hd__a41oi_1
+        5    31.28   sky130_fd_sc_hd__and2_0
+        6   37.536   sky130_fd_sc_hd__and3_1
+       22  550.528   sky130_fd_sc_hd__dfrtp_1
+       32  960.922   sky130_fd_sc_hd__edfxtp_1
+       16   60.058   sky130_fd_sc_hd__inv_1
+       25   250.24   sky130_fd_sc_hd__maj3_1
+        1   11.261   sky130_fd_sc_hd__mux2_1
+        8  180.173   sky130_fd_sc_hd__mux4_2
+       33  123.869   sky130_fd_sc_hd__nand2_1
+        6   37.536   sky130_fd_sc_hd__nand2b_1
+        6   30.029   sky130_fd_sc_hd__nand3_1
+        1    7.507   sky130_fd_sc_hd__nand3b_1
+        3   18.768   sky130_fd_sc_hd__nand4_1
+       26   97.594   sky130_fd_sc_hd__nor2_1
+       10    62.56   sky130_fd_sc_hd__nor2b_1
+        8   40.038   sky130_fd_sc_hd__nor3_1
+        1    7.507   sky130_fd_sc_hd__nor3b_1
+        1    7.507   sky130_fd_sc_hd__o211ai_1
+        5   37.536   sky130_fd_sc_hd__o21a_1
+       16   80.077   sky130_fd_sc_hd__o21ai_0
+        1    7.507   sky130_fd_sc_hd__o21bai_1
+        1    6.256   sky130_fd_sc_hd__o22ai_1
+        1    8.758   sky130_fd_sc_hd__o2bb2ai_1
+        1    10.01   sky130_fd_sc_hd__o311a_1
+        4   35.034   sky130_fd_sc_hd__o311ai_0
+        1    8.758   sky130_fd_sc_hd__o31a_1
+        3   22.522   sky130_fd_sc_hd__o31ai_1
+        1    6.256   sky130_fd_sc_hd__or2_0
+        1    6.256   sky130_fd_sc_hd__or3_1
+       78  683.155   sky130_fd_sc_hd__xnor2_1
+        4   90.086   sky130_fd_sc_hd__xnor3_1
+       31   271.51   sky130_fd_sc_hd__xor2_1
+        4   95.091   sky130_fd_sc_hd__xor3_1
+        2 4.14E+03 submodules
+        1 2.65E+03   accum$demo_top.u_accum
+        1 1.49E+03   sync_fifo$demo_top.u_fifo
+
+   Chip area for top module '\demo_top': 4141.472000
+     of which used for sequential elements: 1511.449600 (36.50%)
+

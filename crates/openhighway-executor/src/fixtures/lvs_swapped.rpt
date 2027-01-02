@@ -1,0 +1,135 @@
+Subcircuit summary:
+Circuit 1: sky130_fd_sc_hd__buf_1          |Circuit 2: sky130_fd_sc_hd__buf_1          
+-------------------------------------------|-------------------------------------------
+sky130_fd_pr__pfet_01v8_hvt (2)            |sky130_fd_pr__pfet_01v8_hvt (2)            
+sky130_fd_pr__nfet_01v8 (2)                |sky130_fd_pr__nfet_01v8 (2)                
+Number of devices: 4                       |Number of devices: 4                       
+Number of nets: 7                          |Number of nets: 7                          
+---------------------------------------------------------------------------------------
+Netlists match uniquely.
+
+Subcircuit pins:
+Circuit 1: sky130_fd_sc_hd__buf_1          |Circuit 2: sky130_fd_sc_hd__buf_1          
+-------------------------------------------|-------------------------------------------
+VGND                                       |VGND                                       
+X                                          |X                                          
+VNB                                        |VNB                                        
+A                                          |A                                          
+VPWR                                       |VPWR                                       
+VPB                                        |VPB                                        
+---------------------------------------------------------------------------------------
+Cell pin lists are equivalent.
+Device classes sky130_fd_sc_hd__buf_1 and sky130_fd_sc_hd__buf_1 are equivalent.
+
+Subcircuit summary:
+Circuit 1: counter                         |Circuit 2: counter                         
+-------------------------------------------|-------------------------------------------
+sky130_fd_sc_hd__buf_1 (10)                |sky130_fd_sc_hd__buf_1 (10)                
+sky130_fd_sc_hd__or3_1 (1)                 |sky130_fd_sc_hd__or3_1 (1)                 
+sky130_fd_sc_hd__ha_1 (3)                  |sky130_fd_sc_hd__ha_1 (3)                  
+sky130_fd_sc_hd__nand4b_1 (1)              |sky130_fd_sc_hd__nand4b_1 (1)              
+sky130_fd_sc_hd__dfrtp_1 (10)              |sky130_fd_sc_hd__dfrtp_1 (10)              
+sky130_fd_sc_hd__nand4_1 (3)               |sky130_fd_sc_hd__nand4_1 (3)               
+sky130_fd_sc_hd__xnor2_1 (1)               |sky130_fd_sc_hd__xnor2_1 (1)               
+sky130_fd_sc_hd__clkbuf_4 (3)              |sky130_fd_sc_hd__clkbuf_4 (3)              
+sky130_fd_sc_hd__nand2_2 (1)               |sky130_fd_sc_hd__nand2_2 (1)               
+sky130_fd_sc_hd__o22ai_1 (1)               |sky130_fd_sc_hd__o22ai_1 (1)               
+sky130_fd_sc_hd__o21ai_1 (1)               |sky130_fd_sc_hd__o21ai_1 (1)               
+sky130_fd_sc_hd__mux2_2 (1)                |sky130_fd_sc_hd__mux2_2 (1)                
+sky130_fd_sc_hd__or3b_2 (1)                |sky130_fd_sc_hd__or3b_2 (1)                
+sky130_fd_sc_hd__nand3_1 (2)               |sky130_fd_sc_hd__nand3_1 (2)               
+sky130_fd_sc_hd__or3_2 (1)                 |sky130_fd_sc_hd__or3_2 (1)                 
+sky130_fd_sc_hd__o31ai_1 (2)               |sky130_fd_sc_hd__o31ai_1 (2)               
+sky130_fd_sc_hd__a21oi_1 (3)               |sky130_fd_sc_hd__a21oi_1 (3)               
+sky130_fd_sc_hd__and2_2 (1)                |sky130_fd_sc_hd__and2_2 (1)                
+sky130_fd_sc_hd__or4_1 (1)                 |sky130_fd_sc_hd__or4_1 (1)                 
+sky130_fd_sc_hd__nand2_1 (2)               |sky130_fd_sc_hd__nand2_1 (2)               
+sky130_fd_sc_hd__nor3_1 (2)                |sky130_fd_sc_hd__nor3_1 (2)                
+sky130_fd_sc_hd__o21ai_0 (4)               |sky130_fd_sc_hd__o21ai_0 (4)               
+sky130_fd_sc_hd__inv_1 (4)                 |sky130_fd_sc_hd__inv_1 (4)                 
+sky130_fd_sc_hd__xor2_1 (2)                |sky130_fd_sc_hd__xor2_1 (2)                
+Number of devices: 61                      |Number of devices: 61                      
+Number of nets: 69                         |Number of nets: 69                         
+---------------------------------------------------------------------------------------
+NET mismatches: Class fragments follow (with fanout counts):
+Circuit 1: counter                         |Circuit 2: counter                         
+
+---------------------------------------------------------------------------------------
+Net: sky130_fd_sc_hd__inv_1_3/A            |Net: _06_                                  
+  sky130_fd_sc_hd__ha_1/COUT = 1           |  sky130_fd_sc_hd__ha_1/COUT = 1           
+  sky130_fd_sc_hd__nand4_1/C = 1           |  sky130_fd_sc_hd__nand4_1/C = 1           
+  sky130_fd_sc_hd__nand4_1/B = 1           |  sky130_fd_sc_hd__nand4_1/B = 1           
+---------------------------------------------------------------------------------------
+
+---------------------------------------------------------------------------------------
+Net: sky130_fd_sc_hd__ha_1_1/A             |Net: net3                                  
+  sky130_fd_sc_hd__ha_1/A = 1              |  sky130_fd_sc_hd__ha_1/A = 1              
+  sky130_fd_sc_hd__dfrtp_1/Q = 1           |  sky130_fd_sc_hd__dfrtp_1/Q = 1           
+  sky130_fd_sc_hd__nand3_1/A = 1           |  sky130_fd_sc_hd__nand3_1/A = 1           
+---------------------------------------------------------------------------------------
+
+---------------------------------------------------------------------------------------
+Net: sky130_fd_sc_hd__ha_1_0/A             |Net: _02_                                  
+  sky130_fd_sc_hd__ha_1/A = 1              |  sky130_fd_sc_hd__ha_1/A = 1              
+  sky130_fd_sc_hd__inv_1/Y = 1             |  sky130_fd_sc_hd__inv_1/Y = 1             
+---------------------------------------------------------------------------------------
+
+---------------------------------------------------------------------------------------
+Net: sky130_fd_sc_hd__inv_1_3/Y            |Net: _32_                                  
+  sky130_fd_sc_hd__o31ai_1/A2 = 1          |  sky130_fd_sc_hd__o31ai_1/A2 = 1          
+  sky130_fd_sc_hd__o21ai_0/A1 = 1          |  sky130_fd_sc_hd__o21ai_0/A1 = 1          
+  sky130_fd_sc_hd__inv_1/Y = 1             |  sky130_fd_sc_hd__inv_1/Y = 1             
+---------------------------------------------------------------------------------------
+
+---------------------------------------------------------------------------------------
+Net: VDD                                   |Net: VDD                                   
+  sky130_fd_sc_hd__buf_1/VPB = 10          |  sky130_fd_sc_hd__buf_1/VPB = 10          
+  sky130_fd_sc_hd__buf_1/VPWR = 10         |  sky130_fd_sc_hd__buf_1/VPWR = 10         
+  sky130_fd_sc_hd__or3_1/VPB = 1           |  sky130_fd_sc_hd__or3_1/VPB = 1           
+Net: VSS                                   |Net: VSS                                   
+  sky130_fd_sc_hd__buf_1/VNB = 10          |  sky130_fd_sc_hd__buf_1/VNB = 10          
+  sky130_fd_sc_hd__buf_1/VGND = 10         |  sky130_fd_sc_hd__buf_1/VGND = 10         
+  sky130_fd_sc_hd__or3_1/VNB = 1           |  sky130_fd_sc_hd__or3_1/VNB = 1           
+---------------------------------------------------------------------------------------
+DEVICE mismatches: Class fragments follow (with node fanout counts):
+Circuit 1: counter                         |Circuit 2: counter                         
+
+---------------------------------------------------------------------------------------
+Instance: sky130_fd_sc_hd__inv_1_3         |Instance: _61_                             
+  VNB = 122                                |  VNB = 122                                
+  VPB = 122                                |  VPB = 122                                
+  VGND = 122                               |  VGND = 122                               
+  A = 4                                    |  A = 7                                    
+  Y = 3                                    |  Y = 3                                    
+                                           |                                           
+Instance: sky130_fd_sc_hd__inv_1_0         |Instance: _41_                             
+  VNB = 122                                |  VNB = 122                                
+  VPB = 122                                |  VPB = 122                                
+  VGND = 122                               |  VGND = 122                               
+  A = 7                                    |  A = 4                                    
+  Y = 2                                    |  Y = 2                                    
+---------------------------------------------------------------------------------------
+Netlists do not match.
+Port matching may fail to disambiguate symmetries.
+
+Subcircuit pins:
+Circuit 1: counter                         |Circuit 2: counter                         
+-------------------------------------------|-------------------------------------------
+clk                                        |clk                                        
+en                                         |en                                         
+rst_n                                      |rst_n                                      
+q[7]                                       |q[7]                                       
+q[1]                                       |q[1]                                       
+q[2]                                       |q[2]                                       
+q[3]                                       |q[3]                                       
+q[0]                                       |q[0]                                       
+q[4]                                       |q[4]                                       
+q[6]                                       |q[6]                                       
+q[5]                                       |q[5]                                       
+VDD                                        |VDD                                        
+VSS                                        |VSS                                        
+---------------------------------------------------------------------------------------
+Cell pin lists are equivalent.
+
+Final result: Netlists do not match.
+Port matching may fail to disambiguate symmetries.

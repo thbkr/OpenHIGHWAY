@@ -1,0 +1,8 @@
+* Example two-stage amplifier
+.subckt opamp_top inp inn out vdd vss
+Rbias vdd vss 10k
+E1 mid 0 inp inn 100
+R1 mid n1 10k
+C1 n1 0 1p
+E2 out 0 n1 0 10
+.ends opamp_top

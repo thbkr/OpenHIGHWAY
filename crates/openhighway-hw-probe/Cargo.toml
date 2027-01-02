@@ -1,0 +1,20 @@
+[package]
+name = "openhighway-hw-probe"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Enable `wgpu` hardware GPU enumeration on desktop builds (Metal / Vulkan / DX12).
+gpu = ["dep:wgpu"]
+
+[dependencies]
+openhighway-core.workspace = true
+wgpu = { version = "24", optional = true }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_SystemInformation"] }

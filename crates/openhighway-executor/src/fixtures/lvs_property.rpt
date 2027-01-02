@@ -1,0 +1,85 @@
+Subcircuit summary:
+Circuit 1: sky130_fd_sc_hd__buf_1          |Circuit 2: sky130_fd_sc_hd__buf_1          
+-------------------------------------------|-------------------------------------------
+sky130_fd_pr__pfet_01v8_hvt (2)            |sky130_fd_pr__pfet_01v8_hvt (2)            
+sky130_fd_pr__nfet_01v8 (2)                |sky130_fd_pr__nfet_01v8 (2)                
+Number of devices: 4                       |Number of devices: 4                       
+Number of nets: 7                          |Number of nets: 7                          
+---------------------------------------------------------------------------------------
+Netlists match uniquely.
+
+Subcircuit pins:
+Circuit 1: sky130_fd_sc_hd__buf_1          |Circuit 2: sky130_fd_sc_hd__buf_1          
+-------------------------------------------|-------------------------------------------
+VGND                                       |VGND                                       
+X                                          |X                                          
+VNB                                        |VNB                                        
+A                                          |A                                          
+VPWR                                       |VPWR                                       
+VPB                                        |VPB                                        
+---------------------------------------------------------------------------------------
+Cell pin lists are equivalent.
+Device classes sky130_fd_sc_hd__buf_1 and sky130_fd_sc_hd__buf_1 are equivalent.
+
+Subcircuit summary:
+Circuit 1: counter                         |Circuit 2: counter                         
+-------------------------------------------|-------------------------------------------
+sky130_fd_sc_hd__buf_1 (10)                |sky130_fd_sc_hd__buf_1 (10)                
+sky130_fd_sc_hd__or3_1 (1)                 |sky130_fd_sc_hd__or3_1 (1)                 
+sky130_fd_sc_hd__ha_1 (3)                  |sky130_fd_sc_hd__ha_1 (3)                  
+sky130_fd_sc_hd__nand4b_1 (1)              |sky130_fd_sc_hd__nand4b_1 (1)              
+sky130_fd_sc_hd__dfrtp_1 (10)              |sky130_fd_sc_hd__dfrtp_1 (10)              
+sky130_fd_sc_hd__nand4_1 (3)               |sky130_fd_sc_hd__nand4_1 (3)               
+sky130_fd_sc_hd__xnor2_1 (1)               |sky130_fd_sc_hd__xnor2_1 (1)               
+sky130_fd_sc_hd__clkbuf_4 (3)              |sky130_fd_sc_hd__clkbuf_4 (3)              
+sky130_fd_sc_hd__nand2_2 (1)               |sky130_fd_sc_hd__nand2_2 (1)               
+sky130_fd_sc_hd__o22ai_1 (1)               |sky130_fd_sc_hd__o22ai_1 (1)               
+sky130_fd_sc_hd__o21ai_1 (1)               |sky130_fd_sc_hd__o21ai_1 (1)               
+sky130_fd_sc_hd__mux2_2 (1)                |sky130_fd_sc_hd__mux2_2 (1)                
+sky130_fd_sc_hd__or3b_2 (1)                |sky130_fd_sc_hd__or3b_2 (1)                
+sky130_fd_sc_hd__nand3_1 (2)               |sky130_fd_sc_hd__nand3_1 (2)               
+sky130_fd_sc_hd__or3_2 (1)                 |sky130_fd_sc_hd__or3_2 (1)                 
+sky130_fd_sc_hd__o31ai_1 (2)               |sky130_fd_sc_hd__o31ai_1 (2)               
+sky130_fd_sc_hd__a21oi_1 (3)               |sky130_fd_sc_hd__a21oi_1 (3)               
+sky130_fd_sc_hd__and2_2 (1)                |sky130_fd_sc_hd__and2_2 (1)                
+sky130_fd_sc_hd__or4_1 (1)                 |sky130_fd_sc_hd__or4_1 (1)                 
+sky130_fd_sc_hd__nand2_1 (2)               |sky130_fd_sc_hd__nand2_1 (2)               
+sky130_fd_sc_hd__nor3_1 (2)                |sky130_fd_sc_hd__nor3_1 (2)                
+sky130_fd_sc_hd__o21ai_0 (4)               |sky130_fd_sc_hd__o21ai_0 (4)               
+sky130_fd_pr__nfet_01v8 (4)                |sky130_fd_pr__nfet_01v8 (5->4)             
+sky130_fd_pr__pfet_01v8_hvt (4)            |sky130_fd_pr__pfet_01v8_hvt (5->4)         
+sky130_fd_sc_hd__xor2_1 (2)                |sky130_fd_sc_hd__xor2_1 (2)                
+Number of devices: 65                      |Number of devices: 65                      
+Number of nets: 69                         |Number of nets: 69                         
+---------------------------------------------------------------------------------------
+Netlists match uniquely with property errors.
+sky130_fd_sc_hd__inv_1_0/sky130_fd_pr__pfet_01v8_hvt:1 vs. _41_/sky130_fd_pr__pfet_01v8_hvt:1:
+ w circuit1: 1   circuit2: 2   (circuit2 = 200% of circuit1; delta=66.7%, cutoff=1%)
+sky130_fd_sc_hd__inv_1_0/sky130_fd_pr__nfet_01v8:0 vs. _41_/sky130_fd_pr__nfet_01v8:0:
+ w circuit1: 0.65   circuit2: 1.3   (circuit2 = 200% of circuit1; delta=66.7%, cutoff=1%)
+
+Subcircuit pins:
+Circuit 1: counter                         |Circuit 2: counter                         
+-------------------------------------------|-------------------------------------------
+clk                                        |clk                                        
+en                                         |en                                         
+rst_n                                      |rst_n                                      
+q[7]                                       |q[7]                                       
+q[0]                                       |q[0]                                       
+q[2]                                       |q[2]                                       
+q[3]                                       |q[3]                                       
+q[4]                                       |q[4]                                       
+q[1]                                       |q[1]                                       
+q[6]                                       |q[6]                                       
+q[5]                                       |q[5]                                       
+VSS                                        |VSS                                        
+VDD                                        |VDD                                        
+---------------------------------------------------------------------------------------
+Cell pin lists are equivalent.
+Device classes counter and counter are equivalent.
+
+Final result: Circuits match uniquely.
+Property errors were found.
+
+The following cells had property errors:
+ counter

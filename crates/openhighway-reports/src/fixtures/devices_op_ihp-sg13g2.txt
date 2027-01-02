@@ -1,0 +1,87 @@
+supply_v = 1.2
+temperature_c = 25
+q.xq1.qnpn13g2:
+    model              = xq1:npn13g2_nx_vbic
+    vbe                = 0.839085
+    vbc                = -0.200811
+    ic                 = 0.000688996
+    p                  = 0.000780113
+    gm                 = 0.0210786
+    go                 = -1.96626e-06
+n.xr1.nr1:
+    model              = xr1:rmod_rppd
+n.x1.xm6.nsg13_lv_nmos:
+    model              = x1.xm6:sg13g2_lv_nmos_psp
+    ctype              = 1
+    ids                = 2e-05
+    vds                = 0.325202
+    vgs                = 0.325202
+    vth                = 0.272928
+    vdss               = 0.13131
+    gm                 = 0.000351259
+    gds                = 1.76166e-05
+    cgg                = 2.18326e-14
+n.x1.xm5.nsg13_lv_nmos:
+    model              = x1.xm5:sg13g2_lv_nmos_psp
+    ctype              = 1
+    ids                = 2.14602e-05
+    vds                = 0.409895
+    vgs                = 0.325202
+    vth                = 0.272928
+    vdss               = 0.13131
+    gm                 = 0.000369264
+    gds                = 1.68587e-05
+    cgg                = 2.17856e-14
+n.x1.xm4.nsg13_lv_pmos:
+    model              = x1.xm4:sg13g2_lv_pmos_psp
+    ctype              = -1
+    ids                = 1.07207e-05
+    vds                = 0.450667
+    vgs                = 0.460995
+    vth                = 0.365016
+    vdss               = 0.147761
+    gm                 = 0.000151738
+    gds                = 1.83192e-06
+    cgg                = 3.06505e-14
+n.x1.xm3.nsg13_lv_pmos:
+    model              = x1.xm3:sg13g2_lv_pmos_psp
+    ctype              = -1
+    ids                = 1.07394e-05
+    vds                = 0.460995
+    vgs                = 0.460995
+    vth                = 0.365009
+    vdss               = 0.147764
+    gm                 = 0.000152004
+    gds                = 1.79185e-06
+    cgg                = 3.06452e-14
+n.x1.xm2.nsg13_lv_nmos:
+    model              = x1.xm2:sg13g2_lv_nmos_psp
+    ctype              = 1
+    ids                = 1.07207e-05
+    vds                = 0.339438
+    vgs                = 0.339438
+    vth                = 0.316742
+    vdss               = 0.121387
+    gm                 = 0.000224348
+    gds                = 1.26039e-05
+    cgg                = 1.70437e-14
+n.x1.xm1.nsg13_lv_nmos:
+    model              = x1.xm1:sg13g2_lv_nmos_psp
+    ctype              = 1
+    ids                = 1.07394e-05
+    vds                = 0.32911
+    vgs                = 0.340105
+    vth                = 0.316742
+    vdss               = 0.121548
+    gm                 = 0.00022462
+    gds                = 1.27695e-05
+    cgg                = 1.71431e-14
+v1:
+    model              = V
+    p                  = -5e-05
+vin:
+    model              = V
+    p                  = 0
+ib:
+    model              = I
+    p                  = 1e-05

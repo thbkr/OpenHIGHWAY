@@ -1,0 +1,71 @@
+supply_v = 3.3
+temperature_c = 25
+m.x1.xm4.m0:
+    model              = pfet_03v3.9
+    gm                 = 0.000110705
+    gds                = 4.04922e-07
+    vdsat              = 0.156146
+    vth                = 0.787833
+    id                 = 1.00996e-05
+    vgs                = 0.923291
+    vds                = 1.64371
+    cgg                = 1.58213e-14
+m.x1.xm3.m0:
+    model              = pfet_03v3.9
+    gm                 = 0.000107521
+    gds                = 5.46919e-07
+    vdsat              = 0.155666
+    vth                = 0.788487
+    id                 = 9.76586e-06
+    vgs                = 0.923291
+    vds                = 0.923291
+    cgg                = 1.58228e-14
+m.x1.xm6.m0:
+    model              = nfet_03v3.9
+    gm                 = 0.000266497
+    gds                = 1.85816e-06
+    vdsat              = 0.124586
+    vth                = 0.713113
+    id                 = 2e-05
+    vgs                = 0.780863
+    vds                = 0.780863
+    cgg                = 1.13648e-14
+m.x1.xm5.m0:
+    model              = nfet_03v3.9
+    gm                 = 0.00026512
+    gds                = 1.92317e-06
+    vdsat              = 0.124532
+    vth                = 0.713198
+    id                 = 1.98654e-05
+    vgs                = 0.780863
+    vds                = 0.709606
+    cgg                = 1.13634e-14
+m.x1.xm2.m0:
+    model              = nfet_03v3.9
+    gm                 = 0.000162906
+    gds                = 1.0224e-06
+    vdsat              = 0.101719
+    vth                = 0.922985
+    id                 = 1.00996e-05
+    vgs                = 0.946685
+    vds                = 0.946685
+    cgg                = 9.28878e-15
+m.x1.xm1.m0:
+    model              = nfet_03v3.9
+    gm                 = 0.000158774
+    gds                = 8.83009e-07
+    vdsat              = 0.0989198
+    vth                = 0.921874
+    id                 = 9.76576e-06
+    vgs                = 0.940394
+    vds                = 1.6671
+    cgg                = 9.10806e-15
+v1:
+    model              = V
+    p                  = -5e-05
+vin:
+    model              = V
+    p                  = 0
+ib:
+    model              = I
+    p                  = 1e-05

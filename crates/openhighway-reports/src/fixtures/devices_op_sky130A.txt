@@ -1,0 +1,71 @@
+supply_v = 1.8
+temperature_c = 25
+m.x1.xm6.msky130_fd_pr__nfet_01v8:
+    model              = x1.xm6:sky130_fd_pr__nfet_01v8__model.14
+    gm                 = 0.000333691
+    gds                = 2.80368e-06
+    vdsat              = 0.0902061
+    vth                = 0.630505
+    id                 = 2e-05
+    vgs                = 0.687782
+    vds                = 0.687782
+    cgg                = 2.47052e-14
+m.x1.xm5.msky130_fd_pr__nfet_01v8:
+    model              = x1.xm5:sky130_fd_pr__nfet_01v8__model.14
+    gm                 = 0.00030398
+    gds                = 7.35545e-06
+    vdsat              = 0.0896577
+    vth                = 0.631551
+    id                 = 1.81492e-05
+    vgs                = 0.687782
+    vds                = 0.210867
+    cgg                = 2.51318e-14
+m.x1.xm4.msky130_fd_pr__pfet_01v8:
+    model              = x1.xm4:sky130_fd_pr__pfet_01v8__model.14
+    gm                 = 0.000121399
+    gds                = 9.41561e-07
+    vdsat              = 0.12028
+    vth                = 0.985373
+    id                 = 9.00285e-06
+    vgs                = 1.0588
+    vds                = 0.90216
+    cgg                = 2.41113e-14
+m.x1.xm3.msky130_fd_pr__pfet_01v8:
+    model              = x1.xm3:sky130_fd_pr__pfet_01v8__model.14
+    gm                 = 0.000123073
+    gds                = 8.93558e-07
+    vdsat              = 0.120658
+    vth                = 0.984776
+    id                 = 9.14637e-06
+    vgs                = 1.0588
+    vds                = 1.0588
+    cgg                = 2.41272e-14
+m.x1.xm2.msky130_fd_pr__nfet_01v8:
+    model              = x1.xm2:sky130_fd_pr__nfet_01v8__model.14
+    gm                 = 0.000176506
+    gds                = 1.44371e-06
+    vdsat              = 0.0707317
+    vth                = 0.677206
+    id                 = 9.00285e-06
+    vgs                = 0.686973
+    vds                = 0.686973
+    cgg                = 2.30921e-14
+m.x1.xm1.msky130_fd_pr__nfet_01v8:
+    model              = x1.xm1:sky130_fd_pr__nfet_01v8__model.14
+    gm                 = 0.000178812
+    gds                = 1.64311e-06
+    vdsat              = 0.0714719
+    vth                = 0.67755
+    id                 = 9.14639e-06
+    vgs                = 0.689133
+    vds                = 0.530336
+    cgg                = 2.31657e-14
+v1:
+    model              = V
+    p                  = -5e-05
+vin:
+    model              = V
+    p                  = 0
+ib:
+    model              = I
+    p                  = 1e-05

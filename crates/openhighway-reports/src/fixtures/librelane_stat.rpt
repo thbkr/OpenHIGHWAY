@@ -1,0 +1,22 @@
+153. Printing statistics.
+
+=== demo_top ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+      632        - wires
+      654        - wire bits
+       44        - public wires
+       66        - public wire bits
+        6        - ports
+       28        - port bits
+      643 5.63E+03 cells
+       22  550.528   sky130_fd_sc_hd__dfrtp_1
+       32  960.922   sky130_fd_sc_hd__edfxtp_1
+        5   18.768   sky130_fd_sc_hd__inv_1
+       49  429.162   sky130_fd_sc_hd__xnor2_1
+
+   Chip area for module '\demo_top': 5632.902400
+     of which used for sequential elements: 1511.449600 (26.83%)
+

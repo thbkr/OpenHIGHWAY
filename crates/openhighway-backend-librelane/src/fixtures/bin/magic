@@ -1,0 +1,8 @@
+#!/bin/sh
+# Minimal stand-in for Magic: writes a view with the shapes of the LEF files and their layers.
+while read -r command first second; do
+  case "$command $first" in
+    "lef read") lefs="$lefs $second" ;;
+    "save "*) [ -n "$lefs" ] && { echo "string LEFview TRUE"; awk '$1 == "LAYER" { layer = $2 } $1 == "RECT" { print layer, $2, $3, $4, $5 }' $lefs; } >"$first" ;;
+  esac
+done

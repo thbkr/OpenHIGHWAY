@@ -1,0 +1,308 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  # The oldest macOS that the CLI and the server run on. For the desktop app, tauri.conf.json has the same version,
+  # and for slang its build script. Other systems ignore it.
+  MACOSX_DEPLOYMENT_TARGET: "13.3"
+
+jobs:
+  build-binaries:
+    name: Build CLI & Server (${{ matrix.target }})
+    needs: [build-remote-agent]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            ext: ""
+            archive: tar.gz
+          - os: macos-latest
+            target: macos-aarch64
+            ext: ""
+            archive: tar.gz
+          - os: windows-latest
+            target: windows-x86_64
+            ext: ".exe"
+            archive: zip
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build GPU-enabled CLI and Server
+        run: |
+          cargo build --release -p openhighway-cli --features gpu
+          cargo build --release -p openhighway-server --features gpu
+
+      - name: Try the CLI and the server
+        shell: bash
+        run: |
+          target/release/openhighway --version
+          target/release/openhighway hw
+          target/release/openhighway-server --version
+
+      - name: Build slang
+        id: slang
+        uses: ./.github/actions/slang
+
+      # For lab servers. Every system gets it, because it runs there and not here.
+      - name: Download the lab server agent
+        uses: actions/download-artifact@v4
+        with:
+          name: remote-agent-linux-x86_64
+          path: remote-agent
+
+      - name: Package (Unix)
+        if: matrix.archive == 'tar.gz'
+        shell: bash
+        run: |
+          mkdir -p staging/openhighway-${{ matrix.target }}
+          cp target/release/openhighway staging/openhighway-${{ matrix.target }}/
+          cp target/release/openhighway-server staging/openhighway-${{ matrix.target }}/
+          cp README.md staging/openhighway-${{ matrix.target }}/
+          cp -r schemas staging/openhighway-${{ matrix.target }}/
+          # The server looks for these next to itself.
+          cp ${{ steps.slang.outputs.directory }}/* staging/openhighway-${{ matrix.target }}/
+          cp remote-agent/openhighway-agent-Linux-x86_64 staging/openhighway-${{ matrix.target }}/
+          # Artifacts lose this permission.
+          chmod +x staging/openhighway-${{ matrix.target }}/openhighway-agent-Linux-x86_64
+          mkdir -p dist
+          tar -czf dist/openhighway-${{ matrix.target }}.tar.gz -C staging openhighway-${{ matrix.target }}
+
+      - name: Package (Windows)
+        if: matrix.archive == 'zip'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path "staging/openhighway-${{ matrix.target }}" | Out-Null
+          Copy-Item "target/release/openhighway.exe" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "target/release/openhighway-server.exe" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "README.md" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item -Recurse "schemas" "staging/openhighway-${{ matrix.target }}/"
+          # The server looks for these next to itself.
+          Copy-Item "${{ steps.slang.outputs.directory }}/*" "staging/openhighway-${{ matrix.target }}/"
+          Copy-Item "remote-agent/openhighway-agent-Linux-x86_64" "staging/openhighway-${{ matrix.target }}/"
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          Compress-Archive -Path "staging/openhighway-${{ matrix.target }}" -DestinationPath "dist/openhighway-${{ matrix.target }}.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: binaries-${{ matrix.target }}
+          path: dist/*
+
+  build-remote-agent:
+    name: Build Static Lab Server Agent (Linux musl)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install musl-tools
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+
+      - name: Install Rust toolchain (musl target)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static openhighway-agent
+        env:
+          # A static program that can be loaded at any address would crash in the AppImage, because the bundler
+          # takes it for a dynamic one, and changes it.
+          RUSTFLAGS: -C relocation-model=static
+        run: |
+          cargo build --release -p openhighway-agent --target x86_64-unknown-linux-musl
+          mkdir -p dist
+          cp target/x86_64-unknown-linux-musl/release/openhighway-agent dist/openhighway-agent-Linux-x86_64
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: remote-agent-linux-x86_64
+          path: dist/openhighway-agent-Linux-x86_64
+
+  build-ui:
+    name: Build Web UI Bundle
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: Build UI
+        working-directory: apps/desktop/ui
+        run: |
+          npm ci
+          npm run build
+
+      - name: Archive Web UI
+        run: |
+          mkdir -p dist
+          tar -czf dist/openhighway-ui-web.tar.gz -C apps/desktop/ui dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ui-web-bundle
+          path: dist/openhighway-ui-web.tar.gz
+
+  build-desktop:
+    name: Build Desktop App (${{ matrix.target }})
+    needs: [build-remote-agent]
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest supported Ubuntu: the bundles need at least the glibc they were built with.
+          - os: ubuntu-22.04
+            target: linux-x86_64
+            bundles: deb,appimage
+          - os: macos-latest
+            target: macos-aarch64
+            bundles: dmg
+          - os: windows-latest
+            target: windows-x86_64
+            bundles: msi
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev \
+            libayatana-appindicator3-dev libssl-dev patchelf file xdg-utils
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/desktop/ui/package-lock.json
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop/src-tauri
+
+      - name: Install UI dependencies
+        working-directory: apps/desktop/ui
+        run: npm ci
+
+      - name: Build slang
+        id: slang
+        uses: ./.github/actions/slang
+
+      - name: Download the lab server agent
+        uses: actions/download-artifact@v4
+        with:
+          name: remote-agent-linux-x86_64
+          path: remote-agent
+
+      - name: Build and bundle
+        working-directory: apps/desktop/src-tauri
+        shell: bash
+        run: |
+          # Installers only accept plain version numbers, so other tags keep the configured one.
+          version='{}'
+          if [[ "$GITHUB_REF" =~ ^refs/tags/v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+            version="{\"version\":\"${BASH_REMATCH[1]}\"}"
+          fi
+          echo "$version" > "$RUNNER_TEMP/version.json"
+          # Only here, because every build fails if a file of tauri.conf.json is missing.
+          resources=
+          agent=../../../remote-agent/openhighway-agent-Linux-x86_64
+          chmod +x "$agent" # Artifacts lose this permission.
+          for file in ../../../${{ steps.slang.outputs.directory }}/* "$agent"; do
+            resources+="${resources:+,}\"$file\":\"${file##*/}\""
+          done
+          echo "{\"bundle\":{\"resources\":{$resources}}}" > "$RUNNER_TEMP/resources.json"
+          cat "$RUNNER_TEMP/resources.json"
+          npx --yes @tauri-apps/cli@2.13.1 build --bundles ${{ matrix.bundles }} \
+            --config "$RUNNER_TEMP/version.json" --config "$RUNNER_TEMP/resources.json"
+
+      - name: Check the lab server agent in the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          appimage=$(ls "$PWD"/apps/desktop/src-tauri/target/release/bundle/appimage/*.AppImage)
+          agent=$PWD/remote-agent/openhighway-agent-Linux-x86_64
+          cd "$RUNNER_TEMP"
+          "$appimage" --appimage-extract 'usr/lib/OpenHIGHWAY/*' > /dev/null
+          cmp "squashfs-root/usr/lib/OpenHIGHWAY/${agent##*/}" "$agent"
+
+      # Otherwise, it starts on older systems, and fails there.
+      - name: Check the minimum version of macOS in the app
+        if: runner.os == 'macOS'
+        run: |
+          # The bundler deletes the app once it is in the disk image.
+          image=$RUNNER_TEMP/image
+          hdiutil attach -nobrowse -readonly -mountpoint "$image" \
+            apps/desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          contents=$(ls -d "$image"/*.app)/Contents
+          test "$(plutil -extract LSMinimumSystemVersion raw "$contents/Info.plist")" = "$MACOSX_DEPLOYMENT_TARGET"
+          for program in "$contents"/MacOS/* "$contents"/Resources/slang; do
+            version=$(xcrun vtool -show-build "$program" | awk '$1 == "minos" { print $2 }')
+            echo "$program: $version"
+            test "$version" = "$MACOSX_DEPLOYMENT_TARGET"
+          done
+          hdiutil detach "$image"
+
+      - name: Collect installers
+        shell: bash
+        run: |
+          mkdir -p dist
+          find apps/desktop/src-tauri/target/release/bundle -type f \
+            \( -iname 'openhighway*.deb' -o -iname 'openhighway*.AppImage' -o -iname 'openhighway*.dmg' -o -iname 'openhighway*.msi' \) \
+            -exec cp {} dist/ \;
+          ls -l dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-binaries, build-remote-agent, build-ui, build-desktop]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: release-assets
+        run: sha256sum * > SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: release-assets/*

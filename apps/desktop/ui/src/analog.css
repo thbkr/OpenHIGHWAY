@@ -1,0 +1,97 @@
+.ade { min-width: 0; font-size: 12px; overflow-wrap: anywhere }
+.ade-row, .ade label { display: flex; align-items: center; flex-wrap: wrap; gap: 7px; min-width: 0 }
+.ade-row > *, .ade :is(button,select,input,progress) { min-width: 0; max-width: 100% }
+.ade button { border-radius: 5px; padding: 5px 8px; border: 1px solid #393f50; white-space: normal }
+.ade button[aria-pressed=true], .editor .strip button[aria-pressed=true] {
+  background: #302c43; border-color: var(--accent); color: #c7baff
+}
+.ade-card, .ade-setup, .ade-overlay, .ade-mc { display: flex; flex-direction: column; gap: 10px }
+.ade-card { padding: 12px; background: #161920; border: 1px solid #303646; border-radius: 7px; min-width: 0 }
+.ade-setup .ade-card:has(input:checked) { border-color: #655995 }
+.ade-setup .ade-card > label { font-weight: 600 }
+.ade input[type=checkbox] { flex: none }
+.ade-fields, .ade-stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(113px,100%),1fr)); gap: 10px }
+.ade-fields label:not(:has(input[type=checkbox])), .ade-stats > div { display: grid; grid-template-columns: minmax(0,1fr); gap: 5px; align-content: end; color: #b0bbce }
+.ade-fields :is(select,input:not([type=checkbox])), .sweep .ade-fields input[type=number] { width: 100%; padding: 6px; color: var(--text) }
+.ade-full { grid-column: 1 / -1 }
+.ade-warning { background: #2c251c; color: var(--amber); border-left: 3px solid; padding: 8px 12px; line-height: 1.6; max-height: 120px; overflow: auto }
+.ade-badge { background: #34304a; color: #c9baff; padding: 4px 8px; border-radius: 5px; text-transform: capitalize }
+.ade-badge:is(.saturation,.forward_active) { background: #17342f; color: var(--mint) }
+.ade-badge:is(.linear,.subthreshold) { background: #36281c; color: var(--amber) }
+.ade-badge:is(.cutoff,.reverse) { background: #39202a; color: var(--red) }
+.dashboard.analog { grid-template-rows: auto; grid-auto-rows: auto; height: auto; font-size: 12px }
+.dashboard.analog .comparison { grid-row: auto }
+.dashboard.analog .comparison th { width: auto }
+.dashboard.analog .comparison .table-wrap, .ade .table-wrap { max-height: 45vh }
+.ade-op .table-wrap button { border: 0; padding: 0; margin-left: auto }
+.ade table :is(th,td) { padding: 4px 8px }
+.ade table :is(th,td):first-child { text-align: left }
+.ade-op td:nth-child(2) { text-align: left }
+.ade-op th:nth-child(-n+2) button { margin-left: 0 }
+.ade-op .ade-row input { flex: 1 1 145px }
+.ade-mc, .ade-overlay, .ade-mc > *, .sweep > .ade-row { flex: none }
+.ade-mc .ade-badge { text-transform: none }
+.ade-mc .primary { border: 0 }
+.ade-stats { padding-block: 5px; grid-template-columns: repeat(auto-fit, minmax(min(94px,100%),1fr)) }
+.ade-stats code { color: var(--text) }
+.ade-hist { width: 100%; max-height: 260px; display: block; fill: #b6c2d6; font: 12px var(--mono) }
+.limit-edges { font-size: 12px }
+.limit-right { margin-left: auto; text-align: right }
+.ade-hist g[role=button], .ade-mc tbody tr { cursor: pointer }
+.ade-mc tbody tr.current { background: #28253d }
+.ade-mc .ade-card select { align-self: start }
+.waveforms[data-overlay=true] > :is(form.strip,.wave-controls,.wave-grid,.wave-help) { display: none }
+.ade-overlay { padding: 12px; flex: 1 0 auto }
+.ade-plot { display: block; width: 100%; height: clamp(290px,38vh,540px); flex: 1 0 auto; cursor: crosshair; background: #10141d; border-radius: 6px; touch-action: none }
+.ade-overlay .table-wrap { flex: none }
+.editor[data-schematic=true] { overflow: auto }
+.editor[data-schematic=true] .cm-host { display: none }
+.sch-view { overflow: hidden; flex: 1 0 170px; cursor: grab; touch-action: none; position: relative }
+.sch-view:active { cursor: grabbing }
+.sch-view img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transform-origin: 0 0; pointer-events: none }
+
+/* Wide tables become labelled groups when a pane is narrower than the columns. */
+/* Co-Sim uses the workspace container. A nested container in its fieldset can collapse the bridge table in Chromium. */
+.ade:not(.cosim) .table-wrap, .dashboard.analog .comparison .table-wrap { container-type: inline-size }
+.ade table { white-space: normal; overflow-wrap: anywhere; table-layout: fixed }
+.ade-op .table-wrap button, .ade-mc .table-wrap button { white-space: normal; overflow-wrap: anywhere }
+.ade-op th:first-child { width: 11% }
+.ade-op th:nth-child(2) { width: 8% }
+.ade-op th:nth-child(3) { width: 11% }
+/* Leave room for Headroom and its sort arrow beside a vertical scrollbar. */
+.ade-op th:nth-child(9) { width: 80px; padding-inline: 4px }
+.ade-op .table-wrap th:nth-child(9) button { white-space: nowrap }
+@container (width < 920px) {
+  .ade-op :is(table,thead,tbody) { display: block }
+  .ade-op tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(105px,100%),1fr)) }
+  .ade-op thead tr { grid-template-columns: repeat(auto-fit,minmax(min(84px,100%),1fr)) }
+  .ade-op .table-wrap th { width: auto; position: static; height: auto }
+  .ade-op .table-wrap thead button { margin: auto; font-size: 11px }
+  .ade-op tbody tr { border-bottom: 1px solid #3d4353; padding-block: 4px }
+  .ade-op tbody td { height: auto; text-align: left; border: 0; padding: 6px }
+  .ade-op tbody td::before { display: block; content: attr(data-label); font-size: 11px; color: var(--muted); margin-bottom: 5px }
+}
+@container (width < 640px) {
+  :is(.ade-overlay,.ade-mc,.lab-panel) :is(table,tbody) { display: block }
+  :is(.ade-overlay,.ade-mc,.lab-panel) thead { display: none }
+  :is(.ade-overlay,.ade-mc,.lab-panel) tr { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100px,100%),1fr)); border-bottom: 1px solid var(--line) }
+  :is(.ade-overlay,.ade-mc,.lab-panel) td { text-align: left; height: auto; border: 0 }
+  :is(.ade-overlay,.ade-mc,.lab-panel) td::before { display: block; content: attr(data-label); font-size: 11px; color: var(--muted); margin-bottom: 4px }
+}
+.dashboard.analog .comparison th:nth-child(2) { text-align: left }
+.corner-status { display: grid; gap: 4px; justify-items: start; min-width: 0; text-align: left; white-space: normal; overflow-wrap: anywhere }
+.corner-status small, .corner-status summary { font-size: 11px }
+.corner-status small { color: var(--amber) }
+.corner-status code { display: block; font-size: 11px }
+.corner-status summary { cursor: pointer; color: var(--red) }
+.corner-status summary::before { content: "▸ " }
+.corner-status details[open] summary::before { content: "▾ " }
+.corner-warning { display: inline-flex; align-items: center; gap: 4px; font-weight: 600 }
+
+.sch-view .probe-map { position: absolute; inset: 0; width: 100%; height: 100%; transform-origin: 0 0; pointer-events: none }
+.probe-map rect { pointer-events: all; fill: transparent; cursor: pointer; vector-effect: non-scaling-stroke }
+.probe-map rect:is(:hover,:focus-visible,[aria-pressed=true]) { fill: #62dabe24; stroke: var(--mint); outline: none }
+.sch-view .probe-card { position: absolute; inset: 10px 10px auto auto; width: min(272px, 100% - 20px);
+  max-height: calc(100% - 20px); overflow: auto; border-color: #525d76; box-shadow: 0 6px 20px #0008; cursor: auto }
+.probe-card .ade-stats { grid-template-columns: repeat(2, minmax(0,1fr)) }
+.probe-card code { color: var(--mint) }

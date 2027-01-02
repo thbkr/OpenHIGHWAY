@@ -1,0 +1,289 @@
+{
+  "name": "N",
+  "kind": "Parameter",
+  "addr": 3588986409704,
+  "type": "logic signed[31:0]",
+  "initializer": {
+    "kind": "Conversion",
+    "type": "logic signed[31:0]",
+    "operand": {
+      "kind": "IntegerLiteral",
+      "type": "int",
+      "value": "3",
+      "constant": "3"
+    },
+    "constant": "3"
+  },
+  "value": "3",
+  "isLocal": false,
+  "isPort": true,
+  "isBody": false
+},
+{
+  "name": "openhighway_probe_i",
+  "kind": "Instance",
+  "addr": 3588986432352,
+  "body": {
+    "name": "openhighway_probe",
+    "kind": "InstanceBody",
+    "addr": 3588986432480,
+    "members": [
+      {
+        "name": "W0",
+        "kind": "Parameter",
+        "addr": 3588986432664,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "3588986410456 clk"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D0",
+        "kind": "Parameter",
+        "addr": 3588986432832,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic",
+                "symbol": "3588986410456 clk"
+              }
+            ],
+            "constant": "0"
+          },
+          "constant": "0"
+        },
+        "value": "0",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "W1",
+        "kind": "Parameter",
+        "addr": 3588986433000,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$bits",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[3:0]",
+                "symbol": "3588986410736 a"
+              }
+            ],
+            "constant": "4"
+          },
+          "constant": "4"
+        },
+        "value": "4",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "D1",
+        "kind": "Parameter",
+        "addr": 3588986433168,
+        "type": "int",
+        "initializer": {
+          "kind": "Conversion",
+          "type": "int",
+          "operand": {
+            "kind": "Call",
+            "type": "integer",
+            "subroutine": "$dimensions",
+            "arguments": [
+              {
+                "kind": "NamedValue",
+                "type": "logic[3:0]",
+                "symbol": "3588986410736 a"
+              }
+            ],
+            "constant": "1"
+          },
+          "constant": "1"
+        },
+        "value": "1",
+        "isLocal": false,
+        "isPort": true,
+        "isBody": false
+      },
+      {
+        "name": "openhighway_probe_mark",
+        "kind": "Net",
+        "addr": 3588986433336,
+        "type": "logic",
+        "netType": {
+          "name": "wire",
+          "kind": "NetType",
+          "addr": 3588984215808,
+          "type": "logic"
+        }
+      }
+    ],
+    "definition": "3588982802432 openhighway_probe"
+  },
+  "connections": [
+  ]
+},
+{
+  "name": "u_ram",
+  "kind": "UninstantiatedDef",
+  "addr": 3588986427768,
+  "definitionName": "ram",
+  "parameters": [
+    {
+      "kind": "Invalid",
+      "type": "<error>",
+      "child": {
+        "kind": "IntegerLiteral",
+        "type": "int",
+        "value": "3"
+      }
+    }
+  ],
+  "ports": [
+    {
+      "name": "clk",
+      "expr": {
+        "kind": "NamedValue",
+        "type": "logic",
+        "symbol": "3588986410456 clk"
+      }
+    }
+  ]
+},
+{
+  "name": "openhighway_probe_mark",
+  "kind": "Net",
+  "addr": 3588986433336,
+  "type": "logic",
+  "netType": {
+    "name": "wire",
+    "kind": "NetType",
+    "addr": 3588984215808,
+    "type": "logic"
+  }
+},
+{
+  "name": "u_arr",
+  "kind": "UninstantiatedDef",
+  "addr": 3588986429856,
+  "definitionName": "ram",
+  "parameters": [
+  ],
+  "ports": [
+    {
+      "name": "clk",
+      "expr": {
+        "kind": "NamedValue",
+        "type": "logic",
+        "symbol": "3588986410456 clk"
+      }
+    }
+  ]
+},
+{
+  "name": "openhighway_probe_mark",
+  "kind": "Net",
+  "addr": 3588986433336,
+  "type": "logic",
+  "netType": {
+    "name": "wire",
+    "kind": "NetType",
+    "addr": 3588984215808,
+    "type": "logic"
+  }
+},
+{
+  "name": "u_arr",
+  "kind": "UninstantiatedDef",
+  "addr": 3588986429856,
+  "definitionName": "ram",
+  "parameters": [
+  ],
+  "ports": [
+    {
+      "name": "clk",
+      "expr": {
+        "kind": "NamedValue",
+        "type": "logic",
+        "symbol": "3588986410456 clk"
+      }
+    }
+  ]
+},
+{
+  "name": "openhighway_probe_mark",
+  "kind": "Net",
+  "addr": 3588986433336,
+  "type": "logic",
+  "netType": {
+    "name": "wire",
+    "kind": "NetType",
+    "addr": 3588984215808,
+    "type": "logic"
+  }
+},
+{
+  "name": "u_ram",
+  "kind": "UninstantiatedDef",
+  "addr": 3588986434760,
+  "definitionName": "ram",
+  "parameters": [
+  ],
+  "ports": [
+    {
+      "name": "clk",
+      "expr": {
+        "kind": "NamedValue",
+        "type": "logic",
+        "symbol": "3588986434592 clk"
+      }
+    }
+  ]
+},
+{
+  "name": "openhighway_probe_mark",
+  "kind": "Net",
+  "addr": 3588986433336,
+  "type": "logic",
+  "netType": {
+    "name": "wire",
+    "kind": "NetType",
+    "addr": 3588984215808,
+    "type": "logic"
+  }
+}

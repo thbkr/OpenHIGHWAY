@@ -1,0 +1,90 @@
+#!/bin/sh
+# Minimal stand-in for ngspice: evaluates nothing, but logs like the generated testbench does.
+# Comments in the netlist choose what happens.
+[ "$1" = -b ] || exit 1
+corner=$(sed -n '1s/.*corner //p' "$2")
+vdd=$(sed -n 's/^\.param VDD=//p' "$2")
+seed=$(sed -n 's/^\.options seed=//p' "$2")
+# Trials of a Monte Carlo analysis are one level deeper than corners.
+has() { cat ../../../spice/*.spice ../../../../spice/*.spice 2>/dev/null | grep -q "$1"; }
+
+echo "Circuit: * corner $corner"
+if has together; then
+  # Only succeeds if all three corners run at the same time.
+  : > started
+  tries=0
+  while [ "$(ls -d ../sim_*/started | wc -l)" -lt 3 ]; do
+    tries=$((tries + 1))
+    if [ $tries -gt 100 ]; then echo "alone"; exit 1; fi
+    sleep 0.1
+  done
+fi
+if has hang; then echo waiting; sleep 60; fi
+if has "abort $corner"; then
+  # ngspice also exits with 0 after such an error if the netlist ends with `quit`.
+  echo "run simulation(s) aborted"
+  exit 0
+fi
+if has silent; then exit 0; fi
+if has "no model" && [ -n "$seed" ]; then
+  # Printed by ngspice 47 for the statistical models of sky130A.
+  cat <<'EOF'
+Error on line 329895 or its substitute:
+  m.x1.xm1.msky130_fd_pr__nfet_01v8 out in 0 0 sky130_fd_pr__nfet_01v8__model l=    5.000000000000000e-01     w=    1.000000000000000e+00     nf=    1.000000000000000e+00
+could not find a valid modelname
+    Simulation interrupted due to error!
+
+Error: incomplete or empty netlist
+       or no ".plot", ".print", or ".fourier" lines in batch mode;
+no simulations run!
+EOF
+  exit 1
+fi
+if has "waveforms with"; then
+  # Only the waveforms of a transient analysis.
+  points=$(cat ../../../spice/*.spice ../../../../spice/*.spice 2>/dev/null | sed -n 's/^\* waveforms with \([0-9]*\) points/\1/p')
+  printf 'Title: t\nPlotname: Transient Analysis\nNo. Variables: 1\nNo. Points: %s       \nVariables:\n' "$points" > tran.raw
+  exit 0
+fi
+if has devices; then
+  cat > .devices.txt <<'EOF'
+ BSIM4v5: Berkeley Short Channel IGFET Model-4
+m.xm1.msky130_fd_pr__nfet_01v8:
+    model              = xm1:sky130_fd_pr__nfet_01v8__model.14
+    type               = 1
+    vdsat              = 0.1
+    vth                = 0.4
+    id                 = 1e-05
+    vgs                = 0.6
+    vds                = 0.5
+m.xm2.msky130_fd_pr__nfet_01v8:
+    model              = xm2:sky130_fd_pr__nfet_01v8__model.14
+    vdsat              = 0.1
+    vth                = 0.4
+    id                 = 1e-05
+    vgs                = 0.6
+    vds                = 0.05
+
+EOF
+fi
+if has "floating"; then printf 'x1.out = 1.800000e+00\nx1.gate = -3.46000e+09\n' > .nodes.txt; fi
+gain=60
+if has vary; then gain=5$((seed % 10)); fi
+if [ "$corner" = ss_125c ]; then gain=52.5; fi
+echo "dc_gain_db          =  $gain"
+if has "ac analysis"; then
+  printf 'Title: t\nPlotname: AC Analysis\nFlags: complex\nVariables:\n\t0\tfrequency\tfrequency\n\t1\tv(vout)\tvoltage\nValues:\n 0\t1,0\n\t1000,0\n' > ac.raw
+fi
+if has "binary waveforms"; then
+  # `write` without `set filetype=ascii`: 1 as a double at last.
+  printf 'Title: t\nPlotname: AC Analysis\nFlags: complex\nNo. Points: 1\nVariables:\n\t0\tfrequency\tfrequency\nBinary:\n\000\000\000\000\000\000\360\077' > ac.raw
+fi
+if has "diverge $corner"; then
+  # The first of the configured analyses are done.
+  echo "tb_setup            =  1"
+  echo "doAnalyses: TRAN:  Timestep too small; time = 1e-12, timestep = 1e-24"
+  echo "run simulation(s) aborted"
+  exit 1
+fi
+echo "supply              =  $vdd from=  0.0e+00 to=  1.0e-07"
+echo "tb_internal         =  1"

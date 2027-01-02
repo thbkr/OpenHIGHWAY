@@ -1,0 +1,57 @@
+.layout-modes, .stack-row, .stack-tools label { display: flex; align-items: center; flex-wrap: wrap; gap: 4px }
+.layout-modes { gap: 2px; max-width: 100% }
+.layout-modes .sync-roi { margin-left: 3px; color: #88dce7 }
+.layout .layout-modes button, .layout .stack-tools button, .layout .stack-inspector button {
+  padding: 4px 6px; font-size: 11px; min-height: 25px; gap: 4px
+}
+.marker-actions { display: flex; gap: 4px; margin-top: 6px }
+.marker-actions .diagnostics { flex: 1; min-width: 0; margin: 0 }
+.marker-actions > button { align-self: center; color: #88dce7 }
+.layout[data-mode="3D"] > .viewport { visibility: hidden; grid-area: 1 / 1 }
+.layout[data-mode="3D"] > .stack-view { grid-area: 1 / 1 }
+.layout[data-mode="Split"] {
+  grid-template-columns: minmax(0, .85fr) minmax(0, 1.15fr) 6px min(var(--pane-layers, 224px), 32%)
+}
+.layout[data-mode="Split"] .stack-view { border-left: 1px solid var(--line) }
+.stack-view { min-width: 0; min-height: 0; display: flex; flex-direction: column; background: #0b1020 }
+.layout .stack-tools { gap: 5px; padding: 5px 7px; flex-wrap: wrap; max-height: 52%; overflow: auto; flex: none; font-size: 11px }
+.stack-tools > .stack-row:last-child { margin-left: auto }
+.stack-tools label { gap: 3px; color: #bec8da }
+.stack-tools output { min-width: 3ch; text-align: right }
+.stack-tools label:last-of-type output { min-width: 5ch }
+.stack-tools input[type=range], .slice-row input { margin: 0; padding: 0; width: 64px; height: 15px }
+.layout .stack-view button[aria-pressed=true], .layout .stack-inspector button[aria-pressed=true] {
+  background: #302c43; border-color: var(--accent); color: #c7baff
+}
+.stack-stage { flex: 1; min-height: 0; position: relative; container-type: size }
+.stack-stage canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: grab; touch-action: none }
+.stack-stage canvas:active { cursor: grabbing }
+.axis-gizmo, .stack-hud, .stack-toast {
+  position: absolute; background: #0d1322db; border: 1px solid #34425d; border-radius: 5px; font-size: 11px
+}
+.axis-gizmo { bottom: 8px; left: 8px; display: flex; align-items: center; padding: 3px }
+.axis-gizmo svg { width: 74px; height: 74px; font-weight: 700; pointer-events: none }
+.axis-gizmo button { min-width: 25px; height: 19px; color: #ccdaf2; font: 11px var(--mono); border-radius: 3px }
+.stack-hud { right: 8px; bottom: 8px; padding: 4px 6px; color: #9fdef3; pointer-events: none }
+.stack-toast { top: 8px; left: 50%; transform: translateX(-50%); padding: 6px 10px; width: max-content; max-width: 95%; overflow-wrap: anywhere }
+@container (width < 325px) { .stack-hud { top: 6px; bottom: auto } }
+@container (height < 180px) {
+  .axis-gizmo svg { width: 45px; height: 45px }
+  .axis-gizmo div { display: grid; grid-template-columns: 1fr 1fr }
+}
+.stack-inspector { font-size: 12px }
+.stack-inspector section { padding: 10px 2px; border-bottom: 1px solid var(--line) }
+.layout .stack-inspector h3 { padding: 0 0 8px; gap: 6px }
+.stack-inspector h3 svg { color: var(--accent) }
+.layout .stack-inspector label { padding: 4px 0; gap: 5px }
+.stack-inspector .stack-row { margin-block: 6px }
+.stack-inspector select { width: 100%; padding: 4px }
+.stack-inspector small, .picked-element span { display: block; margin-block: 4px; font-size: 11px }
+.stack-inspector b { display: inline-block; border-radius: 4px; background: #2a3041; padding: 3px 5px; font-size: 11px; font-weight: 600 }
+.stack-inspector b.amber { background: #463523 }
+.slice-row { display: grid; align-items: center; grid-template-columns: 14px repeat(2,minmax(0,1fr)); gap: 6px; margin-bottom: 5px }
+.slice-row label { font: 10px var(--mono); color: #bec8da }
+.slice-row input { width: 100% }
+.layout .stack-layer { display: grid; grid-template-columns: 15px 12px minmax(0,1fr); border-top: 1px solid var(--line) }
+.stack-list { display: grid; grid-template-columns: minmax(0, 1fr); gap: 4px; max-height: 190px; overflow: auto }
+.stack-list button { display: block; white-space: normal; overflow-wrap: anywhere; text-align: left }
