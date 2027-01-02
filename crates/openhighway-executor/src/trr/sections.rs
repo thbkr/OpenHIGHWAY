@@ -9,10 +9,10 @@ use std::collections::BTreeSet;
 
 use super::Review;
 use super::page::{
-    Cell, Page, code, count, margin, number, severity, shown, status, text, verdict,
+    Badge, Cell, Page, code, count, margin, number, severity, shown, status, text, verdict,
 };
 use crate::analog::{AnalogSignoff, LayoutCheck};
-use crate::tapeout::{AnalogEvidence, Status, name_of, shown as shown_time};
+use crate::tapeout::{AnalogEvidence, Status, gaps, is_advisory, name_of, shown as shown_time};
 
 /// Violations of the layout, and differences of LEC. The files of the tools have all of them.
 const MAX_EXAMPLES: usize = 25;
@@ -114,8 +114,17 @@ impl Review<'_> {
     fn signoff_checklist(&self, page: &mut Page) {
         page.section("Signoff Checklist");
         let items = self.checklist.iter();
-        let rows = items.map(|i| vec![text(&*i.name), status(&i.status), text(&*i.detail)]);
+        let rows = items.map(|item| {
+            let name = match is_advisory(&item.name) {
+                true => format!("{} (advisory pre-check)", item.name),
+                false => item.name.clone(),
+            };
+            vec![text(name), status(&item.status), text(&*item.detail)]
+        });
         page.table(&["Check", "Result", "Detail"], rows.collect());
+        if self.checklist.iter().any(|item| is_advisory(&item.name)) {
+            page.note("Advisory pre-checks are built into OpenHIGHWAY. They can keep a design from being ready, but a pass does not replace the signoff tools.");
+        }
     }
 
     fn layout_snapshot(&self, page: &mut Page) {
@@ -623,8 +632,22 @@ fn analog_layout(page: &mut Page, analog: &AnalogEvidence) {
     }
 }
 
+/// What a built-in audit is worth.
+fn about_audit(page: &mut Page, note: Option<&str>, otherwise: &str) {
+    let badge = Badge::warning("Advisory pre-check");
+    page.flagged(&badge, note.unwrap_or(otherwise));
+}
+
 fn crossings(page: &mut Page, audit: &CdcAuditResponse) {
     page.section("CDC/RDC Audit");
+    about_audit(
+        page,
+        audit.coverage_note.as_deref(),
+        "It does not replace dedicated formal CDC signoff.",
+    );
+    if let Some(gaps) = gaps(audit) {
+        page.flagged(&Badge::warning("Incomplete"), &gaps);
+    }
     let engine = match audit.engine.as_str() {
         "yosys_netlist" => "Netlist of the last synthesis",
         _ => "RTL sources",
@@ -679,6 +702,11 @@ fn crossings(page: &mut Page, audit: &CdcAuditResponse) {
 
 fn constraints(page: &mut Page, audit: &SdcAuditResponse) {
     page.section("SDC Audit");
+    about_audit(
+        page,
+        audit.coverage_note.as_deref(),
+        "It does not replace the timing analysis in OpenSTA.",
+    );
     page.paragraph(&format!("{}.", audit.summary.trim_end_matches('.')));
     let endpoints = match audit.unconstrained_endpoints {
         // Or not known.

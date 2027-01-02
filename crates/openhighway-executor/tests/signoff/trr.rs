@@ -369,7 +369,19 @@ async fn crossings_of_incomplete_designs_are_not_clean() {
         format!("Clocks: 1. Signals between them: 0. Errors: 0. Warnings: 0. {warning}.")
     );
     assert!(!report.ready_for_tapeout);
-    assert!(section(&html, "CDC/RDC Audit").contains(warning));
+    let section_of = |html: &str| section(html, "CDC/RDC Audit").to_string();
+    assert!(section_of(&html).contains(&format!("Incomplete</span> {warning}.</p>")));
+
+    // Flip-flops may be in macros, too, where nobody sees them.
+    let top = DUT.replace("endmodule", "  `FF(hidden, a, 1'b0, clk)\nendmodule");
+    workspace.write("rtl/dut.v", &top);
+    let (report, html) = workspace.report(&request).await;
+    let crossings = row(&report, "CDC/RDC Audit");
+    assert_eq!(crossings.status, "fail");
+    let warning =
+        "These macros are not expanded, so registers and crossings in them are not found: FF.";
+    assert!(crossings.detail.ends_with(warning), "{crossings:?}");
+    assert!(!report.ready_for_tapeout && section_of(&html).contains(warning));
 
     // A file that is gone is no reason to pass either.
     request.project.source_files.push("rtl/dma.v".into());
@@ -380,6 +392,26 @@ async fn crossings_of_incomplete_designs_are_not_clean() {
         assert_eq!(audit.status, "missing");
         assert!(audit.detail.contains(missing), "{audit:?}");
     }
+}
+
+#[tokio::test]
+async fn audits_are_shown_as_advisory() {
+    let workspace = Workspace::new();
+    let request = workspace.reviewed();
+    let (report, html) = workspace.report(&request).await;
+    for (audit, about) in [
+        ("CDC/RDC Audit", "formal CDC signoff"),
+        ("SDC Audit", "OpenSTA"),
+    ] {
+        // The names are still those that other programs look for.
+        assert_eq!(row(&report, audit).status, "pass");
+        let checklist = section(&html, "Signoff Checklist");
+        assert!(checklist.contains(&format!("{audit} (advisory pre-check)</td>")));
+        let section = section(&html, audit);
+        assert!(section.contains("Advisory pre-check</span> Advisory"));
+        assert!(section.contains(about), "{section}");
+    }
+    assert_eq!(html.matches("(advisory pre-check)").count(), 2);
 }
 
 #[tokio::test]

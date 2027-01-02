@@ -241,6 +241,7 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
                     }
                 }
                 Item::Instance(instance) => self.instance(instance, place)?,
+                Item::Macro(_) => {}
                 Item::If {
                     condition,
                     then,
@@ -325,6 +326,7 @@ impl<'s, 't, 'a: 't> Count<'_, 's, 't, 'a> {
                 self.declare(d.name, d.data_type, d.unpacked, place, signals)
             }
             Statement::Assign(assignment) => self.assignment(assignment, context, signals),
+            Statement::Macro(_) => Some(()),
         }
     }
 
@@ -459,7 +461,7 @@ fn targets<'a>(statement: &Statement<'_, 'a>, signals: &Signals<'a>) -> HashSet<
             .flat_map(|s| targets(s, signals))
             .collect(),
         Statement::Loop { body, .. } => targets(body, signals),
-        Statement::Declaration(_) => HashSet::new(),
+        Statement::Declaration(_) | Statement::Macro(_) => HashSet::new(),
         Statement::Assign(assignment) => {
             let targets = operands(assignment.target, signals);
             targets.into_iter().map(|(name, _)| name).collect()
@@ -485,9 +487,10 @@ fn always_assigned<'a>(statement: &Statement<'_, 'a>, signals: &Signals<'a>) -> 
             let whole = targets.filter(|(name, bits)| signals[name].bits == *bits);
             whole.map(|(name, _)| name).collect()
         }
-        Statement::Choice { .. } | Statement::Loop { .. } | Statement::Declaration(_) => {
-            HashSet::new()
-        }
+        Statement::Choice { .. }
+        | Statement::Loop { .. }
+        | Statement::Declaration(_)
+        | Statement::Macro(_) => HashSet::new(),
     }
 }
 

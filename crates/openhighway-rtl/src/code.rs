@@ -1,9 +1,11 @@
 //! Reads what modules do: their assignments, processes and instances.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 
 use crate::lexer::{after_group, is_identifier, split};
-use crate::source::{NO_MODULES, Tokens, inside, name_of, skip_to, statement_end};
+use crate::source::{
+    NO_MODULES, Port, Tokens, inside, name_of, parse_ports, skip_to, statement_end,
+};
 
 /// Part of the code of a module.
 pub(super) type Part<'t, 'a> = &'t [&'a str];
@@ -39,6 +41,8 @@ pub(super) enum Item<'t, 'a> {
         label: Option<&'a str>,
         items: Vec<Item<'t, 'a>>,
     },
+    /// A macro that was not expanded. It may stand for anything.
+    Macro(&'a str),
 }
 
 #[derive(Debug)]
@@ -73,7 +77,19 @@ pub(super) struct Process<'t, 'a> {
     pub(super) keyword: &'a str,
     /// Empty if this is not a register.
     pub(super) edges: Vec<ClockEdge<'t, 'a>>,
+    /// A macro among the edges that was not expanded.
+    pub(super) unexpanded: Option<&'a str>,
     pub(super) body: Statement<'t, 'a>,
+}
+
+#[derive(Debug)]
+pub(super) struct Function<'t, 'a> {
+    pub(super) name: &'a str,
+    /// What it gives.
+    pub(super) data_type: Part<'t, 'a>,
+    pub(super) arguments: Vec<Port<'a>>,
+    /// Assigns the result to the name of the function.
+    pub(super) body: Vec<Statement<'t, 'a>>,
 }
 
 #[derive(Debug)]
@@ -103,19 +119,18 @@ pub(super) enum Statement<'t, 'a> {
     },
     Declaration(Declaration<'t, 'a>),
     Assign(Assignment<'t, 'a>),
+    /// A macro that was not expanded. It may stand for anything.
+    Macro(&'a str),
 }
 
-/// Puts the values of macros in their place, and collects the names of those that need arguments or
-/// are not known.
+/// Puts the values of macros without arguments in their place.
 pub(super) fn expand<'a>(
     tokens: &[&'a str],
     defines: &HashMap<&'a str, &Tokens<'a>>,
-    unknown: &mut BTreeSet<&'a str>,
 ) -> Tokens<'a> {
     fn add<'a>(
         tokens: &[&'a str],
         defines: &HashMap<&'a str, &Tokens<'a>>,
-        unknown: &mut BTreeSet<&'a str>,
         depth: u32,
         result: &mut Tokens<'a>,
     ) {
@@ -129,22 +144,25 @@ pub(super) fn expand<'a>(
             let name = tokens.get(i + 1).copied().unwrap_or_default();
             i += 2;
             match defines.get(name) {
-                Some(value) if depth < 20 => add(value, defines, unknown, depth + 1, result),
-                _ => {
-                    result.push("`");
-                    result.push(name);
-                    unknown.insert(name);
-                }
+                Some(value) if depth < 20 => add(value, defines, depth + 1, result),
+                _ => result.extend(["`", name]),
             }
         }
     }
     let mut result = Vec::with_capacity(tokens.len());
-    add(tokens, defines, unknown, 0, &mut result);
+    add(tokens, defines, 0, &mut result);
     result
 }
 
-/// Name and body of every module and interface.
-pub(super) fn modules<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<(&'a str, Part<'t, 'a>)> {
+/// A module or interface.
+pub(super) struct Unit<'t, 'a> {
+    pub(super) name: &'a str,
+    /// Everything before the first item, such as the ports.
+    pub(super) header: Part<'t, 'a>,
+    pub(super) body: Part<'t, 'a>,
+}
+
+pub(super) fn modules<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<Unit<'t, 'a>> {
     let mut modules = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -171,14 +189,110 @@ pub(super) fn modules<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<(&'a str, Part<'t, 'a
             start = statement_end(tokens, start);
         }
         let start = statement_end(tokens, start).min(after);
-        modules.push((*name_token, &tokens[start..after]));
+        modules.push(Unit {
+            name: name_token,
+            header: &tokens[name + 1..start.max(name + 1)],
+            body: &tokens[start..after],
+        });
         i = after;
     }
     modules
 }
 
+/// Name and code of every package.
+pub(super) fn packages<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<(&'a str, Part<'t, 'a>)> {
+    let starts = tokens.iter().enumerate();
+    let starts = starts.filter(|(_, token)| **token == "package");
+    let packages = starts.filter_map(|(at, _)| {
+        let end = skip_to(tokens, at, "endpackage");
+        let name = at + 1 + usize::from(tokens.get(at + 1) == Some(&"automatic"));
+        let name = tokens[..end].get(name).filter(|name| is_identifier(name))?;
+        Some((*name, &tokens[at + 1..end]))
+    });
+    packages.collect()
+}
+
+/// The functions that are declared in some code, except for those of its modules, packages and classes.
+pub(super) fn functions<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<Function<'t, 'a>> {
+    let mut functions = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let end = match tokens[i] {
+            "function" => "endfunction",
+            "module" | "macromodule" => "endmodule",
+            "interface" => "endinterface",
+            "program" => "endprogram",
+            "package" => "endpackage",
+            "class" => "endclass",
+            _ => {
+                i += 1;
+                continue;
+            }
+        };
+        let is_declared = i.checked_sub(1).is_none_or(|before| {
+            !["extern", "pure", "virtual", "import", "export", "with"].contains(&tokens[before])
+        });
+        if !is_declared {
+            i += 1;
+            continue;
+        }
+        let after = skip_to(tokens, i, end);
+        if end == "endfunction" {
+            functions.extend(function(&tokens[i + 1..after]));
+        }
+        i = after.max(i + 1);
+    }
+    functions
+}
+
+/// `automatic logic [3:0] name (input [3:0] a); … endfunction`
+fn function<'t, 'a>(tokens: Part<'t, 'a>) -> Option<Function<'t, 'a>> {
+    let header = &tokens[..statement_end(tokens, 0)];
+    let (declared, mut body) = tokens.split_at(header.len());
+    body = body.strip_suffix(&["endfunction"]).unwrap_or(body);
+    let list = declared.iter().position(|t| ["(", ";"].contains(t))?;
+    let (at, name) = (list.checked_sub(1)?, declared[list - 1]);
+    let skipped = declared[..at]
+        .iter()
+        .take_while(|t| ["automatic", "static"].contains(t));
+    let data_type = &declared[skipped.count()..at];
+    if !is_identifier(name) {
+        return None;
+    }
+    let mut arguments = match declared[list] {
+        "(" => parse_ports(inside(&declared[list..after_group(declared, list)])),
+        _ => vec![],
+    };
+    // `function [3:0] name; input [3:0] a; …`
+    while body.first() == Some(&"input") {
+        let end = statement_end(body, 0);
+        let statement = &body[..end];
+        arguments.extend(parse_ports(
+            statement.strip_suffix(&[";"]).unwrap_or(statement),
+        ));
+        body = &body[end..];
+    }
+    let mut parser = Parser {
+        tokens: body,
+        at: 0,
+        result: &declared[at..list],
+    };
+    let mut statements = Vec::new();
+    while parser.at < body.len() {
+        let start = parser.at;
+        statements.push(parser.statement());
+        parser.at += usize::from(parser.at == start);
+    }
+    Some(Function {
+        name,
+        data_type,
+        arguments,
+        body: statements,
+    })
+}
+
 pub(super) fn items<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<Item<'t, 'a>> {
-    let mut parser = Parser { tokens, at: 0 };
+    let mut parser = Parser::new(tokens);
     let mut items = Vec::new();
     while parser.at < tokens.len() {
         parser.item(&mut items);
@@ -189,9 +303,19 @@ pub(super) fn items<'t, 'a>(tokens: Part<'t, 'a>) -> Vec<Item<'t, 'a>> {
 struct Parser<'t, 'a> {
     tokens: Part<'t, 'a>,
     at: usize,
+    /// What `return` gives a value to: the name of the function. Empty outside of functions.
+    result: Part<'t, 'a>,
 }
 
 impl<'t, 'a> Parser<'t, 'a> {
+    fn new(tokens: Part<'t, 'a>) -> Self {
+        Self {
+            tokens,
+            at: 0,
+            result: &[],
+        }
+    }
+
     fn peek(&self) -> &'a str {
         self.next_but(0)
     }
@@ -267,11 +391,16 @@ impl<'t, 'a> Parser<'t, 'a> {
         match self.peek() {
             keyword @ ("always_ff" | "always" | "always_comb" | "always_latch") => {
                 self.at += 1;
+                let start = self.at;
                 let edges = self.events();
+                let end = self.at.min(self.tokens.len());
+                let mut events = self.tokens[start..end].windows(2);
+                let unexpanded = events.find(|pair| pair[0] == "`").map(|pair| pair[1]);
                 let body = self.statement();
                 items.push(Item::Process(Process {
                     keyword,
                     edges,
+                    unexpanded,
                     body,
                 }));
             }
@@ -357,7 +486,7 @@ impl<'t, 'a> Parser<'t, 'a> {
             "checker" => self.skip_past("endchecker"),
             "endmodule" | "endinterface" => self.at += 1,
             "assert" | "assume" | "cover" | "restrict" => self.assertion(),
-            "`" => self.macro_call(),
+            "`" => items.push(Item::Macro(self.macro_call())),
             name if is_identifier(name) && self.next_but(1) == ":" => self.at += 2,
             _ => {
                 let statement = self.rest();
@@ -464,13 +593,15 @@ impl<'t, 'a> Parser<'t, 'a> {
         }
     }
 
-    /// A macro that was not expanded, which may end with a semicolon or not.
-    fn macro_call(&mut self) {
+    /// The name of a macro that was not expanded, whose call may end with a semicolon or not.
+    fn macro_call(&mut self) -> &'a str {
+        let name = self.next_but(1);
         self.at += 2;
         if self.peek() == "(" {
             self.group();
         }
         self.eat(";");
+        name
     }
 
     fn statement(&mut self) -> Statement<'t, 'a> {
@@ -567,10 +698,7 @@ impl<'t, 'a> Parser<'t, 'a> {
                 self.events();
                 self.statement()
             }
-            "`" => {
-                self.macro_call();
-                nothing
-            }
+            "`" => Statement::Macro(self.macro_call()),
             // The caller waits for these.
             "end" | "endcase" | "endmodule" => nothing,
             "" | ";" | "else" => {
@@ -597,6 +725,14 @@ impl<'t, 'a> Parser<'t, 'a> {
             "-",
         ];
         let first = statement.first().copied().unwrap_or_default();
+        if first == "return" && !self.result.is_empty() && statement.len() > 1 {
+            return Statement::Assign(Assignment {
+                target: self.result,
+                value: &statement[1..],
+                is_update: false,
+                is_blocking: true,
+            });
+        }
         if SKIPPED.contains(&first) || first.starts_with('$') {
             return Statement::Block(vec![]);
         }
@@ -705,10 +841,7 @@ fn assignment<'t, 'a>(statement: Part<'t, 'a>) -> Option<Assignment<'t, 'a>> {
             is_blocking: true,
         });
     };
-    let mut value = Parser {
-        tokens: &statement[equals + 1..],
-        at: 0,
-    };
+    let mut value = Parser::new(&statement[equals + 1..]);
     // `q <= #1 d`
     value.delay();
     let value = &value.tokens[value.at.min(value.tokens.len())..];
@@ -733,10 +866,8 @@ fn assignment<'t, 'a>(statement: Part<'t, 'a>) -> Option<Assignment<'t, 'a>> {
 fn instances<'t, 'a>(statement: Part<'t, 'a>) -> Option<Vec<Instance<'t, 'a>>> {
     let is_name = |t: &str| is_identifier(t) && !NO_MODULES.contains(&t);
     let module = statement.first().copied().filter(|name| is_name(name))?;
-    let mut parser = Parser {
-        tokens: statement,
-        at: 1,
-    };
+    let mut parser = Parser::new(statement);
+    parser.at = 1;
     let mut parameters = Vec::new();
     if parser.eat("#") {
         match parser.peek() {
@@ -773,10 +904,7 @@ fn instances<'t, 'a>(statement: Part<'t, 'a>) -> Option<Vec<Instance<'t, 'a>>> {
 
 fn connections<'t, 'a>(list: Part<'t, 'a>) -> Vec<Connection<'t, 'a>> {
     let connections = split(list, ",").into_iter().map(|item| {
-        let mut parser = Parser {
-            tokens: item,
-            at: 0,
-        };
+        let mut parser = Parser::new(item);
         parser.attributes();
         if !parser.eat(".") {
             return Connection::Positional(&item[parser.at..]);

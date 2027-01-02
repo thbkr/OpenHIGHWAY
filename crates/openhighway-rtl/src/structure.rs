@@ -2,7 +2,7 @@
 //! with a clock.
 
 use openhighway_core::{RtlMacroInstance, RtlPortInfo};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use crate::classify::File;
 use crate::code::{Connection, Instance, Item, Part, Statement, expand, items};
@@ -173,7 +173,7 @@ impl<'s, 'a> Structure<'s, 'a> {
             else {
                 continue;
             };
-            let body = expand(&found.module.body, &self.defines, &mut BTreeSet::new());
+            let body = expand(&found.module.body, &self.defines);
             pending.extend(body.iter().filter(|word| self.modules.contains_key(*word)));
             bodies.insert(found.module.name, body);
         }
@@ -274,7 +274,7 @@ impl<'s, 'a> Structure<'s, 'a> {
         parsed.retain(|name, items| {
             let is_stub = items
                 .iter()
-                .all(|item| matches!(item, Item::Declaration(_)));
+                .all(|item| matches!(item, Item::Declaration(_) | Item::Macro(_)));
             *name == top.module.name || !(is_stub || macros.contains(name))
         });
         // Most modules have no black box below them, so there is nothing to find.
@@ -439,7 +439,7 @@ impl<'s, 'a> Walk<'_, 's, '_, 'a> {
                     }
                 }
                 Item::Block { .. } => self.block(std::slice::from_ref(item), place, 0, None),
-                Item::Declaration(_) | Item::Assign(_) | Item::Process(_) => {}
+                Item::Declaration(_) | Item::Assign(_) | Item::Process(_) | Item::Macro(_) => {}
             }
         }
     }
@@ -620,7 +620,7 @@ impl<'a> Collected<'a> {
                 let value = names(assignment.value).chain(conditions.iter().copied());
                 self.follow(assignment.target, value.collect::<Vec<_>>().into_iter());
             }
-            Statement::Declaration(_) => {}
+            Statement::Declaration(_) | Statement::Macro(_) => {}
         }
     }
 }
@@ -692,7 +692,7 @@ impl<'a> Uses<'_, '_, '_, 'a> {
                 }
                 Item::For { body, .. } => self.collect(body, collected, depth),
                 Item::Block { items, .. } => self.collect(items, collected, depth),
-                Item::Declaration(_) => {}
+                Item::Declaration(_) | Item::Macro(_) => {}
             }
         }
     }
