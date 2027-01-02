@@ -82,6 +82,8 @@ impl Noise {
                 area_band_um2: band(DIE_AREA),
                 wirelength_band_um: band(WIRELENGTH),
                 power_band_mw: band(POWER),
+                method: None,
+                confidence_pct: None,
             },
             bands,
             is_same_design,

@@ -330,6 +330,12 @@ pub struct SeedNoiseEstimate {
     pub wirelength_band_um: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_band_mw: Option<f64>,
+    /// Statistical estimation method identifier (e.g. `"student_t_95"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub method: Option<String>,
+    /// Nominal two-sided confidence level in percent (e.g. `95.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -505,11 +511,20 @@ mod tests {
                 area_band_um2: Some(120.0),
                 wirelength_band_um: None,
                 power_band_mw: None,
+                method: Some("student_t_95".into()),
+                confidence_pct: Some(95.0),
             }),
             warnings: vec![],
         };
         let json = serde_json::to_string(&diff).unwrap();
         let decoded: RunDiffResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(diff, decoded);
+
+        let legacy: SeedNoiseEstimate = serde_json::from_str(
+            r#"{"sample_count":3,"run_ids":["a","b","c"],"wns_band_ns":0.02}"#,
+        )
+        .unwrap();
+        assert!(legacy.method.is_none());
+        assert!(legacy.confidence_pct.is_none());
     }
 }

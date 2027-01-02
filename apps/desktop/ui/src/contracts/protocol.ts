@@ -1635,6 +1635,8 @@ export interface CdcAuditResponse {
   matrix: CdcMatrixCell[];
   violations: CdcViolation[];
   passed: boolean;
+  incomplete?: boolean;
+  coverage_note?: string | null;
   warnings?: string[];
   sources_fingerprint?: string | null;
 }
@@ -1667,6 +1669,7 @@ export interface SdcAuditResponse {
   issues: SdcAuditIssue[];
   passed: boolean;
   summary: string;
+  coverage_note?: string | null;
   sources_fingerprint?: string | null;
 }
 
@@ -2368,6 +2371,8 @@ export interface SeedNoiseEstimate {
   area_band_um2?: number | null;
   wirelength_band_um?: number | null;
   power_band_mw?: number | null;
+  method?: string | null;
+  confidence_pct?: number | null;
 }
 
 export interface RunDiffRequest {

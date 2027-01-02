@@ -151,6 +151,13 @@ pub struct CdcAuditResponse {
     pub matrix: Vec<CdcMatrixCell>,
     pub violations: Vec<CdcViolation>,
     pub passed: bool,
+    /// True when missing submodules, unexpanded macros, or elaboration limits prevented full
+    /// register/crossing visibility. When `true`, `passed` MUST be `false` (fail-closed).
+    #[serde(default)]
+    pub incomplete: bool,
+    /// Short plain-English statement of engine scope and advisory limitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_note: Option<String>,
     #[serde(default)]
     pub warnings: Vec<String>,
     /// SHA-256 digital input fingerprint captured when this CDC audit ran (for Outdated detection).
@@ -196,6 +203,9 @@ pub struct SdcAuditResponse {
     pub issues: Vec<SdcAuditIssue>,
     pub passed: bool,
     pub summary: String,
+    /// Short plain-English statement of static SDC audit scope and advisory limitations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coverage_note: Option<String>,
     /// SHA-256 digital input fingerprint captured when this SDC audit ran (for Outdated detection).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sources_fingerprint: Option<String>,
@@ -259,5 +269,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(marker.waypoints_um.len(), 2);
+    }
+
+    #[test]
+    fn v121_cdc_and_sdc_audit_fields_are_backward_compatible() {
+        let legacy_cdc: CdcAuditResponse = serde_json::from_str(
+            r#"{"engine":"rust_structural","duration_ms":5,"clocks":["clk"],"resets":[],"matrix":[],"violations":[],"passed":true}"#,
+        )
+        .unwrap();
+        assert!(!legacy_cdc.incomplete);
+        assert!(legacy_cdc.coverage_note.is_none());
+
+        let legacy_sdc: SdcAuditResponse = serde_json::from_str(
+            r#"{"sdc_path":"rtl/top.sdc","defined_clocks":[],"unconstrained_endpoints":0,"missing_clock_groups":false,"issues":[],"passed":true,"summary":"ok"}"#,
+        )
+        .unwrap();
+        assert!(legacy_sdc.coverage_note.is_none());
     }
 }

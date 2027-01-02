@@ -74,6 +74,8 @@ pub fn cdc_audit(workspace: &Workspace, request: &CdcAuditRequest) -> Result<Cdc
         matrix: findings.matrix,
         // Modules that are missing may have more of them.
         passed: is_complete && !findings.violations.iter().any(|v| is_error(v.severity)),
+        incomplete: !is_complete,
+        coverage_note: None,
         violations: findings.violations,
         warnings,
         sources_fingerprint,

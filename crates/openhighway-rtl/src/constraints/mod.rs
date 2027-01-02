@@ -610,6 +610,7 @@ impl Audit<'_, '_> {
             issues,
             passed: errors == 0,
             summary,
+            coverage_note: None,
             // Only known to the caller, which has the workspace.
             sources_fingerprint: None,
         }
